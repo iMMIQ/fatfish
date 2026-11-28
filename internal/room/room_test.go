@@ -318,7 +318,7 @@ func TestNormalizeQQEmojiIDAndEnrichEvents(t *testing.T) {
 
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "fatfish.yaml")
-	yamlCfg := "data_dir: \"" + filepath.ToSlash(dir) + "\"\ntimezone: \"UTC\"\npolicy:\n  nicknames: [\"TestBot\"]\n"
+	yamlCfg := "data_dir: \"" + filepath.ToSlash(dir) + "\"\ntimezone: \"UTC\"\npolicy:\n  nicknames: [\"TestBot\"]\n  recall_gossip_prob: 0\n"
 	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
