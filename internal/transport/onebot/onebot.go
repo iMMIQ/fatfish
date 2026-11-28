@@ -601,31 +601,61 @@ func parseQQJSONCard(raw string) *model.Part {
 	var metaTitle, summary, jumpURL string
 	urlPriority := 99
 	pickURL := func(candidate string, prio int) {
-		c := strings.TrimSpace(candidate)
+		c := strings.TrimSpace(strings.ReplaceAll(candidate, `\/`, "/"))
 		if (strings.HasPrefix(c, "http://") || strings.HasPrefix(c, "https://")) && prio < urlPriority {
 			jumpURL = c
 			urlPriority = prio
 		}
 	}
-	if meta, ok := m["meta"].(map[string]any); ok {
-		for _, v := range meta {
-			sub, ok := v.(map[string]any)
-			if !ok {
-				continue
-			}
-			if t := strings.TrimSpace(anyToString(sub["title"])); t != "" && metaTitle == "" {
+
+	// Recursively inspect meta (depth-bounded) to extract jump URLs and titles from nested QQ miniapp/share cards.
+	var walkMeta func(node any, depth int)
+	walkMeta = func(node any, depth int) {
+		if depth > 6 || node == nil {
+			return
+		}
+		switch x := node.(type) {
+		case map[string]any:
+			if t := strings.TrimSpace(anyToString(x["title"])); t != "" && metaTitle == "" {
 				metaTitle = t
 			}
-			if d := strings.TrimSpace(anyToString(sub["desc"])); d != "" && summary == "" {
+			if d := strings.TrimSpace(anyToString(x["desc"])); d != "" && summary == "" {
 				summary = d
 			}
-			// Strict priority: real jump URLs first; never treat cover `preview` image URL as the link target.
-			pickURL(anyToString(sub["qqdocurl"]), 1)
-			pickURL(anyToString(sub["jumpUrl"]), 2)
-			pickURL(anyToString(sub["jump_url"]), 3)
-			pickURL(anyToString(sub["url"]), 4)
+			if summary == "" {
+				if d := strings.TrimSpace(anyToString(x["tag"])); d != "" {
+					// Keep tag only as low-priority fallback after deeper desc scan.
+					_ = d
+				}
+			}
+			// Strict priority: real jump URLs first; never treat cover `preview`/`icon` image URLs as the link target.
+			pickURL(anyToString(x["qqdocurl"]), 1)
+			pickURL(anyToString(x["jumpUrl"]), 2)
+			pickURL(anyToString(x["jump_url"]), 3)
+			pickURL(anyToString(x["musicUrl"]), 4)
+			pickURL(anyToString(x["music_url"]), 4)
+			pickURL(anyToString(x["url"]), 5)
+
+			for k, v := range x {
+				switch k {
+				case "preview", "icon", "avatar", "cover", "pic", "image":
+					continue
+				}
+				switch v.(type) {
+				case map[string]any, []any:
+					walkMeta(v, depth+1)
+				}
+			}
+		case []any:
+			for _, item := range x {
+				walkMeta(item, depth+1)
+			}
 		}
 	}
+	if meta, ok := m["meta"]; ok {
+		walkMeta(meta, 0)
+	}
+
 	title := prompt
 	if title == "" {
 		title = metaTitle
@@ -774,9 +804,10 @@ func (c *Client) SendForward(ctx context.Context, ch model.ChannelID, nodes []tr
 	}
 	selfID := c.SelfID()
 	msgNodes := make([]map[string]any, 0, len(nodes))
+	hasImages := false
 	for _, n := range nodes {
 		txt := strings.TrimSpace(n.Text)
-		if txt == "" {
+		if txt == "" && len(n.Images) == 0 {
 			continue
 		}
 		uin := strings.TrimSpace(n.SenderID)
@@ -787,14 +818,29 @@ func (c *Client) SendForward(ctx context.Context, ch model.ChannelID, nodes []tr
 		if name == "" {
 			name = "fatfish"
 		}
+		content := make([]map[string]any, 0, 1+len(n.Images))
+		if txt != "" {
+			content = append(content, map[string]any{"type": "text", "data": map[string]any{"text": txt}})
+		}
+		for _, img := range n.Images {
+			if len(img) == 0 {
+				continue
+			}
+			hasImages = true
+			content = append(content, map[string]any{
+				"type": "image",
+				"data": map[string]any{"file": "base64://" + base64.StdEncoding.EncodeToString(img)},
+			})
+		}
+		if len(content) == 0 {
+			continue
+		}
 		msgNodes = append(msgNodes, map[string]any{
 			"type": "node",
 			"data": map[string]any{
-				"uin":  uin,
-				"name": name,
-				"content": []map[string]any{
-					{"type": "text", "data": map[string]any{"text": txt}},
-				},
+				"uin":     uin,
+				"name":    name,
+				"content": content,
 			},
 		})
 	}
@@ -822,7 +868,16 @@ func (c *Client) SendForward(ctx context.Context, ch model.ChannelID, nodes []tr
 			params["user_id"] = nativeID
 		}
 	}
-	resp, err := c.callAPI(ctx, action, params)
+	var (
+		resp apiResponse
+		err  error
+	)
+	if hasImages {
+		uploadTimeout := time.Duration(maxInt(c.cfg.APITimeoutSec, 45)) * time.Second
+		resp, err = c.callAPIWithTimeout(ctx, action, params, uploadTimeout)
+	} else {
+		resp, err = c.callAPI(ctx, action, params)
+	}
 	if err != nil {
 		return "", err
 	}

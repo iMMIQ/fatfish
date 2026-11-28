@@ -246,8 +246,8 @@ func (t *WebSearchTool) searchArxiv(ctx context.Context, q string, limit int) (s
 // --- 4. read_source ---
 
 type ReadSourceArgs struct {
-	URL       string `json:"url" jsonschema:"required,description=URL to read (supports bilibili videos/bangumi/live/articles/dynamics, b23.tv, github, arxiv, hf-mirror/huggingface, x/twitter, weixin articles, generic web pages, and .pdf/.xlsx/.docx/.txt files)"`
-	Query     string `json:"query,omitempty" jsonschema:"description=Optional question or keywords to semantically extract the most relevant sections from long Bilibili video transcripts, financial reports, PDFs, or spreadsheets"`
+	URL       string `json:"url" jsonschema:"required,description=URL to read (supports bilibili, douyin, xiaohongshu, weibo, kuaishou, netease music, github, arxiv, hf-mirror/huggingface, x/twitter, weixin articles, generic web pages, and .pdf/.xlsx/.docx/.txt files)"`
+	Query     string `json:"query,omitempty" jsonschema:"description=Optional question or keywords to semantically extract the most relevant sections from long video transcripts, financial reports, PDFs, or spreadsheets"`
 	Pages     string `json:"pages,omitempty" jsonschema:"description=Optional PDF page range e.g. '1-5' or '12-18' for targeted reading"`
 	Translate bool   `json:"translate,omitempty" jsonschema:"description=Optionally translate long foreign text to Simplified Chinese via internal translator"`
 }
@@ -317,7 +317,7 @@ func (t *ReadSourceTool) parserSvc() *parser.Service {
 func (t *ReadSourceTool) Name() string   { return "read_source" }
 func (t *ReadSourceTool) ReadOnly() bool { return true }
 func (t *ReadSourceTool) Description() string {
-	return "Deep-read Bilibili videos (AI summary, timestamped subtitles, UP pinned comments, automatic local ASR fallback for unsubtitled short videos), Bilibili dynamics/articles/bangumi/live, GitHub repos/issues/PRs, arXiv papers, HuggingFace models, X/Twitter posts, WeChat articles, web pages, and PDF/XLSX/DOCX/TXT documents."
+	return "Deep-read Bilibili videos (AI summary, timestamped subtitles, UP pinned comments, automatic local ASR fallback), Douyin/Xiaohongshu/Weibo/Kuaishou posts & short-video ASR, Netease Music, GitHub repos/issues/PRs, arXiv papers, HuggingFace models, X/Twitter posts, WeChat articles, web pages, and PDF/XLSX/DOCX/TXT documents."
 }
 
 func (t *ReadSourceTool) Execute(ctx context.Context, _ ToolContext, args ReadSourceArgs) (ToolResult, error) {
@@ -343,12 +343,9 @@ func (t *ReadSourceTool) Execute(ctx context.Context, _ ToolContext, args ReadSo
 	} else if psvc := t.parserSvc(); psvc != nil {
 		res, perr := psvc.Parse(ctx, rawURL, parser.ParseOptions{Deep: true})
 		if perr == nil && res != nil {
-			// On-demand local ASR fallback for unsubtitled short/medium Bilibili videos (<= 10 min, <= 10 MiB audio).
-			if res.Platform == "bilibili" && !res.HasTranscript &&
-				res.VideoBvid != "" && res.VideoCid > 0 &&
-				res.DurationSec > 0 && res.DurationSec <= 600 &&
-				t.hub != nil {
-				t.tryBilibiliASRFallback(ctx, psvc, res)
+			// On-demand local ASR fallback for unsubtitled short/medium videos (Bilibili DASH audio or Douyin/XHS/Weibo/Kuaishou/X media).
+			if !res.HasTranscript && t.hub != nil {
+				t.tryVideoASRFallback(ctx, psvc, res)
 			}
 			content = res.FormatForReadSource()
 		} else if errors.Is(perr, parser.ErrUnsupportedContent) {
@@ -378,20 +375,36 @@ func (t *ReadSourceTool) Execute(ctx context.Context, _ ToolContext, args ReadSo
 	return ToolResult{TextForLLM: netutil.WrapExternalData(rawURL, clipRunes(content, 8000))}, nil
 }
 
-// tryBilibiliASRFallback fetches the lowest-bitrate DASH audio stream and runs local ASR
-// when a short/medium Bilibili video has neither AI summary nor subtitles.
-func (t *ReadSourceTool) tryBilibiliASRFallback(ctx context.Context, psvc *parser.Service, res *parser.Result) {
+// tryVideoASRFallback fetches bounded audio/short-video media and runs local ASR
+// when a short/medium video (Bilibili, Douyin, Xiaohongshu, Weibo, Kuaishou, X) lacks subtitles.
+func (t *ReadSourceTool) tryVideoASRFallback(ctx context.Context, psvc *parser.Service, res *parser.Result) {
 	if psvc == nil || res == nil || t.hub == nil {
 		return
 	}
+	var (
+		mediaBytes []byte
+		fname      string
+		err        error
+	)
 	asrCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
-	audioBytes, fname, err := psvc.FetchBilibiliAudio(asrCtx, res.VideoBvid, res.VideoCid, 10<<20)
-	if err != nil || len(audioBytes) == 0 {
+	switch {
+	case res.Platform == "bilibili" && res.VideoBvid != "" && res.VideoCid > 0 && res.DurationSec > 0 && res.DurationSec <= 600:
+		mediaBytes, fname, err = psvc.FetchBilibiliAudio(asrCtx, res.VideoBvid, res.VideoCid, 10<<20)
+	case res.Audio != nil && strings.TrimSpace(res.Audio.URL) != "" && (res.DurationSec <= 0 || res.DurationSec <= 300):
+		mediaBytes, err = psvc.FetchMedia(asrCtx, *res.Audio, 10<<20)
+		fname = res.Platform + ".m4a"
+	case res.Video != nil && strings.TrimSpace(res.Video.URL) != "" && (res.DurationSec <= 0 || res.DurationSec <= 300):
+		mediaBytes, err = psvc.FetchMedia(asrCtx, *res.Video, 10<<20)
+		fname = res.Platform + ".mp4"
+	default:
 		return
 	}
-	transcript, err := t.hub.TranscribeWithTimeout(asrCtx, fname, audioBytes, 20*time.Second)
+	if err != nil || len(mediaBytes) == 0 {
+		return
+	}
+	transcript, err := t.hub.TranscribeWithTimeout(asrCtx, fname, mediaBytes, 20*time.Second)
 	if err != nil {
 		return
 	}

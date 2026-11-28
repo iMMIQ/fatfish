@@ -250,14 +250,17 @@ func New(configPath string, enableTransport bool) (*App, error) {
 
 func buildParserOptions(cfg *config.Config, logger *slog.Logger) parser.Options {
 	return parser.Options{
-		AllowHosts:     cfg.Tools.SSRFAllowHosts,
-		Timeout:        time.Duration(cfg.LinkParser.TimeoutSec) * time.Second,
-		CacheTTL:       time.Duration(cfg.LinkParser.CacheTTLSec) * time.Second,
-		TwitterAPIBase: cfg.LinkParser.TwitterAPIBase,
-		GitHubToken:    cfg.LinkParser.GitHubToken,
-		BilibiliCookie: cfg.LinkParser.BilibiliCookie,
-		IgnoreDomains:  cfg.LinkParser.IgnoreDomains,
-		Logger:         logger,
+		AllowHosts:        cfg.Tools.SSRFAllowHosts,
+		Timeout:           time.Duration(cfg.LinkParser.TimeoutSec) * time.Second,
+		CacheTTL:          time.Duration(cfg.LinkParser.CacheTTLSec) * time.Second,
+		TwitterAPIBase:    cfg.LinkParser.TwitterAPIBase,
+		ProxyURL:          cfg.LinkParser.ProxyURL,
+		GitHubToken:       cfg.LinkParser.GitHubToken,
+		BilibiliCookie:    cfg.LinkParser.BilibiliCookie,
+		PlatformCookies:   cfg.LinkParser.PlatformCookies,
+		DisabledPlatforms: cfg.LinkParser.DisabledPlatforms,
+		IgnoreDomains:     cfg.LinkParser.IgnoreDomains,
+		Logger:            logger,
 	}
 }
 

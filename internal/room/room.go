@@ -132,13 +132,16 @@ func parserOptionsFromConfig(cfg *config.Config) parser.Options {
 		return parser.Options{}
 	}
 	return parser.Options{
-		AllowHosts:     cfg.Tools.SSRFAllowHosts,
-		Timeout:        time.Duration(cfg.LinkParser.TimeoutSec) * time.Second,
-		CacheTTL:       time.Duration(cfg.LinkParser.CacheTTLSec) * time.Second,
-		TwitterAPIBase: cfg.LinkParser.TwitterAPIBase,
-		GitHubToken:    cfg.LinkParser.GitHubToken,
-		BilibiliCookie: cfg.LinkParser.BilibiliCookie,
-		IgnoreDomains:  cfg.LinkParser.IgnoreDomains,
+		AllowHosts:        cfg.Tools.SSRFAllowHosts,
+		Timeout:           time.Duration(cfg.LinkParser.TimeoutSec) * time.Second,
+		CacheTTL:          time.Duration(cfg.LinkParser.CacheTTLSec) * time.Second,
+		TwitterAPIBase:    cfg.LinkParser.TwitterAPIBase,
+		ProxyURL:          cfg.LinkParser.ProxyURL,
+		GitHubToken:       cfg.LinkParser.GitHubToken,
+		BilibiliCookie:    cfg.LinkParser.BilibiliCookie,
+		PlatformCookies:   cfg.LinkParser.PlatformCookies,
+		DisabledPlatforms: cfg.LinkParser.DisabledPlatforms,
+		IgnoreDomains:     cfg.LinkParser.IgnoreDomains,
 	}
 }
 
@@ -423,6 +426,7 @@ type parsedLinkItem struct {
 	videoBvid    string
 	videoCid     int64
 	durationSec  int
+	result       *parser.Result
 }
 
 type perceptionResult struct {
@@ -801,9 +805,12 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 					botName := r.botDisplayName(cfg)
 					textSentCh := make(chan struct{})
 					var textSentOK atomic.Bool
+					var cardSent atomic.Bool
 
-					// Pick at most one eligible Bilibili short/medium video to download IN PARALLEL with text preview delivery.
+					// Pick at most one eligible short/medium video (Bilibili, Douyin, Xiaohongshu, Weibo, Kuaishou, X)
+					// OR one image gallery to download IN PARALLEL with preview delivery.
 					var videoTarget *parsedLinkItem
+					var galleryTarget *parsedLinkItem
 					if cfg.LinkParser.IsSendVideoEnabled() && r.mgr.parser != nil {
 						maxDur := cfg.LinkParser.MaxVideoDurationSec
 						if maxDur <= 0 {
@@ -811,13 +818,29 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 						}
 						for i := range fresh {
 							it := &fresh[i]
-							if it.platform == "bilibili" && it.videoBvid != "" && it.videoCid > 0 &&
-								(it.durationSec <= 0 || it.durationSec <= maxDur) {
+							hasBiliVid := it.platform == "bilibili" && it.videoBvid != "" && it.videoCid > 0
+							hasGenericVid := it.result != nil && it.result.Video != nil && strings.TrimSpace(it.result.Video.URL) != ""
+							if (hasBiliVid || hasGenericVid) && (it.durationSec <= 0 || it.durationSec <= maxDur) {
 								cp := *it
 								videoTarget = &cp
 								break
 							}
 						}
+					}
+					if videoTarget == nil && cfg.LinkParser.IsSendImagesEnabled() && r.mgr.parser != nil {
+						for i := range fresh {
+							it := &fresh[i]
+							if it.result != nil && len(it.result.Images) > 0 {
+								cp := *it
+								galleryTarget = &cp
+								break
+							}
+						}
+					}
+
+					var cardTarget *parser.Result
+					if len(fresh) == 1 && fresh[0].result != nil && shouldRenderLinkCard(cfg.LinkParser.RenderMode, fresh[0].result) {
+						cardTarget = fresh[0].result
 					}
 
 					r.mgr.wg.Add(1)
@@ -831,9 +854,36 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 						if cfg.Policy.SmartReplyDecoration && int(r.msgCount.Load()-msgCntAtIngress) > 0 {
 							sendOpts.ReplyToMsgID = trigMsg.PlatformMsgID
 						}
-						sctx, scancel := context.WithTimeout(r.mgr.shutdownCtx, 4*time.Second)
-						pid, serr := r.mgr.tr.SendText(sctx, r.ch, previewBody, sendOpts)
-						scancel()
+
+						var pid string
+						var serr error
+						deliveredAsCard := false
+						if cardTarget != nil && strings.TrimSpace(cfg.Tools.ChartFontPath) != "" {
+							var coverBytes []byte
+							if cardTarget.CoverURL != "" && r.mgr.parser != nil {
+								cctx, ccancel := context.WithTimeout(r.mgr.shutdownCtx, 3*time.Second)
+								coverBytes, _ = r.mgr.parser.FetchMedia(cctx, parser.MediaAsset{
+									Kind:    parser.MediaImage,
+									URL:     cardTarget.CoverURL,
+									Headers: cardTarget.CoverHeaders,
+								}, 3<<20)
+								ccancel()
+							}
+							if pngBytes, rerr := parser.RenderLinkCard(cardTarget, coverBytes, cfg.Tools.ChartFontPath); rerr == nil && len(pngBytes) > 0 {
+								sctx, scancel := context.WithTimeout(r.mgr.shutdownCtx, 8*time.Second)
+								pid, serr = r.mgr.tr.SendImage(sctx, r.ch, pngBytes, "image/png", sendOpts)
+								scancel()
+								if serr == nil {
+									deliveredAsCard = true
+									cardSent.Store(true)
+								}
+							}
+						}
+						if !deliveredAsCard {
+							sctx, scancel := context.WithTimeout(r.mgr.shutdownCtx, 4*time.Second)
+							pid, serr = r.mgr.tr.SendText(sctx, r.ch, previewBody, sendOpts)
+							scancel()
+						}
 						if errors.Is(serr, transport.ErrRiskMuted) {
 							r.engageMuteWithErr(r.mgr.shutdownCtx, cfg, serr)
 							return
@@ -853,7 +903,7 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 							}
 							_ = r.mgr.store.AppendMessage(r.mgr.shutdownCtx, &bm)
 							botMsg = &bm
-							r.mgr.log.Info("link preview sent", "channel", r.ch, "count", len(previews))
+							r.mgr.log.Info("link preview sent", "channel", r.ch, "count", len(previews), "card", deliveredAsCard)
 						} else {
 							r.mgr.log.Warn("link preview send failed", "channel", r.ch, "err", serr)
 						}
@@ -873,7 +923,14 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 						r.mgr.wg.Add(1)
 						go func() {
 							defer r.mgr.wg.Done()
-							r.downloadAndSendBilibiliVideo(vt, expEpoch, cfg, textSentCh, &textSentOK)
+							r.downloadAndSendLinkVideo(vt, expEpoch, cfg, textSentCh, &textSentOK)
+						}()
+					} else if galleryTarget != nil {
+						gt := *galleryTarget
+						r.mgr.wg.Add(1)
+						go func() {
+							defer r.mgr.wg.Done()
+							r.downloadAndSendLinkGallery(gt, expEpoch, cfg, botName, textSentCh, &textSentOK, &cardSent)
 						}()
 					}
 					return 0, false
@@ -887,10 +944,28 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 	return 0, false
 }
 
-// downloadAndSendBilibiliVideo downloads the Bilibili MP4 in parallel with text preview delivery
-// (strictly capped at max_video_mib and serialized via videoSem to protect container RAM), then waits
-// for the text preview to finish sending before delivering the video to the channel.
-func (r *Room) downloadAndSendBilibiliVideo(
+func shouldRenderLinkCard(mode string, res *parser.Result) bool {
+	if res == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "card":
+		return true
+	case "auto":
+		switch res.Platform {
+		case "xiaohongshu", "weibo", "twitter", "github", "arxiv", "huggingface", "netease":
+			return true
+		case "bilibili":
+			return res.AISummary != "" || len(res.Images) > 0
+		}
+	}
+	return false
+}
+
+// downloadAndSendLinkVideo downloads a short/medium video MP4 (Bilibili or generic social platform)
+// in parallel with preview delivery (capped at max_video_mib and serialized via videoSem to protect RAM),
+// then waits for the preview message to finish sending before delivering the video.
+func (r *Room) downloadAndSendLinkVideo(
 	it parsedLinkItem,
 	expEpoch int64,
 	cfg *config.Config,
@@ -919,7 +994,7 @@ func (r *Room) downloadAndSendBilibiliVideo(
 		case <-r.mgr.shutdownCtx.Done():
 			return
 		case <-time.After(15 * time.Second):
-			r.mgr.log.Info("skipped bilibili video send: downloader busy", "channel", r.ch, "bvid", it.videoBvid)
+			r.mgr.log.Info("skipped link video send: downloader busy", "channel", r.ch, "platform", it.platform)
 			return
 		}
 	}
@@ -930,15 +1005,21 @@ func (r *Room) downloadAndSendBilibiliVideo(
 
 	started := time.Now()
 	dlCtx, dlCancel := context.WithTimeout(r.mgr.shutdownCtx, 45*time.Second)
-	videoBytes, err := r.mgr.parser.FetchBilibiliVideoMP4(dlCtx, it.videoBvid, it.videoCid, maxBytes)
+	var videoBytes []byte
+	var err error
+	if it.platform == "bilibili" && it.videoBvid != "" && it.videoCid > 0 {
+		videoBytes, err = r.mgr.parser.FetchBilibiliVideoMP4(dlCtx, it.videoBvid, it.videoCid, maxBytes)
+	} else if it.result != nil && it.result.Video != nil {
+		videoBytes, err = r.mgr.parser.FetchMedia(dlCtx, *it.result.Video, maxBytes)
+	}
 	dlCancel()
 	if err != nil {
 		if errors.Is(err, parser.ErrVideoTooLarge) {
-			r.mgr.log.Info("skipped bilibili video send: exceeds max_video_mib",
-				"channel", r.ch, "bvid", it.videoBvid, "max_mib", maxMiB)
+			r.mgr.log.Info("skipped link video send: exceeds max_video_mib",
+				"channel", r.ch, "platform", it.platform, "max_mib", maxMiB)
 		} else {
-			r.mgr.log.Warn("bilibili video download failed",
-				"channel", r.ch, "bvid", it.videoBvid, "err", err)
+			r.mgr.log.Warn("link video download failed",
+				"channel", r.ch, "platform", it.platform, "err", err)
 		}
 		return
 	}
@@ -946,7 +1027,7 @@ func (r *Room) downloadAndSendBilibiliVideo(
 		return
 	}
 
-	// Ensure strict ordering: only send the video AFTER the text preview has been delivered.
+	// Ensure strict ordering: only send the video AFTER the preview message has been delivered.
 	select {
 	case <-textSentCh:
 	case <-r.stopCh:
@@ -975,13 +1056,160 @@ func (r *Room) downloadAndSendBilibiliVideo(
 		return
 	}
 	if serr != nil {
-		r.mgr.log.Warn("bilibili video send failed",
-			"channel", r.ch, "bvid", it.videoBvid, "size_kb", len(videoBytes)/1024, "err", serr)
+		r.mgr.log.Warn("link video send failed",
+			"channel", r.ch, "platform", it.platform, "size_kb", len(videoBytes)/1024, "err", serr)
 		return
 	}
 	r.recordOutbound(time.Now())
-	r.mgr.log.Info("bilibili video sent",
-		"channel", r.ch, "bvid", it.videoBvid, "size_kb", len(videoBytes)/1024, "elapsed_ms", time.Since(started).Milliseconds())
+	r.mgr.log.Info("link video sent",
+		"channel", r.ch, "platform", it.platform, "size_kb", len(videoBytes)/1024, "elapsed_ms", time.Since(started).Milliseconds())
+}
+
+// downloadAndSendLinkGallery downloads parsed gallery images (capped in count & total bytes via videoSem)
+// in parallel with preview delivery, then sends a single image directly or packs >=2 images into a merged forward card.
+func (r *Room) downloadAndSendLinkGallery(
+	it parsedLinkItem,
+	expEpoch int64,
+	cfg *config.Config,
+	botName string,
+	textSentCh <-chan struct{},
+	textSentOK *atomic.Bool,
+	cardSent *atomic.Bool,
+) {
+	if r.mgr.parser == nil || r.mgr.tr == nil || it.result == nil || len(it.result.Images) == 0 {
+		return
+	}
+	maxImgs := cfg.LinkParser.MaxGalleryImages
+	if maxImgs <= 0 {
+		maxImgs = 6
+	}
+	if maxImgs > 9 {
+		maxImgs = 9
+	}
+	assets := it.result.Images
+	if len(assets) > maxImgs {
+		assets = assets[:maxImgs]
+	}
+
+	if r.mgr.videoSem != nil {
+		select {
+		case r.mgr.videoSem <- struct{}{}:
+			defer func() { <-r.mgr.videoSem }()
+		case <-r.stopCh:
+			return
+		case <-r.mgr.shutdownCtx.Done():
+			return
+		case <-time.After(10 * time.Second):
+			return
+		}
+	}
+	if r.epoch.Load() != expEpoch || r.isMuted(time.Now()) {
+		return
+	}
+
+	started := time.Now()
+	dlCtx, dlCancel := context.WithTimeout(r.mgr.shutdownCtx, 25*time.Second)
+	rawList := make([][]byte, len(assets))
+	var totalBytes atomic.Int64
+	const perImgCap = 4 << 20
+	const totalCap = 18 << 20
+
+	g, gctx := errgroup.WithContext(dlCtx)
+	g.SetLimit(3)
+	for i := range assets {
+		idx, asset := i, assets[i]
+		g.Go(func() error {
+			if totalBytes.Load() >= totalCap {
+				return nil
+			}
+			data, err := r.mgr.parser.FetchMedia(gctx, asset, perImgCap)
+			if err != nil || len(data) == 0 {
+				return nil
+			}
+			if totalBytes.Add(int64(len(data))) > totalCap {
+				return nil
+			}
+			rawList[idx] = data
+			return nil
+		})
+	}
+	_ = g.Wait()
+	dlCancel()
+
+	var imgs [][]byte
+	for _, b := range rawList {
+		if len(b) > 0 {
+			imgs = append(imgs, b)
+		}
+	}
+	if len(imgs) == 0 {
+		return
+	}
+
+	select {
+	case <-textSentCh:
+	case <-r.stopCh:
+		return
+	case <-r.mgr.shutdownCtx.Done():
+		return
+	}
+	if !textSentOK.Load() || r.epoch.Load() != expEpoch || r.isMuted(time.Now()) {
+		return
+	}
+	// If the single image was already rendered into the link preview card, skip sending a duplicate image.
+	if len(imgs) == 1 && cardSent.Load() {
+		return
+	}
+
+	if r.ch.IsGroup() && cfg.Policy.MaxMsgsPerMin > 0 && r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin) <= 0 {
+		if !r.waitForOutboundSlot(r.mgr.shutdownCtx, cfg.Policy.MaxMsgsPerMin, 15*time.Second) {
+			return
+		}
+	}
+	if r.epoch.Load() != expEpoch || r.isMuted(time.Now()) {
+		return
+	}
+
+	sendCtx, sendCancel := context.WithTimeout(r.mgr.shutdownCtx, 45*time.Second)
+	defer sendCancel()
+
+	var serr error
+	if len(imgs) == 1 {
+		_, serr = r.mgr.tr.SendImage(sendCtx, r.ch, imgs[0], "image/jpeg", transport.SendOptions{})
+	} else {
+		selfID := r.mgr.tr.SelfID()
+		nodes := make([]transport.ForwardNode, 0, len(imgs)+1)
+		header := strings.TrimSpace(it.previewText)
+		if header != "" {
+			nodes = append(nodes, transport.ForwardNode{
+				SenderID:   selfID,
+				SenderName: botName,
+				Text:       header,
+			})
+		}
+		for _, imgBytes := range imgs {
+			nodes = append(nodes, transport.ForwardNode{
+				SenderID:   selfID,
+				SenderName: botName,
+				Images:     [][]byte{imgBytes},
+			})
+		}
+		summary := fmt.Sprintf("图集 (%d张)", len(imgs))
+		if it.result.Title != "" {
+			summary = it.result.Title
+		}
+		_, serr = r.mgr.tr.SendForward(sendCtx, r.ch, nodes, summary)
+	}
+	if errors.Is(serr, transport.ErrRiskMuted) {
+		r.engageMuteWithErr(r.mgr.shutdownCtx, cfg, serr)
+		return
+	}
+	if serr != nil {
+		r.mgr.log.Warn("link gallery send failed", "channel", r.ch, "platform", it.platform, "count", len(imgs), "err", serr)
+		return
+	}
+	r.recordOutbound(time.Now())
+	r.mgr.log.Info("link gallery sent", "channel", r.ch, "platform", it.platform, "count", len(imgs), "elapsed_ms", time.Since(started).Milliseconds())
 }
 
 func (r *Room) onLinkPreviewDone(lp linkPreviewOutcome) (time.Duration, bool) {
@@ -1249,6 +1477,19 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 				blockingTurn:           blockingTurn,
 				linkProactiveCandidate: linkCandidate,
 				msgCntAtIngress:        msgCntAtIngress,
+			}
+		}
+		// Instant non-blocking emoji reaction feedback while parsing candidate links.
+		if hasLinkCandidate && linkCandidate && r.mgr.tr != nil && msgCopy.PlatformMsgID != "" && !r.isMuted(time.Now()) {
+			if emojiID := strings.TrimSpace(cfg.LinkParser.ReactionEmojiID); emojiID != "" {
+				mid := msgCopy.PlatformMsgID
+				r.mgr.wg.Add(1)
+				go func() {
+					defer r.mgr.wg.Done()
+					rctx, rcancel := context.WithTimeout(r.mgr.shutdownCtx, 2*time.Second)
+					defer rcancel()
+					_ = r.mgr.tr.SendReaction(rctx, r.ch, mid, emojiID)
+				}()
 			}
 		}
 		r.mgr.wg.Add(1)
@@ -1781,7 +2022,11 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 			}
 		}
 		isDirectTrigger := msg.MentionedBot || msg.RepliedToBot || !r.ch.IsGroup()
-		coverAttached := false
+		visionBudget := cfg.LinkParser.VisionImages
+		if visionBudget < 0 {
+			visionBudget = 0
+		}
+		visionAttached := 0
 		for _, res := range linkResults {
 			maxCompact := 450
 			if res.Platform == "bilibili" {
@@ -1811,16 +2056,32 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 				videoBvid:    res.VideoBvid,
 				videoCid:     res.VideoCid,
 				durationSec:  res.DurationSec,
+				result:       res,
 			})
 			changed = true
 
-			// On-demand visual cover perception for Bilibili links (direct triggers or unsubtitled videos)
-			// before frame freezing so multimodal models see the cover while preserving KV cache invariants.
-			if !hasExistingImg && !coverAttached && res.Platform == "bilibili" && res.CoverURL != "" &&
-				(isDirectTrigger || !res.HasTranscript) && r.mgr.store != nil {
-				if coverPart, ok := r.fetchCoverImagePart(ctx, msg.SenderID, res.CoverURL, cfg, retention); ok {
-					msg.Parts = append(msg.Parts, coverPart)
-					coverAttached = true
+			// On-demand visual perception for parsed links (gallery images or covers) before frame freezing
+			// so multimodal models see link visuals while preserving KV prefix cache invariants.
+			if !hasExistingImg && visionAttached < visionBudget && r.mgr.store != nil {
+				if len(res.Images) > 0 {
+					for _, imgAsset := range res.Images {
+						if visionAttached >= visionBudget {
+							break
+						}
+						if imgPart, ok := r.fetchLinkImagePart(ctx, msg.SenderID, imgAsset.URL, imgAsset.Headers, cfg, retention); ok {
+							msg.Parts = append(msg.Parts, imgPart)
+							visionAttached++
+						}
+					}
+				} else if res.CoverURL != "" && (isDirectTrigger || !res.HasTranscript) {
+					hdrs := res.CoverHeaders
+					if len(hdrs) == 0 && res.Platform == "bilibili" {
+						hdrs = map[string]string{"Referer": "https://www.bilibili.com/"}
+					}
+					if coverPart, ok := r.fetchLinkImagePart(ctx, msg.SenderID, res.CoverURL, hdrs, cfg, retention); ok {
+						msg.Parts = append(msg.Parts, coverPart)
+						visionAttached++
+					}
 				}
 			}
 		}
@@ -1833,8 +2094,8 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 	return perceptionResult{parts: partsOut, changed: changed, imageKB: int(maxImgKB.Load()), parsedLinks: parsedLinks}
 }
 
-func (r *Room) fetchCoverImagePart(ctx context.Context, senderID, coverURL string, cfg *config.Config, retention time.Duration) (model.Part, bool) {
-	if r.mgr.store == nil || coverURL == "" {
+func (r *Room) fetchLinkImagePart(ctx context.Context, senderID, imgURL string, headers map[string]string, cfg *config.Config, retention time.Duration) (model.Part, bool) {
+	if r.mgr.store == nil || imgURL == "" {
 		return model.Part{}, false
 	}
 	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -1843,11 +2104,22 @@ func (r *Room) fetchCoverImagePart(ctx context.Context, senderID, coverURL strin
 	if cfg != nil && cfg.Frame.MaxImageMiB > 0 && int64(cfg.Frame.MaxImageMiB)<<20 < maxBytes {
 		maxBytes = int64(cfg.Frame.MaxImageMiB) << 20
 	}
-	headers := map[string]string{
-		"Referer": "https://www.bilibili.com/",
+	var raw []byte
+	var err error
+	if r.mgr.parser != nil {
+		raw, err = r.mgr.parser.FetchMedia(cctx, parser.MediaAsset{
+			Kind:    parser.MediaImage,
+			URL:     imgURL,
+			Headers: headers,
+		}, maxBytes)
+	} else {
+		var code int
+		raw, _, code, err = netutil.FetchLimited(cctx, r.mgr.httpClient(), imgURL, maxBytes, headers)
+		if code >= 400 {
+			err = fmt.Errorf("HTTP %d", code)
+		}
 	}
-	raw, _, code, err := netutil.FetchLimited(cctx, r.mgr.httpClient(), coverURL, maxBytes, headers)
-	if err != nil || code >= 400 || len(raw) == 0 {
+	if err != nil || len(raw) == 0 {
 		return model.Part{}, false
 	}
 	blob, err := r.mgr.store.Blobs().PutImage(raw)
@@ -1860,7 +2132,7 @@ func (r *Room) fetchCoverImagePart(ctx context.Context, senderID, coverURL strin
 	}
 	return model.Part{
 		Kind:     model.PartImage,
-		URL:      coverURL,
+		URL:      imgURL,
 		MediaID:  asset.MediaID,
 		SHA256:   asset.SHA256,
 		MimeType: asset.MimeType,

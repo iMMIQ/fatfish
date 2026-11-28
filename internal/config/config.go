@@ -208,33 +208,49 @@ type PolicyOverrideBlock struct {
 	Rules                PolicyRulesConfig `yaml:"rules"`
 }
 
-// LinkParserConfig controls proactive URL extraction, Tier-1 site parsing, caching, and fatfish-decided replies.
+// LinkParserConfig controls proactive URL extraction, Tier-1 site parsing, caching, media delivery, and fatfish-decided replies.
 type LinkParserConfig struct {
-	Enabled             bool     `yaml:"enabled"`
-	ProactiveReply      bool     `yaml:"proactive_reply"`
-	SendVideo           *bool    `yaml:"send_video,omitempty"` // Download & send short Bilibili MP4 asynchronously after text preview (default true)
-	MaxVideoMiB         int      `yaml:"max_video_mib"`        // Hard size cap for downloaded video in MiB (default 20, max 50)
-	MaxVideoDurationSec int      `yaml:"max_video_duration_sec"` // Max video duration eligible for download in seconds (default 300)
-	CooldownSec         int      `yaml:"cooldown_sec"`
-	DedupTTLSec         int      `yaml:"dedup_ttl_sec"`
-	MaxURLsPerMsg       int      `yaml:"max_urls_per_msg"`
-	WaitSec             float64  `yaml:"wait_sec"`
-	TimeoutSec          int      `yaml:"timeout_sec"`
-	CacheTTLSec         int      `yaml:"cache_ttl_sec"`
-	NightProactive      bool     `yaml:"night_proactive"`
-	TwitterAPIBase      string   `yaml:"twitter_api_base"`
-	GitHubToken         string   `yaml:"github_token"`
-	BilibiliCookie      string   `yaml:"bilibili_cookie"`
-	IgnoreDomains       []string `yaml:"ignore_domains"`
-	DisabledChannels    []string `yaml:"disabled_channels"`
+	Enabled             bool              `yaml:"enabled"`
+	ProactiveReply      bool              `yaml:"proactive_reply"`
+	SendVideo           *bool             `yaml:"send_video,omitempty"`     // Download & send short MP4 asynchronously after preview (default true)
+	SendImages          *bool             `yaml:"send_images,omitempty"`    // Send multi-image galleries via merged forward or single image (default true)
+	MaxGalleryImages    int               `yaml:"max_gallery_images"`       // Max gallery images to download & forward (default 6, max 9)
+	RenderMode          string            `yaml:"render_mode"`              // "text" (default) | "card" | "auto"
+	ReactionEmojiID     string            `yaml:"reaction_emoji_id"`        // Optional QQ face/emoji ID reacted while parsing (e.g. "269")
+	VisionImages        int               `yaml:"vision_images"`            // Max link images attached to message for VLM perception (default 2, max 4; -1 disables)
+	MaxVideoMiB         int               `yaml:"max_video_mib"`            // Hard size cap for downloaded video in MiB (default 20, max 50)
+	MaxVideoDurationSec int               `yaml:"max_video_duration_sec"`   // Max video duration eligible for download in seconds (default 300)
+	CooldownSec         int               `yaml:"cooldown_sec"`
+	DedupTTLSec         int               `yaml:"dedup_ttl_sec"`
+	MaxURLsPerMsg       int               `yaml:"max_urls_per_msg"`
+	WaitSec             float64           `yaml:"wait_sec"`
+	TimeoutSec          int               `yaml:"timeout_sec"`
+	CacheTTLSec         int               `yaml:"cache_ttl_sec"`
+	NightProactive      bool              `yaml:"night_proactive"`
+	TwitterAPIBase      string            `yaml:"twitter_api_base"`
+	ProxyURL            string            `yaml:"proxy_url"`                // Optional HTTP/HTTPS proxy for overseas platforms (twitter/youtube/tiktok)
+	GitHubToken         string            `yaml:"github_token"`
+	BilibiliCookie      string            `yaml:"bilibili_cookie"`
+	PlatformCookies     map[string]string `yaml:"platform_cookies"`         // Optional per-platform cookies (douyin, xiaohongshu, weibo, kuaishou, bilibili)
+	DisabledPlatforms   []string          `yaml:"disabled_platforms"`       // Optional platform names to skip dedicated parsing
+	IgnoreDomains       []string          `yaml:"ignore_domains"`
+	DisabledChannels    []string          `yaml:"disabled_channels"`
 }
 
-// IsSendVideoEnabled returns true when asynchronous post-text video delivery is enabled (defaults to true).
+// IsSendVideoEnabled returns true when asynchronous post-preview video delivery is enabled (defaults to true).
 func (c LinkParserConfig) IsSendVideoEnabled() bool {
 	if c.SendVideo == nil {
 		return true
 	}
 	return *c.SendVideo
+}
+
+// IsSendImagesEnabled returns true when asynchronous gallery/image delivery is enabled (defaults to true).
+func (c LinkParserConfig) IsSendImagesEnabled() bool {
+	if c.SendImages == nil {
+		return true
+	}
+	return *c.SendImages
 }
 
 type StickerConfig struct {
@@ -634,6 +650,24 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.LinkParser.MaxVideoDurationSec <= 0 {
 		cfg.LinkParser.MaxVideoDurationSec = 300
+	}
+	if cfg.LinkParser.MaxGalleryImages <= 0 {
+		cfg.LinkParser.MaxGalleryImages = 6
+	}
+	if cfg.LinkParser.MaxGalleryImages > 9 {
+		cfg.LinkParser.MaxGalleryImages = 9
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.LinkParser.RenderMode)) {
+	case "card", "auto":
+		cfg.LinkParser.RenderMode = strings.ToLower(strings.TrimSpace(cfg.LinkParser.RenderMode))
+	default:
+		cfg.LinkParser.RenderMode = "text"
+	}
+	if cfg.LinkParser.VisionImages == 0 {
+		cfg.LinkParser.VisionImages = 2
+	}
+	if cfg.LinkParser.VisionImages > 4 {
+		cfg.LinkParser.VisionImages = 4
 	}
 	if strings.TrimSpace(cfg.LinkParser.TwitterAPIBase) == "" {
 		cfg.LinkParser.TwitterAPIBase = "https://api.fxtwitter.com"

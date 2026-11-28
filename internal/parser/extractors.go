@@ -523,8 +523,18 @@ func (s *Service) fetchFxTwitter(ctx context.Context, cli *http.Client, base, us
 				ScreenName string `json:"screen_name"`
 			} `json:"author"`
 			Media *struct {
-				Photos []any `json:"photos"`
-				Videos []any `json:"videos"`
+				Photos []struct {
+					URL    string `json:"url"`
+					Width  int    `json:"width"`
+					Height int    `json:"height"`
+				} `json:"photos"`
+				Videos []struct {
+					URL          string  `json:"url"`
+					ThumbnailURL string  `json:"thumbnail_url"`
+					Width        int     `json:"width"`
+					Height       int     `json:"height"`
+					Duration     float64 `json:"duration"`
+				} `json:"videos"`
 			} `json:"media"`
 			Quote *struct {
 				Text   string `json:"text"`
@@ -532,6 +542,13 @@ func (s *Service) fetchFxTwitter(ctx context.Context, cli *http.Client, base, us
 					Name       string `json:"name"`
 					ScreenName string `json:"screen_name"`
 				} `json:"author"`
+				Media *struct {
+					Photos []struct {
+						URL    string `json:"url"`
+						Width  int    `json:"width"`
+						Height int    `json:"height"`
+					} `json:"photos"`
+				} `json:"media"`
 			} `json:"quote"`
 		} `json:"tweet"`
 	}
@@ -564,23 +581,76 @@ func (s *Service) fetchFxTwitter(ctx context.Context, cli *http.Client, base, us
 	if tw.Views > 0 {
 		statParts = append(statParts, formatCountEN(tw.Views)+" views")
 	}
+
+	var images []MediaAsset
+	var video *MediaAsset
+	var coverURL string
+	var durSec int
 	if tw.Media != nil {
 		if len(tw.Media.Photos) > 0 {
 			statParts = append(statParts, fmt.Sprintf("附%d图", len(tw.Media.Photos)))
+			for _, p := range tw.Media.Photos {
+				if u := strings.TrimSpace(p.URL); u != "" {
+					if coverURL == "" {
+						coverURL = u
+					}
+					images = append(images, MediaAsset{
+						Kind:   MediaImage,
+						URL:    u,
+						Width:  p.Width,
+						Height: p.Height,
+					})
+				}
+			}
 		}
 		if len(tw.Media.Videos) > 0 {
 			statParts = append(statParts, fmt.Sprintf("附%d视频", len(tw.Media.Videos)))
+			v0 := tw.Media.Videos[0]
+			if u := strings.TrimSpace(v0.URL); u != "" {
+				video = &MediaAsset{
+					Kind:   MediaVideo,
+					URL:    u,
+					Width:  v0.Width,
+					Height: v0.Height,
+				}
+				durSec = int(v0.Duration)
+			}
+			if coverURL == "" && strings.TrimSpace(v0.ThumbnailURL) != "" {
+				coverURL = strings.TrimSpace(v0.ThumbnailURL)
+			}
+		}
+	}
+	if len(images) == 0 && tw.Quote != nil && tw.Quote.Media != nil {
+		for _, p := range tw.Quote.Media.Photos {
+			if u := strings.TrimSpace(p.URL); u != "" {
+				if coverURL == "" {
+					coverURL = u
+				}
+				images = append(images, MediaAsset{
+					Kind:   MediaImage,
+					URL:    u,
+					Width:  p.Width,
+					Height: p.Height,
+				})
+			}
 		}
 	}
 	stats := strings.Join(statParts, " · ")
 
 	fullText := text
+	var repost *Result
 	if tw.Quote != nil && strings.TrimSpace(tw.Quote.Text) != "" {
 		qAuthor := tw.Quote.Author.Name
 		if tw.Quote.Author.ScreenName != "" {
 			qAuthor += "(@" + tw.Quote.Author.ScreenName + ")"
 		}
-		fullText += fmt.Sprintf("\n[引用 %s]: %s", qAuthor, strings.TrimSpace(tw.Quote.Text))
+		qText := strings.TrimSpace(tw.Quote.Text)
+		fullText += fmt.Sprintf("\n[引用 %s]: %s", qAuthor, qText)
+		repost = &Result{
+			Platform: "twitter",
+			Author:   qAuthor,
+			Summary:  clipRunesCompact(collapseSpaces(qText), 240),
+		}
 	}
 
 	canonUser := tw.Author.ScreenName
@@ -596,6 +666,11 @@ func (s *Service) fetchFxTwitter(ctx context.Context, cli *http.Client, base, us
 		Stats:        stats,
 		Summary:      clipRunesCompact(collapseSpaces(fullText), 360),
 		RawText:      fmt.Sprintf("X/Twitter Post by %s\nStats: %s\nDate: %s\n\n%s", author, stats, tw.CreatedAt, fullText),
+		CoverURL:     coverURL,
+		Images:       images,
+		Video:        video,
+		DurationSec:  durSec,
+		Repost:       repost,
 	}, nil
 }
 
@@ -626,6 +701,26 @@ func (s *Service) fetchVxTwitter(ctx context.Context, cli *http.Client, base, us
 	if len(tw.MediaURLs) > 0 {
 		stats += fmt.Sprintf(" · 附%d媒体", len(tw.MediaURLs))
 	}
+	var images []MediaAsset
+	var video *MediaAsset
+	var coverURL string
+	for _, mu := range tw.MediaURLs {
+		mu = strings.TrimSpace(mu)
+		if mu == "" {
+			continue
+		}
+		low := strings.ToLower(mu)
+		if strings.Contains(low, ".mp4") || strings.Contains(low, "video.twimg.com") {
+			if video == nil {
+				video = &MediaAsset{Kind: MediaVideo, URL: mu}
+			}
+		} else {
+			if coverURL == "" {
+				coverURL = mu
+			}
+			images = append(images, MediaAsset{Kind: MediaImage, URL: mu})
+		}
+	}
 	canonUser := tw.UserScreen
 	if canonUser == "" {
 		canonUser = user
@@ -639,6 +734,9 @@ func (s *Service) fetchVxTwitter(ctx context.Context, cli *http.Client, base, us
 		Stats:        stats,
 		Summary:      clipRunesCompact(collapseSpaces(tw.Text), 360),
 		RawText:      fmt.Sprintf("X/Twitter Post by %s\nStats: %s\nDate: %s\n\n%s", author, stats, tw.Date, tw.Text),
+		CoverURL:     coverURL,
+		Images:       images,
+		Video:        video,
 	}, nil
 }
 

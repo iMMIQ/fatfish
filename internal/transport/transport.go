@@ -21,6 +21,7 @@ type ForwardNode struct {
 	SenderID   string
 	SenderName string
 	Text       string
+	Images     [][]byte // Optional inline images attached to this node
 }
 
 // Transport abstracts a messaging platform adapter (OneBot v11, Telegram, Discord, etc.).

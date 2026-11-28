@@ -1350,13 +1350,31 @@ func (s *Service) extractBilibiliOpus(ctx context.Context, cli *http.Client, id 
 	}
 
 	var cover string
+	var images []MediaAsset
+	biliImgHeaders := map[string]string{"Referer": "https://www.bilibili.com/"}
 	var extraParts []string
 	if len(mods.ModuleDynamic.Major.Opus.Pics) > 0 {
 		cover = normalizeBiliAssetURL(mods.ModuleDynamic.Major.Opus.Pics[0].URL)
 		extraParts = append(extraParts, fmt.Sprintf("含%d张图", len(mods.ModuleDynamic.Major.Opus.Pics)))
+		for i, pic := range mods.ModuleDynamic.Major.Opus.Pics {
+			if i >= 9 {
+				break
+			}
+			if u := normalizeBiliAssetURL(pic.URL); u != "" {
+				images = append(images, MediaAsset{Kind: MediaImage, URL: u, Headers: cloneMap(biliImgHeaders)})
+			}
+		}
 	} else if len(mods.ModuleDynamic.Major.Draw.Items) > 0 {
 		cover = normalizeBiliAssetURL(mods.ModuleDynamic.Major.Draw.Items[0].Src)
 		extraParts = append(extraParts, fmt.Sprintf("含%d张图", len(mods.ModuleDynamic.Major.Draw.Items)))
+		for i, it := range mods.ModuleDynamic.Major.Draw.Items {
+			if i >= 9 {
+				break
+			}
+			if u := normalizeBiliAssetURL(it.Src); u != "" {
+				images = append(images, MediaAsset{Kind: MediaImage, URL: u, Headers: cloneMap(biliImgHeaders)})
+			}
+		}
 	}
 	if arch := mods.ModuleDynamic.Major.Archive; arch.Title != "" {
 		if cover == "" {
@@ -1446,6 +1464,8 @@ func (s *Service) extractBilibiliOpus(ctx context.Context, cli *http.Client, id 
 		Summary:      clipRunesCompact(collapseSpaces(fullContent), 280),
 		RawText:      fmt.Sprintf("Bilibili Dynamic %s\nAuthor: %s\nTitle: %s\nStats: %s\nContent:\n%s", id, mods.ModuleAuthor.Name, title, stats, clipRunesCompact(fullContent, 6000)),
 		CoverURL:     cover,
+		CoverHeaders: map[string]string{"Referer": "https://www.bilibili.com/"},
+		Images:       images,
 	}, nil
 }
 

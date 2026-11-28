@@ -33,15 +33,18 @@ var (
 
 // Options configures the shared SSRF-safe link parser service.
 type Options struct {
-	AllowHosts      []string
-	Timeout         time.Duration
-	CacheTTL        time.Duration
-	MaxCacheEntries int
-	TwitterAPIBase  string
-	GitHubToken     string
-	BilibiliCookie  string
-	IgnoreDomains   []string
-	Logger          *slog.Logger
+	AllowHosts        []string
+	Timeout           time.Duration
+	CacheTTL          time.Duration
+	MaxCacheEntries   int
+	TwitterAPIBase    string
+	ProxyURL          string
+	GitHubToken       string
+	BilibiliCookie    string
+	PlatformCookies   map[string]string
+	DisabledPlatforms []string
+	IgnoreDomains     []string
+	Logger            *slog.Logger
 }
 
 // ParseOptions controls per-request parsing depth.
@@ -56,28 +59,88 @@ type ExtractedLink struct {
 	FromCard bool
 }
 
-// Result is the structured plain-text representation of a parsed web link.
+// MediaKind classifies a downloadable media asset attached to a parsed link.
+type MediaKind string
+
+const (
+	MediaImage MediaKind = "image"
+	MediaVideo MediaKind = "video"
+	MediaAudio MediaKind = "audio"
+)
+
+// MediaAsset describes a platform-agnostic downloadable media stream or image.
+type MediaAsset struct {
+	Kind    MediaKind         `json:"kind"`
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Width   int               `json:"width,omitempty"`
+	Height  int               `json:"height,omitempty"`
+}
+
+// Result is the structured representation of a parsed web link, including optional rich media.
 type Result struct {
-	Platform      string    `json:"platform"`
-	OriginalURL   string    `json:"original_url"`
-	CanonicalURL  string    `json:"canonical_url"`
-	Title         string    `json:"title,omitempty"`
-	Author        string    `json:"author,omitempty"`
-	PublishedAt   string    `json:"published_at,omitempty"`
-	Stats         string    `json:"stats,omitempty"`
-	Summary       string    `json:"summary,omitempty"`
-	Extra         string    `json:"extra,omitempty"`
-	RawText       string    `json:"raw_text,omitempty"`
-	CoverURL      string    `json:"cover_url,omitempty"`
-	AISummary     string    `json:"ai_summary,omitempty"`
-	PinnedComment string    `json:"pinned_comment,omitempty"`
-	TopComments   string    `json:"top_comments,omitempty"`
-	ArgueMsg      string    `json:"argue_msg,omitempty"`
-	DurationSec   int       `json:"duration_sec,omitempty"`
-	VideoBvid     string    `json:"video_bvid,omitempty"`
-	VideoCid      int64     `json:"video_cid,omitempty"`
-	HasTranscript bool      `json:"has_transcript,omitempty"`
-	FetchedAt     time.Time `json:"fetched_at"`
+	Platform      string       `json:"platform"`
+	OriginalURL   string       `json:"original_url"`
+	CanonicalURL  string       `json:"canonical_url"`
+	Title         string       `json:"title,omitempty"`
+	Author        string       `json:"author,omitempty"`
+	PublishedAt   string       `json:"published_at,omitempty"`
+	Stats         string       `json:"stats,omitempty"`
+	Summary       string       `json:"summary,omitempty"`
+	Extra         string       `json:"extra,omitempty"`
+	RawText       string       `json:"raw_text,omitempty"`
+	CoverURL      string       `json:"cover_url,omitempty"`
+	CoverHeaders  map[string]string `json:"cover_headers,omitempty"`
+	Images        []MediaAsset `json:"images,omitempty"`
+	Video         *MediaAsset  `json:"video,omitempty"`
+	Audio         *MediaAsset  `json:"audio,omitempty"`
+	Repost        *Result      `json:"repost,omitempty"`
+	AISummary     string       `json:"ai_summary,omitempty"`
+	PinnedComment string       `json:"pinned_comment,omitempty"`
+	TopComments   string       `json:"top_comments,omitempty"`
+	ArgueMsg      string       `json:"argue_msg,omitempty"`
+	DurationSec   int          `json:"duration_sec,omitempty"`
+	VideoBvid     string       `json:"video_bvid,omitempty"`
+	VideoCid      int64        `json:"video_cid,omitempty"`
+	HasTranscript bool         `json:"has_transcript,omitempty"`
+	FetchedAt     time.Time    `json:"fetched_at"`
+}
+
+func cloneMediaAsset(a *MediaAsset) *MediaAsset {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	if len(a.Headers) > 0 {
+		cp.Headers = cloneMap(a.Headers)
+	}
+	return &cp
+}
+
+func cloneResult(r *Result) *Result {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if len(r.CoverHeaders) > 0 {
+		cp.CoverHeaders = cloneMap(r.CoverHeaders)
+	}
+	if len(r.Images) > 0 {
+		cp.Images = make([]MediaAsset, len(r.Images))
+		for i := range r.Images {
+			cp.Images[i] = *cloneMediaAsset(&r.Images[i])
+		}
+	}
+	if r.Video != nil {
+		cp.Video = cloneMediaAsset(r.Video)
+	}
+	if r.Audio != nil {
+		cp.Audio = cloneMediaAsset(r.Audio)
+	}
+	if r.Repost != nil {
+		cp.Repost = cloneResult(r.Repost)
+	}
+	return &cp
 }
 
 // CompactForContext formats a bounded plain-text summary suitable for L0 persistence, FTS5, and LLM turn context.
@@ -213,6 +276,16 @@ func platformLabel(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
 	case "bilibili":
 		return "【B站】"
+	case "douyin":
+		return "【抖音】"
+	case "xiaohongshu":
+		return "【小红书】"
+	case "weibo":
+		return "【微博】"
+	case "kuaishou":
+		return "【快手】"
+	case "netease":
+		return "【网易云】"
 	case "github":
 		return "【GitHub】"
 	case "arxiv":
@@ -272,11 +345,13 @@ type cacheEntry struct {
 
 // Service performs SSRF-safe URL extraction, short-link expansion, site-specific extraction, and TTL caching.
 type Service struct {
-	mu          sync.RWMutex
-	opts        Options
-	fastClient  *http.Client
-	deepClient  *http.Client
-	ignoreHosts map[string]struct{}
+	mu                sync.RWMutex
+	opts              Options
+	fastClient        *http.Client
+	deepClient        *http.Client
+	overseasClient    *http.Client
+	ignoreHosts       map[string]struct{}
+	disabledPlatforms map[string]struct{}
 
 	// Optional API base overrides (used by tests; production uses standard endpoints).
 	bilibiliAPIBase     string
@@ -289,6 +364,9 @@ type Service struct {
 	hfOriginBase        string
 	twitterAPIBase      string
 	twitterFallbackBase string
+	douyinShareBase     string
+	weiboMobileBase     string
+	neteaseAPIBase      string
 
 	bili   *biliSession
 	biliSF singleflight.Group
@@ -311,6 +389,9 @@ func NewService(opts Options) *Service {
 		hfOriginBase:        "https://huggingface.co",
 		twitterAPIBase:      "https://api.fxtwitter.com",
 		twitterFallbackBase: "https://api.vxtwitter.com",
+		douyinShareBase:     "https://www.iesdouyin.com",
+		weiboMobileBase:     "https://m.weibo.cn",
+		neteaseAPIBase:      "https://music.163.com",
 		bili:                newBiliSession(),
 		cache:               make(map[string]cacheEntry),
 	}
@@ -332,6 +413,27 @@ func (s *Service) logger() *slog.Logger {
 func (s *Service) SetBilibiliAPIBaseForTest(base string) {
 	s.mu.Lock()
 	s.bilibiliAPIBase = strings.TrimRight(strings.TrimSpace(base), "/")
+	s.mu.Unlock()
+}
+
+// SetDouyinShareBaseForTest overrides the Douyin iesdouyin share endpoint for tests.
+func (s *Service) SetDouyinShareBaseForTest(base string) {
+	s.mu.Lock()
+	s.douyinShareBase = strings.TrimRight(strings.TrimSpace(base), "/")
+	s.mu.Unlock()
+}
+
+// SetWeiboMobileBaseForTest overrides the Weibo mobile API endpoint for tests.
+func (s *Service) SetWeiboMobileBaseForTest(base string) {
+	s.mu.Lock()
+	s.weiboMobileBase = strings.TrimRight(strings.TrimSpace(base), "/")
+	s.mu.Unlock()
+}
+
+// SetNeteaseAPIBaseForTest overrides the Netease Cloud Music API endpoint for tests.
+func (s *Service) SetNeteaseAPIBaseForTest(base string) {
+	s.mu.Lock()
+	s.neteaseAPIBase = strings.TrimRight(strings.TrimSpace(base), "/")
 	s.mu.Unlock()
 }
 
@@ -378,6 +480,16 @@ func (s *Service) UpdateOptions(opts Options) {
 		Timeout:    deepTimeout,
 		AllowHosts: opts.AllowHosts,
 	})
+	var overseasCli *http.Client
+	if proxyRaw := strings.TrimSpace(opts.ProxyURL); proxyRaw != "" {
+		overseasCli = netutil.NewSafeHTTPClient(netutil.SafeClientOptions{
+			Timeout:         opts.Timeout,
+			AllowHosts:      opts.AllowHosts,
+			ProxyURL:        proxyRaw,
+			RateLimitPerSec: 6,
+			RateBurst:       12,
+		})
+	}
 	ign := make(map[string]struct{}, len(opts.IgnoreDomains))
 	for _, d := range opts.IgnoreDomains {
 		d = strings.ToLower(strings.TrimSpace(d))
@@ -385,12 +497,32 @@ func (s *Service) UpdateOptions(opts Options) {
 			ign[d] = struct{}{}
 		}
 	}
+	disPlat := make(map[string]struct{}, len(opts.DisabledPlatforms))
+	for _, p := range opts.DisabledPlatforms {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p != "" {
+			disPlat[p] = struct{}{}
+		}
+	}
+	if len(opts.PlatformCookies) > 0 {
+		ckCopy := make(map[string]string, len(opts.PlatformCookies))
+		for k, v := range opts.PlatformCookies {
+			k = strings.ToLower(strings.TrimSpace(k))
+			v = strings.TrimSpace(v)
+			if k != "" && v != "" {
+				ckCopy[k] = v
+			}
+		}
+		opts.PlatformCookies = ckCopy
+	}
 
 	s.mu.Lock()
 	s.opts = opts
 	s.fastClient = fastCli
 	s.deepClient = deepCli
+	s.overseasClient = overseasCli
 	s.ignoreHosts = ign
+	s.disabledPlatforms = disPlat
 	if tb := strings.TrimRight(strings.TrimSpace(opts.TwitterAPIBase), "/"); tb != "" {
 		s.twitterAPIBase = tb
 	} else {
@@ -403,6 +535,80 @@ func (s *Service) snapshotConfig() (Options, *http.Client, *http.Client, map[str
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.opts, s.fastClient, s.deepClient, s.ignoreHosts
+}
+
+func (s *Service) isPlatformDisabled(name string) bool {
+	s.mu.RLock()
+	_, ok := s.disabledPlatforms[strings.ToLower(strings.TrimSpace(name))]
+	s.mu.RUnlock()
+	return ok
+}
+
+func (s *Service) platformCookie(opts Options, name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if len(opts.PlatformCookies) > 0 {
+		if v := strings.TrimSpace(opts.PlatformCookies[name]); v != "" {
+			return v
+		}
+	}
+	if name == "bilibili" {
+		return strings.TrimSpace(opts.BilibiliCookie)
+	}
+	return ""
+}
+
+func (s *Service) overseasHTTPClient(fallback *http.Client) *http.Client {
+	s.mu.RLock()
+	oc := s.overseasClient
+	s.mu.RUnlock()
+	if oc != nil {
+		return oc
+	}
+	return fallback
+}
+
+// FetchMedia downloads a MediaAsset (image, video, or audio) with SSRF protection,
+// upfront Content-Length check, and strict maxBytes io.LimitReader cap.
+func (s *Service) FetchMedia(ctx context.Context, asset MediaAsset, maxBytes int64) ([]byte, error) {
+	rawURL := strings.TrimSpace(asset.URL)
+	if rawURL == "" {
+		return nil, ErrEmptyContent
+	}
+	if maxBytes <= 0 {
+		maxBytes = 20 << 20
+	}
+	if maxBytes > 50<<20 {
+		maxBytes = 50 << 20
+	}
+	_, _, deepCli, _ := s.snapshotConfig()
+	cli := deepCli
+	if u, err := url.Parse(rawURL); err == nil && isOverseasMediaHost(u.Hostname()) {
+		cli = s.overseasHTTPClient(deepCli)
+	}
+	dlCli := &http.Client{
+		Transport:     cli.Transport,
+		Timeout:       45 * time.Second,
+		CheckRedirect: cli.CheckRedirect,
+	}
+	headers := map[string]string{
+		"User-Agent": defaultBrowserUA,
+	}
+	for k, v := range asset.Headers {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			headers[k] = v
+		}
+	}
+	return fetchBoundedMedia(ctx, dlCli, rawURL, maxBytes, headers)
+}
+
+func isOverseasMediaHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	for _, suf := range []string{"twimg.com", "x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "googlevideo.com", "ytimg.com", "youtube.com", "tiktokcdn.com", "tiktok.com"} {
+		if h == suf || strings.HasSuffix(h, "."+suf) {
+			return true
+		}
+	}
+	return false
 }
 
 // ExtractMessageLinks extracts candidate parsable URLs from msg using the service's current ignore list.
@@ -508,14 +714,14 @@ func (s *Service) Parse(ctx context.Context, rawURL string, popts ParseOptions) 
 		if r == nil {
 			return nil, ErrEmptyContent
 		}
-		cp := *r
+		cp := cloneResult(r)
 		if startSec <= 0 && cp.OriginalURL != "" && cp.OriginalURL != rawURL {
 			startSec = parseStartTimeSeconds(cp.OriginalURL)
 		}
 		if startSec > 0 {
-			applyBilibiliTimestampFocus(&cp, startSec)
+			applyBilibiliTimestampFocus(cp, startSec)
 		}
-		return &cp, nil
+		return cp, nil
 	}
 }
 
@@ -563,17 +769,27 @@ func (s *Service) parseUncached(
 
 	var res *Result
 	switch {
-	case matchBilibili(host, u.Path):
-		res, err = s.extractBilibili(ctx, cli, u, targetURL, popts.Deep, opts.BilibiliCookie)
-	case matchGitHub(host, u.Path):
+	case matchBilibili(host, u.Path) && !s.isPlatformDisabled("bilibili"):
+		res, err = s.extractBilibili(ctx, cli, u, targetURL, popts.Deep, s.platformCookie(opts, "bilibili"))
+	case matchDouyin(host, u.Path) && !s.isPlatformDisabled("douyin"):
+		res, err = s.extractDouyin(ctx, cli, u, targetURL, s.platformCookie(opts, "douyin"))
+	case matchXiaohongshu(host, u.Path) && !s.isPlatformDisabled("xiaohongshu"):
+		res, err = s.extractXiaohongshu(ctx, cli, u, targetURL, s.platformCookie(opts, "xiaohongshu"))
+	case matchWeibo(host, u.Path) && !s.isPlatformDisabled("weibo"):
+		res, err = s.extractWeibo(ctx, cli, u, targetURL, s.platformCookie(opts, "weibo"))
+	case matchKuaishou(host, u.Path) && !s.isPlatformDisabled("kuaishou"):
+		res, err = s.extractKuaishou(ctx, cli, u, targetURL, s.platformCookie(opts, "kuaishou"))
+	case matchNetease(host, u.Path) && !s.isPlatformDisabled("netease"):
+		res, err = s.extractNetease(ctx, cli, u, targetURL)
+	case matchGitHub(host, u.Path) && !s.isPlatformDisabled("github"):
 		res, err = s.extractGitHub(ctx, cli, u, popts.Deep, opts.GitHubToken)
-	case matchArxiv(host, u.Path):
+	case matchArxiv(host, u.Path) && !s.isPlatformDisabled("arxiv"):
 		res, err = s.extractArxiv(ctx, cli, targetURL, popts.Deep)
-	case matchHuggingFace(host, u.Path):
+	case matchHuggingFace(host, u.Path) && !s.isPlatformDisabled("huggingface"):
 		res, err = s.extractHuggingFace(ctx, cli, u, popts.Deep)
-	case matchTwitter(host, u.Path):
-		res, err = s.extractTwitter(ctx, cli, u)
-	case matchWeixin(host):
+	case matchTwitter(host, u.Path) && !s.isPlatformDisabled("twitter"):
+		res, err = s.extractTwitter(ctx, s.overseasHTTPClient(cli), u)
+	case matchWeixin(host) && !s.isPlatformDisabled("weixin"):
 		res, err = s.extractWeixin(ctx, cli, targetURL, popts.Deep)
 	default:
 		res, err = s.extractGenericHTML(ctx, cli, targetURL, popts.Deep)
@@ -595,9 +811,9 @@ func (s *Service) parseUncached(
 		s.cachePut(res.CanonicalURL, res, popts.Deep, opts.CacheTTL, opts.MaxCacheEntries)
 	}
 	if expandedStartSec > 0 && parseStartTimeSeconds(rawURL) == 0 {
-		cp := *res
-		applyBilibiliTimestampFocus(&cp, expandedStartSec)
-		return &cp, nil
+		cp := cloneResult(res)
+		applyBilibiliTimestampFocus(cp, expandedStartSec)
+		return cp, nil
 	}
 	return res, nil
 }
@@ -613,15 +829,14 @@ func (s *Service) cacheGet(key string, needDeep bool) (*Result, bool) {
 	if needDeep && !ent.deep {
 		return nil, false
 	}
-	cp := *ent.res
-	return &cp, true
+	return cloneResult(ent.res), true
 }
 
 func (s *Service) cachePut(key string, res *Result, deep bool, ttl time.Duration, maxEntries int) {
 	if key == "" || res == nil || ttl <= 0 {
 		return
 	}
-	cp := *res
+	cp := cloneResult(res)
 	now := time.Now()
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
@@ -647,7 +862,7 @@ func (s *Service) cachePut(key string, res *Result, deep bool, ttl time.Duration
 		}
 	}
 	s.cache[key] = cacheEntry{
-		res:       &cp,
+		res:       cp,
 		deep:      deep,
 		expiresAt: now.Add(ttl),
 	}
@@ -725,12 +940,13 @@ func (s *Service) expandShortURL(ctx context.Context, cli *http.Client, rawURL s
 // --- URL extraction, filtering & canonicalization ---
 
 var (
-	rawURLRe  = regexp.MustCompile(`https?://[^\s<>"'\x00-\x1f\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]+`)
-	bareBVRe  = regexp.MustCompile(`(?:^|[^0-9A-Za-z/])(BV1[0-9A-Za-z]{9})(?:$|[^0-9A-Za-z])`)
-	bareAVRe  = regexp.MustCompile(`(?i)(?:^|[^0-9A-Za-z/])av(\d{5,12})(?:$|[^0-9A-Za-z])`)
-	bvidRe    = regexp.MustCompile(`BV[0-9A-Za-z]{10}`)
-	avidRe    = regexp.MustCompile(`(?i)/(?:video/)?av(\d+)`)
-	arxivIDRe = regexp.MustCompile(`(\d{4}\.\d{4,5})(v\d+)?`)
+	rawURLRe        = regexp.MustCompile(`https?://[^\s<>"'\x00-\x1f\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]+`)
+	bareShortLinkRe = regexp.MustCompile(`(?:^|[^0-9A-Za-z./:@])((?:v\.douyin\.com|xhslink\.com|xhslink\.cn|v\.kuaishou\.com|b23\.tv|t\.cn|163cn\.tv)/[0-9A-Za-z._~/?#=&%-]+)`)
+	bareBVRe        = regexp.MustCompile(`(?:^|[^0-9A-Za-z/])(BV1[0-9A-Za-z]{9})(?:$|[^0-9A-Za-z])`)
+	bareAVRe        = regexp.MustCompile(`(?i)(?:^|[^0-9A-Za-z/])av(\d{5,12})(?:$|[^0-9A-Za-z])`)
+	bvidRe          = regexp.MustCompile(`BV[0-9A-Za-z]{10}`)
+	avidRe          = regexp.MustCompile(`(?i)/(?:video/)?av(\d+)`)
+	arxivIDRe       = regexp.MustCompile(`(\d{4}\.\d{4,5})(v\d+)?`)
 )
 
 var builtInIgnoreHosts = map[string]struct{}{
@@ -762,20 +978,21 @@ var staticFileExts = map[string]struct{}{
 }
 
 var shortenerHosts = map[string]struct{}{
-	"b23.tv":       {},
-	"bili2233.cn":  {},
-	"t.co":         {},
-	"t.cn":         {},
-	"bit.ly":       {},
-	"tinyurl.com":  {},
-	"u.nu":         {},
-	"is.gd":        {},
-	"youtu.be":     {},
-	"dwz.cn":       {},
-	"163cn.tv":     {},
-	"xhslink.com":  {},
-	"xhslink.cn":   {},
-	"v.douyin.com": {},
+	"b23.tv":         {},
+	"bili2233.cn":    {},
+	"t.co":           {},
+	"t.cn":           {},
+	"bit.ly":         {},
+	"tinyurl.com":    {},
+	"u.nu":           {},
+	"is.gd":          {},
+	"youtu.be":       {},
+	"dwz.cn":         {},
+	"163cn.tv":       {},
+	"xhslink.com":    {},
+	"xhslink.cn":     {},
+	"v.douyin.com":   {},
+	"v.kuaishou.com": {},
 }
 
 var trackingQueryParams = map[string]struct{}{
@@ -882,13 +1099,20 @@ func ExtractURLs(msg *model.Message, maxURLs int, ignoreDomains []string, allowH
 			addCandidate(p.URL, true)
 		}
 	}
-	// 2. Scan plain text parts for http(s) URLs and bare Bilibili BV IDs.
+	// 2. Scan plain text parts for http(s) URLs, schemeless short links, and bare Bilibili BV/AV IDs.
 	for _, p := range msg.Parts {
 		if p.Kind != model.PartText || strings.TrimSpace(p.Text) == "" {
 			continue
 		}
 		for _, m := range rawURLRe.FindAllString(p.Text, -1) {
 			addCandidate(m, false)
+		}
+		if len(out) < maxURLs {
+			for _, sub := range bareShortLinkRe.FindAllStringSubmatch(p.Text, -1) {
+				if len(sub) >= 2 {
+					addCandidate("https://"+sub[1], false)
+				}
+			}
 		}
 		if len(out) < maxURLs {
 			for _, sub := range bareBVRe.FindAllStringSubmatch(p.Text, -1) {

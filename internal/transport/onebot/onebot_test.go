@@ -97,4 +97,9 @@ func TestParseEventMultimodalAndPoke(t *testing.T) {
 	if previewOnly == nil || previewOnly.URL != "" {
 		t.Fatalf("preview image URL must not be treated as jump URL, got %+v", previewOnly)
 	}
+	// Deeply nested QQ music/miniapp card with escaped slashes and musicUrl.
+	nestedCard := parseQQJSONCard(`{"prompt":"[分享]晴天","meta":{"music":{"wrapper":{"title":"晴天","desc":"周杰伦","icon":"https://cdn.example/icon.png","musicUrl":"https:\/\/music.163.com\/song?id=186016"}}}}`)
+	if nestedCard == nil || nestedCard.URL != "https://music.163.com/song?id=186016" || nestedCard.Summary != "周杰伦" {
+		t.Fatalf("expected nested musicUrl extraction, got %+v", nestedCard)
+	}
 }

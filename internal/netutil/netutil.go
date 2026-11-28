@@ -142,6 +142,7 @@ type SafeClientOptions struct {
 	Timeout         time.Duration
 	AllowHosts      []string // Explicitly permitted IPs, CIDRs, or hostnames
 	UserAgent       string
+	ProxyURL        string  // Optional explicit HTTP/HTTPS proxy URL (caller restricts to public overseas hosts)
 	RateLimitPerSec float64 // Optional token-bucket requests/sec cap
 	RateBurst       int     // Optional burst size (default 1 when RateLimitPerSec > 0)
 }
@@ -302,10 +303,22 @@ func NewSafeHTTPClient(opts SafeClientOptions) *http.Client {
 	}
 	dialTimeout := minDuration(opts.Timeout, 10*time.Second)
 	var tr *http.Transport
-	if dialTimeout == 10*time.Second {
-		tr = SharedSafeTransport(opts.AllowHosts)
-	} else {
-		tr = newSafeTransport(dialTimeout, opts.AllowHosts)
+	if proxyRaw := strings.TrimSpace(opts.ProxyURL); proxyRaw != "" {
+		if pu, perr := url.Parse(proxyRaw); perr == nil && (pu.Scheme == "http" || pu.Scheme == "https") && pu.Hostname() != "" {
+			tr = newSafeTransport(dialTimeout, opts.AllowHosts)
+			tr.Proxy = http.ProxyURL(pu)
+			// When routing via an operator-configured proxy, connect to the proxy via standard dialer
+			// while still validating every target URL against private/loopback hostnames and IPs.
+			plainDialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+			tr.DialContext = plainDialer.DialContext
+		}
+	}
+	if tr == nil {
+		if dialTimeout == 10*time.Second {
+			tr = SharedSafeTransport(opts.AllowHosts)
+		} else {
+			tr = newSafeTransport(dialTimeout, opts.AllowHosts)
+		}
 	}
 	var rt http.RoundTripper = tr
 	if strings.TrimSpace(opts.UserAgent) != "" {

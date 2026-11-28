@@ -154,7 +154,12 @@ policy:
 link_parser:
   enabled: true
   proactive_reply: true       # Proactively parse inbound links and let fatfish decide whether to reply
-  send_video: true            # Download & send short Bilibili MP4 asynchronously after the text preview
+  send_video: true            # Download & send short MP4 (Bilibili/Douyin/XHS/Weibo/Kuaishou/X) asynchronously after preview
+  send_images: true           # Send parsed image galleries via merged forward (or single image)
+  max_gallery_images: 6       # Max gallery images to download & forward (capped at 9)
+  render_mode: "auto"         # "text" | "card" | "auto" (pure-Go PNG preview card sharing chart_font_path)
+  reaction_emoji_id: "269"    # Optional QQ emoji/face ID reacted while parsing (e.g. "269" = 暗中观察; "" disables)
+  vision_images: 2            # Max link images attached to message for VLM perception (0-4; -1 disables)
   max_video_mib: 20           # Hard download size limit in MiB (capped at 50 MiB for container RAM safety)
   max_video_duration_sec: 300 # Skip downloading videos longer than 5 minutes
   cooldown_sec: 15            # Per-channel cooldown between proactive link triggers
@@ -165,8 +170,11 @@ link_parser:
   cache_ttl_sec: 1200         # Shared in-memory cache TTL across proactive parser and read_source
   night_proactive: true       # Allow proactive link parsing during night hours (23:00-07:00)
   twitter_api_base: "https://api.fxtwitter.com"
+  proxy_url: ""               # Optional HTTP/HTTPS proxy applied only to overseas sites (e.g. X/Twitter)
   github_token: "${GITHUB_TOKEN}"
   bilibili_cookie: "${BILIBILI_COOKIE}"
+  platform_cookies: {}        # Optional per-platform cookies: {douyin: "...", xiaohongshu: "...", weibo: "..."}
+  disabled_platforms: []      # Optional platform names to skip dedicated parsing
   ignore_domains: []
   disabled_channels: []
 
