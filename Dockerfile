@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.26-bookworm AS builder
+FROM golang:1.27-trixie AS builder
 WORKDIR /src
 
 COPY go.mod go.sum ./
@@ -12,7 +12,7 @@ ARG TARGETARCH=amd64
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/fatfish ./cmd/fatfish
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       poppler-utils \

@@ -7,7 +7,7 @@ import (
 	"os"
 	"runtime/debug"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 
 	"github.com/iMMIQ/fatfish/internal/app"
 	"github.com/iMMIQ/fatfish/internal/ingest"
