@@ -30,7 +30,7 @@ const (
 var ErrStarlarkOOMBlocked = errors.New("compute: blocked unsafe allocation pattern in Starlark AST")
 
 type ComputeArgs struct {
-	Code string `json:"code" jsonschema:"required,description=Starlark script to execute (top-level for/if allowed; NO f-strings/import/class/try—use % or + for formatting). Preloaded: math, json, time, stats, finance, chart. Chart signatures: chart.line/bar/scatter/compare(title, labels, data); chart.pie(title, labels, values); chart.kline(title, candles=[[label,o,h,l,c,vol?],...], subtitle='') OR chart.kline(title, labels=[...], open=[...], high=[...], low=[...], close=[...], volume=[...], subtitle=''); chart.table(title, headers=[...], rows=[[...]], subtitle='', highlight_col=-1); chart.card(title, sections=[{'heading':'...','items':['...']}], subtitle='', footer=''). Use print() for text output."`
+	Code string `json:"code" jsonschema:"required,description=Starlark script to execute (top-level for/if allowed; NO f-strings/import/class/try—use % or +). Preloaded: math, json, time, stats, finance, chart. Chart signatures: chart.line/bar/scatter/compare(title, labels, data); chart.pie(title, labels, values); chart.kline(title, candles=[[label,o,h,l,c,vol?],...], subtitle='') OR chart.kline(title, labels=[...], open=[...], high=[...], low=[...], close=[...], volume=[...], subtitle=''); chart.table(title, headers=[...], rows=[[...]], subtitle='', highlight_col=-1); chart.card(title, sections=[{'heading':'...','items':['...']}], subtitle='', footer=''); chart.tree/org(title, root={'label':'...','sub':'...','children':[...]}, subtitle=''); chart.flow(title, nodes=[{'id':'A','label':'...','shape':'rect|rounded|diamond|pill|circle','group':'...'}], edges=[['A','B','label']], direction='TB|LR', subtitle=''); chart.mermaid(code='''graph TD\nA[...]-->B{...}''', title='', subtitle=''); chart.timeline(title, events=[{'date':'...','title':'...','desc':'...'}], subtitle=''). Use print() for text output."`
 }
 
 type ComputeTool struct {
@@ -57,7 +57,7 @@ func (t *ComputeTool) Renderer() *ChartRenderer { return t.renderer }
 func (t *ComputeTool) Name() string             { return "compute" }
 func (t *ComputeTool) ReadOnly() bool           { return true }
 func (t *ComputeTool) Description() string {
-	return "Execute pure-Go Starlark calculations with preloaded math, json, time, stats (mean/median/stdev/percentile/corr/linreg), finance (pmt/npv/irr/xirr/cagr/drawdown/dca/volatility/sharpe/sortino/sma/ema/rsi/macd/bollinger/bs_option), and chart (line/bar/pie/scatter/kline/compare PNG, plus chart.table(title, headers, rows, subtitle, highlight_col) and chart.card(title, sections, subtitle, footer) for travel itineraries & side-by-side comparisons)."
+	return "Execute pure-Go Starlark calculations with preloaded math, json, time, stats, finance, and chart PNG renderers: data charts (line/bar/pie/scatter/kline/compare), comparison tables & guide cards (table/card), and structural diagrams (tree/org for org charts & family trees, flow & mermaid for flowcharts/architecture/relationship graphs, timeline for chronological recaps)."
 }
 
 // ValidateStarlarkAST inspects the parsed AST before execution to block single-step & exponential OOM DoS
@@ -1492,19 +1492,391 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia, summaries *[]stri
 		return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "card.png", Caption: title}, receipt), nil
 	}
 
+	treeFn := func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		if err := checkCap(); err != nil {
+			return nil, err
+		}
+		var title, subtitle string
+		var rootVal, treeVal, dataVal starlark.Value
+		if err := starlark.UnpackArgs("chart.tree", args, kwargs,
+			"title", &title,
+			"root?", &rootVal,
+			"subtitle?", &subtitle,
+			"tree?", &treeVal,
+			"data?", &dataVal,
+		); err != nil {
+			return nil, err
+		}
+		rootVal = firstNonNilVal(rootVal, treeVal, dataVal)
+		if rootVal == nil {
+			return nil, errors.New("chart.tree: missing required argument 'root' ({'label': '...', 'children': [...]})")
+		}
+		root, err := toTreeNode(rootVal, 0)
+		if err != nil {
+			return nil, err
+		}
+		pngBytes, stats, err := t.renderer.RenderTreeWithStats(title, subtitle, root)
+		if err != nil {
+			return nil, err
+		}
+		receipt := fmt.Sprintf("rendered org/tree diagram (%d bytes, %d nodes, depth %d)", len(pngBytes), stats.Nodes, stats.Depth)
+		if stats.Truncated {
+			receipt += " [WARNING: some nodes or text were truncated]"
+		}
+		return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "tree.png", Caption: title}, receipt), nil
+	}
+
+	flowFn := func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		if err := checkCap(); err != nil {
+			return nil, err
+		}
+		var title, subtitle string
+		direction := "TB"
+		var nodesVal, edgesVal starlark.Value
+		if err := starlark.UnpackArgs("chart.flow", args, kwargs,
+			"title", &title,
+			"nodes?", &nodesVal,
+			"edges?", &edgesVal,
+			"direction?", &direction,
+			"subtitle?", &subtitle,
+		); err != nil {
+			return nil, err
+		}
+		var nodes []FlowNode
+		var edges []FlowEdge
+		var err error
+		if nodesVal != nil && nodesVal != starlark.None {
+			nodes, err = toFlowNodes(nodesVal)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if edgesVal != nil && edgesVal != starlark.None {
+			edges, err = toFlowEdges(edgesVal)
+			if err != nil {
+				return nil, err
+			}
+		}
+		pngBytes, stats, err := t.renderer.RenderFlowWithStats(title, subtitle, direction, nodes, edges)
+		if err != nil {
+			return nil, err
+		}
+		receipt := fmt.Sprintf("rendered flow diagram (%d bytes, %d nodes, %d edges)", len(pngBytes), stats.Nodes, stats.Edges)
+		if stats.Truncated {
+			receipt += " [WARNING: some nodes or text were truncated]"
+		}
+		return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "flow.png", Caption: title}, receipt), nil
+	}
+
+	mermaidFn := func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		if err := checkCap(); err != nil {
+			return nil, err
+		}
+		var code, title, subtitle string
+		if err := starlark.UnpackArgs("chart.mermaid", args, kwargs,
+			"code", &code,
+			"title?", &title,
+			"subtitle?", &subtitle,
+		); err != nil {
+			return nil, err
+		}
+		pm, err := ParseMermaid(code)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(title) == "" {
+			title = pm.title
+		}
+		switch pm.kind {
+		case "pie":
+			pngBytes, err := t.renderer.RenderPie(title, pm.pieLabels, pm.pieValues)
+			if err != nil {
+				return nil, err
+			}
+			receipt := fmt.Sprintf("rendered mermaid pie chart (%d bytes, %d slices)", len(pngBytes), len(pm.pieValues))
+			return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "mermaid_pie.png", Caption: title}, receipt), nil
+		case "timeline":
+			pngBytes, stats, err := t.renderer.RenderTimelineWithStats(title, subtitle, pm.events)
+			if err != nil {
+				return nil, err
+			}
+			receipt := fmt.Sprintf("rendered mermaid timeline (%d bytes, %d events)", len(pngBytes), stats.Events)
+			if stats.Truncated {
+				receipt += " [WARNING: some events were truncated]"
+			}
+			return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "mermaid_timeline.png", Caption: title}, receipt), nil
+		default:
+			pngBytes, stats, err := t.renderer.RenderFlowWithStats(title, subtitle, pm.direction, pm.nodes, pm.edges)
+			if err != nil {
+				return nil, err
+			}
+			receipt := fmt.Sprintf("rendered mermaid flow diagram (%d bytes, %d nodes, %d edges)", len(pngBytes), stats.Nodes, stats.Edges)
+			if stats.Truncated {
+				receipt += " [WARNING: some nodes or text were truncated]"
+			}
+			return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "mermaid.png", Caption: title}, receipt), nil
+		}
+	}
+
+	timelineFn := func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		if err := checkCap(); err != nil {
+			return nil, err
+		}
+		var title, subtitle string
+		var eventsVal, itemsVal starlark.Value
+		if err := starlark.UnpackArgs("chart.timeline", args, kwargs,
+			"title", &title,
+			"events?", &eventsVal,
+			"subtitle?", &subtitle,
+			"items?", &itemsVal,
+		); err != nil {
+			return nil, err
+		}
+		eventsVal = firstNonNilVal(eventsVal, itemsVal)
+		if eventsVal == nil {
+			return nil, errors.New("chart.timeline: missing required argument 'events' ([{'date':'...','title':'...','desc':'...'}])")
+		}
+		events, err := toTimelineEvents(eventsVal)
+		if err != nil {
+			return nil, err
+		}
+		pngBytes, stats, err := t.renderer.RenderTimelineWithStats(title, subtitle, events)
+		if err != nil {
+			return nil, err
+		}
+		receipt := fmt.Sprintf("rendered timeline (%d bytes, %d events)", len(pngBytes), stats.Events)
+		if stats.Truncated {
+			receipt += " [WARNING: some events or text were truncated]"
+		}
+		return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "timeline.png", Caption: title}, receipt), nil
+	}
+
 	return &starlarkstruct.Module{
 		Name: "chart",
 		Members: starlark.StringDict{
-			"line":    starlark.NewBuiltin("chart.line", makeSeriesFn("line")),
-			"bar":     starlark.NewBuiltin("chart.bar", makeSeriesFn("bar")),
-			"scatter": starlark.NewBuiltin("chart.scatter", makeSeriesFn("scatter")),
-			"pie":     starlark.NewBuiltin("chart.pie", pieFn),
-			"kline":   starlark.NewBuiltin("chart.kline", klineFn),
-			"compare": starlark.NewBuiltin("chart.compare", compareFn),
-			"table":   starlark.NewBuiltin("chart.table", tableFn),
-			"card":    starlark.NewBuiltin("chart.card", cardFn),
+			"line":     starlark.NewBuiltin("chart.line", makeSeriesFn("line")),
+			"bar":      starlark.NewBuiltin("chart.bar", makeSeriesFn("bar")),
+			"scatter":  starlark.NewBuiltin("chart.scatter", makeSeriesFn("scatter")),
+			"pie":      starlark.NewBuiltin("chart.pie", pieFn),
+			"kline":    starlark.NewBuiltin("chart.kline", klineFn),
+			"compare":  starlark.NewBuiltin("chart.compare", compareFn),
+			"table":    starlark.NewBuiltin("chart.table", tableFn),
+			"card":     starlark.NewBuiltin("chart.card", cardFn),
+			"tree":     starlark.NewBuiltin("chart.tree", treeFn),
+			"org":      starlark.NewBuiltin("chart.org", treeFn),
+			"flow":     starlark.NewBuiltin("chart.flow", flowFn),
+			"mermaid":  starlark.NewBuiltin("chart.mermaid", mermaidFn),
+			"timeline": starlark.NewBuiltin("chart.timeline", timelineFn),
 		},
 	}
+}
+
+func toTreeNode(v starlark.Value, depth int) (*TreeNode, error) {
+	if depth > 8 {
+		return nil, nil
+	}
+	if s, ok := v.(starlark.String); ok {
+		return &TreeNode{Label: strings.TrimSpace(string(s))}, nil
+	}
+	if idx, ok := v.(starlark.Indexable); ok && idx.Len() >= 1 {
+		// Allow [label, sub_or_children] shorthand.
+		node := &TreeNode{Label: starlarkToString(idx.Index(0))}
+		if idx.Len() >= 2 {
+			second := idx.Index(1)
+			if s, ok := second.(starlark.String); ok {
+				node.Sub = string(s)
+			} else if iter, ok := second.(starlark.Iterable); ok {
+				it := iter.Iterate()
+				defer it.Done()
+				var ch starlark.Value
+				for it.Next(&ch) {
+					cn, err := toTreeNode(ch, depth+1)
+					if err != nil {
+						return nil, err
+					}
+					if cn != nil {
+						node.Children = append(node.Children, cn)
+					}
+				}
+			}
+		}
+		return node, nil
+	}
+	d, ok := v.(*starlark.Dict)
+	if !ok {
+		return nil, fmt.Errorf("chart.tree: node must be a dict {'label': '...', 'children': [...]} or string, got %s", v.Type())
+	}
+	node := &TreeNode{
+		Label: dictFirstString(d, "label", "name", "title", "text", "heading"),
+	}
+	for _, sk := range []string{"sub", "subtitle", "desc", "description", "members", "note", "detail", "role"} {
+		if sv, found, _ := d.Get(starlark.String(sk)); found && sv != starlark.None {
+			if ss, ok := sv.(starlark.String); ok {
+				node.Sub = string(ss)
+			} else if sl, _ := toStringSlice(sv); len(sl) > 0 {
+				node.Sub = strings.Join(sl, " · ")
+			} else {
+				node.Sub = sv.String()
+			}
+			break
+		}
+	}
+	for _, ck := range []string{"children", "nodes", "items", "subs", "branches"} {
+		if cv, found, _ := d.Get(starlark.String(ck)); found && cv != starlark.None {
+			iter, ok := cv.(starlark.Iterable)
+			if !ok {
+				return nil, fmt.Errorf("chart.tree: '%s' must be a list of child nodes, got %s", ck, cv.Type())
+			}
+			it := iter.Iterate()
+			var ch starlark.Value
+			for it.Next(&ch) {
+				cn, err := toTreeNode(ch, depth+1)
+				if err != nil {
+					it.Done()
+					return nil, err
+				}
+				if cn != nil {
+					node.Children = append(node.Children, cn)
+				}
+			}
+			it.Done()
+			break
+		}
+	}
+	if strings.TrimSpace(node.Label) == "" {
+		return nil, errors.New("chart.tree: each node dict requires a non-empty 'label' (or 'name'/'title')")
+	}
+	return node, nil
+}
+
+func toFlowNodes(v starlark.Value) ([]FlowNode, error) {
+	iter, ok := v.(starlark.Iterable)
+	if !ok {
+		return nil, fmt.Errorf("chart.flow: nodes must be a list, got %s", v.Type())
+	}
+	it := iter.Iterate()
+	defer it.Done()
+	var item starlark.Value
+	var out []FlowNode
+	for it.Next(&item) {
+		switch x := item.(type) {
+		case starlark.String:
+			s := strings.TrimSpace(string(x))
+			if s != "" {
+				out = append(out, FlowNode{ID: s, Label: s})
+			}
+		case *starlark.Dict:
+			id := dictFirstString(x, "id", "key", "name")
+			lbl := dictFirstString(x, "label", "title", "text", "name")
+			if id == "" {
+				id = lbl
+			}
+			if lbl == "" {
+				lbl = id
+			}
+			out = append(out, FlowNode{
+				ID:    id,
+				Label: lbl,
+				Sub:   dictFirstString(x, "sub", "subtitle", "desc", "note"),
+				Shape: strings.ToLower(dictFirstString(x, "shape", "type", "kind")),
+				Group: dictFirstString(x, "group", "subgraph", "layer", "cluster"),
+			})
+		case starlark.Indexable:
+			if x.Len() >= 2 {
+				fn := FlowNode{
+					ID:    starlarkToString(x.Index(0)),
+					Label: starlarkToString(x.Index(1)),
+				}
+				if x.Len() >= 3 {
+					fn.Shape = strings.ToLower(starlarkToString(x.Index(2)))
+				}
+				if x.Len() >= 4 {
+					fn.Group = starlarkToString(x.Index(3))
+				}
+				out = append(out, fn)
+			}
+		}
+	}
+	return out, nil
+}
+
+func toFlowEdges(v starlark.Value) ([]FlowEdge, error) {
+	iter, ok := v.(starlark.Iterable)
+	if !ok {
+		return nil, fmt.Errorf("chart.flow: edges must be a list of [from, to, label?] or dicts, got %s", v.Type())
+	}
+	it := iter.Iterate()
+	defer it.Done()
+	var item starlark.Value
+	var out []FlowEdge
+	for it.Next(&item) {
+		switch x := item.(type) {
+		case *starlark.Dict:
+			e := FlowEdge{
+				From:  dictFirstString(x, "from", "src", "source", "u"),
+				To:    dictFirstString(x, "to", "dst", "target", "v"),
+				Label: dictFirstString(x, "label", "text", "name"),
+				Style: strings.ToLower(dictFirstString(x, "style", "kind")),
+			}
+			if e.From != "" && e.To != "" {
+				out = append(out, e)
+			}
+		case starlark.Indexable:
+			if x.Len() >= 2 {
+				e := FlowEdge{
+					From: starlarkToString(x.Index(0)),
+					To:   starlarkToString(x.Index(1)),
+				}
+				if x.Len() >= 3 {
+					e.Label = starlarkToString(x.Index(2))
+				}
+				if x.Len() >= 4 {
+					e.Style = strings.ToLower(starlarkToString(x.Index(3)))
+				}
+				if e.From != "" && e.To != "" {
+					out = append(out, e)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func toTimelineEvents(v starlark.Value) ([]TimelineEvent, error) {
+	iter, ok := v.(starlark.Iterable)
+	if !ok {
+		return nil, fmt.Errorf("chart.timeline: events must be a list of {'date','title','desc'} dicts, got %s", v.Type())
+	}
+	it := iter.Iterate()
+	defer it.Done()
+	var item starlark.Value
+	var out []TimelineEvent
+	for it.Next(&item) {
+		switch x := item.(type) {
+		case *starlark.Dict:
+			ev := TimelineEvent{
+				Date:  dictFirstString(x, "date", "time", "when", "year", "label"),
+				Title: dictFirstString(x, "title", "event", "heading", "name"),
+				Desc:  dictFirstString(x, "desc", "description", "body", "detail", "content", "text"),
+			}
+			out = append(out, ev)
+		case starlark.Indexable:
+			if x.Len() >= 2 {
+				ev := TimelineEvent{
+					Date:  starlarkToString(x.Index(0)),
+					Title: starlarkToString(x.Index(1)),
+				}
+				if x.Len() >= 3 {
+					ev.Desc = starlarkToString(x.Index(2))
+				}
+				out = append(out, ev)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("chart.timeline: events must be non-empty")
+	}
+	return out, nil
 }
 
 func parseCandlesArg(candlesVal starlark.Value) ([]Candle, error) {
