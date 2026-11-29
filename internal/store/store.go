@@ -1627,6 +1627,55 @@ func (s *Store) ListProfiles(ctx context.Context, ch model.ChannelID, limit int)
 	return out, rows.Err()
 }
 
+// GetProfilesByIDs loads member profiles for an explicit set of active member IDs in a channel,
+// avoiding truncation misses in large groups when active speakers aren't in the top-N most recently updated.
+func (s *Store) GetProfilesByIDs(ctx context.Context, ch model.ChannelID, memberIDs []string) ([]model.MemberProfile, error) {
+	if len(memberIDs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(memberIDs))
+	args := make([]any, 0, len(memberIDs)+1)
+	args = append(args, string(ch))
+	placeholders := make([]string, 0, len(memberIDs))
+	for _, id := range memberIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		args = append(args, id)
+		placeholders = append(placeholders, "?")
+	}
+	if len(placeholders) == 0 {
+		return nil, nil
+	}
+	q := `SELECT member_id, facts_json, jokes_json, style_note, updated_at FROM profiles WHERE channel_id = ? AND member_id IN (` + strings.Join(placeholders, ",") + `)`
+	rows, err := s.readDB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.MemberProfile
+	for rows.Next() {
+		var p model.MemberProfile
+		var fJSON, jJSON, styleNote string
+		var updMs int64
+		if err := rows.Scan(&p.MemberID, &fJSON, &jJSON, &styleNote, &updMs); err != nil {
+			return nil, err
+		}
+		p.ChannelID = ch
+		p.StyleNote = styleNote
+		p.UpdatedAt = time.UnixMilli(updMs)
+		_ = json.Unmarshal([]byte(fJSON), &p.Facts)
+		_ = json.Unmarshal([]byte(jJSON), &p.Jokes)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) UpsertLore(ctx context.Context, entry model.LoreEntry) error {
 	now := time.Now().UnixMilli()
 	conf := entry.Confidence

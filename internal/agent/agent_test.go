@@ -426,3 +426,84 @@ func TestExecuteToolBatchSegmentedReadOnlyAndBoundedCap(t *testing.T) {
 		t.Fatalf("expected bounded concurrency in [2, %d], got %d", maxParallelReadOnlyTools, got)
 	}
 }
+
+func TestDuplicateReadOnlyToolCallShortCircuit(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n <= 2 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":   "dup_call_" + string(rune('0'+n)),
+							"type": "function",
+							"function": map[string]any{
+								"name":      "read_a",
+								"arguments": `{"x":"same_query"}`,
+							},
+						}},
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 10},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "done"}}},
+			"usage":   map[string]any{"prompt_tokens": 120, "completion_tokens": 5},
+		})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "test-model", TimeoutSec: 5},
+	})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 4096, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "77")
+	seg, _, err := fb.EnsureActiveSegment(context.Background(), ch, 1, "h", nil)
+	if err != nil {
+		t.Fatalf("EnsureActiveSegment: %v", err)
+	}
+	var invoked atomic.Int32
+	reg2 := tool.NewRegistry(5 * time.Second)
+	_ = tool.Register[stubArgs](reg2, &countingReadTool{name: "read_a", count: &invoked})
+	reg2.Freeze()
+
+	out, err := NewRunner(hub, st, fb, reg2, nil).Run(context.Background(), TurnInput{
+		ChannelID:   ch,
+		Epoch:       1,
+		Segment:     seg,
+		PersonaText: "persona",
+		UserPayload: frame.StoredFramePayload{Role: "user", Text: "hi"},
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run: %v", err)
+	}
+	if out.Text != "done" {
+		t.Fatalf("unexpected text: %q", out.Text)
+	}
+	if invoked.Load() != 1 {
+		t.Fatalf("expected duplicate identical read-only tool call to execute once, got %d", invoked.Load())
+	}
+}
+
+type countingReadTool struct {
+	name  string
+	count *atomic.Int32
+}
+
+func (c *countingReadTool) Name() string        { return c.name }
+func (c *countingReadTool) Description() string { return "counting read tool" }
+func (c *countingReadTool) ReadOnly() bool      { return true }
+func (c *countingReadTool) Execute(_ context.Context, _ tool.ToolContext, args stubArgs) (tool.ToolResult, error) {
+	c.count.Add(1)
+	return tool.ToolResult{TextForLLM: "val:" + args.X}, nil
+}

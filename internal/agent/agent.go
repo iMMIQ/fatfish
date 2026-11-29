@@ -224,6 +224,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	var stats TurnStats
 	exhaustedTools := false
 	contentFilterRecovered := false
+	seenReadOnlyCalls := make(map[string]struct{})
 	maxIter := maxToolIterations
 	if in.MaxToolIterations > 0 {
 		maxIter = in.MaxToolIterations
@@ -358,7 +359,37 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		})
 
 		// Execute tool calls: parallel via errgroup when all calls in this batch are ReadOnly.
-		results := r.executeToolBatch(ctx, tc, resp.ToolCalls)
+		// Short-circuit identical read-only tool calls already executed earlier in the SAME turn
+		// so redundant search/recall loops don't bloat FrozenFrames or waste latency.
+		execMask := make([]bool, len(resp.ToolCalls))
+		execCalls := make([]infer.ToolCall, 0, len(resp.ToolCalls))
+		execMap := make([]int, 0, len(resp.ToolCalls))
+		for i, call := range resp.ToolCalls {
+			if r.registry != nil && r.registry.IsReadOnlyCall(call.Function.Name, call.Function.Arguments) {
+				key := canonicalToolCallKey(call.Function.Name, call.Function.Arguments)
+				if _, dup := seenReadOnlyCalls[key]; dup {
+					continue
+				}
+				seenReadOnlyCalls[key] = struct{}{}
+			}
+			execMask[i] = true
+			execCalls = append(execCalls, call)
+			execMap = append(execMap, i)
+		}
+		results := make([]tool.ToolResult, len(resp.ToolCalls))
+		if len(execCalls) > 0 {
+			batchRes := r.executeToolBatch(ctx, tc, execCalls)
+			for j, origIdx := range execMap {
+				results[origIdx] = batchRes[j]
+			}
+		}
+		for i := range resp.ToolCalls {
+			if !execMask[i] {
+				results[i] = tool.ToolResult{
+					TextForLLM: "[System: identical read-only tool call already executed earlier in this turn; reuse the previous result above and answer directly.]",
+				}
+			}
+		}
 		for i, call := range resp.ToolCalls {
 			stats.ToolNames = append(stats.ToolNames, call.Function.Name)
 			res := results[i]
@@ -534,4 +565,15 @@ func ExtractSkipMarker(s string) (clean string, skipped bool) {
 	}
 	clean = strings.TrimSpace(skipMarkerRe.ReplaceAllString(s, ""))
 	return clean, clean == ""
+}
+
+func canonicalToolCallKey(name, rawArgs string) string {
+	trimmed := strings.TrimSpace(rawArgs)
+	var v any
+	if trimmed != "" && json.Unmarshal([]byte(trimmed), &v) == nil {
+		if b, err := json.Marshal(v); err == nil {
+			trimmed = string(b)
+		}
+	}
+	return name + "\x00" + trimmed
 }

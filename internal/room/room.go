@@ -327,8 +327,10 @@ type Room struct {
 	consecRiskHits    atomic.Int32 // consecutive risk/rate-limit hits for tiered backoff
 	lastRiskAtNano    atomic.Int64
 	msgCount          atomic.Uint64
-	lastProactive     time.Time
-	lastLinkProactive time.Time
+	lastProactive      time.Time
+	lastProactiveReact time.Time
+	recentReactEmojis  []string
+	lastLinkProactive  time.Time
 	lastPlusOne       time.Time
 	lastPokeReply     time.Time
 	lastReversePoke   time.Time
@@ -402,16 +404,17 @@ type linkPreviewOutcome struct {
 }
 
 type turnOutcome struct {
-	epoch            int64
-	trig             triggerState
-	committed        bool
-	proactiveActed   bool
-	skippedThread    bool
-	advisory         bool
-	advisoryDomain   AdvisoryDomain
-	uncommittedBatch []model.Message
-	segID            int64
-	seenMembers      []string
+	epoch               int64
+	trig                triggerState
+	committed           bool
+	proactiveActed      bool
+	proactiveReactEmoji string
+	skippedThread       bool
+	advisory            bool
+	advisoryDomain      AdvisoryDomain
+	uncommittedBatch    []model.Message
+	segID               int64
+	seenMembers         []string
 }
 
 type senderStamp struct {
@@ -445,13 +448,15 @@ const (
 )
 
 type triggerState struct {
-	msg              model.Message
-	kind             string // "mention" | "reply" | "poke" | "thread" | "proactive" | "dm" | "cron"
-	proactive        bool
-	inAdvisoryThread bool
-	advisoryDomain   AdvisoryDomain
-	enqueuedAt       time.Time
-	enqMsgCnt        uint64
+	msg               model.Message
+	kind              string // "mention" | "reply" | "poke" | "thread" | "proactive" | "dm" | "cron"
+	proactive         bool
+	reactAllowed      bool
+	recentReactEmojis []string
+	inAdvisoryThread  bool
+	advisoryDomain    AdvisoryDomain
+	enqueuedAt        time.Time
+	enqMsgCnt         uint64
 }
 
 func newRoom(mgr *Manager, ch model.ChannelID) *Room {
@@ -589,6 +594,18 @@ func (r *Room) engageMuteWithErr(ctx context.Context, cfg *config.Config, cause 
 		default:
 			sec = fullSec
 		}
+	} else if r.ch.IsGroup() && hits == 1 && isTransientSendRiskErr(cause) {
+		// Single low-volume NTQQ sendMsg result:120 is often a per-message content risk rejection
+		// rather than a real admin group mute; probe with a short 120s backoff first and escalate to
+		// full mute_backoff_sec on a second consecutive hit.
+		reason = "risk_probe"
+		sec = 120
+		if sec < rlSec {
+			sec = rlSec
+		}
+		if sec > fullSec {
+			sec = fullSec
+		}
 	}
 
 	until := now.Add(time.Duration(sec) * time.Second)
@@ -607,6 +624,18 @@ func (r *Room) engageMuteWithErr(ctx context.Context, cfg *config.Config, cause 
 		"until", until,
 		"err", causeMsg,
 	)
+}
+
+func isTransientSendRiskErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	if strings.Contains(msg, "禁言") || strings.Contains(low, "shut_up") || strings.Contains(low, "shutup") {
+		return false
+	}
+	return strings.Contains(msg, "sendMsg") && strings.Contains(msg, "120")
 }
 
 func (r *Room) stop() {
@@ -1882,6 +1911,10 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 							break
 						}
 						raw = nil
+						// Never retry deterministic failures (oversized body or 4xx client errors).
+						if errors.Is(err, netutil.ErrResponseTooLarge) || (code >= 400 && code < 500) {
+							break
+						}
 						if attempt == 0 && gctx.Err() == nil {
 							select {
 							case <-time.After(300 * time.Millisecond):
@@ -1890,7 +1923,11 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 						}
 					}
 					if len(raw) == 0 {
-						r.mgr.log.Warn("image perception fetch failed", "channel", r.ch, "status", code, "err", err)
+						if errors.Is(err, netutil.ErrResponseTooLarge) {
+							r.mgr.log.Debug("image perception skipped: oversized", "channel", r.ch, "err", err)
+						} else {
+							r.mgr.log.Warn("image perception fetch failed", "channel", r.ch, "status", code, "err", err)
+						}
 					}
 				}
 				// Fallback to NapCat local file path when configured locally.
@@ -2340,6 +2377,26 @@ func (r *Room) startTurn(trig triggerState) {
 	}
 	lastSegID := r.lastSegID
 
+	// Determine whether proactive gate is allowed to emit an emoji reaction on this turn:
+	// - Never double-react on link messages that already received link_parser.reaction_emoji_id.
+	// - Enforce a dedicated longer reaction cooldown (max(proactive_cooldown*3, 180s)) so groups
+	//   don't get spammed with 😂 every 60s.
+	trig.reactAllowed = true
+	if trig.kind == "link" && strings.TrimSpace(cfg.LinkParser.ReactionEmojiID) != "" {
+		trig.reactAllowed = false
+	} else if cfg.Policy.ProactiveCooldownSec > 0 && !r.lastProactiveReact.IsZero() {
+		reactCD := cfg.Policy.ProactiveCooldownSec * 3
+		if reactCD < 180 {
+			reactCD = 180
+		}
+		if time.Since(r.lastProactiveReact) < time.Duration(reactCD)*time.Second {
+			trig.reactAllowed = false
+		}
+	}
+	if len(r.recentReactEmojis) > 0 {
+		trig.recentReactEmojis = append([]string(nil), r.recentReactEmojis...)
+	}
+
 	turnCtx, cancel := context.WithCancel(r.mgr.shutdownCtx)
 	r.turnActive = true
 	r.turnBusy.Store(true)
@@ -2362,10 +2419,18 @@ func (r *Room) startTurn(trig triggerState) {
 
 func (r *Room) applyTurnOutcome(out turnOutcome) {
 	if out.proactiveActed {
+		now := time.Now()
 		if out.trig.kind == "link" {
-			r.lastLinkProactive = time.Now()
+			r.lastLinkProactive = now
 		} else {
-			r.lastProactive = time.Now()
+			r.lastProactive = now
+		}
+		if out.proactiveReactEmoji != "" {
+			r.lastProactiveReact = now
+			r.recentReactEmojis = append(r.recentReactEmojis, out.proactiveReactEmoji)
+			if len(r.recentReactEmojis) > 3 {
+				r.recentReactEmojis = r.recentReactEmojis[len(r.recentReactEmojis)-3:]
+			}
 		}
 	}
 	if out.skippedThread {
@@ -2446,12 +2511,16 @@ func (r *Room) runTurnWorker(
 			return outcome
 		}
 		if strings.HasPrefix(decision, "react:") {
+			if !trig.reactAllowed {
+				return outcome
+			}
 			emoji := strings.TrimSpace(strings.TrimPrefix(decision, "react:"))
 			if r.mgr.tr != nil && trig.msg.PlatformMsgID != "" && emoji != "" {
 				if err := r.mgr.tr.SendReaction(ctx, r.ch, trig.msg.PlatformMsgID, emoji); errors.Is(err, transport.ErrRiskMuted) {
 					r.engageMuteWithErr(ctx, cfg, err)
 				} else if err == nil {
 					outcome.proactiveActed = true
+					outcome.proactiveReactEmoji = emoji
 					r.mgr.log.Info("proactive gate reacted", "channel", r.ch, "emoji", emoji)
 				}
 			}
@@ -2633,7 +2702,14 @@ func (r *Room) runTurnWorker(
 			fwdMin = 700
 		}
 	}
-	if r.ch.IsGroup() && advisoryMode && fwdMin > 0 && len([]rune(strings.TrimSpace(cleanOutText))) >= fwdMin {
+	cleanRuneLen := len([]rune(strings.TrimSpace(cleanOutText)))
+	nonAdvFwdMin := fwdMin + 170
+	if nonAdvFwdMin < 550 {
+		nonAdvFwdMin = 550
+	}
+	shouldForward := r.ch.IsGroup() && fwdMin > 0 && ((advisoryMode && cleanRuneLen >= fwdMin) ||
+		(!advisoryMode && len(out.DirectMedia) == 0 && cleanRuneLen >= nonAdvFwdMin && IsStructuredReply(cleanOutText)))
+	if shouldForward {
 		selfID := ""
 		if r.mgr.tr != nil {
 			selfID = r.mgr.tr.SelfID()
@@ -3090,25 +3166,45 @@ func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *con
 	if len(lines) == 0 {
 		lines = append(lines, fmt.Sprintf("%s: %s", trig.msg.SenderName, trig.msg.PlainText()))
 	}
-	gatePrompt := fmt.Sprintf(`你是群友“%s”，正在潜水看群聊。判断对最新一条消息应该怎么反应，核心原则是“轻存在感、少刷屏、懂闭嘴”：
-- "react"：首选轻量互动！看到好笑、离谱、发梗图、吃瓜、或者群友日常分享时，不用打字，悄悄给最新消息贴一个 QQ 表情表态（比插话更有活人感）。
-- "reply"：仅当真的有极佳接梗/吐槽/反击点，或明确在聊你/叫你且适合短句接话时才选（不要强行凑话，不要打断别人明显在 @ 别人或互怼的对话）。
-- "ignore"：普通灌水、行情播报、别人正在私聊或你刚发过言，保持潜水。
-
-若选 "react"，emoji_id 必须从以下数字 ID 中选一个：
-76(赞), 66(爱心), 182(笑哭), 179(doge/狗头), 271(吃瓜), 357(裂开/无语), 424(续火/热闹), 181(戳一戳), 319(比心)
-
-只输出严格 JSON：{"action":"reply"|"react"|"ignore","emoji_id":"数字ID或空字符串"}`, botName)
+	var gatePrompt string
 	if trig.kind == "link" {
-		gatePrompt = fmt.Sprintf(`你是群友“%s”，正在看群聊。群友刚发了一条链接，系统已经把纯文本解析发到群里了。现在判断你本人要不要顺手再接一句：
-- "reply"：这个内容真的很有梗/好玩/引起你的兴趣，适合按你的性格顺口吐槽或补充一句点评（不要为了回复而回复）。
-- "react"：不需要再发文字了，悄悄给群友原消息贴一个 QQ 表情表态（比如笑哭、吃瓜、赞）更有活人感。
-- "ignore"：解析文本本身已经够清楚了，没必要额外多嘴，保持潜水。
+		if trig.reactAllowed {
+			gatePrompt = fmt.Sprintf(`你是群友“%s”，正在看群聊。群友刚发了一条链接，系统已经把纯文本解析发到群里了。现在判断你本人要不要顺手再接一句（默认保持潜水 ignore）：
+- "ignore"：默认首选！解析文本本身已经够清楚了，没必要额外多嘴，保持潜水。
+- "reply"：仅当这个内容真的很有梗/反转/引起你强烈吐槽欲时，按你的性格顺口接一句短评（不要为了回复而回复）。
+- "react"：极少数真正戳中笑点或吃瓜点、但不必打字时，贴一个贴合语境的 QQ 表情表态（避免机械重复 182）。
 
 若选 "react"，emoji_id 必须从以下数字 ID 中选一个：
 76(赞), 66(爱心), 182(笑哭), 179(doge/狗头), 271(吃瓜), 357(裂开/无语), 424(续火/热闹), 181(戳一戳), 319(比心)
 
 只输出严格 JSON：{"action":"reply"|"react"|"ignore","emoji_id":"数字ID或空字符串"}`, botName)
+		} else {
+			gatePrompt = fmt.Sprintf(`你是群友“%s”，正在看群聊。群友刚发了一条链接，系统已贴过接收表情并把纯文本解析发到群里了。现在判断你本人要不要顺手再接一句文字（默认保持潜水 ignore）：
+- "ignore"：默认首选！解析文本本身已经够清楚了，没必要额外多嘴，保持潜水。
+- "reply"：仅当这个内容真的很有梗/反转/引起你强烈吐槽欲时，按你的性格顺口接一句短评（不要为了回复而回复）。
+
+只输出严格 JSON：{"action":"reply"|"ignore","emoji_id":""}`, botName)
+		}
+	} else if trig.reactAllowed {
+		recentHint := ""
+		if len(trig.recentReactEmojis) > 0 {
+			recentHint = "\n近期本群刚贴过的表情ID（请尽量换个更贴合语境的，绝不要连续重复发 182）：" + strings.Join(trig.recentReactEmojis, ", ")
+		}
+		gatePrompt = fmt.Sprintf(`你是群友“%s”，正在潜水看群聊。判断对最新一条消息应该怎么反应，核心原则是“默认潜水、宁缺毋滥、活人克制”：
+- "ignore"：默认首选！普通灌水、日常闲聊、行情播报、别人正在互怼或你刚发过言，保持潜水，不要为了存在感机械贴表情。
+- "reply"：当真的有极佳接梗/吐槽/反击点，或明确在聊你/叫你且适合短句接话时选择（不要打断别人明显在 @ 别人的对话）。
+- "react"：仅当最新消息确实很搞笑、离谱、吃瓜或精彩分享，不值得打字但顺手贴一个表情很自然时才选（不要逢消息就贴笑哭 182）。
+
+若选 "react"，emoji_id 必须从以下数字 ID 中选一个：
+76(赞), 66(爱心), 182(笑哭), 179(doge/狗头), 271(吃瓜), 357(裂开/无语), 424(续火/热闹), 181(戳一戳), 319(比心)%s
+
+只输出严格 JSON：{"action":"reply"|"react"|"ignore","emoji_id":"数字ID或空字符串"}`, botName, recentHint)
+	} else {
+		gatePrompt = fmt.Sprintf(`你是群友“%s”，正在潜水看群聊（本群刚贴过表情，本轮不再贴表情）。判断要不要插一句嘴，核心原则是“默认潜水、少刷屏、懂闭嘴”：
+- "ignore"：默认首选！普通灌水、行情播报、别人正在私聊或没特别好的梗，保持潜水。
+- "reply"：仅当真的有极佳接梗/吐槽/反击点，或明确在聊你/叫你且适合短句接话时才选。
+
+只输出严格 JSON：{"action":"reply"|"ignore","emoji_id":""}`, botName)
 	}
 
 	resp, err := r.mgr.hub.Chat(ctx, "fast", infer.ChatRequest{

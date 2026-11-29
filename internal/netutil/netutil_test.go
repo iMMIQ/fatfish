@@ -112,3 +112,21 @@ func TestRateLimiter(t *testing.T) {
 		t.Fatalf("expected Wait to succeed after refill, got %v", err)
 	}
 }
+
+func TestFetchLimitedContentLengthShortCircuit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Content-Length", "99999999")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client := NewSafeHTTPClient(SafeClientOptions{
+		Timeout:    2 * time.Second,
+		AllowHosts: []string{"127.0.0.1"},
+	})
+	_, _, code, err := FetchLimited(context.Background(), client, srv.URL, 1024, nil)
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("expected ErrResponseTooLarge on Content-Length pre-check, got code=%d err=%v", code, err)
+	}
+}

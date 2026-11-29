@@ -405,6 +405,10 @@ func FetchLimited(ctx context.Context, client *http.Client, rawURL string, maxBy
 	}
 	defer resp.Body.Close()
 
+	if resp.ContentLength > maxBytes {
+		return nil, resp.Header.Get("Content-Type"), resp.StatusCode, fmt.Errorf("%w: Content-Length %d > %d bytes", ErrResponseTooLarge, resp.ContentLength, maxBytes)
+	}
+
 	limited := io.LimitReader(resp.Body, maxBytes+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {

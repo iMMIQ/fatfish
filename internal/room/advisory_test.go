@@ -49,6 +49,8 @@ func TestDetectAdvisoryIntentRegression(t *testing.T) {
 		{name: "thread casual close", text: "哈哈行", trigKind: "thread", inAdvisoryThread: true, want: false},
 		{name: "non-advisory thread short", text: "预算加到5000呢", trigKind: "thread", inAdvisoryThread: false, want: true}, // explicit budget keyword
 		{name: "non-advisory thread ok", text: "真的假的", trigKind: "thread", inAdvisoryThread: false, want: false},
+		{name: "version banter not advisory", text: "6.5和6.2哪个大，官方都6.2了", trigKind: "reply", want: false},
+		{name: "who is bot banter not advisory", text: "你和我谁才是真人谁是人机", trigKind: "mention", want: false},
 	}
 
 	for _, tc := range cases {

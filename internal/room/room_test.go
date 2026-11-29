@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -677,12 +678,25 @@ policy:
 		t.Fatalf("expected hit #3 full mute backoff ~1800s, got %v", d3)
 	}
 
-	// 3. Low outbound volume hit immediately uses full mute_backoff_sec (real admin mute).
+	// 3. Low outbound volume hit immediately uses full mute_backoff_sec (real admin mute),
+	// whereas a first-time transient NTQQ sendMsg result:120 probes with short 120s backoff and escalates on hit #2.
 	r2 := newRoom(mgr, model.MakeChannelID("onebot", "10001", model.ChannelGroup, "77778"))
 	r2.engageMute(ctx, cfg)
 	dFull := time.Until(time.Unix(0, r2.muteUntilNano.Load()))
 	if dFull < 1700*time.Second {
 		t.Fatalf("expected low-outbound risk hit to use full 1800s mute backoff, got %v", dFull)
+	}
+	r2Probe := newRoom(mgr, model.MakeChannelID("onebot", "10001", model.ChannelGroup, "77788"))
+	sendRiskErr := fmt.Errorf("%w: NodeIKernelMsgService/sendMsg result: 120", transport.ErrRiskMuted)
+	r2Probe.engageMuteWithErr(ctx, cfg, sendRiskErr)
+	dProbe := time.Until(time.Unix(0, r2Probe.muteUntilNano.Load()))
+	if dProbe < 100*time.Second || dProbe > 135*time.Second {
+		t.Fatalf("expected first transient sendMsg result:120 to use ~120s probe backoff, got %v", dProbe)
+	}
+	r2Probe.engageMuteWithErr(ctx, cfg, sendRiskErr)
+	dProbe2 := time.Until(time.Unix(0, r2Probe.muteUntilNano.Load()))
+	if dProbe2 < 1700*time.Second {
+		t.Fatalf("expected second consecutive sendMsg result:120 to escalate to 1800s backoff, got %v", dProbe2)
 	}
 
 	// 4. Poke debounce & cooldown: first poke debounces (~0.9s); second poke within 15s cooldown is suppressed.

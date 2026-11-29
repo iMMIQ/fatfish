@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -310,5 +311,61 @@ func TestFactBigramCorroborationAndFamiliarity(t *testing.T) {
 	card := FormatMemberCardWithFamiliarity(*p, "Alice", familiarityLabel(95))
 	if !strings.Contains(card, "熟人常客") || !strings.Contains(card, "在佛山从事后端开发工作") {
 		t.Fatalf("expected familiarity label and confirmed fact in card, got %q", card)
+	}
+}
+
+func TestBuildSnapshotLoadsActiveSpeakerBeyondTop30AndFiltersDirtyEntries(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "202")
+	svc := NewService(st, nil, 4, nil)
+
+	// Create target member first (will be oldest updated_at), then 35 newer members.
+	if err := st.SaveProfile(ctx, &model.MemberProfile{
+		ChannelID: ch,
+		MemberID:  "target_u",
+		StyleNote: "老熟人",
+		Facts: []model.ProfileFact{{
+			Text:             "常驻杭州",
+			Confidence:       0.8,
+			EvidenceEpisodes: []int64{1, 2},
+			Tentative:        false,
+			UpdatedAt:        time.Now().UnixMilli(),
+		}},
+	}); err != nil {
+		t.Fatalf("SaveProfile target: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	for i := 0; i < 35; i++ {
+		_ = st.SaveProfile(ctx, &model.MemberProfile{
+			ChannelID: ch,
+			MemberID:  fmt.Sprintf("other_%02d", i),
+			StyleNote: "路人",
+		})
+	}
+
+	snap, err := svc.BuildSnapshotWithTime(ctx, ch, []string{"target_u"}, time.Now(), time.UTC)
+	if err != nil {
+		t.Fatalf("BuildSnapshotWithTime: %v", err)
+	}
+	if len(snap.MemberCards) != 1 || !strings.Contains(snap.MemberCards[0], "常驻杭州") {
+		t.Fatalf("expected active speaker profile loaded beyond top-30 limit, got %#v", snap.MemberCards)
+	}
+
+	// Verify generic lore stop-terms and English meta-commentary jokes are filtered out.
+	if isValidLoreTerm("V我50") || isValidLoreTerm("赤石") || isValidLoreTerm("大的要来了") {
+		t.Fatalf("expected generic internet memes to be blocked by isValidLoreTerm")
+	}
+	if !isValidLoreTerm("海斗") {
+		t.Fatalf("expected genuine group term to pass isValidLoreTerm")
+	}
+	_ = svc.AddProfileJoke(ctx, ch, "target_u", "Posting /gold repeatedly is likely bait or shitpost", 9)
+	p, _ := st.GetProfile(ctx, ch, "target_u")
+	if len(p.Jokes) != 0 {
+		t.Fatalf("expected English meta joke to be rejected, got %+v", p.Jokes)
 	}
 }

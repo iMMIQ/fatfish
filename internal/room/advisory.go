@@ -78,8 +78,8 @@ var (
 		"报错", "日志", "还是不行", "改完", "下一步", "具体", "详细", "展开", "对比", "表格",
 	}
 
-	// Comparative choice patterns like "A还是B" or "A和B选谁".
-	advisoryChoiceRe = regexp.MustCompile(`(.{2,16})(还是|和|跟|vs|VS)(.{1,16})(哪个|谁|好|选|买|稳|值|强|两天|一天|三天)`)
+	// Comparative choice patterns like "A还是B选哪个" or "A和B哪个降噪更稳" (avoid matching casual banter like "6.5和6.2哪个大").
+	advisoryChoiceRe = regexp.MustCompile(`(.{2,16})(还是|和|跟|vs|VS)(.{1,20})(哪个好|哪个更|哪个值|哪个稳|哪个强|哪个靠谱|选哪个|买哪个|选谁|买谁|谁更稳|谁更强|谁更好|更好|更稳|更值|更强|更推荐|更划算|怎么选|玩两天|玩一天|玩三天)`)
 
 	// Explicit non-travel technical/hardware/gaming keywords used to detect topic switch out of a travel thread.
 	nonTravelDomainKeywords = []string{

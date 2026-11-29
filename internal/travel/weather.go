@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"time"
 )
 
 // WeatherInfo holds real-time weather fetched from Open-Meteo (zero API key required).
@@ -38,22 +39,53 @@ func FetchWeather(ctx context.Context, cli *http.Client, baseURL string, lat, lo
 		baseURL = "https://api.open-meteo.com/v1/forecast"
 	}
 	u := fmt.Sprintf("%s?latitude=%.4f&longitude=%.4f&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m&timezone=auto", baseURL, lat, lon)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
+	var raw []byte
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		attCtx, attCancel := context.WithTimeout(ctx, 9*time.Second)
+		req, err := http.NewRequestWithContext(attCtx, http.MethodGet, u, nil)
+		if err != nil {
+			attCancel()
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "fatfish-travel/1.0")
+		resp, err := cli.Do(req)
+		if err != nil {
+			attCancel()
+			lastErr = err
+		} else {
+			if resp.StatusCode == http.StatusOK {
+				raw, err = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+				resp.Body.Close()
+				attCancel()
+				if err == nil {
+					lastErr = nil
+					break
+				}
+				lastErr = err
+			} else {
+				status := resp.StatusCode
+				resp.Body.Close()
+				attCancel()
+				lastErr = fmt.Errorf("travel: weather http %d", status)
+				if status >= 400 && status < 500 {
+					break
+				}
+			}
+		}
+		if attempt == 0 && ctx.Err() == nil {
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-ctx.Done():
+			}
+		}
 	}
-	req.Header.Set("User-Agent", "fatfish-travel/1.0")
-	resp, err := cli.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("travel: weather http %d", resp.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err != nil {
-		return nil, err
+	if lastErr != nil {
+		return nil, lastErr
 	}
 	var parsed openMeteoResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {

@@ -142,6 +142,23 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 	}
 	localNow := now.In(loc)
 
+	ignored := s.ignoredBotsCopy()
+	var activeFiltered []string
+	if len(activeMemberIDs) > 0 {
+		seen := make(map[string]struct{}, len(activeMemberIDs))
+		for _, id := range activeMemberIDs {
+			id = strings.TrimSpace(id)
+			if id == "" || ignored[id] {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			activeFiltered = append(activeFiltered, id)
+		}
+	}
+
 	var (
 		rawLore  []model.LoreEntry
 		notes    []model.Note
@@ -166,7 +183,11 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 	}()
 	go func() {
 		defer wg.Done()
-		profiles, _ = s.store.ListProfiles(ctx, ch, 30)
+		if len(activeFiltered) > 0 {
+			profiles, _ = s.store.GetProfilesByIDs(ctx, ch, activeFiltered)
+		} else {
+			profiles, _ = s.store.ListProfiles(ctx, ch, 30)
+		}
 	}()
 	go func() {
 		defer wg.Done()
@@ -198,12 +219,9 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 		lore = lore[:15]
 	}
 
-	ignored := s.ignoredBotsCopy()
-	memberSet := make(map[string]struct{}, len(activeMemberIDs))
-	for _, id := range activeMemberIDs {
-		if !ignored[id] {
-			memberSet[id] = struct{}{}
-		}
+	memberSet := make(map[string]struct{}, len(activeFiltered))
+	for _, id := range activeFiltered {
+		memberSet[id] = struct{}{}
 	}
 	actIDs := make([]string, 0, len(profiles))
 	for _, p := range profiles {
@@ -876,11 +894,11 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 	sysPrompt := `Extract a concise structured JSON summary of this chat episode STRICTLY in Simplified Chinese (keep English only for proper acronyms/tickers).
 Rules:
 1. Key every participant strictly by their immutable member_id shown in parentheses, NEVER by nickname.
-2. candidate_facts: ONLY enduring personal traits, job/school, base city, hobbies, recurring habits, or concrete travel/venue preferences & real experiences (e.g. "常驻杭州", "持有希尔顿钻卡", "去过某温泉/酒店并给出具体好坏评价"). NEVER record one-off stock/crypto prices, transient news headlines, single trade orders, bot commands, or sarcasm/jokes.
+2. candidate_facts: ONLY enduring personal traits of THAT member expressed as short canonical Chinese tags (<=15 chars, e.g. "常驻杭州", "从事后端开发", "持有希尔顿钻卡", "患有痛风", "喜欢日料/摄影"). STRICTLY FORBIDDEN: third-party news headlines, company/model/product commentary, one-off opinions, stock/crypto prices, single trades, bot commands, or sarcasm/jokes. If a message only comments on external news or tech models, output an empty candidate_facts array.
 3. In summary: when members discuss trips, hotels, restaurants, airlines, visas, or tax-refund pitfalls, keep concrete destination names, specific hotel/shop names, approximate prices, and real pros/cons or pitfall warnings so future travel recall can reuse them.
-4. Separate jokes/sarcasm/shitposting into candidate_jokes or candidate_lore; NEVER record sarcasm as candidate_facts.
+4. Separate jokes/sarcasm/shitposting into candidate_jokes or candidate_lore (STRICTLY in concise Chinese, NEVER English meta-commentary); NEVER record sarcasm as candidate_facts.
 5. Never extract candidate_facts, candidate_jokes, or member_styles for the bot itself or other bots.
-6. candidate_lore: ONLY genuine recurring group slang, inside jokes, or nicknames (at most 3 items). NEVER record standalone numbers/prices, ordinary dictionary words, or generic product/library names.
+6. candidate_lore: ONLY genuine group-specific slang, inside jokes, or member nicknames (at most 3 items). NEVER record standalone numbers/prices, ordinary dictionary words, universal internet memes (like "V我50", "赤石", "大的要来了"), the bot's own nicknames, or generic product/library names.
 7. For member_styles, capture brief interaction vibe with the group/bot when clear (e.g. "爱互怼的熟人", "爱聊技术的老哥", "话少但爱发图"), at most 12 chars.
 8. Keep arrays compact (at most 5 items each) so the JSON stays concise and valid.
 9. Keep all summaries, facts, jokes, and lore SFW and neutral: if chat contains explicit sexual, vulgar, or politically sensitive details, abstract them neutrally in Chinese (e.g. "成人玩笑", "敏感话题调侃") and NEVER copy explicit sexual/vulgar/political terms verbatim into lore, summary, or facts.
@@ -1032,7 +1050,7 @@ func (s *Service) MergeCandidateFact(ctx context.Context, ch model.ChannelID, me
 			for i, txt := range snapTexts {
 				if sim := cosineSim(embs[0], embs[i+1]); sim > bestSim {
 					bestSim = sim
-					if sim >= 0.78 {
+					if sim >= 0.72 {
 						semanticMatchedText = txt
 					}
 				}
@@ -1159,9 +1177,18 @@ func (s *Service) DistillIncremental(ctx context.Context, ch model.ChannelID) (i
 	})
 }
 
+var genericLoreStopTerms = map[string]struct{}{
+	"v我50": {}, "v50": {}, "赤石": {}, "大的要来了": {},
+	"ai": {}, "bot": {}, "机器人": {}, "群友": {}, "群主": {}, "管理员": {},
+}
+
 func isValidLoreTerm(term string) bool {
-	r := []rune(strings.TrimSpace(term))
+	trimmed := strings.TrimSpace(term)
+	r := []rune(trimmed)
 	if len(r) < 2 || len(r) > 24 {
+		return false
+	}
+	if _, blocked := genericLoreStopTerms[strings.ToLower(trimmed)]; blocked {
 		return false
 	}
 	hasLetterOrHan := false
@@ -1190,7 +1217,32 @@ func (s *Service) ReloadIndex(ctx context.Context) (int, error) {
 	return s.LoadIndex(ctx)
 }
 
+func isEnglishMetaJoke(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return true
+	}
+	if strings.Contains(low, "is likely bait") || strings.Contains(low, "bait or shitpost") ||
+		strings.Contains(low, "exaggerated lore") || strings.Contains(low, "is a joke about") {
+		return true
+	}
+	hanCount := 0
+	asciiLetters := 0
+	for _, r := range low {
+		if unicode.Is(unicode.Han, r) {
+			hanCount++
+		} else if r >= 'a' && r <= 'z' {
+			asciiLetters++
+		}
+	}
+	return hanCount == 0 && asciiLetters >= 35
+}
+
 func (s *Service) AddProfileJoke(ctx context.Context, ch model.ChannelID, memberID, jokeText string, episodeID int64) error {
+	trimmed := strings.TrimSpace(jokeText)
+	if isEnglishMetaJoke(trimmed) {
+		return nil
+	}
 	lk := s.profileLock(ch, memberID)
 	lk.Lock()
 	defer lk.Unlock()
@@ -1200,7 +1252,7 @@ func (s *Service) AddProfileJoke(ctx context.Context, ch model.ChannelID, member
 		return err
 	}
 	p.Jokes = append(p.Jokes, model.ProfileJoke{
-		Text:      strings.TrimSpace(jokeText),
+		Text:      trimmed,
 		EpisodeID: episodeID,
 		UpdatedAt: time.Now().UnixMilli(),
 	})
