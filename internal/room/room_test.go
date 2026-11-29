@@ -963,3 +963,166 @@ tools:
 		t.Fatalf("expected multi-image perception to run concurrently (maxInFlight >= 2), got %d", maxInFlight.Load())
 	}
 }
+
+func TestHumanlikePresenceNicknameSoloGuardReactMemoryAndSummaryFilter(t *testing.T) {
+	// 1. Reaction anti-repeat & 182 suppression
+	if !shouldSkipDuplicateReaction("182", []string{"182"}) {
+		t.Fatal("expected consecutive 182 reaction to be skipped")
+	}
+	if !shouldSkipDuplicateReaction("182", []string{"182", "271", "179"}) {
+		t.Fatal("expected 182 anywhere in recent 3 reactions to be skipped")
+	}
+	if !shouldSkipDuplicateReaction("271", []string{"179", "271"}) {
+		t.Fatal("expected consecutive duplicate non-182 reaction to be skipped")
+	}
+	if shouldSkipDuplicateReaction("271", []string{"271", "179"}) {
+		t.Fatal("expected non-consecutive non-182 reaction to be allowed")
+	}
+	if got := qqEmojiDisplayName("271"); got != "吃瓜" {
+		t.Fatalf("expected 吃瓜, got %q", got)
+	}
+
+	// 2. Runtime hint stripping before segment summary
+	rawFrame := "[12:00] Alice(u1): 哈哈\n[提示: 这是续聊且对方回复很简短，若已自然收尾可直接输出 [[skip]] 闭嘴]\n[系统注记: 你刚刚给 Alice 的消息贴了一个「吃瓜」QQ表情反应]"
+	cleaned := stripRuntimeHintLines(rawFrame)
+	if strings.Contains(cleaned, "[[skip]]") || strings.Contains(cleaned, "[系统注记:") || !strings.Contains(cleaned, "Alice(u1): 哈哈") {
+		t.Fatalf("unexpected cleaned frame: %q", cleaned)
+	}
+
+	// 3. Setup Room + mock fast LLM returning [[skip]] for segment summary
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "[[skip]]"},
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	yamlCfg := `data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "UTC"
+models:
+  fast:
+    base_url: "` + llmSrv.URL + `"
+    model: "fast-m"
+    timeout_sec: 5
+policy:
+  nicknames: ["大肥鱼"]
+  proactive_cooldown_sec: 60
+  thread_continuation_sec: 60
+  thread_min_interval_sec: 0
+  thread_max_turns: 5
+  rules:
+    reply_gate: "mentioned || replied_to_bot || poked || in_thread || (cooldown_ok && !mentioned_other && !replied_to_other && hit_nickname)"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfgMgr, err := config.NewManager(cfgPath, policy.ValidateConfig)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	st, err := store.Open(dir, 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	hub := infer.NewHub(cfgMgr.Get().Models)
+	pol, _ := policy.NewEngine(cfgMgr.Get().Policy)
+	fb := frame.NewBuilder(st, cfgMgr.Get().Frame)
+	mgr := NewManager(Dependencies{
+		Config: cfgMgr,
+		Store:  st,
+		Policy: pol,
+		Frames: fb,
+		Hub:    hub,
+	})
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "88888")
+
+	// Verify generateSegmentSummary rejects [[skip]] output
+	seg, _, err := fb.EnsureActiveSegment(context.Background(), ch, 1, "scope-test", func(context.Context) (frame.SnapshotInput, error) {
+		return frame.SnapshotInput{}, nil
+	})
+	if err != nil {
+		t.Fatalf("EnsureActiveSegment: %v", err)
+	}
+	if err := fb.AppendFrozenFramesWithTrim(context.Background(), seg, -1, frame.StoredFramePayload{
+		Role: "user",
+		Text: "[12:00] Alice(u1): 今天吃啥\n[提示: 可直接输出 [[skip]]]",
+	}); err != nil {
+		t.Fatalf("AppendFrozenFramesWithTrim: %v", err)
+	}
+	if sum := mgr.generateSegmentSummary(context.Background(), seg); sum != "" {
+		t.Fatalf("expected [[skip]] summary to be rejected as empty, got %q", sum)
+	}
+
+	// 4. HitNickname routes to trigKind="nickname" with proactive=false (bypasses fast emoji gate)
+	r := newRoom(mgr, ch)
+	_, armNick := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u1",
+		SenderName: "Alice",
+		Parts:      []model.Part{{Kind: model.PartText, Text: "大肥鱼在不在"}},
+		CreatedAt:  time.Now(),
+	})
+	if !armNick || r.pendingTrigger == nil {
+		t.Fatal("expected nickname call to arm trigger")
+	}
+	if r.pendingTrigger.kind != "nickname" || r.pendingTrigger.proactive {
+		t.Fatalf("expected kind=nickname proactive=false, got kind=%q proactive=%v", r.pendingTrigger.kind, r.pendingTrigger.proactive)
+	}
+
+	// 5. Reaction outcome injects lightweight system note into pendingMsgs
+	r.pendingMsgs = nil
+	r.applyTurnOutcome(turnOutcome{
+		proactiveActed:       true,
+		proactiveReactEmoji:  "271",
+		proactiveReactTarget: "Bob",
+	})
+	if len(r.pendingMsgs) != 1 || !strings.Contains(r.pendingMsgs[0].PlainText(), "给 Bob 的消息贴了一个「吃瓜」") {
+		t.Fatalf("expected reaction memory note in pendingMsgs, got %+v", r.pendingMsgs)
+	}
+
+	// 6. Solo-monologue breaker: 3 consecutive non-advisory replies to u1 sets soloMonologue on 4th; 4 suppresses poke/thread
+	now := time.Now()
+	r.pendingTrigger = nil
+	r.recordRecentBotTurn("u1", false, now.Add(-60*time.Second))
+	r.recordRecentBotTurn("u1", false, now.Add(-40*time.Second))
+	r.recordRecentBotTurn("u1", false, now.Add(-20*time.Second))
+	_, arm4 := r.onMessage(&model.Message{
+		ChannelID:    ch,
+		SenderID:     "u1",
+		SenderName:   "Alice",
+		MentionedBot: true,
+		Parts:        []model.Part{{Kind: model.PartText, Text: "我好喜欢你"}},
+		CreatedAt:    now,
+	})
+	if !arm4 || r.pendingTrigger == nil || !r.pendingTrigger.soloMonologue {
+		t.Fatalf("expected 4th consecutive solo turn to set soloMonologue=true, got arm=%v trig=%+v", arm4, r.pendingTrigger)
+	}
+
+	r.pendingTrigger = nil
+	r.recordRecentBotTurn("u1", false, now.Add(-5*time.Second))
+	r.threadUserID = "u1"
+	r.threadTurns = 1
+	r.threadLastAt = now.Add(-5 * time.Second)
+	_, arm5 := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u1",
+		SenderName: "Alice",
+		Parts:      []model.Part{{Kind: model.PartText, Text: "真的好喜欢你"}},
+		CreatedAt:  now,
+	})
+	if arm5 {
+		t.Fatal("expected 5th consecutive solo non-advisory thread turn to be silently suppressed")
+	}
+
+	// Advisory turns break the non-advisory solo streak so genuine technical/travel Q&A is never throttled
+	r.recordRecentBotTurn("u1", true, now)
+	if streak := r.countRecentSoloTurns("u1", now); streak != 0 {
+		t.Fatalf("expected advisory turn to break non-advisory solo streak, got %d", streak)
+	}
+}

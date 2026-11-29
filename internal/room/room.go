@@ -368,6 +368,15 @@ type Room struct {
 
 	// Burst user tracking (rolling 30s window for PolicyEnv.BurstUsers)
 	recentSenders []senderStamp
+
+	// Recent non-advisory group replies (rolling 3m window for solo-monologue spam guard)
+	recentBotTurns []botTurnStamp
+}
+
+type botTurnStamp struct {
+	userID   string
+	at       time.Time
+	advisory bool
 }
 
 type memberCacheItem struct {
@@ -404,17 +413,18 @@ type linkPreviewOutcome struct {
 }
 
 type turnOutcome struct {
-	epoch               int64
-	trig                triggerState
-	committed           bool
-	proactiveActed      bool
-	proactiveReactEmoji string
-	skippedThread       bool
-	advisory            bool
-	advisoryDomain      AdvisoryDomain
-	uncommittedBatch    []model.Message
-	segID               int64
-	seenMembers         []string
+	epoch                int64
+	trig                 triggerState
+	committed            bool
+	proactiveActed       bool
+	proactiveReactEmoji  string
+	proactiveReactTarget string
+	skippedThread        bool
+	advisory             bool
+	advisoryDomain       AdvisoryDomain
+	uncommittedBatch     []model.Message
+	segID                int64
+	seenMembers          []string
 }
 
 type senderStamp struct {
@@ -449,10 +459,11 @@ const (
 
 type triggerState struct {
 	msg               model.Message
-	kind              string // "mention" | "reply" | "poke" | "thread" | "proactive" | "dm" | "cron"
+	kind              string // "mention" | "reply" | "poke" | "thread" | "nickname" | "proactive" | "dm" | "cron"
 	proactive         bool
 	reactAllowed      bool
 	recentReactEmojis []string
+	soloMonologue     bool
 	inAdvisoryThread  bool
 	advisoryDomain    AdvisoryDomain
 	enqueuedAt        time.Time
@@ -1757,15 +1768,18 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	case inThread:
 		trigKind = "thread"
 		proactive = false
+	case env.HitNickname:
+		trigKind = "nickname"
+		proactive = false
 	}
 
 	// Enforce hard proactive cooldown in Go regardless of custom reply_gate expressions (SPEC §5.3).
 	// Link proactive triggers use their own dedicated link_parser.cooldown_sec already checked above.
-	if proactive && trigKind != "link" && !cooldownOK {
+	if (proactive || trigKind == "nickname") && trigKind != "link" && !cooldownOK {
 		return 0, false
 	}
-	// Never let a lower-priority proactive trigger overwrite a queued explicit trigger (e.g. pure @bot wait).
-	if proactive && r.pendingTrigger != nil && !r.pendingTrigger.proactive {
+	// Never let a lower-priority proactive or nickname trigger overwrite a queued explicit trigger (e.g. pure @bot wait).
+	if (proactive || trigKind == "nickname") && r.pendingTrigger != nil && !r.pendingTrigger.proactive && r.pendingTrigger.kind != "nickname" {
 		return 0, false
 	}
 
@@ -1775,10 +1789,28 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		!repliedToOther &&
 		time.Since(r.threadLastAt) <= time.Duration(threadWindowSec)*time.Second
 
+	// Solo-monologue guard: prevent one user poking/flirting/teasing the bot for many consecutive turns
+	// in a group chat (hogging the room with AI banter), while never throttling genuine advisory Q&A.
+	soloMonologue := false
+	if r.ch.IsGroup() && !inAdvisoryActive && trigKind != "dm" && trigKind != "plus_one_break" {
+		looksAdvisory := cfg.Policy.Advisory.IsEnabled() &&
+			DetectAdvisoryDomainWithPrev(msg.TextOnly(), trigKind, inAdvisoryActive, r.threadAdvisoryDomain) != AdvisoryDomainNone
+		if !looksAdvisory {
+			soloCount := r.countRecentSoloTurns(msg.SenderID, now)
+			if soloCount >= 4 && (trigKind == "thread" || trigKind == "poke" || trigKind == "nickname" || proactive) {
+				return 0, false
+			}
+			if soloCount >= 3 {
+				soloMonologue = true
+			}
+		}
+	}
+
 	r.pendingTrigger = &triggerState{
 		msg:              cloneMessage(*msg),
 		kind:             trigKind,
 		proactive:        proactive,
+		soloMonologue:    soloMonologue,
 		inAdvisoryThread: inAdvisoryActive,
 		advisoryDomain:   r.threadAdvisoryDomain,
 		enqueuedAt:       time.Now(),
@@ -2379,15 +2411,15 @@ func (r *Room) startTurn(trig triggerState) {
 
 	// Determine whether proactive gate is allowed to emit an emoji reaction on this turn:
 	// - Never double-react on link messages that already received link_parser.reaction_emoji_id.
-	// - Enforce a dedicated longer reaction cooldown (max(proactive_cooldown*3, 180s)) so groups
-	//   don't get spammed with 😂 every 60s.
+	// - Enforce a dedicated longer reaction cooldown (max(proactive_cooldown*8, 600s)) so groups
+	//   don't get spammed with mechanical reactions every few minutes.
 	trig.reactAllowed = true
 	if trig.kind == "link" && strings.TrimSpace(cfg.LinkParser.ReactionEmojiID) != "" {
 		trig.reactAllowed = false
 	} else if cfg.Policy.ProactiveCooldownSec > 0 && !r.lastProactiveReact.IsZero() {
-		reactCD := cfg.Policy.ProactiveCooldownSec * 3
-		if reactCD < 180 {
-			reactCD = 180
+		reactCD := cfg.Policy.ProactiveCooldownSec * 8
+		if reactCD < 600 {
+			reactCD = 600
 		}
 		if time.Since(r.lastProactiveReact) < time.Duration(reactCD)*time.Second {
 			trig.reactAllowed = false
@@ -2431,6 +2463,25 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 			if len(r.recentReactEmojis) > 3 {
 				r.recentReactEmojis = r.recentReactEmojis[len(r.recentReactEmojis)-3:]
 			}
+			// Record a lightweight notice in pendingMsgs so the bot remembers its own reaction if someone asks about it.
+			target := strings.TrimSpace(out.proactiveReactTarget)
+			if target == "" {
+				target = "群友"
+			}
+			r.pendingMsgs = append(r.pendingMsgs, model.Message{
+				ChannelID:    r.ch,
+				SenderID:     "system",
+				SenderName:   "系统",
+				SilentNotice: true,
+				Parts: []model.Part{{
+					Kind: model.PartText,
+					Text: fmt.Sprintf("[系统注记: 你刚刚给 %s 的消息贴了一个「%s」QQ表情反应]", target, qqEmojiDisplayName(out.proactiveReactEmoji)),
+				}},
+				CreatedAt: now,
+			})
+			if len(r.pendingMsgs) > 60 {
+				r.pendingMsgs = r.pendingMsgs[len(r.pendingMsgs)-60:]
+			}
 		}
 	}
 	if out.skippedThread {
@@ -2449,12 +2500,16 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 		}
 	}
 	if out.committed {
+		now := time.Now()
 		if out.trig.kind == "link" {
-			r.lastLinkProactive = time.Now()
+			r.lastLinkProactive = now
 		} else if out.trig.kind == "poke" {
-			r.lastPokeReply = time.Now()
-		} else if out.trig.proactive {
-			r.lastProactive = time.Now()
+			r.lastPokeReply = now
+		} else if out.trig.proactive || out.trig.kind == "nickname" {
+			r.lastProactive = now
+		}
+		if r.ch.IsGroup() && out.trig.msg.SenderID != "" && out.trig.msg.SenderID != "system" {
+			r.recordRecentBotTurn(out.trig.msg.SenderID, out.advisory, now)
 		}
 		if out.trig.msg.SenderID != "" && out.trig.msg.SenderID != "system" &&
 			out.trig.kind != "poke" && out.trig.kind != "poke_bystander" {
@@ -2467,7 +2522,7 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 			}
 			r.threadAdvisory = out.advisory
 			r.threadAdvisoryDomain = out.advisoryDomain
-			r.threadLastAt = time.Now()
+			r.threadLastAt = now
 		}
 		return
 	}
@@ -2515,12 +2570,16 @@ func (r *Room) runTurnWorker(
 				return outcome
 			}
 			emoji := strings.TrimSpace(strings.TrimPrefix(decision, "react:"))
+			if shouldSkipDuplicateReaction(emoji, trig.recentReactEmojis) {
+				return outcome
+			}
 			if r.mgr.tr != nil && trig.msg.PlatformMsgID != "" && emoji != "" {
 				if err := r.mgr.tr.SendReaction(ctx, r.ch, trig.msg.PlatformMsgID, emoji); errors.Is(err, transport.ErrRiskMuted) {
 					r.engageMuteWithErr(ctx, cfg, err)
 				} else if err == nil {
 					outcome.proactiveActed = true
 					outcome.proactiveReactEmoji = emoji
+					outcome.proactiveReactTarget = trig.msg.SenderName
 					r.mgr.log.Info("proactive gate reacted", "channel", r.ch, "emoji", emoji)
 				}
 			}
@@ -2609,12 +2668,16 @@ func (r *Room) runTurnWorker(
 	outcome.advisory = advisoryMode
 	outcome.advisoryDomain = advisoryDomain
 
-	if trig.kind == "plus_one_break" {
+	if trig.soloMonologue && !advisoryMode {
+		userPayload.Text += "\n[提示: 过去几分钟里你已经连续和同一位群友刷了好几轮闲聊，为避免霸屏惹烦其他群友，本轮务必极简冷处理（1~6字收尾，或仅发一个表情包；若是反复表白/调戏/连戳则直接输出 [[skip]] 闭嘴），绝不要分多条刷屏或陪演戏。]"
+	} else if trig.kind == "plus_one_break" {
 		userPayload.Text += "\n[提示: 多名群友正在刷屏复读同一句话，用一句简短俏皮的话自然打断复读。]"
 	} else if trig.kind == "poke_bystander" {
 		userPayload.Text += "\n[提示: 这是群友之间互戳，不是戳你；觉得有节目效果就随口吃瓜调侃一句，没必要接就回复 [[skip]]。]"
 	} else if trig.kind == "recall_gossip" {
 		userPayload.Text += "\n[提示: 群友刚秒撤回了一条消息，顺口吃瓜调侃一句（1~12字，别原封不动复述敏感或隐私内容），没意思就直接输出 [[skip]]。]"
+	} else if trig.kind == "nickname" && !advisoryMode {
+		userPayload.Text += "\n[提示: 群友提到了你的昵称；若是在叫你或调侃你就自然短句接一句，若只是在和别人第三人称顺带提到你、没必要插嘴则直接输出 [[skip]]。]"
 	} else if trig.kind == "link" {
 		userPayload.Text += "\n[提示: 系统已将这条链接的纯文本基础解析发到群里了，不要重复复读标题和播放量等基础信息；只按你的性格顺口吐槽、接梗或补一句有意思的点评，觉得解析本身已经够清楚、没必要再补话就直接输出 [[skip]]。]"
 	} else if advisoryDomain == AdvisoryDomainTravel {
@@ -2662,7 +2725,7 @@ func (r *Room) runTurnWorker(
 		if trig.kind == "thread" {
 			outcome.skippedThread = true
 		}
-		if trig.proactive {
+		if trig.proactive || trig.kind == "nickname" {
 			outcome.proactiveActed = true
 		}
 		return outcome
@@ -2689,7 +2752,11 @@ func (r *Room) runTurnWorker(
 		r.mgr.log.Warn("dropped empty reply after output sanitization", "channel", r.ch, "trigger", trig.kind)
 		return outcome
 	}
-	bubbles := FormatBubbles(cleanOutText, cfg.Policy)
+	bubblePolicy := cfg.Policy
+	if trig.soloMonologue && !advisoryMode {
+		bubblePolicy.MaxReplyBubbles = 1
+	}
+	bubbles := FormatBubbles(cleanOutText, bubblePolicy)
 	var forwardLead string
 	var forwardNodeTexts []string
 	fwdMin := cfg.Policy.Advisory.ForwardMinChars
@@ -2723,7 +2790,8 @@ func (r *Room) runTurnWorker(
 	}
 	replyTo, mentionUser := SmartReplyDecoration(trig, int(r.msgCount.Load()-trig.enqMsgCnt), cfg.Policy)
 	pokeAfter := false
-	if cfg.Policy.Poke.Mode != "ignore" &&
+	if !trig.soloMonologue &&
+		cfg.Policy.Poke.Mode != "ignore" &&
 		cfg.Policy.Poke.AfterReplyProb > 0 &&
 		trig.msg.SenderID != "" && trig.msg.SenderID != "system" &&
 		len([]rune(cleanOutText)) > 0 &&
@@ -3188,21 +3256,21 @@ func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *con
 	} else if trig.reactAllowed {
 		recentHint := ""
 		if len(trig.recentReactEmojis) > 0 {
-			recentHint = "\n近期本群刚贴过的表情ID（请尽量换个更贴合语境的，绝不要连续重复发 182）：" + strings.Join(trig.recentReactEmojis, ", ")
+			recentHint = "\n近期本群刚贴过的表情ID（绝不要重复使用最近用过的ID，尤其禁止连续刷 182）：" + strings.Join(trig.recentReactEmojis, ", ")
 		}
-		gatePrompt = fmt.Sprintf(`你是群友“%s”，正在潜水看群聊。判断对最新一条消息应该怎么反应，核心原则是“默认潜水、宁缺毋滥、活人克制”：
-- "ignore"：默认首选！普通灌水、日常闲聊、行情播报、别人正在互怼或你刚发过言，保持潜水，不要为了存在感机械贴表情。
-- "reply"：当真的有极佳接梗/吐槽/反击点，或明确在聊你/叫你且适合短句接话时选择（不要打断别人明显在 @ 别人的对话）。
-- "react"：仅当最新消息确实很搞笑、离谱、吃瓜或精彩分享，不值得打字但顺手贴一个表情很自然时才选（不要逢消息就贴笑哭 182）。
+		gatePrompt = fmt.Sprintf(`你是群友“%s”，正在潜水看群聊。判断对最新一条消息应该怎么反应，核心原则是“默认潜水、有好梗再冒泡、拒绝机械贴笑哭”：
+- "ignore"：默认首选！普通灌水、日常闲聊、行情播报、别人正在互怼或你刚发过言，保持潜水。
+- "reply"：当真的有极佳接梗/吐槽/反击点，或大家聊得很热且你顺口接一句 2~10 字短评会很有意思时选择（不要打断别人明显在 @ 别人的对话）。
+- "react"：极克制使用！仅当内容特别适合无声表态且不值得打字时才选；切忌逢消息就贴笑哭 182，更不要把该 ignore 的普通消息凑数改成 react。
 
 若选 "react"，emoji_id 必须从以下数字 ID 中选一个：
-76(赞), 66(爱心), 182(笑哭), 179(doge/狗头), 271(吃瓜), 357(裂开/无语), 424(续火/热闹), 181(戳一戳), 319(比心)%s
+271(吃瓜), 179(doge/狗头), 357(裂开/无语), 76(赞), 424(续火/热闹), 66(爱心), 181(戳一戳), 319(比心), 182(笑哭，仅真正爆笑时偶尔用)%s
 
 只输出严格 JSON：{"action":"reply"|"react"|"ignore","emoji_id":"数字ID或空字符串"}`, botName, recentHint)
 	} else {
-		gatePrompt = fmt.Sprintf(`你是群友“%s”，正在潜水看群聊（本群刚贴过表情，本轮不再贴表情）。判断要不要插一句嘴，核心原则是“默认潜水、少刷屏、懂闭嘴”：
+		gatePrompt = fmt.Sprintf(`你是群友“%s”，正在潜水看群聊（本群近期已贴过表情，本轮不再贴表情）。判断要不要插一句嘴，核心原则是“默认潜水、有好梗才冒泡、懂闭嘴”：
 - "ignore"：默认首选！普通灌水、行情播报、别人正在私聊或没特别好的梗，保持潜水。
-- "reply"：仅当真的有极佳接梗/吐槽/反击点，或明确在聊你/叫你且适合短句接话时才选。
+- "reply"：当真的有极佳接梗/吐槽/反击点，或大家聊得很热且你顺口接一句 2~10 字短评很自然时选择。
 
 只输出严格 JSON：{"action":"reply"|"ignore","emoji_id":""}`, botName)
 	}
@@ -3365,7 +3433,10 @@ func (m *Manager) generateSegmentSummary(ctx context.Context, seg *store.Segment
 	for _, f := range frames {
 		var p frame.StoredFramePayload
 		if json.Unmarshal([]byte(f.PayloadJSON), &p) == nil && p.Text != "" {
-			lines = append(lines, f.Role+": "+p.Text)
+			cleaned := stripRuntimeHintLines(p.Text)
+			if cleaned != "" {
+				lines = append(lines, f.Role+": "+cleaned)
+			}
 		}
 	}
 	if len(lines) == 0 {
@@ -3373,7 +3444,7 @@ func (m *Manager) generateSegmentSummary(ctx context.Context, seg *store.Segment
 	}
 	resp, err := m.hub.Chat(ctx, "fast", infer.ChatRequest{
 		Messages: []infer.ChatMessage{
-			{Role: "system", Content: "用简体中文简明概括这段已结束群聊的脉络与未完结话题（不超过120字），纯文本不要Markdown标题或列表；若涉及粗俗、色情、敏感或争吵细节，必须中性脱敏概括（如“聊了成人玩笑”），绝不复述露骨词汇、脏话或直接照抄原聊天记录。"},
+			{Role: "system", Content: "用简体中文简明概括这段已结束群聊的脉络与未完结话题（不超过120字），纯文本不要Markdown标题或列表；若涉及粗俗、色情、敏感或争吵细节，必须中性脱敏概括（如“聊了成人玩笑”），绝不复述露骨词汇、脏话或直接照抄原聊天记录。绝对不要输出 [[skip]] 或任何控制标签。"},
 			{Role: "user", Content: strings.Join(lines, "\n")},
 		},
 		MaxTokens:          256,
@@ -3383,11 +3454,118 @@ func (m *Manager) generateSegmentSummary(ctx context.Context, seg *store.Segment
 		return ""
 	}
 	summary := strings.TrimSpace(resp.Content)
-	// Guard against models echoing raw transcript prefixes back as summary.
-	if strings.HasPrefix(summary, "user: [") || strings.HasPrefix(summary, "[") && strings.Contains(summary, "]: ") {
+	// Guard against models echoing raw transcript prefixes or control tokens back as summary.
+	lower := strings.ToLower(summary)
+	if summary == "" ||
+		strings.Contains(lower, "[[skip]]") ||
+		strings.Contains(lower, "[[sticker:") ||
+		strings.HasPrefix(summary, "user: [") ||
+		(strings.HasPrefix(summary, "[") && strings.Contains(summary, "]: ")) {
 		return ""
 	}
 	return summary
+}
+
+func stripRuntimeHintLines(s string) string {
+	if !strings.Contains(s, "[提示:") && !strings.Contains(s, "[系统注记:") {
+		return strings.TrimSpace(s)
+	}
+	parts := strings.Split(s, "\n")
+	kept := make([]string, 0, len(parts))
+	for _, line := range parts {
+		tr := strings.TrimSpace(line)
+		if strings.HasPrefix(tr, "[提示:") || strings.HasPrefix(tr, "[系统注记:") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+func (r *Room) countRecentSoloTurns(userID string, now time.Time) int {
+	if userID == "" || userID == "system" {
+		return 0
+	}
+	const window = 3 * time.Minute
+	cutoff := now.Add(-window)
+	kept := r.recentBotTurns[:0]
+	for _, st := range r.recentBotTurns {
+		if !st.at.Before(cutoff) {
+			kept = append(kept, st)
+		}
+	}
+	r.recentBotTurns = kept
+	// Count trailing consecutive non-advisory replies to the same user within the rolling 3m window.
+	streak := 0
+	for i := len(r.recentBotTurns) - 1; i >= 0; i-- {
+		st := r.recentBotTurns[i]
+		if st.advisory || st.userID != userID {
+			break
+		}
+		streak++
+	}
+	return streak
+}
+
+func (r *Room) recordRecentBotTurn(userID string, advisory bool, now time.Time) {
+	if userID == "" || userID == "system" {
+		return
+	}
+	cutoff := now.Add(-3 * time.Minute)
+	kept := r.recentBotTurns[:0]
+	for _, st := range r.recentBotTurns {
+		if !st.at.Before(cutoff) {
+			kept = append(kept, st)
+		}
+	}
+	kept = append(kept, botTurnStamp{userID: userID, at: now, advisory: advisory})
+	if len(kept) > 16 {
+		kept = kept[len(kept)-16:]
+	}
+	r.recentBotTurns = kept
+}
+
+func shouldSkipDuplicateReaction(emoji string, recent []string) bool {
+	if emoji == "" || len(recent) == 0 {
+		return false
+	}
+	if recent[len(recent)-1] == emoji {
+		return true
+	}
+	// Extra guard against 182 (laugh-cry) spam: disallow repeating 182 anywhere in the last 3 reactions.
+	if emoji == "182" {
+		for _, prev := range recent {
+			if prev == "182" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func qqEmojiDisplayName(id string) string {
+	switch strings.TrimSpace(id) {
+	case "76":
+		return "赞"
+	case "66":
+		return "爱心"
+	case "182":
+		return "笑哭"
+	case "179":
+		return "doge"
+	case "271":
+		return "吃瓜"
+	case "357":
+		return "裂开"
+	case "424":
+		return "续火"
+	case "181":
+		return "戳一戳"
+	case "319":
+		return "比心"
+	default:
+		return "表情#" + strings.TrimSpace(id)
+	}
 }
 
 func (m *Manager) summarizeClosedSegment(seg *store.SegmentRecord) {
