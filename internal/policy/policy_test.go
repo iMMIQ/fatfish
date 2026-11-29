@@ -111,3 +111,45 @@ func TestBotTravelClockPolicyEnv(t *testing.T) {
 		t.Fatalf("expected allowed proactive while awake, ok=%v err=%v", ok, err)
 	}
 }
+
+func TestMentionOnlyChannels(t *testing.T) {
+	chNative := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "111111")
+	chShort := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "222222")
+	chFull := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "333333")
+	chNormal := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "444444")
+	chDM := model.MakeChannelID("onebot", "10001", model.ChannelDM, "111111")
+
+	eng, err := NewEngine(config.PolicyConfig{
+		MentionOnlyChannels: []string{
+			" 111111 ",
+			"group:222222",
+			string(chFull),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	if !eng.IsMentionOnly(chNative) || !eng.IsMentionOnly(chShort) || !eng.IsMentionOnly(chFull) {
+		t.Fatalf("expected native/short/full mention-only group channels to match")
+	}
+	if eng.IsMentionOnly(chNormal) {
+		t.Fatalf("expected non-listed group channel not to be mention-only")
+	}
+	if eng.IsMentionOnly(chDM) {
+		t.Fatalf("expected DM channel never to be mention-only even if native ID matches")
+	}
+
+	// Verify atomic hot-reload via Update
+	if err := eng.Update(config.PolicyConfig{
+		MentionOnlyChannels: []string{"444444"},
+	}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if eng.IsMentionOnly(chNative) {
+		t.Fatalf("expected removed channel no longer mention-only after Update")
+	}
+	if !eng.IsMentionOnly(chNormal) {
+		t.Fatalf("expected newly added channel to be mention-only after Update")
+	}
+}

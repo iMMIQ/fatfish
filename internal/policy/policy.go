@@ -50,27 +50,40 @@ type CompiledRules struct {
 
 // Engine holds compiled base rules and per-channel overrides with safe atomic swapping.
 type Engine struct {
-	mu            sync.RWMutex
-	cfg           config.PolicyConfig
-	base          *CompiledRules
-	overrides     map[string]*CompiledRules
-	enabledSet    map[string]struct{}
-	disabledSet   map[string]struct{}
-	ignoredBotSet map[string]struct{}
-	lowerNicks    []string
+	mu             sync.RWMutex
+	cfg            config.PolicyConfig
+	base           *CompiledRules
+	overrides      map[string]*CompiledRules
+	enabledSet     map[string]struct{}
+	disabledSet    map[string]struct{}
+	mentionOnlySet map[string]struct{}
+	ignoredBotSet  map[string]struct{}
+	lowerNicks     []string
 }
 
-func buildPolicySets(cfg config.PolicyConfig) (enabledSet, disabledSet, ignoredBotSet map[string]struct{}, lowerNicks []string) {
+func buildPolicySets(cfg config.PolicyConfig) (enabledSet, disabledSet, mentionOnlySet, ignoredBotSet map[string]struct{}, lowerNicks []string) {
 	if len(cfg.EnabledChannels) > 0 {
 		enabledSet = make(map[string]struct{}, len(cfg.EnabledChannels))
 		for _, item := range cfg.EnabledChannels {
-			enabledSet[item] = struct{}{}
+			if s := strings.TrimSpace(item); s != "" {
+				enabledSet[s] = struct{}{}
+			}
 		}
 	}
 	if len(cfg.DisabledChannels) > 0 {
 		disabledSet = make(map[string]struct{}, len(cfg.DisabledChannels))
 		for _, item := range cfg.DisabledChannels {
-			disabledSet[item] = struct{}{}
+			if s := strings.TrimSpace(item); s != "" {
+				disabledSet[s] = struct{}{}
+			}
+		}
+	}
+	if len(cfg.MentionOnlyChannels) > 0 {
+		mentionOnlySet = make(map[string]struct{}, len(cfg.MentionOnlyChannels))
+		for _, item := range cfg.MentionOnlyChannels {
+			if s := strings.TrimSpace(item); s != "" {
+				mentionOnlySet[s] = struct{}{}
+			}
 		}
 	}
 	if len(cfg.IgnoredBots) > 0 {
@@ -87,7 +100,7 @@ func buildPolicySets(cfg config.PolicyConfig) (enabledSet, disabledSet, ignoredB
 			}
 		}
 	}
-	return enabledSet, disabledSet, ignoredBotSet, lowerNicks
+	return enabledSet, disabledSet, mentionOnlySet, ignoredBotSet, lowerNicks
 }
 
 // NewEngine compiles all base and per-channel policy expressions.
@@ -96,15 +109,16 @@ func NewEngine(cfg config.PolicyConfig) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	enSet, disSet, ignSet, lowNicks := buildPolicySets(cfg)
+	enSet, disSet, moSet, ignSet, lowNicks := buildPolicySets(cfg)
 	return &Engine{
-		cfg:           cfg,
-		base:          base,
-		overrides:     ov,
-		enabledSet:    enSet,
-		disabledSet:   disSet,
-		ignoredBotSet: ignSet,
-		lowerNicks:    lowNicks,
+		cfg:            cfg,
+		base:           base,
+		overrides:      ov,
+		enabledSet:     enSet,
+		disabledSet:    disSet,
+		mentionOnlySet: moSet,
+		ignoredBotSet:  ignSet,
+		lowerNicks:     lowNicks,
 	}, nil
 }
 
@@ -120,13 +134,14 @@ func (e *Engine) Update(cfg config.PolicyConfig) error {
 	if err != nil {
 		return err
 	}
-	enSet, disSet, ignSet, lowNicks := buildPolicySets(cfg)
+	enSet, disSet, moSet, ignSet, lowNicks := buildPolicySets(cfg)
 	e.mu.Lock()
 	e.cfg = cfg
 	e.base = base
 	e.overrides = ov
 	e.enabledSet = enSet
 	e.disabledSet = disSet
+	e.mentionOnlySet = moSet
 	e.ignoredBotSet = ignSet
 	e.lowerNicks = lowNicks
 	e.mu.Unlock()
@@ -261,6 +276,24 @@ func (e *Engine) rulesFor(ch model.ChannelID) *CompiledRules {
 	return e.base
 }
 
+func channelMatchesSet(ch model.ChannelID, set map[string]struct{}) bool {
+	if len(set) == 0 {
+		return false
+	}
+	if _, ok := set[string(ch)]; ok {
+		return true
+	}
+	if _, ok := set[ch.NativeID()]; ok {
+		return true
+	}
+	if _, _, kind, nid, ok := model.ParseChannelID(ch); ok {
+		if _, ok := set[string(kind)+":"+nid]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // ChannelAllowed checks enabled_channels / disabled_channels allow/deny lists in O(1).
 func (e *Engine) ChannelAllowed(ch model.ChannelID) bool {
 	e.mu.RLock()
@@ -271,36 +304,25 @@ func (e *Engine) ChannelAllowed(ch model.ChannelID) bool {
 	if len(disabled) == 0 && len(enabled) == 0 {
 		return true
 	}
-	idStr := string(ch)
-	nativeID := ch.NativeID()
-	shortKey := ""
-	if _, _, kind, nid, ok := model.ParseChannelID(ch); ok {
-		shortKey = string(kind) + ":" + nid
-	}
-	matches := func(set map[string]struct{}) bool {
-		if len(set) == 0 {
-			return false
-		}
-		if _, ok := set[idStr]; ok {
-			return true
-		}
-		if _, ok := set[nativeID]; ok {
-			return true
-		}
-		if shortKey != "" {
-			if _, ok := set[shortKey]; ok {
-				return true
-			}
-		}
+	if channelMatchesSet(ch, disabled) {
 		return false
 	}
-	if matches(disabled) {
-		return false
-	}
-	if len(enabled) > 0 && !matches(enabled) {
+	if len(enabled) > 0 && !channelMatchesSet(ch, enabled) {
 		return false
 	}
 	return true
+}
+
+// IsMentionOnly returns true if ch is a group channel listed in policy.mention_only_channels,
+// meaning the bot must never speak proactively and only responds when explicitly @mentioned.
+func (e *Engine) IsMentionOnly(ch model.ChannelID) bool {
+	if e == nil || !ch.IsGroup() {
+		return false
+	}
+	e.mu.RLock()
+	mentionOnly := e.mentionOnlySet
+	e.mu.RUnlock()
+	return channelMatchesSet(ch, mentionOnly)
 }
 
 // IsIgnoredBot returns true if senderID is listed in policy.ignored_bots in O(1).

@@ -826,6 +826,7 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 		dedupTTL := time.Duration(cfg.LinkParser.DedupTTLSec) * time.Second
 		fresh := r.collectFreshLinks(patch.parsedLinks, now, dedupTTL)
 		if ip.linkProactiveCandidate && len(fresh) > 0 && !r.isMuted(now) &&
+			!(r.mgr.policy != nil && r.mgr.policy.IsMentionOnly(r.ch)) &&
 			!(r.pendingTrigger != nil && !r.pendingTrigger.proactive) {
 			var previews []string
 			for _, item := range fresh {
@@ -1262,7 +1263,7 @@ func (r *Room) onLinkPreviewDone(lp linkPreviewOutcome) (time.Duration, bool) {
 			r.pendingMsgs = r.pendingMsgs[len(r.pendingMsgs)-60:]
 		}
 	}
-	if !lp.triggerCommentary || r.isMuted(time.Now()) {
+	if !lp.triggerCommentary || r.isMuted(time.Now()) || (r.mgr.policy != nil && r.mgr.policy.IsMentionOnly(r.ch)) {
 		return 0, false
 	}
 	if r.pendingTrigger != nil && !r.pendingTrigger.proactive {
@@ -1340,6 +1341,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	ctx := r.mgr.shutdownCtx
 	cfg := r.mgr.cfgMgr.Get()
 	r.msgCount.Add(1)
+	mentionOnly := r.ch.IsGroup() && r.mgr.policy != nil && r.mgr.policy.IsMentionOnly(r.ch)
 
 	// Ignore our own outbound echoes (message_sent) before persisting L0 since outbound paths already recorded them.
 	if msg.FromBot {
@@ -1356,7 +1358,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		if len(r.pendingMsgs) > 60 {
 			r.pendingMsgs = r.pendingMsgs[len(r.pendingMsgs)-60:]
 		}
-		if r.ch.IsGroup() && !r.isMuted(time.Now()) && !r.mgr.policy.IsIgnoredBot(msg.SenderID) && cfg.Policy.RecallGossipProb > 0 {
+		if r.ch.IsGroup() && !mentionOnly && !r.isMuted(time.Now()) && !r.mgr.policy.IsIgnoredBot(msg.SenderID) && cfg.Policy.RecallGossipProb > 0 {
 			now := time.Now()
 			hour := now.In(cfg.Location()).Hour()
 			isNight := hour < 7 || hour >= 23
@@ -1443,7 +1445,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		}
 		return 0, false
 	}
-	if strings.HasPrefix(plain, "/tr ") {
+	if strings.HasPrefix(plain, "/tr ") && (!mentionOnly || msg.MentionedBot) {
 		if r.mgr.hub == nil || r.isMuted(now) {
 			return 0, false
 		}
@@ -1567,9 +1569,9 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 
 	// Poke mode filtering & delayed natural reverse poke (SPEC §5.3 / PokeConfig).
 	isPokeOnly := len(msg.Parts) == 1 && msg.Parts[0].Kind == model.PartPoke
-	pokedForPolicy := msg.PokedBot
+	pokedForPolicy := msg.PokedBot && !mentionOnly
 	pokeBystander := false
-	if isPokeOnly {
+	if isPokeOnly && !mentionOnly {
 		switch strings.ToLower(strings.TrimSpace(cfg.Policy.Poke.Mode)) {
 		case "ignore":
 			pokedForPolicy = false
@@ -1631,7 +1633,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 
 	// Zero-latency +1 repeater & playful chain break (group only, >= min_users distinct users).
 	plusOneBreakTriggered := false
-	if r.ch.IsGroup() && cfg.Policy.PlusOne.Enabled && !msg.MentionedBot && !msg.RepliedToBot && !pokedForPolicy {
+	if r.ch.IsGroup() && !mentionOnly && cfg.Policy.PlusOne.Enabled && !msg.MentionedBot && !msg.RepliedToBot && !pokedForPolicy {
 		switch r.tryPlusOne(ctx, msg, cfg) {
 		case plusOneEcho:
 			launchPerception(false, false, r.msgCount.Load())
@@ -1664,7 +1666,8 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 			threadWindowSec = cfg.Policy.Advisory.ThreadContinuationSec
 		}
 	}
-	inThread := !isPokeOnly &&
+	inThread := !mentionOnly &&
+		!isPokeOnly &&
 		r.threadUserID == msg.SenderID &&
 		!mentionedOther &&
 		!repliedToOther &&
@@ -1701,7 +1704,9 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	shouldReply := !r.ch.IsGroup() || plusOneBreakTriggered // Always reply in DMs or +1 chain break
 	pokeBystanderTriggered := false
 	if r.ch.IsGroup() && !plusOneBreakTriggered {
-		if pokeBystander {
+		if mentionOnly {
+			shouldReply = msg.MentionedBot
+		} else if pokeBystander {
 			prob := cfg.Policy.Poke.OtherPokeReplyProb
 			if prob <= 0 {
 				prob = 0.15
@@ -1720,6 +1725,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	msgCntAtIngress := r.msgCount.Load()
 	linkCooldownOK := r.lastLinkProactive.IsZero() || time.Since(r.lastLinkProactive) >= time.Duration(cfg.LinkParser.CooldownSec)*time.Second
 	linkProactiveCandidate := r.ch.IsGroup() &&
+		!mentionOnly &&
 		hasLinkCandidate &&
 		!shouldReply &&
 		linkCooldownOK &&
@@ -2366,6 +2372,10 @@ func (r *Room) onSystemTrigger(ev model.SystemTriggerEvent) bool {
 		r.mgr.log.Info("skipping scheduled trigger while muted", "channel", r.ch, "schedule_id", ev.ScheduleID)
 		return false
 	}
+	if ev.Kind == "travel" && r.mgr.policy != nil && r.mgr.policy.IsMentionOnly(r.ch) {
+		r.mgr.log.Info("skipping proactive travel trigger in mention-only channel", "channel", r.ch)
+		return false
+	}
 	prefix := "[Scheduled Trigger] "
 	trigKind := "cron"
 	if ev.Kind == "price_alert" {
@@ -2796,6 +2806,7 @@ func (r *Room) runTurnWorker(
 	replyTo, mentionUser := SmartReplyDecoration(trig, int(r.msgCount.Load()-trig.enqMsgCnt), cfg.Policy)
 	pokeAfter := false
 	if !trig.soloMonologue &&
+		!(r.mgr.policy != nil && r.mgr.policy.IsMentionOnly(r.ch)) &&
 		cfg.Policy.Poke.Mode != "ignore" &&
 		cfg.Policy.Poke.AfterReplyProb > 0 &&
 		trig.msg.SenderID != "" && trig.msg.SenderID != "system" &&

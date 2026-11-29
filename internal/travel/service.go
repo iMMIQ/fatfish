@@ -888,6 +888,9 @@ func (s *Service) resolveProactiveChannels(ctx context.Context, configured []str
 		if filter != nil && !filter.ChannelAllowed(c.ChannelID) {
 			continue
 		}
+		if mo, ok := filter.(interface{ IsMentionOnly(model.ChannelID) bool }); ok && mo.IsMentionOnly(c.ChannelID) {
+			continue
+		}
 		if wantAll || allowSet[string(c.ChannelID)] || allowSet[c.ChannelID.NativeID()] || allowSet["group:"+c.ChannelID.NativeID()] {
 			out = append(out, c.ChannelID)
 		}

@@ -98,6 +98,7 @@ frame:
 policy:
   enabled_channels: []
   disabled_channels: []
+  mention_only_channels: [] # Groups where the bot never speaks proactively and only replies when @mentioned
   ignored_bots: []
   nicknames: ["fatfish", "fish"]
   mention_wait_sec: 1.0

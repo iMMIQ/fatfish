@@ -128,6 +128,7 @@ type PinnedSnapshotBudgets struct {
 type PolicyConfig struct {
 	EnabledChannels        []string                       `yaml:"enabled_channels"`
 	DisabledChannels       []string                       `yaml:"disabled_channels"`
+	MentionOnlyChannels    []string                       `yaml:"mention_only_channels"`
 	IgnoredBots            []string                       `yaml:"ignored_bots"`
 	Nicknames              []string                       `yaml:"nicknames"`
 	MentionWaitSec         float64                        `yaml:"mention_wait_sec"`

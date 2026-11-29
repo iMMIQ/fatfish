@@ -234,3 +234,36 @@ func TestTravelStateMachineWeatherDiaryIsolationAndVisuals(t *testing.T) {
 		t.Fatalf("invalid rendered boarding pass PNG: err=%v bounds=%v", err, passImg.Bounds())
 	}
 }
+
+type mentionOnlyTestFilter struct {
+	mentionOnly model.ChannelID
+}
+
+func (f mentionOnlyTestFilter) ChannelAllowed(model.ChannelID) bool   { return true }
+func (f mentionOnlyTestFilter) IsMentionOnly(ch model.ChannelID) bool { return ch == f.mentionOnly }
+
+func TestResolveProactiveChannelsSkipsMentionOnly(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	chNormal := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "11111")
+	chSilent := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "22222")
+	_, _ = st.EnsureChannel(ctx, chNormal)
+	_, _ = st.EnsureChannel(ctx, chSilent)
+
+	svc := NewService(st, nil, config.TravelConfig{
+		Enabled:           true,
+		ProactiveEnabled:  true,
+		ProactiveChannels: []string{"*"},
+	}, time.UTC, "", "", nil, nil)
+
+	targets := svc.resolveProactiveChannels(ctx, []string{"*"}, mentionOnlyTestFilter{mentionOnly: chSilent})
+	if len(targets) != 1 || targets[0] != chNormal {
+		t.Fatalf("expected only chNormal in proactive travel targets, got %v", targets)
+	}
+}

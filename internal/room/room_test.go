@@ -1155,3 +1155,210 @@ func TestFormatBubblesCasualPunctuationSoftening(t *testing.T) {
 		t.Fatalf("URL line must remain intact, got: %#v", gotURL)
 	}
 }
+
+func TestMentionOnlyChannelSuppressesAllProactivePaths(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	yamlCfg := `data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "Asia/Shanghai"
+policy:
+  mention_only_channels:
+    - "555555"
+  nicknames: ["大肥鱼"]
+  proactive_cooldown_sec: 0
+  thread_continuation_sec: 120
+  thread_min_interval_sec: 0
+  thread_max_turns: 5
+  recall_gossip_prob: 1.0
+  recall_gossip_cooldown_sec: 1
+  plus_one:
+    enabled: true
+    min_users: 2
+    repeat_prob: 1.0
+    break_prob: 0.0
+    cooldown_sec: 0
+  poke:
+    mode: "all"
+    cooldown_sec: 0
+    reverse_prob: 1.0
+    other_poke_reply_prob: 1.0
+    after_reply_prob: 1.0
+  rules:
+    reply_gate: "true"
+link_parser:
+  enabled: true
+  proactive_reply: true
+  cooldown_sec: 0
+  night_proactive: true
+  reaction_emoji_id: "269"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfgMgr, err := config.NewManager(cfgPath, policy.ValidateConfig)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	st, err := store.Open(dir, 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	pol, err := policy.NewEngine(cfgMgr.Get().Policy)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	mt := &mockTransport{}
+	mgr := NewManager(Dependencies{
+		Config:    cfgMgr,
+		Store:     st,
+		Policy:    pol,
+		Transport: mt,
+	})
+	defer mgr.Drain(2 * time.Second)
+
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "555555")
+	r := newRoom(mgr, ch)
+	now := time.Now()
+
+	// 1. Plain chatter (even with reply_gate="true") must NOT trigger.
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u1",
+		SenderName: "Alice",
+		Parts:      []model.Part{{Kind: model.PartText, Text: "大家好"}},
+		CreatedAt:  now,
+	}); arm || r.pendingTrigger != nil {
+		t.Fatalf("plain message must not trigger in mention-only channel")
+	}
+
+	// 2. Nickname call must NOT trigger.
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u1",
+		SenderName: "Alice",
+		Parts:      []model.Part{{Kind: model.PartText, Text: "大肥鱼在吗"}},
+		CreatedAt:  now,
+	}); arm || r.pendingTrigger != nil {
+		t.Fatalf("nickname call must not trigger in mention-only channel")
+	}
+
+	// 3. Direct poke and bystander poke must NOT trigger.
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u1",
+		SenderName: "Alice",
+		PokedBot:   true,
+		Parts:      []model.Part{{Kind: model.PartPoke, Text: "[戳了你]"}},
+		CreatedAt:  now,
+	}); arm || r.pendingTrigger != nil {
+		t.Fatalf("direct poke must not trigger in mention-only channel")
+	}
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u1",
+		SenderName: "Alice",
+		Parts:      []model.Part{{Kind: model.PartPoke, TargetID: "u2", Text: "[戳了Bob]"}},
+		CreatedAt:  now,
+	}); arm || r.pendingTrigger != nil {
+		t.Fatalf("bystander poke must not trigger in mention-only channel")
+	}
+
+	// 4. Reply-to-bot without @bot must NOT trigger.
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:    ch,
+		SenderID:     "u1",
+		SenderName:   "Alice",
+		RepliedToBot: true,
+		Parts:        []model.Part{{Kind: model.PartText, Text: "嗯嗯好的"}},
+		CreatedAt:    now,
+	}); arm || r.pendingTrigger != nil {
+		t.Fatalf("reply-to-bot without @mention must not trigger in mention-only channel")
+	}
+
+	// 5. Thread continuation without @bot must NOT trigger.
+	r.threadUserID = "u1"
+	r.threadTurns = 1
+	r.threadLastAt = now.Add(-5 * time.Second)
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u1",
+		SenderName: "Alice",
+		Parts:      []model.Part{{Kind: model.PartText, Text: "继续说说"}},
+		CreatedAt:  now,
+	}); arm || r.pendingTrigger != nil {
+		t.Fatalf("thread continuation without @mention must not trigger in mention-only channel")
+	}
+
+	// 6. +1 repeater (2 distinct users repeating the exact same phrase) must NOT send or trigger.
+	r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u1",
+		SenderName: "Alice",
+		Parts:      []model.Part{{Kind: model.PartText, Text: "确实"}},
+		CreatedAt:  now,
+	})
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u2",
+		SenderName: "Bob",
+		Parts:      []model.Part{{Kind: model.PartText, Text: "确实"}},
+		CreatedAt:  now,
+	}); arm || r.pendingTrigger != nil {
+		t.Fatalf("+1 must not trigger in mention-only channel")
+	}
+	if mt.sentTexts.Load() != 0 {
+		t.Fatalf("expected 0 outbound messages from +1 in mention-only channel, got %d", mt.sentTexts.Load())
+	}
+
+	// 7. Recall gossip (SilentNotice) must NOT trigger.
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:    ch,
+		SenderID:     "u1",
+		SenderName:   "Alice",
+		SilentNotice: true,
+		Parts:        []model.Part{{Kind: model.PartNotice, Text: "[撤回了刚才的消息: 这是一条很长的撤回测试内容]"}},
+		CreatedAt:    now,
+	}); arm || r.pendingTrigger != nil {
+		t.Fatalf("recall gossip must not trigger in mention-only channel")
+	}
+
+	// 8. Inbound URL without @bot must NOT arm linkProactiveCandidate or send reaction.
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:     ch,
+		PlatformMsgID: "m-link-1",
+		SenderID:      "u1",
+		SenderName:    "Alice",
+		Parts:         []model.Part{{Kind: model.PartText, Text: "看看这个 https://example.com/article"}},
+		CreatedAt:     now,
+	}); arm || r.pendingTrigger != nil {
+		t.Fatalf("link message without @mention must not trigger in mention-only channel")
+	}
+	for _, ip := range r.inflightPerc {
+		if ip.linkProactiveCandidate {
+			t.Fatalf("expected linkProactiveCandidate=false in mention-only channel")
+		}
+	}
+
+	// 9. Proactive travel system trigger must be skipped; user-scheduled cron still allowed.
+	if ok := r.onSystemTrigger(model.SystemTriggerEvent{
+		ChannelID: ch,
+		Kind:      "travel",
+		Prompt:    "落地冒泡",
+		CreatedAt: now,
+	}); ok || r.pendingTrigger != nil {
+		t.Fatalf("proactive travel trigger must be skipped in mention-only channel")
+	}
+
+	// 10. Explicit @bot MUST trigger with kind="mention".
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:    ch,
+		SenderID:     "u1",
+		SenderName:   "Alice",
+		MentionedBot: true,
+		Parts:        []model.Part{{Kind: model.PartText, Text: "帮我看看这个问题"}},
+		CreatedAt:    now,
+	}); !arm || r.pendingTrigger == nil || r.pendingTrigger.kind != "mention" || r.pendingTrigger.proactive {
+		t.Fatalf("expected explicit @bot to trigger kind=mention, got arm=%v trig=%+v", arm, r.pendingTrigger)
+	}
+}
