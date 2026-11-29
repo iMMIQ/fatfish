@@ -30,7 +30,7 @@ const (
 var ErrStarlarkOOMBlocked = errors.New("compute: blocked unsafe allocation pattern in Starlark AST")
 
 type ComputeArgs struct {
-	Code string `json:"code" jsonschema:"required,description=Starlark script to execute (NO f-strings/import/class/try—use % or + for string formatting). Preloaded: math, json, time, stats, finance, chart. Guide visuals: chart.card(title, sections=[{'heading':'Day1 ...','items':['...']}], subtitle='...', footer='避坑: ...'); chart.table(title, headers=['维度','方案A','方案B'], rows=[['预算','...','...']], subtitle='...', highlight_col=1). Use print() for text output."`
+	Code string `json:"code" jsonschema:"required,description=Starlark script to execute (top-level for/if allowed; NO f-strings/import/class/try—use % or + for formatting). Preloaded: math, json, time, stats, finance, chart. Chart signatures: chart.line/bar/scatter/compare(title, labels, data); chart.pie(title, labels, values); chart.kline(title, candles=[[label,o,h,l,c,vol?],...], subtitle='') OR chart.kline(title, labels=[...], open=[...], high=[...], low=[...], close=[...], volume=[...], subtitle=''); chart.table(title, headers=[...], rows=[[...]], subtitle='', highlight_col=-1); chart.card(title, sections=[{'heading':'...','items':['...']}], subtitle='', footer=''). Use print() for text output."`
 }
 
 type ComputeTool struct {
@@ -65,9 +65,11 @@ func (t *ComputeTool) Description() string {
 // loop self-doubling `x = x + x` / `x += x`.
 func ValidateStarlarkAST(src string) (*syntax.File, error) {
 	opts := &syntax.FileOptions{
-		Set:       true,
-		While:     true,
-		Recursion: false,
+		Set:             true,
+		While:           true,
+		TopLevelControl: true,
+		GlobalReassign:  true,
+		Recursion:       false,
 	}
 	file, err := opts.Parse("compute.star", src, 0)
 	if err != nil {
@@ -312,6 +314,7 @@ func (t *ComputeTool) Execute(ctx context.Context, _ ToolContext, args ComputeAr
 
 	var outBuf strings.Builder
 	var charts []model.DirectMedia
+	var chartSummaries []string
 
 	thread := &starlark.Thread{
 		Name: "fatfish-compute",
@@ -342,7 +345,7 @@ func (t *ComputeTool) Execute(ctx context.Context, _ ToolContext, args ComputeAr
 		"time":    startime.Module,
 		"stats":   statsModule(),
 		"finance": financeModule(),
-		"chart":   t.chartModule(&charts),
+		"chart":   t.chartModule(&charts, &chartSummaries),
 		"range":   starlark.NewBuiltin("range", slSafeRange),
 		"round":   starlark.NewBuiltin("round", slRound),
 		"sum":     starlark.NewBuiltin("sum", slSum),
@@ -364,10 +367,23 @@ func (t *ComputeTool) Execute(ctx context.Context, _ ToolContext, args ComputeAr
 	if output == "" {
 		if resVal, ok := globals["result"]; ok {
 			output = resVal.String()
+		} else if len(chartSummaries) > 0 {
+			output = fmt.Sprintf("Generated %d chart image(s): %s", len(charts), strings.Join(chartSummaries, "; "))
 		} else if len(charts) > 0 {
 			output = fmt.Sprintf("Generated %d chart image(s).", len(charts))
 		} else {
 			output = "(executed successfully, no printed output)"
+		}
+	} else if len(chartSummaries) > 0 {
+		// Append structured render receipt if print() output did not already echo it.
+		missing := make([]string, 0, len(chartSummaries))
+		for _, s := range chartSummaries {
+			if !strings.Contains(output, s) {
+				missing = append(missing, s)
+			}
+		}
+		if len(missing) > 0 {
+			output += "\n" + strings.Join(missing, "\n")
 		}
 	}
 	if len(output) > maxStarlarkOutputLen {
@@ -1210,22 +1226,63 @@ func stdNormPDF(x float64) float64 {
 
 // --- Preloaded Go-native chart module ---
 
-func (t *ComputeTool) chartModule(charts *[]model.DirectMedia) *starlarkstruct.Module {
+func firstNonNilVal(vals ...starlark.Value) starlark.Value {
+	for _, v := range vals {
+		if v != nil && v != starlark.None {
+			return v
+		}
+	}
+	return nil
+}
+
+func starlarkToString(v starlark.Value) string {
+	if v == nil || v == starlark.None {
+		return ""
+	}
+	if s, ok := v.(starlark.String); ok {
+		return string(s)
+	}
+	return v.String()
+}
+
+func (t *ComputeTool) chartModule(charts *[]model.DirectMedia, summaries *[]string) *starlarkstruct.Module {
 	checkCap := func() error {
 		if len(*charts) >= maxChartsPerCompute {
 			return fmt.Errorf("chart: maximum of %d charts per compute call exceeded", maxChartsPerCompute)
 		}
 		return nil
 	}
+	recordChart := func(dm model.DirectMedia, receipt string) starlark.String {
+		*charts = append(*charts, dm)
+		if summaries != nil {
+			*summaries = append(*summaries, receipt)
+		}
+		return starlark.String(receipt)
+	}
+
 	makeSeriesFn := func(kind string) func(*starlark.Thread, *starlark.Builtin, starlark.Tuple, []starlark.Tuple) (starlark.Value, error) {
 		return func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 			if err := checkCap(); err != nil {
 				return nil, err
 			}
 			var title string
-			var labelsVal, dataVal starlark.Value
-			if err := starlark.UnpackArgs("chart."+kind, args, kwargs, "title", &title, "labels", &labelsVal, "data", &dataVal); err != nil {
+			var labelsVal, dataVal, xVal, datesVal, yVal, valuesVal, seriesVal starlark.Value
+			if err := starlark.UnpackArgs("chart."+kind, args, kwargs,
+				"title", &title,
+				"labels?", &labelsVal,
+				"data?", &dataVal,
+				"x?", &xVal,
+				"dates?", &datesVal,
+				"y?", &yVal,
+				"values?", &valuesVal,
+				"series?", &seriesVal,
+			); err != nil {
 				return nil, err
+			}
+			labelsVal = firstNonNilVal(labelsVal, xVal, datesVal)
+			dataVal = firstNonNilVal(dataVal, yVal, valuesVal, seriesVal)
+			if dataVal == nil {
+				return nil, fmt.Errorf("chart.%s: missing required argument 'data' (list or dict of series)", kind)
 			}
 			labels, _ := toStringSlice(labelsVal)
 			series, err := toSeriesSlice(dataVal)
@@ -1236,13 +1293,13 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia) *starlarkstruct.M
 			if err != nil {
 				return nil, err
 			}
-			*charts = append(*charts, model.DirectMedia{
+			receipt := fmt.Sprintf("rendered %s chart (%d bytes, %d series)", kind, len(pngBytes), len(series))
+			return recordChart(model.DirectMedia{
 				Data:     pngBytes,
 				MimeType: "image/png",
 				Filename: kind + ".png",
 				Caption:  title,
-			})
-			return starlark.String(fmt.Sprintf("rendered %s chart (%d bytes)", kind, len(pngBytes))), nil
+			}, receipt), nil
 		}
 	}
 
@@ -1251,9 +1308,18 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia) *starlarkstruct.M
 			return nil, err
 		}
 		var title string
-		var labelsVal, valsVal starlark.Value
-		if err := starlark.UnpackArgs("chart.pie", args, kwargs, "title", &title, "labels", &labelsVal, "values", &valsVal); err != nil {
+		var labelsVal, valsVal, dataVal starlark.Value
+		if err := starlark.UnpackArgs("chart.pie", args, kwargs,
+			"title", &title,
+			"labels", &labelsVal,
+			"values?", &valsVal,
+			"data?", &dataVal,
+		); err != nil {
 			return nil, err
+		}
+		valsVal = firstNonNilVal(valsVal, dataVal)
+		if valsVal == nil {
+			return nil, errors.New("chart.pie: missing required argument 'values'")
 		}
 		labels, _ := toStringSlice(labelsVal)
 		vals, err := toFloatSlice(valsVal)
@@ -1264,49 +1330,63 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia) *starlarkstruct.M
 		if err != nil {
 			return nil, err
 		}
-		*charts = append(*charts, model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "pie.png", Caption: title})
-		return starlark.String(fmt.Sprintf("rendered pie chart (%d bytes)", len(pngBytes))), nil
+		receipt := fmt.Sprintf("rendered pie chart (%d bytes, %d slices)", len(pngBytes), len(vals))
+		return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "pie.png", Caption: title}, receipt), nil
 	}
 
 	klineFn := func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		if err := checkCap(); err != nil {
 			return nil, err
 		}
-		var title string
-		var candlesVal starlark.Value
-		if err := starlark.UnpackArgs("chart.kline", args, kwargs, "title", &title, "candles", &candlesVal); err != nil {
+		var title, subtitle string
+		var candlesVal, labelsVal, datesVal starlark.Value
+		var openVal, oVal, highVal, hVal, lowVal, lVal, closeVal, cVal, volVal, vVal, volumeVal starlark.Value
+		if err := starlark.UnpackArgs("chart.kline", args, kwargs,
+			"title", &title,
+			"candles?", &candlesVal,
+			"subtitle?", &subtitle,
+			"labels?", &labelsVal,
+			"dates?", &datesVal,
+			"open?", &openVal,
+			"o?", &oVal,
+			"high?", &highVal,
+			"h?", &hVal,
+			"low?", &lowVal,
+			"l?", &lVal,
+			"close?", &closeVal,
+			"c?", &cVal,
+			"volume?", &volumeVal,
+			"vol?", &volVal,
+			"v?", &vVal,
+		); err != nil {
 			return nil, err
 		}
-		iter, ok := candlesVal.(starlark.Iterable)
-		if !ok {
-			return nil, errors.New("chart.kline: candles must be a list of [label, open, high, low, close]")
-		}
-		it := iter.Iterate()
-		defer it.Done()
-		var v starlark.Value
 		var candles []Candle
-		for it.Next(&v) {
-			idx, ok := v.(starlark.Indexable)
-			if !ok || idx.Len() < 5 {
-				continue
+		var err error
+		if candlesVal != nil && candlesVal != starlark.None {
+			candles, err = parseCandlesArg(candlesVal)
+			if err != nil {
+				return nil, err
 			}
-			lbl := strings.Trim(idx.Index(0).String(), `"`)
-			o, _ := toFloat(idx.Index(1))
-			h, _ := toFloat(idx.Index(2))
-			l, _ := toFloat(idx.Index(3))
-			c, _ := toFloat(idx.Index(4))
-			vol := 0.0
-			if idx.Len() >= 6 {
-				vol, _ = toFloat(idx.Index(5))
+		} else {
+			candles, err = parseColumnarCandles(
+				firstNonNilVal(labelsVal, datesVal),
+				firstNonNilVal(openVal, oVal),
+				firstNonNilVal(highVal, hVal),
+				firstNonNilVal(lowVal, lVal),
+				firstNonNilVal(closeVal, cVal),
+				firstNonNilVal(volumeVal, volVal, vVal),
+			)
+			if err != nil {
+				return nil, err
 			}
-			candles = append(candles, Candle{Label: lbl, Open: o, High: h, Low: l, Close: c, Volume: vol})
 		}
-		pngBytes, err := t.renderer.RenderKline(title, candles)
+		pngBytes, err := t.renderer.RenderKlineWithSubtitle(title, subtitle, candles)
 		if err != nil {
 			return nil, err
 		}
-		*charts = append(*charts, model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "kline.png", Caption: title})
-		return starlark.String(fmt.Sprintf("rendered kline chart (%d bytes)", len(pngBytes))), nil
+		receipt := fmt.Sprintf("rendered kline chart (%d bytes, %d candles)", len(pngBytes), len(candles))
+		return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "kline.png", Caption: title}, receipt), nil
 	}
 
 	compareFn := func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -1314,9 +1394,21 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia) *starlarkstruct.M
 			return nil, err
 		}
 		var title string
-		var labelsVal, dataVal starlark.Value
-		if err := starlark.UnpackArgs("chart.compare", args, kwargs, "title", &title, "labels", &labelsVal, "data", &dataVal); err != nil {
+		var labelsVal, dataVal, xVal, datesVal, seriesVal starlark.Value
+		if err := starlark.UnpackArgs("chart.compare", args, kwargs,
+			"title", &title,
+			"labels?", &labelsVal,
+			"data?", &dataVal,
+			"x?", &xVal,
+			"dates?", &datesVal,
+			"series?", &seriesVal,
+		); err != nil {
 			return nil, err
+		}
+		labelsVal = firstNonNilVal(labelsVal, xVal, datesVal)
+		dataVal = firstNonNilVal(dataVal, seriesVal)
+		if dataVal == nil {
+			return nil, errors.New("chart.compare: missing required argument 'data'")
 		}
 		labels, _ := toStringSlice(labelsVal)
 		series, err := toSeriesSlice(dataVal)
@@ -1327,8 +1419,8 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia) *starlarkstruct.M
 		if err != nil {
 			return nil, err
 		}
-		*charts = append(*charts, model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "compare.png", Caption: title})
-		return starlark.String(fmt.Sprintf("rendered compare chart (%d bytes)", len(pngBytes))), nil
+		receipt := fmt.Sprintf("rendered compare chart (%d bytes, %d series)", len(pngBytes), len(series))
+		return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "compare.png", Caption: title}, receipt), nil
 	}
 
 	tableFn := func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -1336,28 +1428,39 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia) *starlarkstruct.M
 			return nil, err
 		}
 		var title, subtitle string
-		var headersVal, rowsVal starlark.Value
+		var headersVal, rowsVal, colsVal, columnsVal, dataVal starlark.Value
 		highlightCol := -1
 		if err := starlark.UnpackArgs("chart.table", args, kwargs,
 			"title", &title,
-			"headers", &headersVal,
-			"rows", &rowsVal,
+			"headers?", &headersVal,
+			"rows?", &rowsVal,
 			"subtitle?", &subtitle,
 			"highlight_col?", &highlightCol,
+			"columns?", &columnsVal,
+			"cols?", &colsVal,
+			"data?", &dataVal,
 		); err != nil {
 			return nil, err
+		}
+		headersVal = firstNonNilVal(headersVal, columnsVal, colsVal)
+		rowsVal = firstNonNilVal(rowsVal, dataVal)
+		if headersVal == nil || rowsVal == nil {
+			return nil, errors.New("chart.table: requires 'headers' and 'rows'")
 		}
 		headers, _ := toStringSlice(headersVal)
 		rows, err := toStringMatrix(rowsVal)
 		if err != nil {
 			return nil, err
 		}
-		pngBytes, err := t.renderer.RenderTable(title, subtitle, headers, rows, highlightCol)
+		pngBytes, stats, err := t.renderer.RenderTableWithStats(title, subtitle, headers, rows, highlightCol)
 		if err != nil {
 			return nil, err
 		}
-		*charts = append(*charts, model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "table.png", Caption: title})
-		return starlark.String(fmt.Sprintf("rendered comparison table (%d bytes)", len(pngBytes))), nil
+		receipt := fmt.Sprintf("rendered comparison table (%d bytes, %d cols x %d rows)", len(pngBytes), stats.Cols, stats.Rows)
+		if stats.Truncated {
+			receipt += " [WARNING: truncated to fit max table limits]"
+		}
+		return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "table.png", Caption: title}, receipt), nil
 	}
 
 	cardFn := func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -1378,12 +1481,15 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia) *starlarkstruct.M
 		if err != nil {
 			return nil, err
 		}
-		pngBytes, err := t.renderer.RenderCard(title, subtitle, sections, footer)
+		pngBytes, stats, err := t.renderer.RenderCardWithStats(title, subtitle, sections, footer)
 		if err != nil {
 			return nil, err
 		}
-		*charts = append(*charts, model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "card.png", Caption: title})
-		return starlark.String(fmt.Sprintf("rendered guide card (%d bytes)", len(pngBytes))), nil
+		receipt := fmt.Sprintf("rendered guide card (%d bytes, %d sections, %d items)", len(pngBytes), stats.Sections, stats.Items)
+		if stats.Truncated {
+			receipt += " [WARNING: some text or sections were truncated]"
+		}
+		return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "card.png", Caption: title}, receipt), nil
 	}
 
 	return &starlarkstruct.Module{
@@ -1399,6 +1505,128 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia) *starlarkstruct.M
 			"card":    starlark.NewBuiltin("chart.card", cardFn),
 		},
 	}
+}
+
+func parseCandlesArg(candlesVal starlark.Value) ([]Candle, error) {
+	iter, ok := candlesVal.(starlark.Iterable)
+	if !ok {
+		return nil, errors.New("chart.kline: candles must be a list of [label, open, high, low, close, vol?] or dicts")
+	}
+	it := iter.Iterate()
+	defer it.Done()
+	var v starlark.Value
+	var candles []Candle
+	for it.Next(&v) {
+		if d, ok := v.(*starlark.Dict); ok {
+			lbl := dictFirstString(d, "label", "date", "time", "x")
+			o, errO := dictFirstFloat(d, "open", "o")
+			h, errH := dictFirstFloat(d, "high", "h")
+			l, errL := dictFirstFloat(d, "low", "l")
+			c, errC := dictFirstFloat(d, "close", "c")
+			if errO != nil || errH != nil || errL != nil || errC != nil {
+				return nil, errors.New("chart.kline: candle dict requires numeric open, high, low, close")
+			}
+			vol, _ := dictFirstFloat(d, "volume", "vol", "v")
+			candles = append(candles, Candle{Label: lbl, Open: o, High: h, Low: l, Close: c, Volume: vol})
+			continue
+		}
+		idx, ok := v.(starlark.Indexable)
+		if !ok || idx.Len() < 5 {
+			continue
+		}
+		lbl := starlarkToString(idx.Index(0))
+		o, errO := toFloat(idx.Index(1))
+		h, errH := toFloat(idx.Index(2))
+		l, errL := toFloat(idx.Index(3))
+		c, errC := toFloat(idx.Index(4))
+		if errO != nil || errH != nil || errL != nil || errC != nil {
+			return nil, errors.New("chart.kline: candle row requires numeric [label, open, high, low, close]")
+		}
+		vol := 0.0
+		if idx.Len() >= 6 {
+			vol, _ = toFloat(idx.Index(5))
+		}
+		candles = append(candles, Candle{Label: lbl, Open: o, High: h, Low: l, Close: c, Volume: vol})
+	}
+	if len(candles) == 0 {
+		return nil, errors.New("chart.kline: candles must contain at least one valid [label, open, high, low, close] entry")
+	}
+	return candles, nil
+}
+
+func parseColumnarCandles(labelsVal, openVal, highVal, lowVal, closeVal, volVal starlark.Value) ([]Candle, error) {
+	if openVal == nil || highVal == nil || lowVal == nil || closeVal == nil {
+		return nil, errors.New("chart.kline: provide candles=[[label,o,h,l,c,vol?],...] OR columnar open/high/low/close (plus optional labels/dates & volume)")
+	}
+	opens, err := toFloatSlice(openVal)
+	if err != nil {
+		return nil, fmt.Errorf("chart.kline: open: %w", err)
+	}
+	highs, err := toFloatSlice(highVal)
+	if err != nil {
+		return nil, fmt.Errorf("chart.kline: high: %w", err)
+	}
+	lows, err := toFloatSlice(lowVal)
+	if err != nil {
+		return nil, fmt.Errorf("chart.kline: low: %w", err)
+	}
+	closes, err := toFloatSlice(closeVal)
+	if err != nil {
+		return nil, fmt.Errorf("chart.kline: close: %w", err)
+	}
+	n := len(opens)
+	if n == 0 || len(highs) != n || len(lows) != n || len(closes) != n {
+		return nil, fmt.Errorf("chart.kline: open(%d)/high(%d)/low(%d)/close(%d) must be non-empty and equal length", len(opens), len(highs), len(lows), len(closes))
+	}
+	var labels []string
+	if labelsVal != nil {
+		labels, _ = toStringSlice(labelsVal)
+	}
+	var vols []float64
+	if volVal != nil {
+		vols, err = toFloatSlice(volVal)
+		if err != nil {
+			return nil, fmt.Errorf("chart.kline: volume: %w", err)
+		}
+	}
+	candles := make([]Candle, n)
+	for i := 0; i < n; i++ {
+		lbl := fmt.Sprintf("%d", i+1)
+		if i < len(labels) && labels[i] != "" {
+			lbl = labels[i]
+		}
+		vol := 0.0
+		if i < len(vols) {
+			vol = vols[i]
+		}
+		candles[i] = Candle{
+			Label:  lbl,
+			Open:   opens[i],
+			High:   highs[i],
+			Low:    lows[i],
+			Close:  closes[i],
+			Volume: vol,
+		}
+	}
+	return candles, nil
+}
+
+func dictFirstString(d *starlark.Dict, keys ...string) string {
+	for _, k := range keys {
+		if v, found, _ := d.Get(starlark.String(k)); found && v != starlark.None {
+			return starlarkToString(v)
+		}
+	}
+	return ""
+}
+
+func dictFirstFloat(d *starlark.Dict, keys ...string) (float64, error) {
+	for _, k := range keys {
+		if v, found, _ := d.Get(starlark.String(k)); found && v != starlark.None {
+			return toFloat(v)
+		}
+	}
+	return 0, errors.New("missing key")
 }
 
 func toStringMatrix(v starlark.Value) ([][]string, error) {
@@ -1417,38 +1645,105 @@ func toStringMatrix(v starlark.Value) ([][]string, error) {
 	return out, nil
 }
 
+var cardHeadingKeys = map[string]bool{
+	"heading": true, "title": true, "name": true, "label": true, "header": true,
+}
+
+var cardItemKeys = []string{
+	"items", "body", "content", "text", "lines", "points", "bullets", "desc", "description", "details",
+}
+
+func extractCardItems(v starlark.Value) []string {
+	if v == nil || v == starlark.None {
+		return nil
+	}
+	if s, ok := v.(starlark.String); ok {
+		raw := string(s)
+		var out []string
+		for _, ln := range strings.Split(raw, "\n") {
+			ln = strings.TrimSpace(ln)
+			if ln != "" {
+				out = append(out, ln)
+			}
+		}
+		return out
+	}
+	sl, _ := toStringSlice(v)
+	var out []string
+	for _, s := range sl {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func toCardSections(v starlark.Value) ([]CardSection, error) {
 	iter, ok := v.(starlark.Iterable)
 	if !ok {
-		return nil, fmt.Errorf("chart.card: sections must be a list of {heading, items} dicts, got %s", v.Type())
+		return nil, fmt.Errorf("chart.card: sections must be a list of {'heading': '...', 'items': ['...']} dicts, got %s", v.Type())
 	}
 	it := iter.Iterate()
 	defer it.Done()
 	var item starlark.Value
 	var out []CardSection
+	totalItems := 0
 	for it.Next(&item) {
-		d, ok := item.(*starlark.Dict)
-		if !ok {
-			continue
-		}
-		var sec CardSection
-		if hv, found, _ := d.Get(starlark.String("heading")); found {
-			if hs, ok := hv.(starlark.String); ok {
-				sec.Heading = string(hs)
-			} else {
-				sec.Heading = hv.String()
+		switch x := item.(type) {
+		case *starlark.Dict:
+			var sec CardSection
+			sec.Heading = dictFirstString(x, "heading", "title", "name", "label", "header")
+			for _, ik := range cardItemKeys {
+				if iv, found, _ := x.Get(starlark.String(ik)); found && iv != starlark.None {
+					sec.Items = extractCardItems(iv)
+					break
+				}
 			}
-		} else if hv, found, _ := d.Get(starlark.String("title")); found {
-			if hs, ok := hv.(starlark.String); ok {
-				sec.Heading = string(hs)
-			} else {
-				sec.Heading = hv.String()
+			// Guard against silent field drops: if dict had unrecognized keys and 0 items, fail loudly.
+			if len(sec.Items) == 0 {
+				var unknown []string
+				for _, k := range x.Keys() {
+					ks := starlarkToString(k)
+					if cardHeadingKeys[ks] {
+						continue
+					}
+					isItemKey := false
+					for _, ik := range cardItemKeys {
+						if ks == ik {
+							isItemKey = true
+							break
+						}
+					}
+					if !isItemKey {
+						unknown = append(unknown, ks)
+					}
+				}
+				if len(unknown) > 0 {
+					return nil, fmt.Errorf("chart.card: unrecognized section key(s) %v; use {'heading': '...', 'items': ['...']}", unknown)
+				}
 			}
+			totalItems += len(sec.Items)
+			out = append(out, sec)
+		case starlark.Indexable:
+			// Also accept 2-element [heading, body_or_items] lists/tuples.
+			if x.Len() >= 2 {
+				sec := CardSection{
+					Heading: starlarkToString(x.Index(0)),
+					Items:   extractCardItems(x.Index(1)),
+				}
+				totalItems += len(sec.Items)
+				out = append(out, sec)
+			}
+		default:
+			return nil, fmt.Errorf("chart.card: each section must be {'heading': '...', 'items': ['...']} or [heading, items], got %s", item.Type())
 		}
-		if iv, found, _ := d.Get(starlark.String("items")); found {
-			sec.Items, _ = toStringSlice(iv)
-		}
-		out = append(out, sec)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("chart.card: sections must be non-empty; pass sections=[{'heading': '...', 'items': ['...']}]")
+	}
+	if totalItems == 0 {
+		return nil, errors.New("chart.card: all sections have empty items; provide non-empty 'items' list (or 'body' text) in each section")
 	}
 	return out, nil
 }
@@ -1485,6 +1780,9 @@ func toFloatSlice(v starlark.Value) ([]float64, error) {
 }
 
 func toStringSlice(v starlark.Value) ([]string, error) {
+	if v == nil || v == starlark.None {
+		return nil, nil
+	}
 	iter, ok := v.(starlark.Iterable)
 	if !ok {
 		return nil, nil
@@ -1494,11 +1792,7 @@ func toStringSlice(v starlark.Value) ([]string, error) {
 	var item starlark.Value
 	var out []string
 	for it.Next(&item) {
-		if s, ok := item.(starlark.String); ok {
-			out = append(out, string(s))
-		} else {
-			out = append(out, item.String())
-		}
+		out = append(out, starlarkToString(item))
 	}
 	return out, nil
 }
@@ -1513,14 +1807,39 @@ func toSeriesSlice(v starlark.Value) ([]Series, error) {
 			if err != nil {
 				return nil, err
 			}
-			name := k.String()
-			if ks, ok := k.(starlark.String); ok {
-				name = string(ks)
-			}
-			out = append(out, Series{Name: name, Values: nums})
+			out = append(out, Series{Name: starlarkToString(k), Values: nums})
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 		return out, nil
+	}
+	// Support list of dicts: [{"name": "A", "values": [1, 2, 3]}, ...]
+	if idx, ok := v.(starlark.Indexable); ok && idx.Len() > 0 {
+		if _, isDict := idx.Index(0).(*starlark.Dict); isDict {
+			out := make([]Series, 0, idx.Len())
+			for i := 0; i < idx.Len(); i++ {
+				d, ok := idx.Index(i).(*starlark.Dict)
+				if !ok {
+					return nil, fmt.Errorf("expected series dict at index %d, got %s", i, idx.Index(i).Type())
+				}
+				name := dictFirstString(d, "name", "label", "title")
+				var vals starlark.Value
+				for _, vk := range []string{"values", "data", "y"} {
+					if vv, found, _ := d.Get(starlark.String(vk)); found {
+						vals = vv
+						break
+					}
+				}
+				if vals == nil {
+					return nil, fmt.Errorf("series dict %q missing 'values' key", name)
+				}
+				nums, err := toFloatSlice(vals)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, Series{Name: name, Values: nums})
+			}
+			return out, nil
+		}
 	}
 	nums, err := toFloatSlice(v)
 	if err != nil {

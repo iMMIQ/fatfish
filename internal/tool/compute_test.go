@@ -103,14 +103,14 @@ chart.line(
 	}); err == nil {
 		t.Fatalf("expected error for NaN chart data")
 	}
-	// Chart count per compute call must be capped.
+	// Chart count per compute call must be capped (top-level for loop must execute and hit chart cap).
 	if _, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
 		Code: `
 for i in range(6):
     chart.line(title="t", labels=["a"], data=[1])
 `,
-	}); err == nil {
-		t.Fatalf("expected error when exceeding max charts per compute call")
+	}); err == nil || !strings.Contains(err.Error(), "maximum of 4 charts") {
+		t.Fatalf("expected max charts cap error, got %v", err)
 	}
 }
 
@@ -210,5 +210,94 @@ chart.card(
 		if b.Dx() < 600 || b.Dy() < 200 {
 			t.Fatalf("unexpected PNG[%d] dimensions: %v", i, b)
 		}
+	}
+	if !strings.Contains(res.TextForLLM, "2 sections, 4 items") {
+		t.Fatalf("expected card render receipt with section/item counts, got %q", res.TextForLLM)
+	}
+}
+
+func TestChartCardAliasesAndBlankGuard(t *testing.T) {
+	fontPath := filepath.Join("..", "..", "assets", "fonts", "NotoSansSC-Regular.ttf")
+	ct := NewComputeTool(fontPath, 500000, 3)
+
+	// 1) LLM commonly passes {"title": ..., "body": ...} or single multiline string.
+	res, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
+		Code: `
+chart.card(
+    title="一日游测试 🍮✅",
+    subtitle="⚠️ 含 emoji 清洗测试",
+    sections=[
+        {"title": "上午行程", "body": "09:00 白塔公园\n10:30 广佑寺"},
+        {"name": "中午吃饭", "content": ["马家火勺", "三星羊汤"]},
+        ["下午", "博物馆 + 纪念馆"],
+    ],
+    footer="避坑：❌ 周一闭馆 ⭐ 建议上午逛室外"
+)
+`,
+	})
+	if err != nil {
+		t.Fatalf("chart.card alias call failed: %v", err)
+	}
+	if len(res.DirectMedia) != 1 {
+		t.Fatalf("expected 1 card PNG, got %d", len(res.DirectMedia))
+	}
+	if !strings.Contains(res.TextForLLM, "3 sections, 5 items") {
+		t.Fatalf("expected 3 sections, 5 items in receipt, got %q", res.TextForLLM)
+	}
+
+	// 2) Unrecognized keys with empty items must fail loudly (never silently emit blank boxes).
+	if _, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
+		Code: `chart.card(title="空卡", sections=[{"title": "核心层", "unknown_field": "abc"}])`,
+	}); err == nil || !strings.Contains(err.Error(), "unrecognized section key") {
+		t.Fatalf("expected unrecognized key error, got %v", err)
+	}
+
+	// 3) All-empty items must fail loudly.
+	if _, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
+		Code: `chart.card(title="空卡", sections=[{"heading": "核心层"}])`,
+	}); err == nil || !strings.Contains(err.Error(), "empty items") {
+		t.Fatalf("expected empty items error, got %v", err)
+	}
+}
+
+func TestTopLevelControlAndColumnarKline(t *testing.T) {
+	fontPath := filepath.Join("..", "..", "assets", "fonts", "NotoSansSC-Regular.ttf")
+	ct := NewComputeTool(fontPath, 500000, 3)
+
+	// Top-level for loop + columnar chart.kline (dates/open/high/low/close/volume).
+	res, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
+		Code: `
+dates = ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05"]
+o = [10, 12, 15, 14, 16]
+h = [14, 16, 18, 17, 20]
+l = [9, 11, 13, 12, 15]
+c = [12, 15, 14, 16, 19]
+v = []
+for i in range(len(dates)):
+    v.append((i + 1) * 100)
+chart.kline(title="测试K线", subtitle="列式参数+顶层循环", dates=dates, open=o, high=h, low=l, close=c, volume=v)
+chart.pie(title="占比测试", labels=["🍮 A项", "✅ B项", "C项"], data=[50, 30, 20])
+`,
+	})
+	if err != nil {
+		t.Fatalf("top-level control / columnar kline failed: %v", err)
+	}
+	if len(res.DirectMedia) != 2 {
+		t.Fatalf("expected 2 PNGs (kline + pie), got %d", len(res.DirectMedia))
+	}
+	if !strings.Contains(res.TextForLLM, "5 candles") || !strings.Contains(res.TextForLLM, "3 slices") {
+		t.Fatalf("unexpected receipt: %q", res.TextForLLM)
+	}
+}
+
+func TestSanitizeEmojiAndMissingGlyphs(t *testing.T) {
+	fontPath := filepath.Join("..", "..", "assets", "fonts", "NotoSansSC-Regular.ttf")
+	r := NewChartRenderer(fontPath)
+	got := r.sanitizeText("2. 🍮布丁家 ✅通过 ❌失败 ⚠️注意 ⭐精选")
+	if strings.ContainsRune(got, '🍮') {
+		t.Fatalf("unsupported emoji 🍮 should be stripped, got %q", got)
+	}
+	if !strings.Contains(got, "布丁家") || !strings.Contains(got, "[!]注意") {
+		t.Fatalf("unexpected sanitized output: %q", got)
 	}
 }

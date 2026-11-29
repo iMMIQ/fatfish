@@ -9,10 +9,12 @@ import (
 	"image/draw"
 	"image/png"
 	"math"
+	"strings"
 	"sync"
 
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/fixed"
 
 	"github.com/iMMIQ/fatfish/internal/fontcache"
@@ -62,6 +64,89 @@ func (c *ChartRenderer) newFace(size float64) (font.Face, error) {
 	})
 }
 
+var emojiTextReplacements = map[rune]string{
+	'✅': "✓",
+	'☑': "✓",
+	'✔': "✓",
+	'❌': "×",
+	'❎': "×",
+	'✖': "×",
+	'⚠': "[!]",
+	'⭐': "★",
+	'🌟': "★",
+	'➡': "→",
+	'⬅': "←",
+	'⬆': "↑",
+	'⬇': "↓",
+}
+
+// sanitizeText maps common indicator emojis to NotoSansSC-supported symbols and strips
+// variation selectors, ZWJ sequences, and any rune whose glyph is missing from the loaded
+// font (preventing ugly tofu boxes ☒ in rendered charts and cards).
+func (c *ChartRenderer) sanitizeText(s string) string {
+	if s == "" {
+		return ""
+	}
+	f, err := c.loadFont()
+	if err != nil {
+		return s
+	}
+	var buf sfnt.Buffer
+	hasGlyph := func(r rune) bool {
+		idx, gerr := f.GlyphIndex(&buf, r)
+		return gerr == nil && idx != 0
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := false
+	for _, r := range s {
+		// Drop invisible joiners / variation selectors / emoji skin tone modifiers.
+		if r == '\uFE0E' || r == '\uFE0F' || r == '\u200D' || r == '\u200B' || (r >= 0x1F3FB && r <= 0x1F3FF) {
+			continue
+		}
+		if r == '\n' {
+			b.WriteRune('\n')
+			lastSpace = false
+			continue
+		}
+		if r == '\r' {
+			continue
+		}
+		if r == '\t' {
+			r = ' '
+		}
+		if r == ' ' {
+			if !lastSpace {
+				b.WriteRune(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if repl, ok := emojiTextReplacements[r]; ok {
+			// Verify every rune in replacement is supported; otherwise fallback safely.
+			allOK := true
+			for _, rr := range repl {
+				if !hasGlyph(rr) {
+					allOK = false
+					break
+				}
+			}
+			if allOK {
+				b.WriteString(repl)
+				lastSpace = false
+				continue
+			}
+		}
+		if hasGlyph(r) {
+			b.WriteRune(r)
+			lastSpace = false
+		}
+		// Else: missing glyph (e.g. unsupported emoji like 🍮), drop cleanly without tofu.
+	}
+	return strings.TrimSpace(b.String())
+}
+
 var chartPalette = []color.RGBA{
 	{R: 37, G: 99, B: 235, A: 255},  // blue
 	{R: 220, G: 38, B: 38, A: 255},  // red
@@ -108,14 +193,15 @@ func (c *ChartRenderer) RenderLineOrBar(kind, title string, labels []string, ser
 	defer axisFace.Close()
 
 	// Title
-	drawText(img, titleFace, title, padL, 38, color.RGBA{17, 24, 39, 255})
+	title = c.sanitizeText(title)
+	drawTextSemiBold(img, titleFace, title, padL, 38, color.RGBA{17, 24, 39, 255})
 
 	// Legend
 	lx := padL
 	for si, s := range series {
 		col := chartPalette[si%len(chartPalette)]
 		fillRect(img, lx, 48, lx+14, 58, col)
-		name := s.Name
+		name := c.sanitizeText(s.Name)
 		if name == "" {
 			name = fmt.Sprintf("Series %d", si+1)
 		}
@@ -213,9 +299,9 @@ func (c *ChartRenderer) RenderLineOrBar(kind, title string, labels []string, ser
 				}
 				py := yToPx(v)
 				if kind != "scatter" && i > 0 {
-					drawThickLine(img, prevX, prevY, px, py, 2, col)
+					drawThickLineAA(img, float64(prevX), float64(prevY), float64(px), float64(py), 2.4, col)
 				}
-				fillCircle(img, px, py, 4, col)
+				fillCircleAA(img, float64(px), float64(py), 4.0, col)
 				prevX, prevY = px, py
 			}
 		}
@@ -228,8 +314,10 @@ func (c *ChartRenderer) RenderLineOrBar(kind, title string, labels []string, ser
 	}
 	for i := 0; i < maxN; i += step {
 		lbl := fmt.Sprintf("%d", i+1)
-		if i < len(labels) && labels[i] != "" {
-			lbl = labels[i]
+		if i < len(labels) {
+			if cleanLbl := c.sanitizeText(labels[i]); cleanLbl != "" {
+				lbl = cleanLbl
+			}
 		}
 		var px int
 		if kind == "bar" {
@@ -282,34 +370,71 @@ func (c *ChartRenderer) RenderPie(title string, labels []string, values []float6
 	}
 	defer lblFace.Close()
 
-	drawText(img, titleFace, title, 40, 42, color.RGBA{17, 24, 39, 255})
+	title = c.sanitizeText(title)
+	drawTextSemiBold(img, titleFace, title, 40, 42, color.RGBA{17, 24, 39, 255})
 
 	cx, cy, r := 250, 275, 165
-	// Precompute cumulative angles
+	// Precompute cumulative angles (start at -pi/2 = 12 o'clock for nicer visual balance).
 	angles := make([]float64, len(values)+1)
 	acc := 0.0
+	activeSlices := 0
 	for i, v := range values {
 		if v > 0 {
 			acc += v / total * 2 * math.Pi
+			activeSlices++
 		}
 		angles[i+1] = acc
 	}
-	for y := cy - r; y <= cy+r; y++ {
-		for x := cx - r; x <= cx+r; x++ {
-			dx, dy := float64(x-cx), float64(y-cy)
-			if dx*dx+dy*dy > float64(r*r) {
-				continue
-			}
-			ang := math.Atan2(dy, dx)
-			if ang < 0 {
-				ang += 2 * math.Pi
-			}
-			for i := 0; i < len(values); i++ {
-				if ang >= angles[i] && ang <= angles[i+1] {
-					img.SetRGBA(x, y, chartPalette[i%len(chartPalette)])
-					break
+	// 3x3 subpixel supersampling for crisp anti-aliased circle edge and wedge boundaries.
+	const ss = 3
+	const invSS = 1.0 / float64(ss)
+	const invSS2 = 1.0 / float64(ss*ss)
+	r2 := float64(r * r)
+	bgWhite := color.RGBA{255, 255, 255, 255}
+	for y := cy - r - 1; y <= cy+r+1; y++ {
+		for x := cx - r - 1; x <= cx+r+1; x++ {
+			var sumR, sumG, sumB float64
+			for sy := 0; sy < ss; sy++ {
+				dy := (float64(y) + (float64(sy)+0.5)*invSS - 0.5) - float64(cy)
+				for sx := 0; sx < ss; sx++ {
+					dx := (float64(x) + (float64(sx)+0.5)*invSS - 0.5) - float64(cx)
+					col := bgWhite
+					if dx*dx+dy*dy <= r2 {
+						ang := math.Atan2(dy, dx) + math.Pi/2
+						if ang < 0 {
+							ang += 2 * math.Pi
+						}
+						if ang >= 2*math.Pi {
+							ang -= 2 * math.Pi
+						}
+						for i := 0; i < len(values); i++ {
+							if values[i] > 0 && ang >= angles[i] && ang <= angles[i+1] {
+								col = chartPalette[i%len(chartPalette)]
+								break
+							}
+						}
+					}
+					sumR += float64(col.R)
+					sumG += float64(col.G)
+					sumB += float64(col.B)
 				}
 			}
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8(math.Round(sumR * invSS2)),
+				G: uint8(math.Round(sumG * invSS2)),
+				B: uint8(math.Round(sumB * invSS2)),
+				A: 255,
+			})
+		}
+	}
+	// Clean thin white dividers between slices when >= 2 slices.
+	if activeSlices >= 2 {
+		for i := 0; i < len(values); i++ {
+			if values[i] <= 0 {
+				continue
+			}
+			a := angles[i] - math.Pi/2
+			drawThickLineAA(img, float64(cx), float64(cy), float64(cx)+float64(r+1)*math.Cos(a), float64(cy)+float64(r+1)*math.Sin(a), 1.6, bgWhite)
 		}
 	}
 
@@ -322,8 +447,10 @@ func (c *ChartRenderer) RenderPie(title string, labels []string, values []float6
 		col := chartPalette[i%len(chartPalette)]
 		fillRect(img, lx, ly-11, lx+14, ly+3, col)
 		name := fmt.Sprintf("Item %d", i+1)
-		if i < len(labels) && labels[i] != "" {
-			name = labels[i]
+		if i < len(labels) {
+			if cleanName := c.sanitizeText(labels[i]); cleanName != "" {
+				name = cleanName
+			}
 		}
 		txt := fmt.Sprintf("%s: %.1f%% (%s)", name, v/total*100, formatNum(v))
 		drawText(img, lblFace, txt, lx+22, ly, color.RGBA{31, 41, 55, 255})
@@ -388,7 +515,9 @@ func (c *ChartRenderer) RenderKlineWithSubtitle(title, subtitle string, candles 
 	defer smallFace.Close()
 
 	// Title & subtitle
-	drawText(img, titleFace, title, padL, 34, color.RGBA{17, 24, 39, 255})
+	title = c.sanitizeText(title)
+	subtitle = c.sanitizeText(subtitle)
+	drawTextSemiBold(img, titleFace, title, padL, 34, color.RGBA{17, 24, 39, 255})
 	if subtitle != "" {
 		drawText(img, axisFace, subtitle, padL, 54, color.RGBA{75, 85, 99, 255})
 	}
@@ -544,7 +673,7 @@ func (c *ChartRenderer) RenderKlineWithSubtitle(title, subtitle string, candles 
 		}
 
 		if i%lblStep == 0 && cd.Label != "" {
-			lbl := cd.Label
+			lbl := c.sanitizeText(cd.Label)
 			if len(lbl) == 10 && lbl[4] == '-' && lbl[7] == '-' {
 				lbl = lbl[5:] // compact MM-DD
 			}
@@ -566,8 +695,7 @@ func (c *ChartRenderer) RenderKlineWithSubtitle(title, subtitle string, candles 
 			cx := padL + int((float64(i)+0.5)*stepW)
 			cy := yToPx(v)
 			if prevValid {
-				drawLine(img, prevX, prevY, cx, cy, col)
-				drawLine(img, prevX, prevY+1, cx, cy+1, col)
+				drawThickLineAA(img, float64(prevX), float64(prevY), float64(cx), float64(cy), 1.6, col)
 			}
 			prevX, prevY = cx, cy
 			prevValid = true
@@ -673,7 +801,8 @@ func (c *ChartRenderer) RenderCompare(title string, labels []string, series []Se
 	}
 	defer axisFace.Close()
 
-	drawText(img, titleFace, title, padL, 36, color.RGBA{17, 24, 39, 255})
+	title = c.sanitizeText(title)
+	drawTextSemiBold(img, titleFace, title, padL, 36, color.RGBA{17, 24, 39, 255})
 
 	// Legend with final return %
 	lx := padL
@@ -681,7 +810,11 @@ func (c *ChartRenderer) RenderCompare(title string, labels []string, series []Se
 		col := chartPalette[si%len(chartPalette)]
 		fillRect(img, lx, 50, lx+14, 58, col)
 		last := s.Values[len(s.Values)-1]
-		lbl := fmt.Sprintf("%s (%+.1f%%)", s.Name, last)
+		name := c.sanitizeText(s.Name)
+		if name == "" {
+			name = fmt.Sprintf("Series %d", si+1)
+		}
+		lbl := fmt.Sprintf("%s (%+.1f%%)", name, last)
 		drawText(img, axisFace, lbl, lx+20, 59, color.RGBA{31, 41, 55, 255})
 		lx += 28 + textWidth(axisFace, lbl) + 12
 	}
@@ -742,12 +875,12 @@ func (c *ChartRenderer) RenderCompare(title string, labels []string, series []Se
 			}
 			py := yToPx(v)
 			if i > 0 {
-				drawThickLine(img, prevX, prevY, px, py, 2, col)
+				drawThickLineAA(img, float64(prevX), float64(prevY), float64(px), float64(py), 2.4, col)
 			}
 			prevX, prevY = px, py
 		}
 		lastVal := s.Values[len(s.Values)-1]
-		fillCircle(img, prevX, prevY, 3, col)
+		fillCircleAA(img, float64(prevX), float64(prevY), 3.5, col)
 		drawText(img, axisFace, fmt.Sprintf("%+.1f%%", lastVal), W-padR+8, prevY+4, col)
 	}
 
@@ -757,10 +890,12 @@ func (c *ChartRenderer) RenderCompare(title string, labels []string, series []Se
 	}
 	for i := 0; i < maxN; i += step {
 		lbl := fmt.Sprintf("%d", i+1)
-		if i < len(labels) && labels[i] != "" {
-			lbl = labels[i]
-			if len(lbl) == 10 && lbl[4] == '-' && lbl[7] == '-' {
-				lbl = lbl[5:]
+		if i < len(labels) {
+			if cleanLbl := c.sanitizeText(labels[i]); cleanLbl != "" {
+				lbl = cleanLbl
+				if len(lbl) == 10 && lbl[4] == '-' && lbl[7] == '-' {
+					lbl = lbl[5:]
+				}
 			}
 		}
 		var px int
@@ -847,6 +982,118 @@ func drawText(img *image.RGBA, face font.Face, s string, x, y int, col color.RGB
 		Dot:  fixed.P(x, y),
 	}
 	d.DrawString(s)
+}
+
+// drawTextSemiBold simulates a crisp medium/semibold weight for titles and section headings
+// using subpixel horizontal reinforcement without requiring a separate Bold TTF asset.
+func drawTextSemiBold(img *image.RGBA, face font.Face, s string, x, y int, col color.RGBA) {
+	drawText(img, face, s, x, y, col)
+	soft := color.NRGBA{R: col.R, G: col.G, B: col.B, A: 110}
+	d := &font.Drawer{
+		Dst:  img,
+		Src:  image.NewUniform(soft),
+		Face: face,
+		Dot:  fixed.Point26_6{X: fixed.I(x) + 38, Y: fixed.I(y)}, // ~0.6px shift
+	}
+	d.DrawString(s)
+}
+
+func blendPixel(img *image.RGBA, x, y int, col color.RGBA, alpha float64) {
+	if alpha <= 0 {
+		return
+	}
+	if !image.Pt(x, y).In(img.Bounds()) {
+		return
+	}
+	if alpha >= 1 {
+		img.SetRGBA(x, y, col)
+		return
+	}
+	dst := img.RGBAAt(x, y)
+	inv := 1.0 - alpha
+	img.SetRGBA(x, y, color.RGBA{
+		R: uint8(math.Round(float64(col.R)*alpha + float64(dst.R)*inv)),
+		G: uint8(math.Round(float64(col.G)*alpha + float64(dst.G)*inv)),
+		B: uint8(math.Round(float64(col.B)*alpha + float64(dst.B)*inv)),
+		A: 255,
+	})
+}
+
+func fillCircleAA(img *image.RGBA, cx, cy, r float64, col color.RGBA) {
+	minX := int(math.Floor(cx - r - 1))
+	maxX := int(math.Ceil(cx + r + 1))
+	minY := int(math.Floor(cy - r - 1))
+	maxY := int(math.Ceil(cy + r + 1))
+	for y := minY; y <= maxY; y++ {
+		dy := float64(y) - cy
+		for x := minX; x <= maxX; x++ {
+			dx := float64(x) - cx
+			dist := math.Hypot(dx, dy)
+			alpha := r + 0.5 - dist
+			if alpha > 0 {
+				if alpha > 1 {
+					alpha = 1
+				}
+				blendPixel(img, x, y, col, alpha)
+			}
+		}
+	}
+}
+
+// drawThickLineAA renders an anti-aliased line segment of thickness `width` pixels
+// using exact point-to-segment distance coverage over a tight bounding box.
+func drawThickLineAA(img *image.RGBA, x0, y0, x1, y1, width float64, col color.RGBA) {
+	halfW := width * 0.5
+	pad := math.Ceil(halfW + 1.5)
+	minX := int(math.Floor(math.Min(x0, x1) - pad))
+	maxX := int(math.Ceil(math.Max(x0, x1) + pad))
+	minY := int(math.Floor(math.Min(y0, y1) - pad))
+	maxY := int(math.Ceil(math.Max(y0, y1) + pad))
+
+	b := img.Bounds()
+	if minX < b.Min.X {
+		minX = b.Min.X
+	}
+	if maxX >= b.Max.X {
+		maxX = b.Max.X - 1
+	}
+	if minY < b.Min.Y {
+		minY = b.Min.Y
+	}
+	if maxY >= b.Max.Y {
+		maxY = b.Max.Y - 1
+	}
+
+	dx := x1 - x0
+	dy := y1 - y0
+	lenSq := dx*dx + dy*dy
+	if lenSq == 0 {
+		fillCircleAA(img, x0, y0, halfW, col)
+		return
+	}
+	invLenSq := 1.0 / lenSq
+	for y := minY; y <= maxY; y++ {
+		py := float64(y)
+		for x := minX; x <= maxX; x++ {
+			px := float64(x)
+			t := ((px-x0)*dx + (py-y0)*dy) * invLenSq
+			if t < 0 {
+				t = 0
+			} else if t > 1 {
+				t = 1
+			}
+			projX := x0 + t*dx
+			projY := y0 + t*dy
+			dist := math.Hypot(px-projX, py-projY)
+			alpha := halfW + 0.5 - dist
+			if alpha > 0 {
+				if alpha > 1 {
+					alpha = 1
+				}
+				blendPixel(img, x, y, col, alpha)
+			}
+		}
+	}
 }
 
 func textWidth(face font.Face, s string) int {

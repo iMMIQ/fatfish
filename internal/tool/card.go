@@ -19,38 +19,63 @@ type CardSection struct {
 	Items   []string
 }
 
+// RenderStats summarizes what was actually rendered into a table/card PNG so the
+// calling LLM gets accurate feedback (and knows immediately if content was truncated).
+type RenderStats struct {
+	Sections  int
+	Items     int
+	Rows      int
+	Cols      int
+	Truncated bool
+}
+
 // RenderTable renders a clean, CJK-wrapped side-by-side comparison table PNG (ideal for
 // product/plan/spec comparisons in chat without wall-of-text spam).
 // highlightCol >= 0 tints that column (0-based) as the recommended option.
 func (c *ChartRenderer) RenderTable(title, subtitle string, headers []string, rows [][]string, highlightCol int) ([]byte, error) {
+	b, _, err := c.RenderTableWithStats(title, subtitle, headers, rows, highlightCol)
+	return b, err
+}
+
+// RenderTableWithStats renders a comparison table PNG and returns rendering statistics.
+func (c *ChartRenderer) RenderTableWithStats(title, subtitle string, headers []string, rows [][]string, highlightCol int) ([]byte, RenderStats, error) {
+	var stats RenderStats
 	if len(headers) == 0 {
-		return nil, errors.New("chart.table: headers must be non-empty")
+		return nil, stats, errors.New("chart.table: headers must be non-empty")
+	}
+	if len(rows) == 0 {
+		return nil, stats, errors.New("chart.table: rows must be non-empty")
 	}
 	if len(headers) > 7 {
 		headers = headers[:7]
+		stats.Truncated = true
 	}
-	if len(rows) > 20 {
-		rows = rows[:20]
+	if len(rows) > 25 {
+		rows = rows[:25]
+		stats.Truncated = true
 	}
 
-	titleFace, err := c.newFace(22)
+	title = c.sanitizeText(title)
+	subtitle = c.sanitizeText(subtitle)
+
+	titleFace, err := c.newFace(23)
 	if err != nil {
-		return nil, err
+		return nil, stats, err
 	}
 	defer titleFace.Close()
-	subFace, err := c.newFace(13)
+	subFace, err := c.newFace(13.5)
 	if err != nil {
-		return nil, err
+		return nil, stats, err
 	}
 	defer subFace.Close()
-	headFace, err := c.newFace(14)
+	headFace, err := c.newFace(14.5)
 	if err != nil {
-		return nil, err
+		return nil, stats, err
 	}
 	defer headFace.Close()
-	bodyFace, err := c.newFace(13)
+	bodyFace, err := c.newFace(13.5)
 	if err != nil {
-		return nil, err
+		return nil, stats, err
 	}
 	defer bodyFace.Close()
 
@@ -58,13 +83,14 @@ func (c *ChartRenderer) RenderTable(title, subtitle string, headers []string, ro
 		outerPad = 28
 		cellPadX = 14
 		cellPadY = 10
-		lineH    = 20
-		headH    = 40
+		lineH    = 21
+		headH    = 42
 	)
 	nCols := len(headers)
-	tableW := 860
+	stats.Cols = nCols
+	tableW := 880
 	if nCols >= 5 {
-		tableW = 960
+		tableW = 980
 	}
 	W := tableW + outerPad*2
 
@@ -96,7 +122,11 @@ func (c *ChartRenderer) RenderTable(title, subtitle string, headers []string, ro
 	wrappedHeaders := make([][]string, nCols)
 	maxHeadLines := 1
 	for ci, h := range headers {
-		wrappedHeaders[ci] = wrapTextToWidth(headFace, strings.TrimSpace(h), colW[ci]-cellPadX*2, 2)
+		lines, trunc := wrapTextToWidthTracked(headFace, c.sanitizeText(h), colW[ci]-cellPadX*2, 2)
+		if trunc {
+			stats.Truncated = true
+		}
+		wrappedHeaders[ci] = lines
 		if len(wrappedHeaders[ci]) > maxHeadLines {
 			maxHeadLines = len(wrappedHeaders[ci])
 		}
@@ -112,9 +142,12 @@ func (c *ChartRenderer) RenderTable(title, subtitle string, headers []string, ro
 		for ci := 0; ci < nCols; ci++ {
 			cell := ""
 			if ci < len(r) {
-				cell = strings.TrimSpace(r[ci])
+				cell = c.sanitizeText(r[ci])
 			}
-			lines := wrapTextToWidth(bodyFace, cell, colW[ci]-cellPadX*2, 5)
+			lines, trunc := wrapTextToWidthTracked(bodyFace, cell, colW[ci]-cellPadX*2, 6)
+			if trunc {
+				stats.Truncated = true
+			}
 			if len(lines) == 0 {
 				lines = []string{""}
 			}
@@ -124,20 +157,21 @@ func (c *ChartRenderer) RenderTable(title, subtitle string, headers []string, ro
 			}
 		}
 		rh := maxLines*lineH + cellPadY*2
-		if rh < 36 {
-			rh = 36
+		if rh < 38 {
+			rh = 38
 		}
 		rowHeights[ri] = rh
 		totalRowsH += rh
 	}
 
-	bannerH := 64
-	if strings.TrimSpace(subtitle) != "" {
-		bannerH = 84
+	bannerH := 66
+	if subtitle != "" {
+		bannerH = 88
 	}
 	H := outerPad + bannerH + 14 + headerRowH + totalRowsH + outerPad
-	if H > 2200 {
-		H = 2200
+	if H > 3000 {
+		H = 3000
+		stats.Truncated = true
 	}
 
 	bgCol := color.RGBA{248, 250, 252, 255}
@@ -162,14 +196,14 @@ func (c *ChartRenderer) RenderTable(title, subtitle string, headers []string, ro
 	// Left accent strip on header banner.
 	fillRect(img, outerPad, outerPad+6, outerPad+5, outerPad+bannerH-8, accentCol)
 
-	titleLines := wrapTextToWidth(titleFace, strings.TrimSpace(title), tableW-24, 1)
+	titleLines := wrapTextToWidth(titleFace, title, tableW-24, 1)
 	if len(titleLines) > 0 {
-		drawText(img, titleFace, titleLines[0], outerPad+18, outerPad+32, textDark)
+		drawTextSemiBold(img, titleFace, titleLines[0], outerPad+18, outerPad+34, textDark)
 	}
-	if sub := strings.TrimSpace(subtitle); sub != "" {
-		subLines := wrapTextToWidth(subFace, sub, tableW-24, 1)
+	if subtitle != "" {
+		subLines := wrapTextToWidth(subFace, subtitle, tableW-24, 1)
 		if len(subLines) > 0 {
-			drawText(img, subFace, subLines[0], outerPad+18, outerPad+58, textMuted)
+			drawText(img, subFace, subLines[0], outerPad+18, outerPad+61, textMuted)
 		}
 	}
 
@@ -183,18 +217,21 @@ func (c *ChartRenderer) RenderTable(title, subtitle string, headers []string, ro
 		}
 		fillRect(img, curX, curY, curX+colW[ci]-1, curY+headerRowH-1, bg)
 		for li, ln := range wrappedHeaders[ci] {
-			drawText(img, headFace, ln, curX+cellPadX, curY+cellPadY+15+li*lineH, textWhite)
+			drawTextSemiBold(img, headFace, ln, curX+cellPadX, curY+cellPadY+16+li*lineH, textWhite)
 		}
 		curX += colW[ci]
 	}
 	curY += headerRowH
 
 	// Draw body rows.
+	renderedRows := 0
 	for ri := range rows {
 		rh := rowHeights[ri]
 		if curY+rh > H-outerPad+4 {
+			stats.Truncated = true
 			break
 		}
+		renderedRows++
 		curX = outerPad
 		for ci := 0; ci < nCols; ci++ {
 			bg := cardCol
@@ -213,7 +250,11 @@ func (c *ChartRenderer) RenderTable(title, subtitle string, headers []string, ro
 				txtCol = color.RGBA{30, 41, 59, 255}
 			}
 			for li, ln := range wrappedRows[ri][ci] {
-				drawText(img, bodyFace, ln, curX+cellPadX, curY+cellPadY+14+li*lineH, txtCol)
+				if ci == 0 {
+					drawTextSemiBold(img, bodyFace, ln, curX+cellPadX, curY+cellPadY+15+li*lineH, txtCol)
+				} else {
+					drawText(img, bodyFace, ln, curX+cellPadX, curY+cellPadY+15+li*lineH, txtCol)
+				}
 			}
 			// Vertical column divider.
 			if ci > 0 {
@@ -225,51 +266,64 @@ func (c *ChartRenderer) RenderTable(title, subtitle string, headers []string, ro
 		drawLine(img, outerPad, curY+rh-1, outerPad+tableW-1, curY+rh-1, borderCol)
 		curY += rh
 	}
+	stats.Rows = renderedRows
 	drawRectBorder(img, outerPad, outerPad+bannerH+10, outerPad+tableW-1, curY-1, borderCol)
 
 	var out bytes.Buffer
 	if err := png.Encode(&out, img); err != nil {
-		return nil, err
+		return nil, stats, err
 	}
-	return out.Bytes(), nil
+	return out.Bytes(), stats, nil
 }
 
 // RenderCard renders a structured multi-section guide / itinerary / checklist PNG card
 // with CJK wrapping, section badges, and an optional tips/pitfalls footer.
 func (c *ChartRenderer) RenderCard(title, subtitle string, sections []CardSection, footer string) ([]byte, error) {
+	b, _, err := c.RenderCardWithStats(title, subtitle, sections, footer)
+	return b, err
+}
+
+// RenderCardWithStats renders a multi-section guide card PNG and returns rendering statistics.
+func (c *ChartRenderer) RenderCardWithStats(title, subtitle string, sections []CardSection, footer string) ([]byte, RenderStats, error) {
+	var stats RenderStats
 	if len(sections) == 0 {
-		return nil, errors.New("chart.card: sections must be non-empty")
+		return nil, stats, errors.New("chart.card: sections must be non-empty")
 	}
-	if len(sections) > 10 {
-		sections = sections[:10]
+	if len(sections) > 12 {
+		sections = sections[:12]
+		stats.Truncated = true
 	}
 
-	titleFace, err := c.newFace(22)
+	title = c.sanitizeText(title)
+	subtitle = c.sanitizeText(subtitle)
+	footer = c.sanitizeText(footer)
+
+	titleFace, err := c.newFace(24)
 	if err != nil {
-		return nil, err
+		return nil, stats, err
 	}
 	defer titleFace.Close()
-	subFace, err := c.newFace(13)
+	subFace, err := c.newFace(13.5)
 	if err != nil {
-		return nil, err
+		return nil, stats, err
 	}
 	defer subFace.Close()
-	secFace, err := c.newFace(15)
+	secFace, err := c.newFace(16)
 	if err != nil {
-		return nil, err
+		return nil, stats, err
 	}
 	defer secFace.Close()
-	bodyFace, err := c.newFace(13)
+	bodyFace, err := c.newFace(14.5)
 	if err != nil {
-		return nil, err
+		return nil, stats, err
 	}
 	defer bodyFace.Close()
 
 	const (
-		W        = 880
+		W        = 900
 		outerPad = 28
-		innerPad = 20
-		lineH    = 21
+		innerPad = 22
+		lineH    = 23
 	)
 	contentW := W - outerPad*2 - innerPad*2
 
@@ -281,17 +335,20 @@ func (c *ChartRenderer) RenderCard(title, subtitle string, sections []CardSectio
 	laid := make([]layoutSection, 0, len(sections))
 	totalSecH := 0
 	for _, s := range sections {
-		ls := layoutSection{heading: strings.TrimSpace(s.Heading)}
+		ls := layoutSection{heading: c.sanitizeText(s.Heading)}
 		h := 16 // top padding
 		if ls.heading != "" {
-			h += 28
+			h += 30
 		}
 		for _, it := range s.Items {
-			it = strings.TrimSpace(it)
+			it = c.sanitizeText(it)
 			if it == "" {
 				continue
 			}
-			wrapped := wrapTextToWidth(bodyFace, "• "+it, contentW-12, 5)
+			wrapped, trunc := wrapTextToWidthTracked(bodyFace, "• "+it, contentW-12, 8)
+			if trunc {
+				stats.Truncated = true
+			}
 			ls.items = append(ls.items, wrapped)
 			h += len(wrapped)*lineH + 6
 		}
@@ -301,19 +358,23 @@ func (c *ChartRenderer) RenderCard(title, subtitle string, sections []CardSectio
 		totalSecH += h + 12
 	}
 
-	footerLines := wrapTextToWidth(subFace, strings.TrimSpace(footer), contentW-16, 6)
+	footerLines, footerTrunc := wrapTextToWidthTracked(subFace, footer, contentW-16, 8)
+	if footerTrunc {
+		stats.Truncated = true
+	}
 	footerH := 0
 	if len(footerLines) > 0 {
-		footerH = len(footerLines)*19 + 24
+		footerH = len(footerLines)*20 + 24
 	}
 
-	headerH := 76
-	if strings.TrimSpace(subtitle) != "" {
-		headerH = 98
+	headerH := 80
+	if subtitle != "" {
+		headerH = 104
 	}
 	H := outerPad + headerH + 14 + totalSecH + footerH + outerPad
-	if H > 2800 {
-		H = 2800
+	if H > 3600 {
+		H = 3600
+		stats.Truncated = true
 	}
 
 	bgCol := color.RGBA{241, 245, 249, 255}
@@ -335,29 +396,32 @@ func (c *ChartRenderer) RenderCard(title, subtitle string, sections []CardSectio
 	// Header banner.
 	fillRect(img, outerPad, outerPad, W-outerPad, outerPad+headerH, headerBg)
 	fillRect(img, outerPad, outerPad+headerH-4, W-outerPad, outerPad+headerH, badgeCol)
-	tLines := wrapTextToWidth(titleFace, strings.TrimSpace(title), W-outerPad*2-innerPad*2, 1)
+	tLines := wrapTextToWidth(titleFace, title, W-outerPad*2-innerPad*2, 1)
 	if len(tLines) > 0 {
-		drawText(img, titleFace, tLines[0], outerPad+innerPad, outerPad+40, textWhite)
+		drawTextSemiBold(img, titleFace, tLines[0], outerPad+innerPad, outerPad+44, textWhite)
 	}
-	if sub := strings.TrimSpace(subtitle); sub != "" {
-		sLines := wrapTextToWidth(subFace, sub, W-outerPad*2-innerPad*2, 1)
+	if subtitle != "" {
+		sLines := wrapTextToWidth(subFace, subtitle, W-outerPad*2-innerPad*2, 1)
 		if len(sLines) > 0 {
-			drawText(img, subFace, sLines[0], outerPad+innerPad, outerPad+68, textSubWhite)
+			drawText(img, subFace, sLines[0], outerPad+innerPad, outerPad+74, textSubWhite)
 		}
 	}
 
 	curY := outerPad + headerH + 14
 	for si, ls := range laid {
 		if curY+ls.height > H-outerPad {
+			stats.Truncated = true
 			break
 		}
+		stats.Sections++
+		stats.Items += len(ls.items)
 		fillRect(img, outerPad, curY, W-outerPad, curY+ls.height, cardBg)
 		drawRectBorder(img, outerPad, curY, W-outerPad, curY+ls.height, borderCol)
 		// Section color accent bar on left edge.
 		secCol := chartPalette[si%len(chartPalette)]
 		fillRect(img, outerPad, curY, outerPad+5, curY+ls.height, secCol)
 
-		y := curY + 26
+		y := curY + 28
 		if ls.heading != "" {
 			tag := ls.heading
 			if !hasLeadingOrdinalOrTag(ls.heading) {
@@ -365,9 +429,9 @@ func (c *ChartRenderer) RenderCard(title, subtitle string, sections []CardSectio
 			}
 			hLines := wrapTextToWidth(secFace, tag, contentW, 1)
 			if len(hLines) > 0 {
-				drawText(img, secFace, hLines[0], outerPad+innerPad, y, textDark)
+				drawTextSemiBold(img, secFace, hLines[0], outerPad+innerPad, y, textDark)
 			}
-			y += 26
+			y += 28
 		}
 		for _, wrapped := range ls.items {
 			for li, ln := range wrapped {
@@ -383,21 +447,25 @@ func (c *ChartRenderer) RenderCard(title, subtitle string, sections []CardSectio
 		curY += ls.height + 12
 	}
 
-	if len(footerLines) > 0 && curY+footerH <= H-outerPad+8 {
-		fillRect(img, outerPad, curY, W-outerPad, curY+footerH, footerBg)
-		drawRectBorder(img, outerPad, curY, W-outerPad, curY+footerH, footerBorder)
-		fy := curY + 24
-		for _, fl := range footerLines {
-			drawText(img, subFace, fl, outerPad+innerPad, fy, textAmber)
-			fy += 19
+	if len(footerLines) > 0 {
+		if curY+footerH <= H-outerPad+8 {
+			fillRect(img, outerPad, curY, W-outerPad, curY+footerH, footerBg)
+			drawRectBorder(img, outerPad, curY, W-outerPad, curY+footerH, footerBorder)
+			fy := curY + 25
+			for _, fl := range footerLines {
+				drawText(img, subFace, fl, outerPad+innerPad, fy, textAmber)
+				fy += 20
+			}
+		} else {
+			stats.Truncated = true
 		}
 	}
 
 	var out bytes.Buffer
 	if err := png.Encode(&out, img); err != nil {
-		return nil, err
+		return nil, stats, err
 	}
-	return out.Bytes(), nil
+	return out.Bytes(), stats, nil
 }
 
 func drawRectBorder(img *image.RGBA, x0, y0, x1, y1 int, col color.RGBA) {
@@ -427,9 +495,15 @@ func hasLeadingOrdinalOrTag(heading string) bool {
 
 // wrapTextToWidth wraps mixed CJK/ASCII text by rendered pixel width up to maxLines.
 func wrapTextToWidth(face font.Face, text string, maxWidth int, maxLines int) []string {
+	lines, _ := wrapTextToWidthTracked(face, text, maxWidth, maxLines)
+	return lines
+}
+
+// wrapTextToWidthTracked wraps mixed CJK/ASCII text and reports whether text was truncated.
+func wrapTextToWidthTracked(face font.Face, text string, maxWidth int, maxLines int) ([]string, bool) {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return nil
+		return nil, false
 	}
 	if maxWidth < 40 {
 		maxWidth = 40
@@ -439,8 +513,9 @@ func wrapTextToWidth(face font.Face, text string, maxWidth int, maxLines int) []
 	}
 
 	var lines []string
+	truncated := false
 	paragraphs := strings.Split(text, "\n")
-	for _, para := range paragraphs {
+	for pi, para := range paragraphs {
 		para = strings.TrimSpace(para)
 		if para == "" {
 			continue
@@ -449,7 +524,8 @@ func wrapTextToWidth(face font.Face, text string, maxWidth int, maxLines int) []
 		start := 0
 		for start < len(runes) {
 			if len(lines) >= maxLines {
-				break
+				truncated = true
+				return lines, true
 			}
 			end := start
 			for end < len(runes) {
@@ -464,19 +540,28 @@ func wrapTextToWidth(face font.Face, text string, maxWidth int, maxLines int) []
 			}
 			line := strings.TrimSpace(string(runes[start:end]))
 			isLastAllowed := len(lines) == maxLines-1
-			hasMore := end < len(runes)
-			if isLastAllowed && hasMore {
+			hasMoreInPara := end < len(runes)
+			hasMoreParas := false
+			if !hasMoreInPara {
+				for _, rem := range paragraphs[pi+1:] {
+					if strings.TrimSpace(rem) != "" {
+						hasMoreParas = true
+						break
+					}
+				}
+			}
+			if isLastAllowed && (hasMoreInPara || hasMoreParas) {
 				lr := []rune(line)
 				for len(lr) > 1 && textWidth(face, string(lr)+"...") > maxWidth {
 					lr = lr[:len(lr)-1]
 				}
 				line = string(lr) + "..."
 				lines = append(lines, line)
-				return lines
+				return lines, true
 			}
 			lines = append(lines, line)
 			start = end
 		}
 	}
-	return lines
+	return lines, truncated
 }
