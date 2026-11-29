@@ -507,3 +507,108 @@ func (c *countingReadTool) Execute(_ context.Context, _ tool.ToolContext, args s
 	c.count.Add(1)
 	return tool.ToolResult{TextForLLM: "val:" + args.X}, nil
 }
+
+func TestEphemeralHintNotPersistedInFrozenFramesAndSamplingOverrides(t *testing.T) {
+	var seenUserContent string
+	var seenFreqPen *float64
+	var seenTopP *float64
+	var seenThinkingType string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages         []map[string]any `json:"messages"`
+			FrequencyPenalty *float64         `json:"frequency_penalty"`
+			TopP             *float64         `json:"top_p"`
+			Thinking         map[string]any   `json:"thinking"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if len(body.Messages) > 0 {
+			if s, ok := body.Messages[len(body.Messages)-1]["content"].(string); ok {
+				seenUserContent = s
+			}
+		}
+		seenFreqPen = body.FrequencyPenalty
+		seenTopP = body.TopP
+		if body.Thinking != nil {
+			if tt, ok := body.Thinking["type"].(string); ok {
+				seenThinkingType = tt
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 50, "completion_tokens": 2},
+		})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	defaultFreq := 0.3
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{
+			BaseURL:          srv.URL,
+			Model:            "test-model",
+			FrequencyPenalty: &defaultFreq,
+			TimeoutSec:       5,
+		},
+	})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 4096, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "88")
+	seg, _, err := fb.EnsureActiveSegment(context.Background(), ch, 1, "h", nil)
+	if err != nil {
+		t.Fatalf("EnsureActiveSegment: %v", err)
+	}
+
+	overrideFreq := 0.0
+	overrideTopP := 0.85
+	out, err := NewRunner(hub, st, fb, nil, nil).Run(context.Background(), TurnInput{
+		ChannelID:        ch,
+		Epoch:            1,
+		Segment:          seg,
+		PersonaText:      "persona",
+		UserPayload:      frame.StoredFramePayload{Role: "user", Text: "[19:00] Alice(100): hello"},
+		EphemeralHint:    "[提示: 本轮仅作测试，不要存进历史帧]",
+		FrequencyPenalty: &overrideFreq,
+		TopP:             &overrideTopP,
+		ThinkingType:     "disabled",
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run: %v", err)
+	}
+	if !strings.Contains(seenUserContent, "[提示: 本轮仅作测试，不要存进历史帧]") {
+		t.Fatalf("expected live LLM request to include ephemeral hint, got %q", seenUserContent)
+	}
+	if len(out.NewFrames) < 1 || strings.Contains(out.NewFrames[0].Text, "[提示:") {
+		t.Fatalf("expected persisted user FrozenFrame to exclude ephemeral hint, got %+v", out.NewFrames)
+	}
+	if seenFreqPen == nil || *seenFreqPen != 0.0 {
+		t.Fatalf("expected frequency_penalty override 0.0, got %v", seenFreqPen)
+	}
+	if seenTopP == nil || *seenTopP != 0.85 {
+		t.Fatalf("expected top_p override 0.85, got %v", seenTopP)
+	}
+	if seenThinkingType != "disabled" {
+		t.Fatalf("expected thinking.type=disabled, got %q", seenThinkingType)
+	}
+
+	// Verify appendEphemeralHint also handles multimodal ContentPart slices cleanly without mutating the input slice.
+	origParts := []infer.ContentPart{
+		{Type: "image_url", ImageURL: &infer.ImageURL{URL: "data:image/png;base64,AAA"}},
+		{Type: "text", Text: "[19:01] Bob(101): look"},
+	}
+	msg := infer.ChatMessage{Role: "user", Content: origParts}
+	appendEphemeralHint(&msg, "[提示: 简短回应]")
+	gotParts := msg.Content.([]infer.ContentPart)
+	if !strings.Contains(gotParts[1].Text, "[提示: 简短回应]") {
+		t.Fatalf("expected hint appended to text ContentPart, got %+v", gotParts)
+	}
+	if strings.Contains(origParts[1].Text, "[提示:") {
+		t.Fatalf("appendEphemeralHint must not mutate original slice: %+v", origParts)
+	}
+}

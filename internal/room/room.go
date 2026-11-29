@@ -2668,42 +2668,47 @@ func (r *Room) runTurnWorker(
 	outcome.advisory = advisoryMode
 	outcome.advisoryDomain = advisoryDomain
 
+	var ephemeralHint string
 	if trig.soloMonologue && !advisoryMode {
-		userPayload.Text += "\n[提示: 过去几分钟里你已经连续和同一位群友刷了好几轮闲聊，为避免霸屏惹烦其他群友，本轮务必极简冷处理（1~6字收尾，或仅发一个表情包；若是反复表白/调戏/连戳则直接输出 [[skip]] 闭嘴），绝不要分多条刷屏或陪演戏。]"
+		ephemeralHint = "[提示: 过去几分钟里你已经连续和同一位群友刷了好几轮闲聊，为避免霸屏惹烦其他群友，本轮务必极简冷处理（1~6字收尾，或仅发一个表情包；若是反复表白/调戏/连戳则直接输出 [[skip]] 闭嘴），绝不要分多条刷屏或陪演戏。]"
 	} else if trig.kind == "plus_one_break" {
-		userPayload.Text += "\n[提示: 多名群友正在刷屏复读同一句话，用一句简短俏皮的话自然打断复读。]"
+		ephemeralHint = "[提示: 多名群友正在刷屏复读同一句话，用一句简短俏皮的话自然打断复读。]"
 	} else if trig.kind == "poke_bystander" {
-		userPayload.Text += "\n[提示: 这是群友之间互戳，不是戳你；觉得有节目效果就随口吃瓜调侃一句，没必要接就回复 [[skip]]。]"
+		ephemeralHint = "[提示: 这是群友之间互戳，不是戳你；觉得有节目效果就随口吃瓜调侃一句，没必要接就回复 [[skip]]。]"
 	} else if trig.kind == "recall_gossip" {
-		userPayload.Text += "\n[提示: 群友刚秒撤回了一条消息，顺口吃瓜调侃一句（1~12字，别原封不动复述敏感或隐私内容），没意思就直接输出 [[skip]]。]"
+		ephemeralHint = "[提示: 群友刚秒撤回了一条消息，顺口吃瓜调侃一句（1~12字，别原封不动复述敏感或隐私内容），没意思就直接输出 [[skip]]。]"
 	} else if trig.kind == "nickname" && !advisoryMode {
-		userPayload.Text += "\n[提示: 群友提到了你的昵称；若是在叫你或调侃你就自然短句接一句，若只是在和别人第三人称顺带提到你、没必要插嘴则直接输出 [[skip]]。]"
+		ephemeralHint = "[提示: 群友提到了你的昵称；若是在叫你或调侃你就自然短句接一句，若只是在和别人第三人称顺带提到你、没必要插嘴则直接输出 [[skip]]。]"
 	} else if trig.kind == "link" {
-		userPayload.Text += "\n[提示: 系统已将这条链接的纯文本基础解析发到群里了，不要重复复读标题和播放量等基础信息；只按你的性格顺口吐槽、接梗或补一句有意思的点评，觉得解析本身已经够清楚、没必要再补话就直接输出 [[skip]]。]"
+		ephemeralHint = "[提示: 系统已将这条链接的纯文本基础解析发到群里了，不要重复复读标题和播放量等基础信息；只按你的性格顺口吐槽、接梗或补一句有意思的点评，觉得解析本身已经够清楚、没必要再补话就直接输出 [[skip]]。]"
 	} else if advisoryDomain == AdvisoryDomainTravel {
-		userPayload.Text += "\n[提示: 群友在认真问旅游/出行/酒店/美食/航旅攻略，切入“嘴硬但真懂行的旅行老哥”模式：1) 先注意对方群名片或上下文里的常驻地、出发日期、航班车次和预算；2) 先并发核验：做海外/长线/多日路线或片区选址时，并发调 kb_search（拿地理片区、经典动线骨架与人文深度）和 web_search_prime(content_size=\"high\", search_recency_filter=\"oneYear\")（核验今年最新营业状态、价格、预约、闭馆日与签证退税新政，绝不照搬旧书价格或过时店名），需要未来天气/日落调 weather，需要外币换算调 quote，顺手可用 recall(mode=\"memory\"或\"raw\", query=\"目的地\") 翻本群群友近期去过的实测经验；3) 先甩结论，按地理分区排顺路动线不折返跑，落到具体片区/地铁站或店名，补1~2条实战避坑，查不到实时房价舱位就坦诚说明并给查价动作绝不瞎编；4) 多日行程或酒店对比可直接用 compute 的 chart.card/chart.table 出图，正文保持高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。]"
+		ephemeralHint = "[提示: 群友在认真问旅游/出行/酒店/美食/航旅攻略，切入“嘴硬但真懂行的旅行老哥”模式：1) 先注意对方群名片或上下文里的常驻地、出发日期、航班车次和预算；2) 先并发核验：做海外/长线/多日路线或片区选址时，并发调 kb_search（拿地理片区、经典动线骨架与人文深度）和 web_search_prime(content_size=\"high\", search_recency_filter=\"oneYear\")（核验今年最新营业状态、价格、预约、闭馆日与签证退税新政，绝不照搬旧书价格或过时店名），需要未来天气/日落调 weather，需要外币换算调 quote，顺手可用 recall(mode=\"memory\"或\"raw\", query=\"目的地\") 翻本群群友近期去过的实测经验；3) 先甩结论，按地理分区排顺路动线不折返跑，落到具体片区/地铁站或店名，补1~2条实战避坑，查不到实时房价舱位就坦诚说明并给查价动作绝不瞎编；4) 多日行程或酒店对比可直接用 compute 的 chart.card/chart.table 出图，正文保持高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。]"
 	} else if advisoryMode {
-		userPayload.Text += "\n[提示: 群友在认真问攻略/建议，切入“嘴硬但真懂行的群友”模式：先给结论、给带取舍条件的方案、补1~2条实战避坑（涉及时效价格/版本/新规先并发查证再答）；做多款参数横评或多日行程表可直接用 compute 的 chart.table/chart.card 出图，正文保持高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。]"
+		ephemeralHint = "[提示: 群友在认真问攻略/建议，切入“嘴硬但真懂行的群友”模式：先给结论、给带取舍条件的方案、补1~2条实战避坑（涉及时效价格/版本/新规先并发查证再答）；做多款参数横评或多日行程表可直接用 compute 的 chart.table/chart.card 出图，正文保持高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。]"
 	} else if trig.kind == "thread" && !hasRichMediaPart(trig.msg) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6 {
-		userPayload.Text += "\n[提示: 这是续聊且对方回复很简短，若已自然收尾可直接输出 [[skip]] 闭嘴，或只输出 [[sticker: 情绪]] 纯发表情包，不必硬接文字。]"
+		ephemeralHint = "[提示: 这是续聊且对方回复很简短，若已自然收尾可直接输出 [[skip]] 闭嘴，或只输出 [[sticker: 情绪]] 纯发表情包，不必硬接文字。]"
 	}
 	turnIn := agent.TurnInput{
-		ChannelID:    r.ch,
-		Epoch:        startEpoch,
-		Segment:      seg,
-		PersonaText:  cfg.PersonaText,
-		UserPayload:  userPayload,
-		SenderID:     trig.msg.SenderID,
-		SenderName:   trig.msg.SenderName,
-		IsAdmin:      cfg.IsAdmin(trig.msg.SenderID),
-		TriggerMsgID: trig.msg.PlatformMsgID,
-		TriggerKind:  trig.kind,
-		AdvisoryMode: advisoryMode,
+		ChannelID:     r.ch,
+		Epoch:         startEpoch,
+		Segment:       seg,
+		PersonaText:   cfg.PersonaText,
+		UserPayload:   userPayload,
+		EphemeralHint: ephemeralHint,
+		SenderID:      trig.msg.SenderID,
+		SenderName:    trig.msg.SenderName,
+		IsAdmin:       cfg.IsAdmin(trig.msg.SenderID),
+		TriggerMsgID:  trig.msg.PlatformMsgID,
+		TriggerKind:   trig.kind,
+		AdvisoryMode:  advisoryMode,
 	}
 	if advisoryMode {
 		turnIn.ReasoningEffort = cfg.Policy.Advisory.ReasoningEffort
+		turnIn.ThinkingType = cfg.Policy.Advisory.ThinkingType
 		turnIn.Temperature = cfg.Policy.Advisory.Temperature
+		turnIn.TopP = cfg.Policy.Advisory.TopP
 		turnIn.PresencePenalty = cfg.Policy.Advisory.PresencePenalty
+		turnIn.FrequencyPenalty = cfg.Policy.Advisory.FrequencyPenalty
 		turnIn.MaxToolIterations = cfg.Policy.Advisory.MaxToolIterations
 	}
 	out, err := r.mgr.runner.Run(ctx, turnIn)
@@ -2756,7 +2761,7 @@ func (r *Room) runTurnWorker(
 	if trig.soloMonologue && !advisoryMode {
 		bubblePolicy.MaxReplyBubbles = 1
 	}
-	bubbles := FormatBubbles(cleanOutText, bubblePolicy)
+	bubbles := FormatBubblesWithMode(cleanOutText, bubblePolicy, advisoryMode)
 	var forwardLead string
 	var forwardNodeTexts []string
 	fwdMin := cfg.Policy.Advisory.ForwardMinChars
@@ -3603,27 +3608,47 @@ func (m *Manager) summarizeClosedSegment(seg *store.SegmentRecord) {
 // FormatBubbles splits prose newlines into <= maxBubbles short bubbles while keeping fenced code
 // blocks and Markdown tables intact, and optionally strips isolated trailing periods.
 func FormatBubbles(text string, pol config.PolicyConfig) []string {
+	return FormatBubblesWithMode(text, pol, false)
+}
+
+// FormatBubblesWithMode formats reply bubbles with awareness of casual vs advisory mode:
+// casual chat optionally softens bookish AI punctuation ("——", "；") and strips trailing "。" up to 60 runes.
+func FormatBubblesWithMode(text string, pol config.PolicyConfig, advisory bool) []string {
 	text = SanitizeReplyMarkdown(text)
 	if text == "" {
 		return nil
+	}
+	isCodeOrTable := strings.Contains(text, "```") || containsMarkdownTable(text)
+	isStructured := IsStructuredReply(text)
+	casualProse := !advisory && !isCodeOrTable && !isStructured
+
+	periodLimit := 25
+	if casualProse {
+		periodLimit = 60
 	}
 	stripPeriod := func(s string) string {
 		if !pol.StripTrailingPeriod {
 			return s
 		}
 		r := []rune(s)
-		if len(r) > 1 && len(r) <= 25 && r[len(r)-1] == '。' && r[len(r)-2] != '。' {
+		if len(r) > 1 && len(r) <= periodLimit && r[len(r)-1] == '。' && r[len(r)-2] != '。' {
 			return string(r[:len(r)-1])
 		}
 		return s
 	}
+	softenCasual := func(s string) string {
+		if !pol.SoftenCasualPunctuation || !casualProse {
+			return s
+		}
+		return softenCasualPunctuationLine(s)
+	}
 
-	if !pol.SplitNewlineBubbles || strings.Contains(text, "```") || containsMarkdownTable(text) {
-		return []string{stripPeriod(text)}
+	if !pol.SplitNewlineBubbles || isCodeOrTable {
+		return []string{stripPeriod(softenCasual(text))}
 	}
 	// Preserve structured guides / multi-point advice as cohesive blocks instead of shattering
 	// lines 1..2 into tiny bubbles while dumping lines 3..N together.
-	if IsStructuredReply(text) {
+	if isStructured {
 		paras := strings.Split(text, "\n\n")
 		var cleanParas []string
 		for _, p := range paras {
@@ -3666,9 +3691,27 @@ func FormatBubbles(text string, pol config.PolicyConfig) []string {
 		bubbles = append(bubbles[:maxB-1], tail)
 	}
 	for i := range bubbles {
-		bubbles[i] = stripPeriod(bubbles[i])
+		bubbles[i] = stripPeriod(softenCasual(bubbles[i]))
 	}
 	return bubbles
+}
+
+// softenCasualPunctuationLine replaces formal bookish punctuation ("——", "；") with natural chat
+// pauses on casual non-code, non-URL chat lines.
+func softenCasualPunctuationLine(s string) string {
+	if !strings.Contains(s, "——") && !strings.Contains(s, "；") {
+		return s
+	}
+	// Preserve lines containing URLs so query strings or copied titles remain intact.
+	if strings.Contains(s, "http://") || strings.Contains(s, "https://") {
+		return s
+	}
+	out := strings.ReplaceAll(s, "——", " ")
+	out = strings.ReplaceAll(out, "；", "，")
+	for strings.Contains(out, "  ") {
+		out = strings.ReplaceAll(out, "  ", " ")
+	}
+	return strings.TrimSpace(out)
 }
 
 // SmartReplyDecoration implements SPEC 5.3 smart_reply_decoration:

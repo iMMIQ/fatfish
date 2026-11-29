@@ -148,6 +148,7 @@ type TurnInput struct {
 	Segment           *store.SegmentRecord
 	PersonaText       string
 	UserPayload       frame.StoredFramePayload
+	EphemeralHint     string
 	SenderID          string
 	SenderName        string
 	IsAdmin           bool
@@ -155,8 +156,11 @@ type TurnInput struct {
 	TriggerKind       string
 	AdvisoryMode      bool
 	ReasoningEffort   string
+	ThinkingType      string
 	Temperature       *float64
+	TopP              *float64
 	PresencePenalty   *float64
+	FrequencyPenalty  *float64
 	MaxToolIterations int
 }
 
@@ -206,6 +210,9 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	if assembled.EffectiveUserPayload != nil {
 		userFrame = *assembled.EffectiveUserPayload
 	}
+	if hint := strings.TrimSpace(in.EphemeralHint); hint != "" && len(msgs) > 0 {
+		appendEphemeralHint(&msgs[len(msgs)-1], hint)
+	}
 	newFrames := []frame.StoredFramePayload{userFrame}
 	var directMedia []model.DirectMedia
 
@@ -237,11 +244,20 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		if strings.TrimSpace(in.ReasoningEffort) != "" {
 			req.ReasoningEffort = strings.TrimSpace(in.ReasoningEffort)
 		}
+		if strings.TrimSpace(in.ThinkingType) != "" {
+			req.Thinking = map[string]any{"type": strings.TrimSpace(in.ThinkingType)}
+		}
 		if in.Temperature != nil {
 			req.Temperature = in.Temperature
 		}
+		if in.TopP != nil {
+			req.TopP = in.TopP
+		}
 		if in.PresencePenalty != nil {
 			req.PresencePenalty = in.PresencePenalty
+		}
+		if in.FrequencyPenalty != nil {
+			req.FrequencyPenalty = in.FrequencyPenalty
 		}
 		return req
 	}
@@ -565,6 +581,38 @@ func ExtractSkipMarker(s string) (clean string, skipped bool) {
 	}
 	clean = strings.TrimSpace(skipMarkerRe.ReplaceAllString(s, ""))
 	return clean, clean == ""
+}
+
+func appendEphemeralHint(msg *infer.ChatMessage, hint string) {
+	if msg == nil || hint == "" {
+		return
+	}
+	msg.PreencodedJSON = nil
+	switch c := msg.Content.(type) {
+	case string:
+		if strings.TrimSpace(c) == "" {
+			msg.Content = hint
+		} else {
+			msg.Content = c + "\n" + hint
+		}
+	case []infer.ContentPart:
+		cloned := append([]infer.ContentPart(nil), c...)
+		for i := len(cloned) - 1; i >= 0; i-- {
+			if cloned[i].Type == "text" {
+				if strings.TrimSpace(cloned[i].Text) == "" {
+					cloned[i].Text = hint
+				} else {
+					cloned[i].Text += "\n" + hint
+				}
+				msg.Content = cloned
+				return
+			}
+		}
+		cloned = append(cloned, infer.ContentPart{Type: "text", Text: hint})
+		msg.Content = cloned
+	default:
+		msg.Content = hint
+	}
 }
 
 func canonicalToolCallKey(name, rawArgs string) string {

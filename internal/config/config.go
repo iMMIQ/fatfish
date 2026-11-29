@@ -147,8 +147,9 @@ type PolicyConfig struct {
 	SmartReplyDecoration   bool                           `yaml:"smart_reply_decoration"`
 	SplitNewlineBubbles    bool                           `yaml:"split_newline_bubbles"`
 	MaxReplyBubbles        int                            `yaml:"max_reply_bubbles"`
-	BubbleTypingDelayMax   float64                        `yaml:"bubble_typing_delay_max_sec"`
+	BubbleTypingDelayMax    float64                        `yaml:"bubble_typing_delay_max_sec"`
 	StripTrailingPeriod     bool                           `yaml:"strip_trailing_period"`
+	SoftenCasualPunctuation bool                           `yaml:"soften_casual_punctuation"`
 	RecallGossipProb        float64                        `yaml:"recall_gossip_prob"`
 	RecallGossipCooldownSec int                            `yaml:"recall_gossip_cooldown_sec"`
 	PlusOne                 PlusOneConfig                  `yaml:"plus_one"`
@@ -163,8 +164,11 @@ type PolicyConfig struct {
 type AdvisoryConfig struct {
 	Enabled               *bool    `yaml:"enabled,omitempty"`
 	ReasoningEffort       string   `yaml:"reasoning_effort,omitempty"`
+	ThinkingType          string   `yaml:"thinking_type,omitempty"`
 	Temperature           *float64 `yaml:"temperature,omitempty"`
+	TopP                  *float64 `yaml:"top_p,omitempty"`
 	PresencePenalty       *float64 `yaml:"presence_penalty,omitempty"`
+	FrequencyPenalty      *float64 `yaml:"frequency_penalty,omitempty"`
 	MaxToolIterations     int      `yaml:"max_tool_iterations,omitempty"`
 	ThreadContinuationSec int      `yaml:"thread_continuation_sec,omitempty"`
 	ThreadMaxTurns        int      `yaml:"thread_max_turns,omitempty"`
@@ -430,6 +434,7 @@ func defaultConfig() *Config {
 			MaxReplyBubbles:       4,
 			BubbleTypingDelayMax:    1.0,
 			StripTrailingPeriod:     true,
+			SoftenCasualPunctuation: true,
 			RecallGossipProb:        0.15,
 			RecallGossipCooldownSec: 300,
 			PlusOne: PlusOneConfig{
@@ -611,6 +616,10 @@ func applyDefaults(cfg *Config) {
 	if cfg.Policy.Advisory.PresencePenalty == nil {
 		p := 0.0
 		cfg.Policy.Advisory.PresencePenalty = &p
+	}
+	if cfg.Policy.Advisory.FrequencyPenalty == nil {
+		f := 0.0
+		cfg.Policy.Advisory.FrequencyPenalty = &f
 	}
 	if cfg.Policy.Advisory.MaxToolIterations <= 0 {
 		cfg.Policy.Advisory.MaxToolIterations = 8

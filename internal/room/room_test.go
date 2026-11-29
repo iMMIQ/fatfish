@@ -1126,3 +1126,32 @@ policy:
 		t.Fatalf("expected advisory turn to break non-advisory solo streak, got %d", streak)
 	}
 }
+
+func TestFormatBubblesCasualPunctuationSoftening(t *testing.T) {
+	pol := config.PolicyConfig{
+		SplitNewlineBubbles:     true,
+		MaxReplyBubbles:         3,
+		StripTrailingPeriod:     true,
+		SoftenCasualPunctuation: true,
+	}
+
+	// Casual prose softens em-dash and full-width semicolon and strips trailing period up to 60 runes.
+	got := FormatBubblesWithMode("这波真难绷——本来就不该这么写；你先把日志贴出来看看行不行。", pol, false)
+	if len(got) != 1 || got[0] != "这波真难绷 本来就不该这么写，你先把日志贴出来看看行不行" {
+		t.Fatalf("unexpected casual softened output: %#v", got)
+	}
+
+	// Advisory replies keep formal punctuation and longer trailing periods intact.
+	advText := "这波真难绷——本来就不该这么写；你先把日志贴出来看看行不行。"
+	gotAdv := FormatBubblesWithMode(advText, pol, true)
+	if len(gotAdv) != 1 || gotAdv[0] != advText {
+		t.Fatalf("advisory reply should preserve punctuation, got: %#v", gotAdv)
+	}
+
+	// URLs on casual lines must never be mangled.
+	urlLine := "看这个链接 https://example.com/a——b；c"
+	gotURL := FormatBubblesWithMode(urlLine, pol, false)
+	if len(gotURL) != 1 || gotURL[0] != urlLine {
+		t.Fatalf("URL line must remain intact, got: %#v", gotURL)
+	}
+}
