@@ -2,9 +2,16 @@ package cron
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/iMMIQ/fatfish/internal/config"
+	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/model"
 	"github.com/iMMIQ/fatfish/internal/store"
 )
@@ -210,5 +217,97 @@ func TestTradingCalendarAndZeroLLMPriceAlerts(t *testing.T) {
 	sc.tick(ctx, cnHoliday.Add(time.Minute))
 	if len(disp.events) != prevEv {
 		t.Fatalf("expected market_days_only=cn cron to skip 2026-10-01 holiday, got %d events", len(disp.events)-prevEv)
+	}
+}
+
+type filterWithBots struct {
+	ignored map[string]bool
+}
+
+func (f filterWithBots) ChannelAllowed(model.ChannelID) bool { return true }
+func (f filterWithBots) IsIgnoredBot(id string) bool         { return f.ignored[id] }
+
+type circuitOpenHooks struct {
+	calls int
+}
+
+func (h *circuitOpenHooks) ReloadIndex(context.Context) (int, error) { return 0, nil }
+func (h *circuitOpenHooks) DistillIncremental(context.Context, model.ChannelID) (int, error) {
+	h.calls++
+	return 0, infer.ErrCircuitOpen
+}
+
+func TestDailyDigestExcludesIgnoredBotsAndUniformlySamples(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	var capturedPrompt string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req infer.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Messages) >= 2 {
+			if s, ok := req.Messages[1].Content.(string); ok {
+				capturedPrompt = s
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "全天核心讨论总结"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Fast: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "fast-model", TimeoutSec: 5},
+	})
+	sc := NewScheduler(st, hub, &captureDisp{}, time.UTC, 10, 5, 4, nil)
+	hooks := &circuitOpenHooks{}
+	sc.SetMemoryHooks(hooks, filterWithBots{ignored: map[string]bool{"bot999": true}})
+
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "555")
+	_, _ = st.EnsureChannel(ctx, ch)
+	day := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+
+	// Insert 260 noisy ignored-bot messages and 260 human messages spanning 00:00..23:30.
+	for i := 0; i < 260; i++ {
+		ts := day.Add(time.Duration(i*5) * time.Minute)
+		_ = st.AppendMessage(ctx, &model.Message{
+			ChannelID: ch, SenderID: "bot999", SenderName: "TickerBot",
+			Parts: []model.Part{{Kind: model.PartText, Text: fmt.Sprintf("ticker-%d", i)}}, CreatedAt: ts,
+		})
+		_ = st.AppendMessage(ctx, &model.Message{
+			ChannelID: ch, SenderID: "u1", SenderName: "Alice",
+			Parts: []model.Part{{Kind: model.PartText, Text: fmt.Sprintf("human-msg-%03d", i)}}, CreatedAt: ts.Add(time.Minute),
+		})
+	}
+
+	d, err := sc.GenerateDailyDigest(ctx, ch, day)
+	if err != nil || d == nil {
+		t.Fatalf("GenerateDailyDigest failed: d=%v err=%v", d, err)
+	}
+	if strings.Contains(d.StatsJSON, "bot999") || strings.Contains(capturedPrompt, "TickerBot") {
+		t.Fatalf("ignored bot leaked into digest stats=%s prompt_len=%d", d.StatsJSON, len(capturedPrompt))
+	}
+	if !strings.Contains(capturedPrompt, "human-msg-000") || !strings.Contains(capturedPrompt, "human-msg-259") {
+		t.Fatalf("expected uniform sampling to cover both early and late human messages, got len=%d", len(capturedPrompt))
+	}
+
+	// Verify RunIncrementalDistill stops immediately after the first ErrCircuitOpen channel.
+	ch2 := model.MakeChannelID("onebot", "1", model.ChannelGroup, "556")
+	_, _ = st.EnsureChannel(ctx, ch2)
+	_ = st.AppendMessage(ctx, &model.Message{
+		ChannelID: ch2, SenderID: "u1", SenderName: "Alice",
+		Parts: []model.Part{{Kind: model.PartText, Text: "hi"}}, CreatedAt: day,
+	})
+	sc.RunIncrementalDistill(ctx)
+	if hooks.calls != 1 {
+		t.Fatalf("expected RunIncrementalDistill to abort after 1st circuit-open channel, got %d calls", hooks.calls)
 	}
 }

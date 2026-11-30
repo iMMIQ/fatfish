@@ -228,6 +228,19 @@ func (h *Hub) BreakerSnapshots() []BreakerSnapshot {
 	return out
 }
 
+// IsCircuitOpen reports whether role's circuit breaker is currently in the open cooldown state
+// without consuming a half-open probe slot.
+func (h *Hub) IsCircuitOpen(role string) bool {
+	if h == nil {
+		return false
+	}
+	cb, ok := h.breakers[role]
+	if !ok || cb == nil {
+		return false
+	}
+	return cb.Snapshot().State == StateOpen
+}
+
 func (h *Hub) endpoint(role string) (config.ModelEndpointConfig, *CircuitBreaker, error) {
 	h.mu.RLock()
 	cfg := h.cfg

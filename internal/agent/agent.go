@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ var (
 	stickerMarkerRe       = regexp.MustCompile(`(?i)\[\[\s*sticker\s*[:：]\s*([^\]]+?)\s*\]\]`)
 	singleStickerMarkerRe = regexp.MustCompile(`(?i)\[\s*sticker\s*[:：]\s*([^\[\]\n]{1,40}?)\s*\]`)
 	skipMarkerRe          = regexp.MustCompile(`(?i)\[\[\s*skip\s*\]\]`)
+	externalDataBlockRe   = regexp.MustCompile(`(?is)<external_data[^>]*>.*?</external_data>`)
 )
 
 // Runner executes a single LLM turn (with optional multi-step tool calling, parallel read-only tool
@@ -232,6 +234,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	exhaustedTools := false
 	contentFilterRecovered := false
 	seenReadOnlyCalls := make(map[string]struct{})
+	usedPrimeSearchThisTurn := false
 	maxIter := maxToolIterations
 	if in.MaxToolIterations > 0 {
 		maxIter = in.MaxToolIterations
@@ -276,17 +279,38 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		}
 		resp, err := r.hub.Chat(ctx, "primary", req)
 		if err != nil {
-			// Self-heal poisoned segment history / pinned snapshot when upstream rejects with content filter (e.g. 1301):
-			// retry once with only immutable system prompt + current turn so a single dirty history segment cannot brick a channel.
-			if iter == 1 && infer.IsContentFiltered(err) && len(msgs) > 2 {
-				r.log.Warn("content filter triggered on segment context, retrying without pinned history", "channel", in.ChannelID, "segment", in.Segment.ID)
-				safeMsgs := []infer.ChatMessage{msgs[0], msgs[len(msgs)-1]}
-				safeResp, safeErr := r.hub.Chat(ctx, "primary", buildReq(safeMsgs, defs))
-				if safeErr == nil {
-					msgs = safeMsgs
-					resp = safeResp
-					err = nil
-					contentFilterRecovered = true
+			// Self-heal poisoned segment history / pinned snapshot / external link media when upstream
+			// rejects with content filter (e.g. 1301):
+			// 1) Retry once with only immutable system prompt + current turn so a dirty segment cannot brick a channel.
+			// 2) If that still triggers content filter and the current turn carries images or <external_data> blocks
+			//    (e.g. scraped link preview / cover image), strip them and retry once as plain user text.
+			if iter == 1 && infer.IsContentFiltered(err) && len(msgs) >= 2 {
+				curMsg := msgs[len(msgs)-1]
+				retryErr := err
+				if len(msgs) > 2 {
+					r.log.Warn("content filter triggered on segment context, retrying without pinned history", "channel", in.ChannelID, "segment", in.Segment.ID)
+					safeMsgs := []infer.ChatMessage{msgs[0], curMsg}
+					safeResp, safeErr := r.hub.Chat(ctx, "primary", buildReq(safeMsgs, defs))
+					if safeErr == nil {
+						msgs = safeMsgs
+						resp = safeResp
+						err = nil
+						contentFilterRecovered = true
+					} else {
+						retryErr = safeErr
+					}
+				}
+				if err != nil && infer.IsContentFiltered(retryErr) {
+					if strippedMsg, changed := stripExternalAndMedia(curMsg); changed {
+						r.log.Warn("content filter persisted, retrying without attached media/external preview", "channel", in.ChannelID, "segment", in.Segment.ID)
+						safeMsgs := []infer.ChatMessage{msgs[0], strippedMsg}
+						if safeResp, safeErr := r.hub.Chat(ctx, "primary", buildReq(safeMsgs, defs)); safeErr == nil {
+							msgs = safeMsgs
+							resp = safeResp
+							err = nil
+							contentFilterRecovered = true
+						}
+					}
 				}
 			}
 			if err != nil {
@@ -376,14 +400,29 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 
 		// Execute tool calls: parallel via errgroup when all calls in this batch are ReadOnly.
 		// Short-circuit identical read-only tool calls already executed earlier in the SAME turn
-		// so redundant search/recall loops don't bloat FrozenFrames or waste latency.
+		// (including same-URL webReader calls with differing formatting flags) and redundant
+		// general web_search(bing/baidu) calls when web_search_prime is already active this turn.
+		batchHasPrimeSearch := usedPrimeSearchThisTurn
+		for _, call := range resp.ToolCalls {
+			if strings.Contains(strings.ToLower(call.Function.Name), "web_search_prime") {
+				batchHasPrimeSearch = true
+				usedPrimeSearchThisTurn = true
+				break
+			}
+		}
 		execMask := make([]bool, len(resp.ToolCalls))
+		skipNotes := make([]string, len(resp.ToolCalls))
 		execCalls := make([]infer.ToolCall, 0, len(resp.ToolCalls))
 		execMap := make([]int, 0, len(resp.ToolCalls))
 		for i, call := range resp.ToolCalls {
+			if batchHasPrimeSearch && isGeneralWebSearchCall(call.Function.Name, call.Function.Arguments) {
+				skipNotes[i] = "[System: skipped redundant web_search(bing/baidu) because web_search_prime is already covering this search in the same turn; reuse web_search_prime results or specify engine=github/hf_mirror/arxiv for specialized search.]"
+				continue
+			}
 			if r.registry != nil && r.registry.IsReadOnlyCall(call.Function.Name, call.Function.Arguments) {
 				key := canonicalToolCallKey(call.Function.Name, call.Function.Arguments)
 				if _, dup := seenReadOnlyCalls[key]; dup {
+					skipNotes[i] = "[System: identical read-only tool call already executed earlier in this turn; reuse the previous result above and answer directly.]"
 					continue
 				}
 				seenReadOnlyCalls[key] = struct{}{}
@@ -402,7 +441,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		for i := range resp.ToolCalls {
 			if !execMask[i] {
 				results[i] = tool.ToolResult{
-					TextForLLM: "[System: identical read-only tool call already executed earlier in this turn; reuse the previous result above and answer directly.]",
+					TextForLLM: skipNotes[i],
 				}
 			}
 		}
@@ -619,9 +658,98 @@ func canonicalToolCallKey(name, rawArgs string) string {
 	trimmed := strings.TrimSpace(rawArgs)
 	var v any
 	if trimmed != "" && json.Unmarshal([]byte(trimmed), &v) == nil {
+		// Deduplicate URL reader tools (e.g. mcp_web_reader_webReader) by normalized URL so
+		// repeating the same URL with extra optional flags (like with_images_summary) in one turn
+		// doesn't double-fetch and bloat prompt tokens.
+		lowerName := strings.ToLower(name)
+		if strings.Contains(lowerName, "web_reader") || strings.Contains(lowerName, "webreader") {
+			if m, ok := v.(map[string]any); ok {
+				if rawURL, ok := m["url"].(string); ok {
+					if norm := normalizeDedupURL(rawURL); norm != "" {
+						return name + "\x00url:" + norm
+					}
+				}
+			}
+		}
 		if b, err := json.Marshal(v); err == nil {
 			trimmed = string(b)
 		}
 	}
 	return name + "\x00" + trimmed
+}
+
+func normalizeDedupURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return strings.TrimRight(raw, "/")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Fragment = ""
+	if u.Path != "/" {
+		u.Path = strings.TrimRight(u.Path, "/")
+	}
+	return u.String()
+}
+
+func isGeneralWebSearchCall(name, rawArgs string) bool {
+	if name != "web_search" {
+		return false
+	}
+	var args struct {
+		Engine string `json:"engine"`
+	}
+	_ = json.Unmarshal([]byte(strings.TrimSpace(rawArgs)), &args)
+	eng := strings.ToLower(strings.TrimSpace(args.Engine))
+	return eng == "" || eng == "bing" || eng == "baidu"
+}
+
+// stripExternalAndMedia strips image_url parts and <external_data> preview blocks from a user
+// message for a last-resort content-filter recovery attempt when history stripping alone failed.
+func stripExternalAndMedia(msg infer.ChatMessage) (infer.ChatMessage, bool) {
+	out := msg
+	out.PreencodedJSON = nil
+	changed := false
+	stripText := func(s string) string {
+		cleaned := externalDataBlockRe.ReplaceAllString(s, "[外部链接预览已略去]")
+		if cleaned != s {
+			changed = true
+		}
+		return strings.TrimSpace(cleaned)
+	}
+	switch c := msg.Content.(type) {
+	case string:
+		cleaned := stripText(c)
+		if !changed || cleaned == "" {
+			return msg, false
+		}
+		out.Content = cleaned
+		return out, true
+	case []infer.ContentPart:
+		var texts []string
+		for _, p := range c {
+			if p.Type == "text" {
+				if t := stripText(p.Text); t != "" {
+					texts = append(texts, t)
+				}
+			} else {
+				changed = true
+			}
+		}
+		if !changed {
+			return msg, false
+		}
+		joined := strings.TrimSpace(strings.Join(texts, "\n"))
+		if joined == "" {
+			return msg, false
+		}
+		out.Content = joined
+		return out, true
+	default:
+		return msg, false
+	}
 }

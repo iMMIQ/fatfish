@@ -39,6 +39,22 @@ type ChannelFilter interface {
 	ChannelAllowed(ch model.ChannelID) bool
 }
 
+// ignoredBotChecker is an optional interface implemented by policy.Engine to exclude
+// configured third-party bots from daily digest speaker rankings and transcript sampling.
+type ignoredBotChecker interface {
+	IsIgnoredBot(senderID string) bool
+}
+
+func (s *Scheduler) isIgnoredBot(senderID string) bool {
+	if senderID == "" || s.chanFilter == nil {
+		return false
+	}
+	if chk, ok := s.chanFilter.(ignoredBotChecker); ok {
+		return chk.IsIgnoredBot(senderID)
+	}
+	return false
+}
+
 // TravelHooks lets the scheduler advance the global continuous world-travel state machine
 // without introducing package cycles.
 type TravelHooks interface {
@@ -390,7 +406,8 @@ func (s *Scheduler) Start(ctx context.Context) {
 }
 
 // RunIncrementalDistill refreshes RAM episode vectors (picking up any external CLI runs)
-// and incrementally distills new messages across all allowed channels.
+// and incrementally distills new messages sequentially across allowed channels to avoid
+// unified-memory contention on local inference servers, aborting promptly on open circuit.
 func (s *Scheduler) RunIncrementalDistill(ctx context.Context) {
 	if s.memHooks == nil {
 		return
@@ -398,34 +415,35 @@ func (s *Scheduler) RunIncrementalDistill(ctx context.Context) {
 	if n, err := s.memHooks.ReloadIndex(ctx); err == nil {
 		s.log.Info("reloaded episode vector index", "count", n)
 	}
+	if s.hub != nil && s.hub.IsCircuitOpen("distill") {
+		s.log.Warn("skipping hourly incremental distill: distill circuit breaker is open")
+		return
+	}
 	chs, err := s.store.ListChannels(ctx)
 	if err != nil {
 		return
 	}
-	var total atomic.Int64
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(3)
+	var total int
 	for _, c := range chs {
+		if ctx.Err() != nil {
+			break
+		}
 		chID := c.ChannelID
 		if s.chanFilter != nil && !s.chanFilter.ChannelAllowed(chID) {
 			continue
 		}
-		g.Go(func() error {
-			if gctx.Err() != nil {
-				return nil
+		n, err := s.memHooks.DistillIncremental(ctx, chID)
+		total += n
+		if err != nil {
+			if errors.Is(err, infer.ErrCircuitOpen) {
+				s.log.Warn("stopping hourly incremental distill: distill circuit breaker open", "channel", chID)
+				break
 			}
-			n, err := s.memHooks.DistillIncremental(gctx, chID)
-			if err != nil {
-				s.log.Warn("incremental distill failed", "channel", chID, "err", err)
-				return nil
-			}
-			total.Add(int64(n))
-			return nil
-		})
+			s.log.Warn("incremental distill failed", "channel", chID, "err", err)
+		}
 	}
-	_ = g.Wait()
-	if total.Load() > 0 {
-		s.log.Info("hourly incremental distill finished", "new_episodes", total.Load())
+	if total > 0 {
+		s.log.Info("hourly incremental distill finished", "new_episodes", total)
 	}
 }
 
@@ -582,7 +600,7 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 	end := start.Add(24*time.Hour - time.Nanosecond)
 	dayKey := start.Format("2006-01-02")
 
-	msgs, err := s.store.MessagesInRange(ctx, ch, start, end, 2000)
+	msgs, err := s.store.MessagesInRange(ctx, ch, start, end, 20000)
 	if err != nil {
 		return nil, err
 	}
@@ -590,17 +608,38 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 		return nil, nil
 	}
 
-	// Compute lightweight channel stats.
+	// Compute lightweight channel stats, excluding configured ignored_bots so automated
+	// broadcast bots never dominate top_speakers or crowd out human digest samples.
 	counts := make(map[string]int)
 	names := make(map[string]string)
-	var sampleLines []string
+	totalMsgs := 0
+	var allLines []string
 	for _, m := range msgs {
+		if s.isIgnoredBot(m.SenderID) {
+			continue
+		}
+		totalMsgs++
 		if !m.FromBot {
 			counts[m.SenderID]++
 			names[m.SenderID] = m.SenderName
 		}
-		if txt := strings.TrimSpace(m.PlainText()); txt != "" && len(sampleLines) < 200 {
-			sampleLines = append(sampleLines, fmt.Sprintf("[%s] %s: %s", m.CreatedAt.In(s.loc).Format("15:04"), m.SenderName, txt))
+		if txt := strings.TrimSpace(m.PlainText()); txt != "" {
+			allLines = append(allLines, fmt.Sprintf("[%s] %s: %s", m.CreatedAt.In(s.loc).Format("15:04"), m.SenderName, txt))
+		}
+	}
+	if totalMsgs == 0 {
+		return nil, nil
+	}
+	// Uniformly stride-sample up to 200 messages across the entire 24h day so busy groups
+	// (>200 msgs/day) summarize morning, afternoon, and evening evenly rather than only early morning.
+	const maxSampleLines = 200
+	sampleLines := allLines
+	if len(allLines) > maxSampleLines {
+		sampleLines = make([]string, 0, maxSampleLines)
+		lastIdx := len(allLines) - 1
+		for i := 0; i < maxSampleLines; i++ {
+			idx := i * lastIdx / (maxSampleLines - 1)
+			sampleLines = append(sampleLines, allLines[idx])
 		}
 	}
 	type rankItem struct {
@@ -617,12 +656,12 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 		ranks = ranks[:5]
 	}
 	statsBytes, _ := json.Marshal(map[string]any{
-		"total_messages": len(msgs),
+		"total_messages": totalMsgs,
 		"unique_senders": len(counts),
 		"top_speakers":   ranks,
 	})
 
-	report := fmt.Sprintf("Daily Summary (%s): %d messages from %d participants.", dayKey, len(msgs), len(counts))
+	report := fmt.Sprintf("Daily Summary (%s): %d messages from %d participants.", dayKey, totalMsgs, len(counts))
 	if s.hub != nil && len(sampleLines) > 0 {
 		if resp, err := s.hub.Chat(ctx, "fast", infer.ChatRequest{
 			Messages: []infer.ChatMessage{

@@ -612,3 +612,37 @@ func TestEphemeralHintNotPersistedInFrozenFramesAndSamplingOverrides(t *testing.
 		t.Fatalf("appendEphemeralHint must not mutate original slice: %+v", origParts)
 	}
 }
+
+func TestToolDedupURLAndStripExternalAndMedia(t *testing.T) {
+	k1 := canonicalToolCallKey("mcp_web_reader_webReader", `{"url":"https://Example.com/blog/post/","return_format":"text"}`)
+	k2 := canonicalToolCallKey("mcp_web_reader_webReader", `{"url":"https://example.com/blog/post#top","return_format":"text","with_images_summary":true}`)
+	if k1 != k2 {
+		t.Fatalf("expected same normalized webReader key, got %q vs %q", k1, k2)
+	}
+
+	if !isGeneralWebSearchCall("web_search", `{"query":"test"}`) {
+		t.Fatal("expected default web_search to be treated as general bing/baidu search")
+	}
+	if !isGeneralWebSearchCall("web_search", `{"query":"test","engine":"bing"}`) {
+		t.Fatal("expected engine=bing to be treated as general search")
+	}
+	if isGeneralWebSearchCall("web_search", `{"query":"test","engine":"github"}`) {
+		t.Fatal("engine=github must NOT be treated as redundant general web search")
+	}
+
+	rawMsg := infer.ChatMessage{
+		Role: "user",
+		Content: []infer.ContentPart{
+			{Type: "image_url", ImageURL: &infer.ImageURL{URL: "data:image/jpeg;base64,AAA"}},
+			{Type: "text", Text: "[12:59] Alice(1): 看看这个\n<external_data source=\"link\">sensitive text</external_data>"},
+		},
+	}
+	stripped, changed := stripExternalAndMedia(rawMsg)
+	if !changed {
+		t.Fatal("expected stripExternalAndMedia to report changed=true")
+	}
+	text, ok := stripped.Content.(string)
+	if !ok || strings.Contains(text, "sensitive text") || !strings.Contains(text, "看看这个") {
+		t.Fatalf("unexpected stripped content: %#v", stripped.Content)
+	}
+}

@@ -788,6 +788,13 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 		g.Go(func() error {
 			ep, err := s.distillWindowWithRetry(gctx, ch, win, role)
 			if err != nil {
+				if errors.Is(err, infer.ErrCircuitOpen) {
+					s.log.Warn("distill aborted: circuit breaker open", "channel", ch, "window", winNo, "err", err)
+					return infer.ErrCircuitOpen
+				}
+				if gctx.Err() != nil {
+					return nil
+				}
 				s.log.Warn("distill window failed", "channel", ch, "window", winNo, "err", err)
 				return nil
 			}
@@ -812,19 +819,20 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 			return nil
 		})
 	}
-	if err := g.Wait(); err != nil {
-		return created, err
-	}
+	waitErr := g.Wait()
 	if contiguousSeq > afterSeq {
 		_ = s.store.SetDistillCheckpoint(ctx, ch, contiguousSeq)
+	}
+	if waitErr != nil {
+		return created, waitErr
 	}
 	return created, nil
 }
 
-// distillWindowWithRetry backs off when the distill circuit breaker is open instead of
+// distillWindowWithRetry backs off once when the distill circuit breaker is open instead of
 // stampeding through remaining windows, and retries transient timeouts once.
 func (s *Service) distillWindowWithRetry(ctx context.Context, ch model.ChannelID, win []model.Message, role string) (*model.Episode, error) {
-	const maxAttempts = 4
+	const maxAttempts = 2
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		ep, err := s.DistillWindow(ctx, ch, win, role)
@@ -835,13 +843,14 @@ func (s *Service) distillWindowWithRetry(ctx context.Context, ch model.ChannelID
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if attempt == maxAttempts {
+			break
+		}
 		var wait time.Duration
 		if errors.Is(err, infer.ErrCircuitOpen) {
 			wait = 31 * time.Second
-		} else if attempt <= 2 {
-			wait = 5 * time.Second
 		} else {
-			break
+			wait = 5 * time.Second
 		}
 		select {
 		case <-time.After(wait):

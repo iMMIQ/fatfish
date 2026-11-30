@@ -34,6 +34,40 @@ type WebSearchArgs struct {
 	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max results to return (default 5, max 10)"`
 }
 
+// SpecializedWebSearchArgs restricts the exposed engine enum to code/model/paper sources
+// when a dedicated general web search MCP server (e.g. web_search_prime) is registered.
+type SpecializedWebSearchArgs struct {
+	Query  string `json:"query" jsonschema:"required,description=Search query string"`
+	Engine string `json:"engine,omitempty" jsonschema:"enum=github,enum=hf_mirror,enum=arxiv,description=Specialized search source (default github)"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max results to return (default 5, max 10)"`
+}
+
+type SpecializedWebSearchTool struct {
+	base *WebSearchTool
+}
+
+func NewSpecializedWebSearchTool(base *WebSearchTool) *SpecializedWebSearchTool {
+	return &SpecializedWebSearchTool{base: base}
+}
+
+func (t *SpecializedWebSearchTool) Name() string   { return "web_search" }
+func (t *SpecializedWebSearchTool) ReadOnly() bool { return true }
+func (t *SpecializedWebSearchTool) Description() string {
+	return "Specialized search ONLY for GitHub repositories (github), HuggingFace models (hf_mirror), and academic papers (arxiv). For all general web, news, travel, restaurant, or local queries, use mcp_web_search_prime_web_search_prime instead."
+}
+
+func (t *SpecializedWebSearchTool) Execute(ctx context.Context, tc ToolContext, args SpecializedWebSearchArgs) (ToolResult, error) {
+	eng := strings.TrimSpace(args.Engine)
+	if eng == "" {
+		eng = "github"
+	}
+	return t.base.Execute(ctx, tc, WebSearchArgs{
+		Query:  args.Query,
+		Engine: eng,
+		Limit:  args.Limit,
+	})
+}
+
 type WebSearchTool struct {
 	mu     sync.RWMutex
 	client *http.Client

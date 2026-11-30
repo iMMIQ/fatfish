@@ -151,6 +151,16 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		cancel()
 	}
 
+	// When a dedicated general web search MCP server (e.g. web_search_prime) is registered,
+	// narrow built-in web_search to specialized github/hf_mirror/arxiv sources BEFORE freezing
+	// so the tool schema stays 100% static for KV cache while preventing redundant dual-engine searches.
+	if reg.HasToolContaining("web_search_prime") {
+		if err := tool.Register[tool.SpecializedWebSearchArgs](reg, tool.NewSpecializedWebSearchTool(webSearchTool)); err != nil {
+			_ = st.Close()
+			return nil, err
+		}
+	}
+
 	// Freeze sorted OpenAI tool declarations for 100% KV Prefix Cache stability.
 	reg.Freeze()
 

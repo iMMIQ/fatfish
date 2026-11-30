@@ -2,6 +2,7 @@ package tool
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -104,5 +105,38 @@ func TestInteractPokeMaxOncePerTurn(t *testing.T) {
 	}
 	if st.pokes != 1 {
 		t.Fatalf("expected exactly 1 poke sent, got %d", st.pokes)
+	}
+}
+
+func TestSpecializedWebSearchOverrideBeforeFreeze(t *testing.T) {
+	reg := NewRegistry(5 * time.Second)
+	ws := NewWebSearchTool(nil)
+	if err := Register[WebSearchArgs](reg, ws); err != nil {
+		t.Fatalf("Register WebSearchArgs: %v", err)
+	}
+	if err := reg.RegisterRaw(Entry{
+		Name:     "mcp_web_search_prime_web_search_prime",
+		ReadOnly: true,
+		Invoke:   func(context.Context, ToolContext, json.RawMessage) (ToolResult, error) { return ToolResult{}, nil },
+	}); err != nil {
+		t.Fatalf("RegisterRaw prime: %v", err)
+	}
+	if !reg.HasToolContaining("web_search_prime") {
+		t.Fatal("expected HasToolContaining(web_search_prime) == true")
+	}
+	if err := Register[SpecializedWebSearchArgs](reg, NewSpecializedWebSearchTool(ws)); err != nil {
+		t.Fatalf("Register SpecializedWebSearchArgs: %v", err)
+	}
+	reg.Freeze()
+	entry, ok := reg.Lookup("web_search")
+	if !ok {
+		t.Fatal("expected web_search registered")
+	}
+	schema := string(entry.Parameters)
+	if strings.Contains(schema, `"bing"`) || strings.Contains(schema, `"baidu"`) {
+		t.Fatalf("expected specialized web_search schema to omit bing/baidu, got %s", schema)
+	}
+	if !strings.Contains(schema, `"github"`) || !strings.Contains(schema, `"arxiv"`) {
+		t.Fatalf("expected specialized web_search schema to retain github/arxiv, got %s", schema)
 	}
 }

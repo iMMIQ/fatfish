@@ -797,26 +797,35 @@ func (b *Builder) CalibratedBudget(ctx context.Context, modelKey string) (textMu
 			textSamples++
 		}
 	}
-	rawRatio := 1.0
+	rawRatio := 1.15
 	if textSamples >= 3 && sumEst >= 100 {
 		rawRatio = sumAct / sumEst
 		textMult = math.Max(0.8, math.Min(rawRatio*1.20, 3.0))
 	}
 
-	// Calibrate image reserve strictly upward from multimodal samples.
+	// Calibrate image reserve strictly upward from multimodal samples using the 75th percentile
+	// so a single noisy turn cannot pin imgReserve to the ceiling and trigger premature KV trims.
+	var imgImplied []int
 	for _, s := range samples {
 		if s.ImageCount > 0 && s.ActualTok > 0 {
 			expectedText := int(float64(s.EstText) * rawRatio)
 			if s.ActualTok > expectedText {
 				impliedPerImg := int(math.Ceil(float64(s.ActualTok-expectedText) / float64(s.ImageCount) * 1.10))
-				if impliedPerImg > imgReserve {
-					imgReserve = impliedPerImg
+				if impliedPerImg > 0 {
+					imgImplied = append(imgImplied, impliedPerImg)
 				}
 			}
 		}
 	}
-	if imgReserve > 8192 {
-		imgReserve = 8192
+	if len(imgImplied) > 0 {
+		sort.Ints(imgImplied)
+		p75Idx := (len(imgImplied) - 1) * 3 / 4
+		if imgImplied[p75Idx] > imgReserve {
+			imgReserve = imgImplied[p75Idx]
+		}
+	}
+	if imgReserve > 6144 {
+		imgReserve = 6144
 	}
 	b.calMu.Lock()
 	if b.calCache == nil {

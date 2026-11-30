@@ -831,11 +831,25 @@ func (t *QuoteTool) fetchOneFull(ctx context.Context, raw, period string, days i
 	switch {
 	case strings.HasPrefix(sym, "crypto:"):
 		base := strings.TrimPrefix(sym, "crypto:")
-		sn, err := t.fetchCryptoQuote(ctx, base)
-		if err != nil {
-			return nil, err
+		var (
+			sn      *quoteSnapshot
+			qErr    error
+			candles []Candle
+		)
+		var g errgroup.Group
+		g.Go(func() error {
+			sn, qErr = t.fetchCryptoQuote(ctx, base)
+			return nil
+		})
+		g.Go(func() error {
+			candles, _ = t.fetchCryptoKlines(ctx, base, period, days)
+			return nil
+		})
+		_ = g.Wait()
+		if qErr != nil {
+			return nil, qErr
 		}
-		sn.Candles, _ = t.fetchCryptoKlines(ctx, base, period, days)
+		sn.Candles = candles
 		return sn, nil
 
 	case strings.HasPrefix(sym, "fx:"):
@@ -843,53 +857,127 @@ func (t *QuoteTool) fetchOneFull(ctx context.Context, raw, period string, days i
 
 	case strings.HasPrefix(sym, "em:"):
 		secid := strings.TrimPrefix(sym, "em:")
-		sn, err := t.fetchEastmoneyQuote(ctx, secid, sym)
-		if err != nil {
+		var (
+			sn      *quoteSnapshot
+			qErr    error
+			candles []Candle
+		)
+		var g errgroup.Group
+		g.Go(func() error {
+			sn, qErr = t.fetchEastmoneyQuote(ctx, secid, sym)
+			return nil
+		})
+		g.Go(func() error {
+			candles, _ = t.fetchEastmoneyKlines(ctx, secid, period, days)
+			return nil
+		})
+		_ = g.Wait()
+		if qErr != nil {
 			if pair := eastmoneyFXFallbackPair(secid); pair != "" {
 				if fsn, ferr := t.fetchFXQuote(ctx, pair); ferr == nil && fsn != nil {
 					return fsn, nil
 				}
 			}
-			return nil, err
+			return nil, qErr
 		}
-		sn.Candles, _ = t.fetchEastmoneyKlines(ctx, secid, period, days)
+		sn.Candles = candles
 		return sn, nil
 
 	case strings.HasPrefix(sym, "fund:"):
 		code := strings.TrimPrefix(sym, "fund:")
-		sn, err := t.fetchFundQuote(ctx, code)
-		if err != nil {
-			return nil, err
+		var (
+			sn      *quoteSnapshot
+			qErr    error
+			candles []Candle
+		)
+		var g errgroup.Group
+		g.Go(func() error {
+			sn, qErr = t.fetchFundQuote(ctx, code)
+			return nil
+		})
+		g.Go(func() error {
+			candles, _ = t.fetchFundHistory(ctx, code, days)
+			return nil
+		})
+		_ = g.Wait()
+		if qErr != nil {
+			return nil, qErr
 		}
-		sn.Candles, _ = t.fetchFundHistory(ctx, code, days)
+		sn.Candles = candles
 		return sn, nil
 
 	default:
-		sn, err := t.fetchTencentSingle(ctx, sym)
-		if err != nil || sn == nil {
+		// Fetch realtime Tencent quote and K-lines in parallel to cut network RTT in half.
+		var (
+			sn      *quoteSnapshot
+			qErr    error
+			candles []Candle
+		)
+		var g errgroup.Group
+		g.Go(func() error {
+			sn, qErr = t.fetchTencentSingle(ctx, sym)
+			return nil
+		})
+		g.Go(func() error {
+			candles = t.fetchTencentKlines(ctx, sym, period, days)
+			return nil
+		})
+		_ = g.Wait()
+		if qErr != nil || sn == nil {
 			// Fallback 1: Eastmoney push2
 			if secid := toEastmoneySecID(sym); secid != "" {
-				if sn2, err2 := t.fetchEastmoneyQuote(ctx, secid, sym); err2 == nil && sn2 != nil {
-					sn2.Candles, _ = t.fetchEastmoneyKlines(ctx, secid, period, days)
+				var (
+					sn2   *quoteSnapshot
+					err2  error
+					cand2 []Candle
+				)
+				var g2 errgroup.Group
+				g2.Go(func() error {
+					sn2, err2 = t.fetchEastmoneyQuote(ctx, secid, sym)
+					return nil
+				})
+				g2.Go(func() error {
+					cand2, _ = t.fetchEastmoneyKlines(ctx, secid, period, days)
+					return nil
+				})
+				_ = g2.Wait()
+				if err2 == nil && sn2 != nil {
+					sn2.Candles = cand2
 					return sn2, nil
 				}
 			}
 			// Fallback 2: 6-digit bare mutual fund code
 			trimmed := strings.TrimSpace(raw)
 			if len(trimmed) == 6 && isAllDigits(trimmed) {
-				if sn3, err3 := t.fetchFundQuote(ctx, trimmed); err3 == nil && sn3 != nil {
-					sn3.Candles, _ = t.fetchFundHistory(ctx, trimmed, days)
+				var (
+					sn3   *quoteSnapshot
+					err3  error
+					cand3 []Candle
+				)
+				var g3 errgroup.Group
+				g3.Go(func() error {
+					sn3, err3 = t.fetchFundQuote(ctx, trimmed)
+					return nil
+				})
+				g3.Go(func() error {
+					cand3, _ = t.fetchFundHistory(ctx, trimmed, days)
+					return nil
+				})
+				_ = g3.Wait()
+				if err3 == nil && sn3 != nil {
+					sn3.Candles = cand3
 					return sn3, nil
 				}
 			}
-			return nil, err
+			return nil, qErr
 		}
-		// Fetch K-line from Tencent (with Eastmoney push2his fallback).
-		klSym := sym
-		if strings.HasPrefix(sym, "us") && strings.Contains(sn.Code, ".") && !strings.HasPrefix(sym, "us.") {
-			klSym = "us" + sn.Code
+		// Handle US ticker canonical suffix mismatch (e.g. usAAPL -> usAAPL.OQ) if initial K-line fetch missed.
+		if len(candles) == 0 && strings.HasPrefix(sym, "us") && strings.Contains(sn.Code, ".") && !strings.HasPrefix(sym, "us.") {
+			klSym := "us" + sn.Code
+			if klSym != sym {
+				candles = t.fetchTencentKlines(ctx, klSym, period, days)
+			}
 		}
-		candles := t.fetchTencentKlines(ctx, klSym, period, days)
 		if len(candles) == 0 {
 			if secid := toEastmoneySecID(sym); secid != "" {
 				candles, _ = t.fetchEastmoneyKlines(ctx, secid, period, days)

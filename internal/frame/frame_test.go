@@ -265,4 +265,18 @@ func TestKVCacheMultiImageTrimAndCalibratorNoCompounding(t *testing.T) {
 	if imgRes2 <= 1600 {
 		t.Fatalf("expected image reserve to adjust upward from 1600, got %d", imgRes2)
 	}
+
+	// Verify p75 calibration resists a single extreme outlier instead of pinning to the ceiling.
+	outlierModel := "primary|t|outlier"
+	for i := 0; i < 4; i++ {
+		builder.RecordCalibratorSample(ctx, outlierModel, 1000, 1000, 0)
+	}
+	for i := 0; i < 7; i++ {
+		builder.RecordCalibratorSample(ctx, outlierModel, 1000, 2600, 1) // ~1760 implied
+	}
+	builder.RecordCalibratorSample(ctx, outlierModel, 1000, 9000, 1) // single huge outlier (~8800 implied)
+	_, imgResOutlier := builder.CalibratedBudget(ctx, outlierModel)
+	if imgResOutlier >= 4000 {
+		t.Fatalf("expected p75 image reserve to resist single extreme outlier, got %d", imgResOutlier)
+	}
 }

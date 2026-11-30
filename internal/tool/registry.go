@@ -157,6 +157,22 @@ func (r *Registry) RegisterRaw(e Entry) error {
 	return nil
 }
 
+// HasToolContaining reports whether any registered tool name contains sub (case-insensitive).
+func (r *Registry) HasToolContaining(sub string) bool {
+	sub = strings.ToLower(strings.TrimSpace(sub))
+	if sub == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for name := range r.entries {
+		if strings.Contains(strings.ToLower(name), sub) {
+			return true
+		}
+	}
+	return false
+}
+
 // Freeze sorts tools lexicographically and caches the canonical wire JSON and SHA-256 hash.
 func (r *Registry) Freeze() {
 	r.mu.Lock()

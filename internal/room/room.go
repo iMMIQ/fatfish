@@ -3585,29 +3585,55 @@ func qqEmojiDisplayName(id string) string {
 }
 
 func (m *Manager) summarizeClosedSegment(seg *store.SegmentRecord) {
-	ctx, cancel := context.WithTimeout(m.shutdownCtx, 90*time.Second)
-	defer cancel()
 	// Backfill segment summary if inline summarization timed out or was skipped.
 	if strings.TrimSpace(seg.SummaryText) == "" {
-		if summary := m.generateSegmentSummary(ctx, seg); summary != "" {
-			_ = m.store.CloseSegment(ctx, seg.ID, summary)
+		sumCtx, sumCancel := context.WithTimeout(m.shutdownCtx, 45*time.Second)
+		if summary := m.generateSegmentSummary(sumCtx, seg); summary != "" {
+			_ = m.store.CloseSegment(sumCtx, seg.ID, summary)
 		}
+		sumCancel()
 	}
 
 	// Online L1 Episode & L2 Profile/Lore distillation on segment close (SPEC §6.2 & §8).
-	// Prefer local "distill" role (longer timeout, zero cloud cost) when configured, falling back to "fast".
-	if m.memory != nil {
+	// Prefer local "distill" role (longer timeout, zero cloud cost) when configured and healthy;
+	// transparently fall back to "fast" when local distill is circuit-open or returns a transient error.
+	if m.memory != nil && m.shutdownCtx.Err() == nil {
 		role := "fast"
+		distillTimeout := 60 * time.Second
 		if cfg := m.cfgMgr.Get(); cfg != nil && cfg.Models.Distill.IsEnabled() {
-			role = "distill"
+			if m.hub != nil && m.hub.IsCircuitOpen("distill") {
+				role = "fast"
+			} else {
+				role = "distill"
+				if cfg.Models.Distill.TimeoutSec > 0 {
+					distillTimeout = time.Duration(cfg.Models.Distill.TimeoutSec) * time.Second
+				} else {
+					distillTimeout = 180 * time.Second
+				}
+			}
 		}
 		endTS := seg.LastActiveAt
 		if endTS.Before(seg.CreatedAt) {
 			endTS = time.Now()
 		}
-		segMsgs, merr := m.store.MessagesInRange(ctx, seg.ChannelID, seg.CreatedAt.Add(-time.Minute), endTS.Add(time.Minute), 200)
+		fetchCtx, fetchCancel := context.WithTimeout(m.shutdownCtx, 15*time.Second)
+		segMsgs, merr := m.store.MessagesInRange(fetchCtx, seg.ChannelID, seg.CreatedAt.Add(-time.Minute), endTS.Add(time.Minute), 200)
+		fetchCancel()
 		if merr == nil && len(segMsgs) >= 3 {
-			if _, derr := m.memory.DistillWindow(ctx, seg.ChannelID, segMsgs, role); derr != nil {
+			dCtx, dCancel := context.WithTimeout(m.shutdownCtx, distillTimeout)
+			_, derr := m.memory.DistillWindow(dCtx, seg.ChannelID, segMsgs, role)
+			dCancel()
+			if derr != nil && role == "distill" && m.shutdownCtx.Err() == nil {
+				fbCtx, fbCancel := context.WithTimeout(m.shutdownCtx, 60*time.Second)
+				_, fbErr := m.memory.DistillWindow(fbCtx, seg.ChannelID, segMsgs, "fast")
+				fbCancel()
+				if fbErr == nil {
+					m.log.Info("online segment distill fell back to fast", "channel", seg.ChannelID, "segment", seg.ID, "distill_err", derr)
+					return
+				}
+				derr = fmt.Errorf("distill: %w; fast fallback: %v", derr, fbErr)
+			}
+			if derr != nil {
 				m.log.Warn("online segment distill failed", "channel", seg.ChannelID, "segment", seg.ID, "role", role, "err", derr)
 			}
 		}
