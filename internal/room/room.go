@@ -2845,6 +2845,7 @@ func (r *Room) runTurnWorker(
 func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan model.TurnPlan, newFrames []frame.StoredFramePayload, trimUpToIdx int, contentFilterRecovered bool, stats agent.TurnStats, trig triggerState, cfg *config.Config) bool {
 	delID, _ := r.mgr.store.CreateDelivery(ctx, plan)
 	var sent []model.SentItem
+	var deliveryErr error
 	status := model.DeliverySent
 	stickerDispatched := false
 
@@ -2907,6 +2908,7 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 							SentAt:        time.Now().UnixMilli(),
 						})
 					} else if errors.Is(lerr, transport.ErrRiskMuted) {
+						deliveryErr = lerr
 						status = model.DeliveryAbortedRisk
 						r.engageMuteWithErr(ctx, cfg, lerr)
 					}
@@ -2921,6 +2923,7 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 					CreatedAt:     time.Now(),
 				})
 			} else if errors.Is(ferr, transport.ErrRiskMuted) {
+				deliveryErr = ferr
 				status = model.DeliveryAbortedRisk
 				r.engageMuteWithErr(ctx, cfg, ferr)
 				forwardDelivered = true // Stop without falling back when risk-muted
@@ -2963,6 +2966,7 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 				}
 				pid, err := r.mgr.tr.SendText(ctx, r.ch, b, opts)
 				if err != nil {
+					deliveryErr = err
 					if errors.Is(err, transport.ErrRiskMuted) {
 						status = model.DeliveryAbortedRisk
 						r.engageMuteWithErr(ctx, cfg, err)
@@ -3015,6 +3019,7 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 				}
 				pid, err := r.mgr.tr.SendImage(ctx, r.ch, dm.Data, dm.MimeType, transport.SendOptions{})
 				if err != nil {
+					deliveryErr = err
 					if errors.Is(err, transport.ErrRiskMuted) {
 						status = model.DeliveryAbortedRisk
 						r.engageMuteWithErr(ctx, cfg, err)
@@ -3063,62 +3068,130 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 			}
 		}
 
-		// 3. Zero-latency post-ACK async reaction sticker (only if not muted/aborted and rate-limit headroom allows).
-		stickerRoomOK := !r.ch.IsGroup() || strings.TrimSpace(plan.RawText) == "" || r.outboundRemaining(time.Now(), maxPerMin) >= 2
+		// 3. Reaction sticker:
+		// - When the turn has NO text/media/forward (sticker-only turn), send synchronously so delivery
+		//   status, error telemetry, and FrozenFrame commit accurately reflect whether the sticker was delivered.
+		// - Otherwise, dispatch zero-latency post-ACK asynchronously when rate-limit headroom allows.
+		stickerOnly := len(plan.Bubbles) == 0 && len(plan.DirectMedia) == 0 && len(plan.ForwardNodes) < 2
+		stickerRoomOK := !r.ch.IsGroup() || stickerOnly || r.outboundRemaining(time.Now(), maxPerMin) >= 2
 		if status == model.DeliverySent && plan.StickerIntent != "" && r.mgr.stickers != nil && stickerRoomOK {
-			stickerDispatched = true
 			ctxQ := trig.msg.PlainText() + " -> " + plan.RawText
-			hasPrecedingText := strings.TrimSpace(plan.RawText) != ""
 			botName := r.botDisplayName(cfg)
-			r.mgr.stickers.DispatchAsync(
-				r.mgr.shutdownCtx,
-				r.ch,
-				plan.Epoch,
-				plan.StickerIntent,
-				ctxQ,
-				func() int64 { return r.epoch.Load() },
-				func(sctx context.Context, st model.Sticker, imgBytes []byte) error {
-					if hasPrecedingText {
-						delay := time.Duration((0.35 + rand.Float64()*0.65) * float64(time.Second))
-						select {
-						case <-time.After(delay):
-						case <-sctx.Done():
-							return sctx.Err()
-						}
-						if r.epoch.Load() != plan.Epoch {
-							return context.Canceled
-						}
-						if r.ch.IsGroup() && maxPerMin > 0 && r.outboundRemaining(time.Now(), maxPerMin) <= 0 {
-							return nil // Drop optional reaction sticker if quota became tight during delay
-						}
+			if stickerOnly {
+				searchCtx, searchCancel := context.WithTimeout(ctx, 6*time.Second)
+				hit, serr := r.mgr.stickers.PickOne(searchCtx, sticker.SearchOptions{
+					ChannelID:      r.ch,
+					Query:          plan.StickerIntent,
+					ContextQuery:   ctxQ,
+					ExplicitLookup: false,
+				})
+				searchCancel()
+				if serr != nil || hit == nil {
+					if serr != nil {
+						deliveryErr = serr
+					} else {
+						deliveryErr = errors.New("sticker: no matching sticker found")
 					}
-					mime := sticker.MimeTypeFor(st)
-					pid, err := r.mgr.tr.SendImage(sctx, r.ch, imgBytes, mime, transport.SendOptions{})
-					if err != nil {
-						if errors.Is(err, transport.ErrRiskMuted) {
-							r.engageMuteWithErr(sctx, cfg, err)
-						}
-						return err
+					status = model.DeliveryFailed
+				} else if r.epoch.Load() != plan.Epoch {
+					status = model.DeliveryAbortedEpoch
+				} else if raw, rerr := r.mgr.stickers.ReadStickerFile(hit.Sticker); rerr != nil {
+					deliveryErr = rerr
+					status = model.DeliveryFailed
+				} else {
+					if r.ch.IsGroup() && maxPerMin > 0 && r.outboundRemaining(time.Now(), maxPerMin) <= 0 {
+						_ = r.waitForOutboundSlot(ctx, maxPerMin, 15*time.Second)
 					}
-					r.recordOutbound(time.Now())
-					// Record sent reaction sticker into public L0 media timeline (SPEC §9).
-					_ = r.mgr.store.AppendMessage(sctx, &model.Message{
-						ChannelID:     r.ch,
-						PlatformMsgID: pid,
-						SenderID:      r.mgr.tr.SelfID(),
-						SenderName:    botName,
-						FromBot:       true,
-						Parts: []model.Part{{
-							Kind:     model.PartImage,
-							SHA256:   st.SHA256,
-							MimeType: mime,
-							Text:     "[sticker:" + st.StickerID + "]",
-						}},
-						CreatedAt: time.Now(),
-					})
-					return nil
-				},
-			)
+					mime := sticker.MimeTypeFor(hit.Sticker)
+					sendCtx, sendCancel := context.WithTimeout(ctx, 12*time.Second)
+					pid, ierr := r.mgr.tr.SendImage(sendCtx, r.ch, raw, mime, transport.SendOptions{})
+					sendCancel()
+					if ierr != nil {
+						deliveryErr = ierr
+						if errors.Is(ierr, transport.ErrRiskMuted) {
+							status = model.DeliveryAbortedRisk
+							r.engageMuteWithErr(ctx, cfg, ierr)
+						} else {
+							status = model.DeliveryFailed
+						}
+					} else {
+						r.recordOutbound(time.Now())
+						_ = r.mgr.store.RecordStickerUse(ctx, r.ch, hit.Sticker.StickerID)
+						sent = append(sent, model.SentItem{
+							Kind:          "sticker",
+							PlatformMsgID: pid,
+							Text:          "[sticker:" + hit.Sticker.StickerID + "]",
+							SentAt:        time.Now().UnixMilli(),
+						})
+						_ = r.mgr.store.AppendMessage(ctx, &model.Message{
+							ChannelID:     r.ch,
+							PlatformMsgID: pid,
+							SenderID:      r.mgr.tr.SelfID(),
+							SenderName:    botName,
+							FromBot:       true,
+							Parts: []model.Part{{
+								Kind:     model.PartImage,
+								SHA256:   hit.Sticker.SHA256,
+								MimeType: mime,
+								Text:     "[sticker:" + hit.Sticker.StickerID + "]",
+							}},
+							CreatedAt: time.Now(),
+						})
+					}
+				}
+			} else {
+				stickerDispatched = true
+				hasPrecedingText := strings.TrimSpace(plan.RawText) != ""
+				r.mgr.stickers.DispatchAsync(
+					r.mgr.shutdownCtx,
+					r.ch,
+					plan.Epoch,
+					plan.StickerIntent,
+					ctxQ,
+					func() int64 { return r.epoch.Load() },
+					func(sctx context.Context, st model.Sticker, imgBytes []byte) error {
+						if hasPrecedingText {
+							delay := time.Duration((0.35 + rand.Float64()*0.65) * float64(time.Second))
+							select {
+							case <-time.After(delay):
+							case <-sctx.Done():
+								return sctx.Err()
+							}
+							if r.epoch.Load() != plan.Epoch {
+								return context.Canceled
+							}
+							if r.ch.IsGroup() && maxPerMin > 0 && r.outboundRemaining(time.Now(), maxPerMin) <= 0 {
+								return nil // Drop optional reaction sticker if quota became tight during delay
+							}
+						}
+						mime := sticker.MimeTypeFor(st)
+						pid, err := r.mgr.tr.SendImage(sctx, r.ch, imgBytes, mime, transport.SendOptions{})
+						if err != nil {
+							if errors.Is(err, transport.ErrRiskMuted) {
+								r.engageMuteWithErr(sctx, cfg, err)
+							}
+							return err
+						}
+						r.recordOutbound(time.Now())
+						// Record sent reaction sticker into public L0 media timeline (SPEC §9).
+						_ = r.mgr.store.AppendMessage(sctx, &model.Message{
+							ChannelID:     r.ch,
+							PlatformMsgID: pid,
+							SenderID:      r.mgr.tr.SelfID(),
+							SenderName:    botName,
+							FromBot:       true,
+							Parts: []model.Part{{
+								Kind:     model.PartImage,
+								SHA256:   st.SHA256,
+								MimeType: mime,
+								Text:     "[sticker:" + st.StickerID + "]",
+							}},
+							CreatedAt: time.Now(),
+						})
+						return nil
+					},
+				)
+			}
 		}
 
 		// 4. Optional playful poke after concise reply (SPEC §5.3 / PokeConfig).
@@ -3156,7 +3229,7 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 	if stats.PromptTokens > 0 {
 		hitPct = float64(stats.CachedTokens) * 100.0 / float64(stats.PromptTokens)
 	}
-	r.mgr.log.Info("turn delivered",
+	logArgs := []any{
 		"channel", r.ch,
 		"trigger", trig.kind,
 		"advisory", plan.Advisory,
@@ -3173,7 +3246,11 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 		"bubbles", len(sent),
 		"forward", len(plan.ForwardNodes) >= 2,
 		"sticker", plan.StickerIntent != "",
-	)
+	}
+	if deliveryErr != nil {
+		logArgs = append(logArgs, "err", deliveryErr.Error())
+	}
+	r.mgr.log.Info("turn delivered", logArgs...)
 
 	// Invariant (SPEC Section 3): ONLY delivered turns enter the FrozenFrame timeline
 	// and commit any deferred whole-turn frame trim!

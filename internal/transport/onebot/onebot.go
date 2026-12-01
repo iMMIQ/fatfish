@@ -273,6 +273,28 @@ func (c *Client) runLoop(ctx context.Context, onMessage func(*model.Message)) {
 }
 
 func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, onMessage func(*model.Message)) {
+	pingDone := make(chan struct{})
+	defer close(pingDone)
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pingDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-c.stopCh:
+				return
+			case <-ticker.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
+					c.closeBrokenConn(conn, err)
+					return
+				}
+			}
+		}
+	}()
+
 	for {
 		_, payload, err := conn.ReadMessage()
 		if err != nil {
@@ -717,15 +739,34 @@ func (c *Client) callAPIWithTimeout(ctx context.Context, action string, params m
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	c.writeMu.Lock()
-	writeDeadline := time.Now().Add(timeout)
-	if dl, ok := reqCtx.Deadline(); ok && dl.Before(writeDeadline) {
-		writeDeadline = dl
+	// Never initiate a WebSocket frame write when the caller context is already expired or
+	// nearly expired (<500ms remaining), because gorilla/websocket permanently poisons the
+	// shared Conn on any write timeout.
+	if err := reqCtx.Err(); err != nil {
+		return apiResponse{}, err
 	}
-	_ = conn.SetWriteDeadline(writeDeadline)
+	if dl, ok := reqCtx.Deadline(); ok && time.Until(dl) < 500*time.Millisecond {
+		return apiResponse{}, context.DeadlineExceeded
+	}
+
+	// Decouple socket write deadline from caller's remaining reqCtx budget (floor 5s, ceiling 60s);
+	// reqCtx still bounds total response waiting in the select below.
+	writeTimeout := timeout
+	if writeTimeout < 5*time.Second {
+		writeTimeout = 5 * time.Second
+	}
+	if writeTimeout > 60*time.Second {
+		writeTimeout = 60 * time.Second
+	}
+
+	c.writeMu.Lock()
+	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	err = conn.WriteMessage(websocket.TextMessage, reqPayload)
 	c.writeMu.Unlock()
 	if err != nil {
+		// gorilla/websocket caches write errors permanently on Conn (c.writeErr); immediately
+		// tear down the poisoned connection so readLoop exits and NapCat reconnects cleanly.
+		c.closeBrokenConn(conn, err)
 		return apiResponse{}, err
 	}
 
@@ -743,6 +784,23 @@ func (c *Client) callAPIWithTimeout(ctx context.Context, action string, params m
 		return resp, nil
 	case <-reqCtx.Done():
 		return apiResponse{}, reqCtx.Err()
+	}
+}
+
+func (c *Client) closeBrokenConn(conn *websocket.Conn, cause error) {
+	if conn == nil {
+		return
+	}
+	c.connMu.Lock()
+	isCurrent := c.conn == conn
+	if isCurrent {
+		c.conn = nil
+	}
+	c.connMu.Unlock()
+	_ = conn.Close()
+	if isCurrent {
+		c.log.Warn("onebot ws write failed, closed broken connection for reconnect", "err", cause)
+		c.failAllPending()
 	}
 }
 

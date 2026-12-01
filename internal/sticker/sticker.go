@@ -241,11 +241,13 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 			recent, _ = e.store.RecentStickerUses(ctx, opts.ChannelID, cfg.RecentWindow)
 		}()
 	}
-	if e.hub != nil && hasVecs && strings.TrimSpace(opts.Query) != "" {
+	if e.hub != nil && hasVecs && strings.TrimSpace(opts.Query) != "" && !e.hub.IsCircuitOpen("embed") {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if embs, err := e.hub.Embed(ctx, []string{opts.Query}); err == nil && len(embs) == 1 && len(embs[0]) == e.dim {
+			embCtx, embCancel := context.WithTimeout(ctx, 4*time.Second)
+			defer embCancel()
+			if embs, err := e.hub.Embed(embCtx, []string{opts.Query}); err == nil && len(embs) == 1 && len(embs[0]) == e.dim {
 				q := embs[0]
 				e.mu.RLock()
 				// Note: caller holds e.mu.RLock() across both read-only vector scans; filter never re-locks e.mu.
@@ -329,12 +331,15 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 	if rerankQuery == "" {
 		rerankQuery = opts.Query
 	}
-	if e.hub != nil && len(cands) > 1 && rerankQuery != "" {
+	if e.hub != nil && len(cands) > 1 && rerankQuery != "" && !e.hub.IsCircuitOpen("rerank") {
 		docs := make([]string, len(cands))
 		for i, c := range cands {
 			docs[i] = strings.TrimSpace(c.Sticker.IntentText + " | " + c.Sticker.ContentText + " | " + c.Sticker.OCRText)
 		}
-		if rr, err := e.hub.Rerank(ctx, rerankQuery, docs); err == nil && len(rr) > 0 {
+		rrCtx, rrCancel := context.WithTimeout(ctx, 3*time.Second)
+		rr, err := e.hub.Rerank(rrCtx, rerankQuery, docs)
+		rrCancel()
+		if err == nil && len(rr) > 0 {
 			for _, r := range rr {
 				if r.Index >= 0 && r.Index < len(cands) {
 					cands[r.Index].RerankScore = r.Score
@@ -520,15 +525,20 @@ func (e *Engine) DispatchAsync(
 		if to <= 0 {
 			to = 15 * time.Second
 		}
-		runCtx, cancel := context.WithTimeout(ctx, to)
-		defer cancel()
-
-		hit, err := e.PickOne(runCtx, SearchOptions{
+		// Decouple search timeout from transport send timeout so slow local embed/rerank
+		// can NEVER hand an almost-expired context into OneBot WS SendImage.
+		searchTo := 6 * time.Second
+		if to < searchTo {
+			searchTo = to
+		}
+		searchCtx, searchCancel := context.WithTimeout(ctx, searchTo)
+		hit, err := e.PickOne(searchCtx, SearchOptions{
 			ChannelID:      ch,
 			Query:          intentQuery,
 			ContextQuery:   contextQuery,
 			ExplicitLookup: false,
 		})
+		searchCancel()
 		if err != nil || hit == nil {
 			return
 		}
@@ -543,11 +553,20 @@ func (e *Engine) DispatchAsync(
 		if checkEpoch != nil && checkEpoch() != expectedEpoch {
 			return
 		}
-		if err := sendFn(runCtx, hit.Sticker, raw); err != nil {
+		sendTo := to
+		if sendTo < 10*time.Second {
+			sendTo = 10 * time.Second
+		}
+		sendCtx, sendCancel := context.WithTimeout(ctx, sendTo)
+		err = sendFn(sendCtx, hit.Sticker, raw)
+		sendCancel()
+		if err != nil {
 			e.log.Warn("async sticker send failed", "id", hit.Sticker.StickerID, "err", err)
 			return
 		}
-		_ = e.store.RecordStickerUse(runCtx, ch, hit.Sticker.StickerID)
+		recCtx, recCancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = e.store.RecordStickerUse(recCtx, ch, hit.Sticker.StickerID)
+		recCancel()
 	}()
 	return true
 }

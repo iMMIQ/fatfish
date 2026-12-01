@@ -1,8 +1,18 @@
 package onebot
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/gorilla/websocket"
+
+	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/model"
 )
 
@@ -101,5 +111,127 @@ func TestParseEventMultimodalAndPoke(t *testing.T) {
 	nestedCard := parseQQJSONCard(`{"prompt":"[分享]晴天","meta":{"music":{"wrapper":{"title":"晴天","desc":"周杰伦","icon":"https://cdn.example/icon.png","musicUrl":"https:\/\/music.163.com\/song?id=186016"}}}}`)
 	if nestedCard == nil || nestedCard.URL != "https://music.163.com/song?id=186016" || nestedCard.Summary != "周杰伦" {
 		t.Fatalf("expected nested musicUrl extraction, got %+v", nestedCard)
+	}
+}
+
+func TestCallAPINearlyExpiredContextDoesNotPoisonConn(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				Echo string `json:"echo"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			resp, _ := json.Marshal(map[string]any{
+				"status":  "ok",
+				"retcode": 0,
+				"echo":    req.Echo,
+				"data":    map[string]any{"message_id": 42},
+			})
+			if err := conn.WriteMessage(websocket.TextMessage, resp); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	cli := New(config.OneBotConfig{
+		WSURL:           wsURL,
+		SelfID:          "10001",
+		APITimeoutSec:   5,
+		ReconnectMinSec: 1,
+		ReconnectMaxSec: 2,
+	}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := cli.Start(ctx, nil); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer cli.Stop()
+
+	// Wait until connected.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cli.connMu.Lock()
+		ok := cli.conn != nil
+		cli.connMu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 1. Call with a context that has <100ms left must abort BEFORE touching WS write deadline.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer shortCancel()
+	if _, err := cli.callAPI(shortCtx, "send_group_msg", map[string]any{"group_id": 1}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded for nearly-expired ctx, got %v", err)
+	}
+
+	// 2. Subsequent healthy call on the exact same connection must succeed immediately.
+	resp, err := cli.callAPI(context.Background(), "send_group_msg", map[string]any{"group_id": 1})
+	if err != nil || resp.RetCode != 0 {
+		t.Fatalf("expected healthy call after short-ctx rejection, got resp=%+v err=%v", resp, err)
+	}
+}
+
+func TestWriteErrorClosesBrokenConnAndAllowsReconnect(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+
+	cli := New(config.OneBotConfig{SelfID: "10001", APITimeoutSec: 5}, nil)
+	cli.conn = conn
+
+	// Register an unrelated pending caller to verify failAllPending unblocks it.
+	pendingCh := make(chan apiResponse, 1)
+	cli.pending["existing_echo"] = pendingCh
+
+	// Close underlying net.Conn so conn.WriteMessage fails with an error.
+	_ = conn.UnderlyingConn().Close()
+	if _, err := cli.callAPI(context.Background(), "send_group_msg", map[string]any{"group_id": 1}); err == nil {
+		t.Fatal("expected write error on closed underlying conn")
+	}
+
+	cli.connMu.Lock()
+	remaining := cli.conn
+	cli.connMu.Unlock()
+	if remaining != nil {
+		t.Fatal("expected broken conn to be cleared from client after write error")
+	}
+	select {
+	case _, ok := <-pendingCh:
+		if ok {
+			t.Fatal("expected pending channel to be closed on broken conn teardown")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pending caller was not unblocked on broken conn teardown")
 	}
 }
