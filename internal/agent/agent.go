@@ -565,36 +565,82 @@ func (r *Runner) executeToolBatch(ctx context.Context, tc tool.ToolContext, call
 				pos := idx
 				c := calls[idx]
 				g.Go(func() error {
-					res, err := r.registry.Execute(gctx, tc, c.Function.Name, c.Function.Arguments)
-					if err != nil {
-						res = tool.ToolResult{TextForLLM: fmt.Sprintf("tool %s error: %v", c.Function.Name, err)}
-					}
-					out[pos] = res
+					out[pos] = r.executeSingleCall(gctx, tc, c)
 					return nil
 				})
 			}
 			_ = g.Wait()
 		} else if roCount == 1 {
-			c := calls[i]
-			res, err := r.registry.Execute(ctx, tc, c.Function.Name, c.Function.Arguments)
-			if err != nil {
-				res = tool.ToolResult{TextForLLM: fmt.Sprintf("tool %s error: %v", c.Function.Name, err)}
-			}
-			out[i] = res
+			out[i] = r.executeSingleCall(ctx, tc, calls[i])
 		}
 		if j < len(calls) {
-			c := calls[j]
-			res, err := r.registry.Execute(ctx, tc, c.Function.Name, c.Function.Arguments)
-			if err != nil {
-				res = tool.ToolResult{TextForLLM: fmt.Sprintf("tool %s error: %v", c.Function.Name, err)}
-			}
-			out[j] = res
+			out[j] = r.executeSingleCall(ctx, tc, calls[j])
 			i = j + 1
 		} else {
 			i = j
 		}
 	}
 	return out
+}
+
+func (r *Runner) executeSingleCall(ctx context.Context, tc tool.ToolContext, c infer.ToolCall) tool.ToolResult {
+	res, err := r.registry.Execute(ctx, tc, c.Function.Name, c.Function.Arguments)
+	if err != nil {
+		res = tool.ToolResult{
+			TextForLLM: fmt.Sprintf("tool %s error: %v", c.Function.Name, err),
+			SoftError:  err.Error(),
+		}
+	}
+	// Transparently fall back to built-in web_search when MCP web_search_prime returns an error
+	// (e.g. -500 / -400 contentFilter) or an empty "[]" result, saving an entire LLM round-trip.
+	if strings.Contains(strings.ToLower(c.Function.Name), "web_search_prime") &&
+		(res.SoftError != "" || isEmptySearchPayload(res.TextForLLM)) {
+		if _, ok := r.registry.Lookup("web_search"); ok {
+			if q := extractSearchQueryArg(c.Function.Arguments); q != "" && ctx.Err() == nil {
+				fbArgs, _ := json.Marshal(map[string]any{
+					"query":  q,
+					"engine": "auto",
+					"count":  5,
+				})
+				if fbRes, fbErr := r.registry.Execute(ctx, tc, "web_search", string(fbArgs)); fbErr == nil &&
+					fbRes.SoftError == "" && strings.TrimSpace(fbRes.TextForLLM) != "" {
+					fbRes.TextForLLM = "[System: web_search_prime returned empty/error; automatically fell back to web_search]\n" + fbRes.TextForLLM
+					return fbRes
+				}
+			}
+		}
+	}
+	return res
+}
+
+func extractSearchQueryArg(rawArgs string) string {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(rawArgs), &m); err != nil {
+		return ""
+	}
+	for _, k := range []string{"search_query", "query", "q"} {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func isEmptySearchPayload(text string) bool {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return true
+	}
+	if start := strings.Index(s, ">"); start >= 0 && strings.HasPrefix(s, "<external_data") {
+		if end := strings.LastIndex(s, "</external_data>"); end > start {
+			s = strings.TrimSpace(s[start+1 : end])
+		}
+	}
+	switch s {
+	case "", "[]", `""`, `"[]"`, "null", `"null"`, "{}", `"{}"`:
+		return true
+	}
+	return false
 }
 
 // ExtractStickerMarker strips optional [[sticker: intent]] (and malformed single-bracket [sticker: intent])

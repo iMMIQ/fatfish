@@ -133,7 +133,19 @@ func (e *Engine) LoadIndex(ctx context.Context) (int, error) {
 	}
 	stMap := make(map[string]model.Sticker, cnt)
 
+	maxBytes := int64(0)
+	if cfg.MaxSendMiB > 0 {
+		maxBytes = int64(cfg.MaxSendMiB) << 20
+	}
+	skippedOversized := 0
+
 	_, err := e.store.StreamStickers(ctx, "ready", func(r store.StickerRow) {
+		if maxBytes > 0 {
+			if sz := e.stickerFileSize(r.Sticker); sz > maxBytes {
+				skippedOversized++
+				return
+			}
+		}
 		stMap[r.Sticker.StickerID] = r.Sticker
 		if len(r.IntentF16) == e.dim*2 {
 			intentIdx.UpsertPreencoded(r.Sticker.StickerID, r.IntentF16)
@@ -144,6 +156,9 @@ func (e *Engine) LoadIndex(ctx context.Context) (int, error) {
 	})
 	if err != nil {
 		return 0, err
+	}
+	if skippedOversized > 0 {
+		e.log.Info("skipped oversized stickers from vector index", "count", skippedOversized, "max_send_mib", cfg.MaxSendMiB)
 	}
 	if mean := e.loadMeanMeta(ctx, "sticker_mean_intent"); len(mean) == e.dim {
 		intentIdx.SetMean(mean, float32(cfg.DocCenteringAlpha))
@@ -445,9 +460,10 @@ func (e *Engine) PickOne(ctx context.Context, opts SearchOptions) (*SearchHit, e
 				within = append(within, h)
 			}
 		}
-		if len(within) > 0 {
-			hits = within
+		if len(within) == 0 {
+			return nil, nil
 		}
+		hits = within
 	}
 	if len(hits) == 1 {
 		return &hits[0], nil

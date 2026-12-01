@@ -7,6 +7,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -85,6 +87,12 @@ func FetchWeather(ctx context.Context, cli *http.Client, baseURL string, lat, lo
 		}
 	}
 	if lastErr != nil {
+		// Fallback to wttr.in JSON API when Open-Meteo times out or is unreachable (only on default endpoint).
+		if strings.Contains(baseURL, "open-meteo.com") && ctx.Err() == nil {
+			if info, werr := fetchWeatherWttr(ctx, cli, lat, lon); werr == nil && info != nil {
+				return info, nil
+			}
+		}
 		return nil, lastErr
 	}
 	var parsed openMeteoResp
@@ -188,5 +196,97 @@ func detectExtremeWeather(code int, tempC, windKmh float64) (bool, string) {
 		return true, fmt.Sprintf("%.0fkm/h妖风", math.Round(windKmh))
 	default:
 		return false, ""
+	}
+}
+
+func fetchWeatherWttr(ctx context.Context, cli *http.Client, lat, lon float64) (*WeatherInfo, error) {
+	wCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	u := fmt.Sprintf("https://wttr.in/%.4f,%.4f?format=j1", lat, lon)
+	req, err := http.NewRequestWithContext(wCtx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "fatfish-travel/1.0")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("travel: wttr http %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		CurrentCondition []struct {
+			TempC         string `json:"temp_C"`
+			FeelsLikeC    string `json:"FeelsLikeC"`
+			WindspeedKmph string `json:"windspeedKmph"`
+			WeatherCode   string `json:"weatherCode"`
+		} `json:"current_condition"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.CurrentCondition) == 0 {
+		return nil, fmt.Errorf("travel: wttr invalid payload")
+	}
+	cc := parsed.CurrentCondition[0]
+	tempC, err := strconv.ParseFloat(strings.TrimSpace(cc.TempC), 64)
+	if err != nil {
+		return nil, err
+	}
+	appC, err := strconv.ParseFloat(strings.TrimSpace(cc.FeelsLikeC), 64)
+	if err != nil {
+		appC = tempC
+	}
+	windKmh, _ := strconv.ParseFloat(strings.TrimSpace(cc.WindspeedKmph), 64)
+	wwoCode, _ := strconv.Atoi(strings.TrimSpace(cc.WeatherCode))
+	wmoCode := wwoToWMOCode(wwoCode)
+
+	cond := wmoWeatherZH(wmoCode)
+	windDesc := windDescZH(windKmh)
+	summary := fmt.Sprintf("%s %.0f°C(体感%.0f°C)", cond, math.Round(tempC), math.Round(appC))
+	if windDesc != "" {
+		summary += " " + windDesc
+	}
+	extreme, reason := detectExtremeWeather(wmoCode, tempC, windKmh)
+	return &WeatherInfo{
+		Summary:       summary,
+		TempC:         tempC,
+		ApparentC:     appC,
+		WindKmh:       windKmh,
+		Code:          wmoCode,
+		Extreme:       extreme,
+		ExtremeReason: reason,
+	}, nil
+}
+
+func wwoToWMOCode(wwo int) int {
+	switch wwo {
+	case 113:
+		return 0
+	case 116:
+		return 2
+	case 119, 122:
+		return 3
+	case 143, 248, 260:
+		return 45
+	case 176, 263, 266, 293, 296, 353:
+		return 61
+	case 299, 302, 356:
+		return 63
+	case 305, 308, 359:
+		return 65
+	case 179, 323, 326, 368:
+		return 71
+	case 329, 332:
+		return 73
+	case 335, 338, 371:
+		return 75
+	case 200, 386, 389, 392, 395:
+		return 95
+	default:
+		return 2
 	}
 }

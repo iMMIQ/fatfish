@@ -279,3 +279,33 @@ func TestContentFilterSkipsSameVendorFallback(t *testing.T) {
 			primaryHits.Load(), fallbackHits.Load())
 	}
 }
+
+func TestDistill503CapacityTripsBreakerImmediately(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"Insufficient unified memory or loaded-model capacity; active models are retained","code":"service_unavailable"}}`))
+	}))
+	defer srv.Close()
+
+	hub := NewHub(config.ModelsConfig{
+		Distill: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "qwen-flash-next", TimeoutSec: 5, MaxConcurrent: 1},
+	})
+	_, err := hub.Chat(context.Background(), "distill", ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "test"}},
+	})
+	if !IsCapacityUnavailable(err) {
+		t.Fatalf("expected ErrCapacityUnavailable on 503 unified memory error, got %v", err)
+	}
+	if !hub.IsCircuitOpen("distill") {
+		t.Fatal("expected distill circuit breaker to open immediately on first 503 capacity error")
+	}
+	// Second call must short-circuit locally without hitting upstream again.
+	_, err2 := hub.Chat(context.Background(), "distill", ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "test2"}},
+	})
+	if !errors.Is(err2, ErrCircuitOpen) || hits.Load() != 1 {
+		t.Fatalf("expected immediate ErrCircuitOpen with hits=1, got err=%v hits=%d", err2, hits.Load())
+	}
+}

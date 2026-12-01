@@ -308,15 +308,6 @@ func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, r
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	ms, err := b.acquireSession(callCtx, conn, timeout)
-	if err != nil {
-		return ToolResult{
-			TextForLLM: fmt.Sprintf("MCP server %q is temporarily unavailable (%v). Continue without this tool.", serverName, err),
-			SoftError:  fmt.Sprintf("connect %s: %v", serverName, err),
-		}, nil
-	}
-	defer ms.release()
-
 	var argMap map[string]any
 	if len(rawArgs) > 0 && string(rawArgs) != "null" {
 		_ = json.Unmarshal(rawArgs, &argMap)
@@ -325,42 +316,83 @@ func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, r
 		argMap = map[string]any{}
 	}
 
-	res, err := ms.sess.CallTool(callCtx, &mcp.CallToolParams{
-		Name:      remoteName,
-		Arguments: argMap,
-	})
-	if err != nil {
-		// Detach broken session so the next call reconnects cleanly, without closing it
-		// underneath any sibling concurrent CallTool invocations still in flight.
-		conn.mu.Lock()
-		if conn.session == ms {
-			conn.session = nil
-			ms.detach()
+	var lastResult ToolResult
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-callCtx.Done():
+				return lastResult, nil
+			}
 		}
-		conn.mu.Unlock()
-		return ToolResult{
-			TextForLLM: fmt.Sprintf("MCP tool %s.%s temporarily failed: %v", serverName, remoteName, err),
-			SoftError:  fmt.Sprintf("call %s.%s: %v", serverName, remoteName, err),
-		}, nil
-	}
 
-	var texts []string
-	for _, c := range res.Content {
-		if tc, ok := c.(*mcp.TextContent); ok && tc.Text != "" {
-			texts = append(texts, tc.Text)
-		} else if raw, err := c.MarshalJSON(); err == nil {
-			texts = append(texts, string(raw))
+		ms, err := b.acquireSession(callCtx, conn, timeout)
+		if err != nil {
+			lastResult = ToolResult{
+				TextForLLM: fmt.Sprintf("MCP server %q is temporarily unavailable (%v). Continue without this tool.", serverName, err),
+				SoftError:  fmt.Sprintf("connect %s: %v", serverName, err),
+			}
+			continue
 		}
+
+		res, err := ms.sess.CallTool(callCtx, &mcp.CallToolParams{
+			Name:      remoteName,
+			Arguments: argMap,
+		})
+		if err != nil {
+			// Detach broken session so the next attempt reconnects cleanly, without closing it
+			// underneath any sibling concurrent CallTool invocations still in flight.
+			conn.mu.Lock()
+			if conn.session == ms {
+				conn.session = nil
+				ms.detach()
+			}
+			conn.mu.Unlock()
+			ms.release()
+			lastResult = ToolResult{
+				TextForLLM: fmt.Sprintf("MCP tool %s.%s temporarily failed: %v", serverName, remoteName, err),
+				SoftError:  fmt.Sprintf("call %s.%s: %v", serverName, remoteName, err),
+			}
+			if callCtx.Err() != nil {
+				return lastResult, nil
+			}
+			continue
+		}
+		ms.release()
+
+		var texts []string
+		for _, c := range res.Content {
+			if tc, ok := c.(*mcp.TextContent); ok && tc.Text != "" {
+				texts = append(texts, tc.Text)
+			} else if raw, err := c.MarshalJSON(); err == nil {
+				texts = append(texts, string(raw))
+			}
+		}
+		joined := strings.Join(texts, "\n")
+		if res.IsError {
+			lastResult = ToolResult{
+				TextForLLM: fmt.Sprintf("MCP tool error: %s", clipRunes(joined, 2000)),
+				SoftError:  clipRunes(joined, 500),
+			}
+			if attempt == 0 && isTransientMCPError(joined) && callCtx.Err() == nil {
+				continue
+			}
+			return lastResult, nil
+		}
+		joined = trimMCPOutput(ctx, hub, joined, argMap, maxRunes)
+		return ToolResult{TextForLLM: netutil.WrapExternalData("mcp:"+serverName+":"+remoteName, joined)}, nil
 	}
-	joined := strings.Join(texts, "\n")
-	if res.IsError {
-		return ToolResult{
-			TextForLLM: fmt.Sprintf("MCP tool error: %s", clipRunes(joined, 2000)),
-			SoftError:  clipRunes(joined, 500),
-		}, nil
-	}
-	joined = trimMCPOutput(ctx, hub, joined, argMap, maxRunes)
-	return ToolResult{TextForLLM: netutil.WrapExternalData("mcp:"+serverName+":"+remoteName, joined)}, nil
+	return lastResult, nil
+}
+
+func isTransientMCPError(msg string) bool {
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "-500") ||
+		strings.Contains(low, "500 internal server error") ||
+		strings.Contains(low, "unexpected system error") ||
+		strings.Contains(low, "temporarily unavailable") ||
+		strings.Contains(msg, "网络错误") ||
+		strings.Contains(msg, "请稍后重试")
 }
 
 func isKnownReadOnlyMCP(serverName, remoteName string) bool {

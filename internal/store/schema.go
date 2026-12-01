@@ -44,7 +44,6 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_chan_ts ON messages(channel_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_chan_sender ON messages(channel_id, sender_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_platform_id ON messages(channel_id, platform_msg_id);
-CREATE INDEX IF NOT EXISTS idx_messages_dedup ON messages(channel_id, created_at, sender_id, dedup_hash);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     tokens,

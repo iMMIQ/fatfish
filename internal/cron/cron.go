@@ -435,8 +435,8 @@ func (s *Scheduler) RunIncrementalDistill(ctx context.Context) {
 		n, err := s.memHooks.DistillIncremental(ctx, chID)
 		total += n
 		if err != nil {
-			if errors.Is(err, infer.ErrCircuitOpen) {
-				s.log.Warn("stopping hourly incremental distill: distill circuit breaker open", "channel", chID)
+			if errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
+				s.log.Warn("stopping hourly incremental distill: distill capacity/circuit unavailable", "channel", chID, "err", err)
 				break
 			}
 			s.log.Warn("incremental distill failed", "channel", chID, "err", err)

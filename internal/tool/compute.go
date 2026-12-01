@@ -1423,6 +1423,41 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia, summaries *[]stri
 		return recordChart(model.DirectMedia{Data: pngBytes, MimeType: "image/png", Filename: "compare.png", Caption: title}, receipt), nil
 	}
 
+	hasKwarg := func(kwargs []starlark.Tuple, names ...string) bool {
+		for _, kv := range kwargs {
+			if len(kv) < 2 {
+				continue
+			}
+			k, ok := kv[0].(starlark.String)
+			if !ok {
+				continue
+			}
+			ks := string(k)
+			for _, n := range names {
+				if ks == n {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	isMatrixVal := func(v starlark.Value) bool {
+		seq, ok := v.(starlark.Sequence)
+		if !ok || seq.Len() == 0 {
+			return false
+		}
+		it := seq.Iterate()
+		defer it.Done()
+		var first starlark.Value
+		if !it.Next(&first) {
+			return false
+		}
+		_, isList := first.(*starlark.List)
+		_, isTuple := first.(starlark.Tuple)
+		return isList || isTuple
+	}
+
 	tableFn := func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		if err := checkCap(); err != nil {
 			return nil, err
@@ -1430,8 +1465,88 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia, summaries *[]stri
 		var title, subtitle string
 		var headersVal, rowsVal, colsVal, columnsVal, dataVal starlark.Value
 		highlightCol := -1
-		if err := starlark.UnpackArgs("chart.table", args, kwargs,
-			"title", &title,
+
+		// Gracefully normalize common LLM positional shorthands where the 1st arg is a list
+		// (e.g. chart.table(headers, rows), chart.table(rows, headers=...), or chart.table(matrix)).
+		normArgs := args
+		normKwargs := append([]starlark.Tuple(nil), kwargs...)
+		if len(normArgs) >= 1 {
+			if _, isStr := normArgs[0].(starlark.String); !isStr {
+				hasHdrKw := hasKwarg(normKwargs, "headers", "columns", "cols")
+				hasRowKw := hasKwarg(normKwargs, "rows", "data")
+				hasTitleKw := hasKwarg(normKwargs, "title")
+				switch len(normArgs) {
+				case 1:
+					if hasHdrKw && !hasRowKw {
+						normKwargs = append(normKwargs, starlark.Tuple{starlark.String("rows"), normArgs[0]})
+						normArgs = nil
+					} else if hasRowKw && !hasHdrKw {
+						normKwargs = append(normKwargs, starlark.Tuple{starlark.String("headers"), normArgs[0]})
+						normArgs = nil
+					} else if isMatrixVal(normArgs[0]) {
+						// Single 2D matrix: treat row 0 as headers and remaining rows as data.
+						mat, merr := toStringMatrix(normArgs[0])
+						if merr == nil && len(mat) >= 2 {
+							hdrElems := make([]starlark.Value, len(mat[0]))
+							for i, h := range mat[0] {
+								hdrElems[i] = starlark.String(h)
+							}
+							rowElems := make([]starlark.Value, len(mat)-1)
+							for i, r := range mat[1:] {
+								cells := make([]starlark.Value, len(r))
+								for j, c := range r {
+									cells[j] = starlark.String(c)
+								}
+								rowElems[i] = starlark.NewList(cells)
+							}
+							normKwargs = append(normKwargs,
+								starlark.Tuple{starlark.String("headers"), starlark.NewList(hdrElems)},
+								starlark.Tuple{starlark.String("rows"), starlark.NewList(rowElems)},
+							)
+							normArgs = nil
+						}
+					}
+				case 2:
+					if s1, ok1 := normArgs[1].(starlark.String); ok1 {
+						if !hasTitleKw {
+							normKwargs = append(normKwargs, starlark.Tuple{starlark.String("title"), s1})
+						}
+						if hasHdrKw && !hasRowKw {
+							normKwargs = append(normKwargs, starlark.Tuple{starlark.String("rows"), normArgs[0]})
+						} else if !hasRowKw && isMatrixVal(normArgs[0]) {
+							normKwargs = append(normKwargs, starlark.Tuple{starlark.String("rows"), normArgs[0]})
+						} else {
+							normKwargs = append(normKwargs, starlark.Tuple{starlark.String("headers"), normArgs[0]})
+						}
+						normArgs = nil
+					} else if isMatrixVal(normArgs[0]) && !isMatrixVal(normArgs[1]) {
+						normKwargs = append(normKwargs,
+							starlark.Tuple{starlark.String("rows"), normArgs[0]},
+							starlark.Tuple{starlark.String("headers"), normArgs[1]},
+						)
+						normArgs = nil
+					} else {
+						normKwargs = append(normKwargs,
+							starlark.Tuple{starlark.String("headers"), normArgs[0]},
+							starlark.Tuple{starlark.String("rows"), normArgs[1]},
+						)
+						normArgs = nil
+					}
+				case 3:
+					if s2, ok2 := normArgs[2].(starlark.String); ok2 && !hasTitleKw {
+						normKwargs = append(normKwargs,
+							starlark.Tuple{starlark.String("headers"), normArgs[0]},
+							starlark.Tuple{starlark.String("rows"), normArgs[1]},
+							starlark.Tuple{starlark.String("title"), s2},
+						)
+						normArgs = nil
+					}
+				}
+			}
+		}
+
+		if err := starlark.UnpackArgs("chart.table", normArgs, normKwargs,
+			"title?", &title,
 			"headers?", &headersVal,
 			"rows?", &rowsVal,
 			"subtitle?", &subtitle,
@@ -1440,12 +1555,12 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia, summaries *[]stri
 			"cols?", &colsVal,
 			"data?", &dataVal,
 		); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w (usage: chart.table(title=\"标题\", headers=[\"列1\",\"列2\"], rows=[[\"a\",\"b\"]]))", err)
 		}
 		headersVal = firstNonNilVal(headersVal, columnsVal, colsVal)
 		rowsVal = firstNonNilVal(rowsVal, dataVal)
 		if headersVal == nil || rowsVal == nil {
-			return nil, errors.New("chart.table: requires 'headers' and 'rows'")
+			return nil, errors.New("chart.table: requires 'headers' and 'rows' (usage: chart.table(title=\"标题\", headers=[\"列1\",\"列2\"], rows=[[\"a\",\"b\"]]))")
 		}
 		headers, _ := toStringSlice(headersVal)
 		rows, err := toStringMatrix(rowsVal)
@@ -1468,14 +1583,44 @@ func (t *ComputeTool) chartModule(charts *[]model.DirectMedia, summaries *[]stri
 			return nil, err
 		}
 		var title, subtitle, footer string
-		var sectionsVal starlark.Value
-		if err := starlark.UnpackArgs("chart.card", args, kwargs,
-			"title", &title,
-			"sections", &sectionsVal,
+		var sectionsVal, itemsVal, dataVal starlark.Value
+
+		// Gracefully accept chart.card(sections) or chart.card(sections, title) when arg0 is a list.
+		normArgs := args
+		normKwargs := append([]starlark.Tuple(nil), kwargs...)
+		if len(normArgs) >= 1 {
+			if _, isStr := normArgs[0].(starlark.String); !isStr {
+				hasSecKw := hasKwarg(normKwargs, "sections", "items", "data")
+				hasTitleKw := hasKwarg(normKwargs, "title")
+				if !hasSecKw {
+					normKwargs = append(normKwargs, starlark.Tuple{starlark.String("sections"), normArgs[0]})
+					if len(normArgs) >= 2 {
+						if s1, ok1 := normArgs[1].(starlark.String); ok1 {
+							if !hasTitleKw {
+								normKwargs = append(normKwargs, starlark.Tuple{starlark.String("title"), s1})
+							} else if !hasKwarg(normKwargs, "subtitle") {
+								normKwargs = append(normKwargs, starlark.Tuple{starlark.String("subtitle"), s1})
+							}
+						}
+					}
+					normArgs = nil
+				}
+			}
+		}
+
+		if err := starlark.UnpackArgs("chart.card", normArgs, normKwargs,
+			"title?", &title,
+			"sections?", &sectionsVal,
 			"subtitle?", &subtitle,
 			"footer?", &footer,
+			"items?", &itemsVal,
+			"data?", &dataVal,
 		); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w (usage: chart.card(title=\"标题\", sections=[{\"heading\":\"小节\",\"items\":[\"要点1\"]}]))", err)
+		}
+		sectionsVal = firstNonNilVal(sectionsVal, itemsVal, dataVal)
+		if sectionsVal == nil {
+			return nil, errors.New("chart.card: requires 'sections' (usage: chart.card(title=\"标题\", sections=[{\"heading\":\"小节\",\"items\":[\"要点1\"]}]))")
 		}
 		sections, err := toCardSections(sectionsVal)
 		if err != nil {

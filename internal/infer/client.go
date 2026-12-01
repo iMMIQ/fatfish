@@ -22,6 +22,22 @@ import (
 // ErrContentFiltered indicates the upstream provider rejected the prompt/response due to safety/content filtering (e.g. HTTP 400 code 1301).
 var ErrContentFiltered = errors.New("infer: content filtered")
 
+// ErrCapacityUnavailable indicates upstream refused the request due to memory or loaded-model capacity exhaustion (e.g. HTTP 503).
+var ErrCapacityUnavailable = errors.New("infer: upstream capacity unavailable")
+
+// IsCapacityUnavailable reports whether err represents upstream memory/capacity exhaustion.
+func IsCapacityUnavailable(err error) bool {
+	return err != nil && errors.Is(err, ErrCapacityUnavailable)
+}
+
+func isCapacityUnavailableBody(b []byte) bool {
+	low := strings.ToLower(string(b))
+	return strings.Contains(low, "service_unavailable") ||
+		strings.Contains(low, "insufficient unified memory") ||
+		strings.Contains(low, "loaded-model capacity") ||
+		strings.Contains(low, "overloaded")
+}
+
 // IsContentFiltered reports whether err represents an upstream safety/content-filter rejection.
 func IsContentFiltered(err error) bool {
 	if err == nil {
@@ -407,6 +423,15 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 			// A content-filter rejection on one channel's payload must not trip the global breaker.
 			cb.AbortProbe()
 			return nil, fmt.Errorf("%w: chat %s HTTP %d: %s", ErrContentFiltered, role, resp.StatusCode, truncateStr(string(respBytes), 400))
+		}
+		if resp.StatusCode == http.StatusServiceUnavailable && isCapacityUnavailableBody(respBytes) {
+			apiErr := fmt.Errorf("%w: chat %s HTTP %d: %s", ErrCapacityUnavailable, role, resp.StatusCode, truncateStr(string(respBytes), 400))
+			if role == "distill" {
+				cb.Trip(apiErr, 3*time.Minute)
+			} else {
+				cb.Record(apiErr)
+			}
+			return nil, apiErr
 		}
 		apiErr := fmt.Errorf("infer: chat %s HTTP %d: %s", role, resp.StatusCode, truncateStr(string(respBytes), 400))
 		cb.Record(apiErr)

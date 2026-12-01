@@ -220,3 +220,21 @@ func TestReadSourceSemanticChunking(t *testing.T) {
 		t.Fatalf("semantic chunk selection missed target financial metrics: %s", excerpt)
 	}
 }
+
+func TestGateIOAndBinanceCryptoParsers(t *testing.T) {
+	tickerJSON := []byte(`[{"currency_pair":"BTC_USDT","last":"61452.2","change_percentage":"2.88","base_volume":"12345.6","quote_volume":"756000000","high_24h":"62248.9","low_24h":"58792.3"}]`)
+	sn := parseGateIOTicker(tickerJSON, "BTC")
+	if sn == nil || sn.Price != 61452.2 || sn.ChangePct != 2.88 || sn.High != 62248.9 || sn.Low != 58792.3 {
+		t.Fatalf("unexpected Gate.io ticker snapshot: %+v", sn)
+	}
+
+	klineJSON := []byte(`[["1795737600","879794067.0","59921.1","62225.9","58800","60576.5","14469.0","true"]]`)
+	candles, err := parseGateIOKlines(klineJSON)
+	if err != nil || len(candles) != 1 {
+		t.Fatalf("parseGateIOKlines failed: candles=%+v err=%v", candles, err)
+	}
+	c := candles[0]
+	if c.Open != 60576.5 || c.High != 62225.9 || c.Low != 58800 || c.Close != 59921.1 || c.Volume != 14469.0 {
+		t.Fatalf("unexpected Gate.io OHLCV mapping: %+v", c)
+	}
+}

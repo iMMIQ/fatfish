@@ -173,3 +173,18 @@ func TestRenderCardTravelHeadingsAndLongFooter(t *testing.T) {
 		t.Fatalf("RenderCard produced invalid PNG: %v", err)
 	}
 }
+
+func TestWeatherCompoundChineseLocationLookup(t *testing.T) {
+	p1, ok := lookupBuiltinGeo("广州从化")
+	if !ok || p1.Name != "从化" {
+		t.Fatalf("expected 广州从化 -> 从化, got %+v ok=%v", p1, ok)
+	}
+	p2, ok := lookupBuiltinGeo("韶关新丰")
+	if !ok || p2.Name != "新丰" {
+		t.Fatalf("expected 韶关新丰 -> 新丰, got %+v ok=%v", p2, ok)
+	}
+	sufs, prefs := compoundSubQueries("杭州桐庐")
+	if len(sufs) == 0 || sufs[0] != "桐庐" || len(prefs) == 0 || prefs[0] != "杭州" {
+		t.Fatalf("unexpected compoundSubQueries(杭州桐庐): sufs=%v prefs=%v", sufs, prefs)
+	}
+}

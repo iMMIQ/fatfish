@@ -301,3 +301,39 @@ func TestSanitizeEmojiAndMissingGlyphs(t *testing.T) {
 		t.Fatalf("unexpected sanitized output: %q", got)
 	}
 }
+
+func TestChartTableAndCardFlexiblePositionalArgs(t *testing.T) {
+	fontPath := filepath.Join("..", "..", "assets", "fonts", "NotoSansSC-Regular.ttf")
+	ct := NewComputeTool(fontPath, 500000, 3)
+
+	// 1) chart.table(headers, rows) without leading title string
+	res, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
+		Code: `chart.table(["酒店", "片区"], [["瑞颐", "鹭江道"], ["英迪格", "中山路"]])`,
+	})
+	if err != nil || len(res.DirectMedia) != 1 {
+		t.Fatalf("chart.table(headers, rows) failed: res=%+v err=%v", res, err)
+	}
+
+	// 2) chart.table(matrix) single 2D matrix where row 0 is headers
+	res, err = ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
+		Code: `chart.table([["酒店", "片区"], ["瑞颐", "鹭江道"], ["英迪格", "中山路"]])`,
+	})
+	if err != nil || len(res.DirectMedia) != 1 {
+		t.Fatalf("chart.table(matrix) failed: res=%+v err=%v", res, err)
+	}
+
+	// 3) chart.card(sections, title) with list first
+	res, err = ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
+		Code: `chart.card([{"heading": "Day 1", "items": ["鼓浪屿", "中山路"]}], "厦门攻略")`,
+	})
+	if err != nil || len(res.DirectMedia) != 1 {
+		t.Fatalf("chart.card(sections, title) failed: res=%+v err=%v", res, err)
+	}
+
+	// 4) Missing required args returns actionable usage hint
+	if _, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
+		Code: `chart.table("仅标题")`,
+	}); err == nil || !strings.Contains(err.Error(), "usage: chart.table") {
+		t.Fatalf("expected usage hint in chart.table error, got %v", err)
+	}
+}

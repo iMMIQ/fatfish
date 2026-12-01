@@ -368,4 +368,15 @@ func TestBuildSnapshotLoadsActiveSpeakerBeyondTop30AndFiltersDirtyEntries(t *tes
 	if len(p.Jokes) != 0 {
 		t.Fatalf("expected English meta joke to be rejected, got %+v", p.Jokes)
 	}
+
+	// Verify profile fact deterministic guardrails reject English news excerpts, long commentary, and one-off prefixes.
+	if isValidProfileFact("Board Chairman Harvey Jones publicly stated they would not bring him back") {
+		t.Fatal("expected English news excerpt to be rejected by isValidProfileFact")
+	}
+	if isValidProfileFact("指出Windows更新和Office可能会重新安装OneDrive，需通过组策略彻底禁用") {
+		t.Fatal("expected verbose commentary prefix to be rejected by isValidProfileFact")
+	}
+	if !isValidProfileFact("常驻杭州") || !isValidProfileFact("lives in Tokyo") {
+		t.Fatal("expected valid concise profile facts to pass isValidProfileFact")
+	}
 }

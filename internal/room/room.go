@@ -524,7 +524,11 @@ func (r *Room) outboundRemaining(now time.Time, maxPerMin int) int {
 	if !r.ch.IsGroup() || maxPerMin <= 0 {
 		return 999
 	}
-	return maxPerMin - r.recentOutboundCount(now)
+	rem := maxPerMin - r.recentOutboundCount(now)
+	if rem < 0 {
+		return 0
+	}
+	return rem
 }
 
 func (r *Room) waitForOutboundSlot(ctx context.Context, maxPerMin int, maxWait time.Duration) bool {

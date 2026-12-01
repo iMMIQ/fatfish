@@ -788,9 +788,9 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 		g.Go(func() error {
 			ep, err := s.distillWindowWithRetry(gctx, ch, win, role)
 			if err != nil {
-				if errors.Is(err, infer.ErrCircuitOpen) {
-					s.log.Warn("distill aborted: circuit breaker open", "channel", ch, "window", winNo, "err", err)
-					return infer.ErrCircuitOpen
+				if errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
+					s.log.Warn("distill aborted: upstream capacity or circuit unavailable", "channel", ch, "window", winNo, "err", err)
+					return err
 				}
 				if gctx.Err() != nil {
 					return nil
@@ -829,8 +829,8 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 	return created, nil
 }
 
-// distillWindowWithRetry backs off once when the distill circuit breaker is open instead of
-// stampeding through remaining windows, and retries transient timeouts once.
+// distillWindowWithRetry retries transient network/decode errors once, but aborts immediately
+// on open circuit or HTTP 503 capacity exhaustion instead of hammering an overloaded local GPU.
 func (s *Service) distillWindowWithRetry(ctx context.Context, ch model.ChannelID, win []model.Message, role string) (*model.Episode, error) {
 	const maxAttempts = 2
 	var lastErr error
@@ -843,17 +843,14 @@ func (s *Service) distillWindowWithRetry(ctx context.Context, ch model.ChannelID
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
+			return nil, err
+		}
 		if attempt == maxAttempts {
 			break
 		}
-		var wait time.Duration
-		if errors.Is(err, infer.ErrCircuitOpen) {
-			wait = 31 * time.Second
-		} else {
-			wait = 5 * time.Second
-		}
 		select {
-		case <-time.After(wait):
+		case <-time.After(5 * time.Second):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -1012,11 +1009,46 @@ Rules:
 	return ep, nil
 }
 
+// isValidProfileFact filters out pasted English news excerpts, overly verbose commentary,
+// URLs, and one-off third-party opinions that should never pollute enduring member profiles.
+func isValidProfileFact(fact string) bool {
+	s := strings.TrimSpace(fact)
+	runes := []rune(s)
+	if len(runes) < 2 || len(runes) > 32 {
+		return false
+	}
+	low := strings.ToLower(s)
+	if strings.Contains(low, "http://") || strings.Contains(low, "https://") || strings.Contains(low, "www.") {
+		return false
+	}
+	// Reject English multi-word news/quote sentences while allowing short personal tags like "lives in Tokyo".
+	asciiLetters := 0
+	for _, r := range runes {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			asciiLetters++
+		}
+	}
+	if float64(asciiLetters)/float64(len(runes)) > 0.60 && len(strings.Fields(s)) >= 6 {
+		return false
+	}
+	for _, pref := range []string{
+		"指出", "转发", "分享了", "提到了", "评论了", "讨论了", "询问了", "发了一张", "发送了", "贴了",
+	} {
+		if strings.HasPrefix(s, pref) {
+			return false
+		}
+	}
+	return true
+}
+
 // MergeCandidateFact enforces SPEC 8 anti-sarcasm corroboration:
 // a fact from a single episode remains tentative until corroborated by >=2 distinct episodes.
 // Uses per-(channel, member) striped locks and executes any network Embed lookup OUTSIDE the lock
 // so concurrent distill workers never serialize behind a global mutex.
 func (s *Service) MergeCandidateFact(ctx context.Context, ch model.ChannelID, memberID, factText string, episodeID int64, serious bool) error {
+	if !isValidProfileFact(factText) {
+		return nil
+	}
 	lk := s.profileLock(ch, memberID)
 	trimmed := strings.TrimSpace(factText)
 	norm := strings.ToLower(trimmed)

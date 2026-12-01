@@ -646,3 +646,48 @@ func TestToolDedupURLAndStripExternalAndMedia(t *testing.T) {
 		t.Fatalf("unexpected stripped content: %#v", stripped.Content)
 	}
 }
+
+func TestWebSearchPrimeAutoFallbackToBuiltinWebSearch(t *testing.T) {
+	reg := tool.NewRegistry(5 * time.Second)
+	var fallbackCalls atomic.Int32
+	_ = reg.RegisterRaw(tool.Entry{
+		Name:       "mcp_web_search_prime_web_search_prime",
+		ReadOnly:   true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{"search_query":{"type":"string"}}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, rawArgs json.RawMessage) (tool.ToolResult, error) {
+			if strings.Contains(string(rawArgs), "empty") {
+				return tool.ToolResult{TextForLLM: `<external_data source="mcp:web_search_prime:web_search_prime"> "[]" </external_data>`}, nil
+			}
+			return tool.ToolResult{TextForLLM: "MCP tool error: MCP error -500", SoftError: "MCP error -500"}, nil
+		},
+	})
+	_ = reg.RegisterRaw(tool.Entry{
+		Name:       "web_search",
+		ReadOnly:   true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, rawArgs json.RawMessage) (tool.ToolResult, error) {
+			fallbackCalls.Add(1)
+			return tool.ToolResult{TextForLLM: "fallback results for " + string(rawArgs)}, nil
+		},
+	})
+	reg.Freeze()
+
+	r := NewRunner(nil, nil, nil, reg, nil)
+	res1 := r.executeSingleCall(context.Background(), tool.ToolContext{}, infer.ToolCall{
+		ID:       "1",
+		Type:     "function",
+		Function: infer.ToolCallFunction{Name: "mcp_web_search_prime_web_search_prime", Arguments: `{"search_query":"BTC price"}`},
+	})
+	if !strings.Contains(res1.TextForLLM, "fallback results") || !strings.Contains(res1.TextForLLM, "BTC price") {
+		t.Fatalf("expected automatic fallback on MCP -500, got %+v", res1)
+	}
+
+	res2 := r.executeSingleCall(context.Background(), tool.ToolContext{}, infer.ToolCall{
+		ID:       "2",
+		Type:     "function",
+		Function: infer.ToolCallFunction{Name: "mcp_web_search_prime_web_search_prime", Arguments: `{"search_query":"empty query"}`},
+	})
+	if !strings.Contains(res2.TextForLLM, "fallback results") || fallbackCalls.Load() != 2 {
+		t.Fatalf("expected automatic fallback on empty [] result, got res=%+v calls=%d", res2, fallbackCalls.Load())
+	}
+}

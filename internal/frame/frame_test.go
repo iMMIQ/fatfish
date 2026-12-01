@@ -279,4 +279,45 @@ func TestKVCacheMultiImageTrimAndCalibratorNoCompounding(t *testing.T) {
 	if imgResOutlier >= 4000 {
 		t.Fatalf("expected p75 image reserve to resist single extreme outlier, got %d", imgResOutlier)
 	}
+
+	// Verify balanced calibrator preserves text-only samples even after heavy multimodal traffic.
+	balModel := "primary|t|balanced"
+	for i := 0; i < 4; i++ {
+		builder.RecordCalibratorSample(ctx, balModel, 1000, 1500, 0) // 1.5x text ratio -> ~1.80 mult
+	}
+	for i := 0; i < 140; i++ {
+		builder.RecordCalibratorSample(ctx, balModel, 1000, 2600, 1)
+	}
+	balMult, _ := builder.CalibratedBudget(ctx, balModel)
+	if balMult < 1.75 || balMult > 1.85 {
+		t.Fatalf("expected preserved text multiplier ~1.80 despite 140 multimodal samples, got %v", balMult)
+	}
+
+	// Verify FormatUserTurnWithLimits skips stale (>5m) background images and prefers newest recent one.
+	tNow := time.Unix(1760003600, 0)
+	turnP := FormatUserTurnWithLimits([]model.Message{
+		{
+			ChannelID: ch, PlatformMsgID: "old", SenderID: "u1", SenderName: "A",
+			Parts:     []model.Part{{Kind: model.PartImage, MediaID: "m_old", SHA256: "sha_old", MimeType: "image/jpeg"}},
+			CreatedAt: tNow.Add(-20 * time.Minute),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "recent1", SenderID: "u2", SenderName: "B",
+			Parts:     []model.Part{{Kind: model.PartImage, MediaID: "m_r1", SHA256: "sha_r1", MimeType: "image/jpeg"}},
+			CreatedAt: tNow.Add(-3 * time.Minute),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "recent2", SenderID: "u3", SenderName: "C",
+			Parts:     []model.Part{{Kind: model.PartImage, MediaID: "m_r2", SHA256: "sha_r2", MimeType: "image/jpeg"}},
+			CreatedAt: tNow.Add(-1 * time.Minute),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "trig", SenderID: "u4", SenderName: "D",
+			Parts:     []model.Part{{Kind: model.PartText, Text: "hi"}},
+			CreatedAt: tNow,
+		},
+	}, time.UTC, nil, "trig", 1, 10)
+	if len(turnP.Images) != 1 || turnP.Images[0].MediaID != "m_r2" {
+		t.Fatalf("expected newest recent background image m_r2, got %+v", turnP.Images)
+	}
 }

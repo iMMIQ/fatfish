@@ -1373,18 +1373,39 @@ func parseEastmoneyKlines(raw []byte) []Candle {
 	return candles
 }
 
-// --- Crypto Fetcher (OKX primary + Binance fallback, with Funding Rate) ---
+// --- Crypto Fetcher (Binance Vision -> Gate.io -> OKX -> Binance API) ---
 
 func (t *QuoteTool) fetchCryptoQuote(ctx context.Context, base string) (*quoteSnapshot, error) {
 	base = strings.ToUpper(strings.TrimSpace(base))
-	// 1. OKX public ticker
+	pair := base + "USDT"
+
+	// 1. Binance official public market-data mirror (fast & globally reachable, including CN).
+	visionURL := "https://data-api.binance.vision/api/v3/ticker/24hr?symbol=" + url.QueryEscape(pair)
+	if raw, _, code, err := netutil.FetchLimited(ctx, t.httpClient(), visionURL, 256<<10, nil); err == nil && code == 200 {
+		if sn := parseBinanceTicker(raw, base); sn != nil {
+			return sn, nil
+		}
+	}
+
+	// 2. Gate.io public spot ticker (reliable second mirror).
+	gateURL := "https://api.gateio.ws/api/v4/spot/tickers?currency_pair=" + url.QueryEscape(base+"_USDT")
+	if raw, _, code, err := netutil.FetchLimited(ctx, t.httpClient(), gateURL, 256<<10, nil); err == nil && code == 200 {
+		if sn := parseGateIOTicker(raw, base); sn != nil {
+			return sn, nil
+		}
+	}
+
+	// 3. OKX public ticker (short sub-timeout; includes perpetual funding rate when reachable).
 	inst := base + "-USDT"
+	okxCtx, okxCancel := context.WithTimeout(ctx, 4*time.Second)
 	okxURL := "https://www.okx.com/api/v5/market/ticker?instId=" + url.QueryEscape(inst)
-	if raw, _, code, err := netutil.FetchLimited(ctx, t.httpClient(), okxURL, 256<<10, nil); err == nil && code == 200 {
+	raw, _, code, err := netutil.FetchLimited(okxCtx, t.httpClient(), okxURL, 256<<10, nil)
+	okxCancel()
+	if err == nil && code == 200 {
 		if sn := parseOKXTicker(raw, base); sn != nil {
-			// Best-effort perpetual funding rate
+			frCtx, frCancel := context.WithTimeout(ctx, 3*time.Second)
 			frURL := "https://www.okx.com/api/v5/public/funding-rate?instId=" + url.QueryEscape(inst+"-SWAP")
-			if frRaw, _, fcode, ferr := netutil.FetchLimited(ctx, t.httpClient(), frURL, 64<<10, nil); ferr == nil && fcode == 200 {
+			if frRaw, _, fcode, ferr := netutil.FetchLimited(frCtx, t.httpClient(), frURL, 64<<10, nil); ferr == nil && fcode == 200 {
 				var fp struct {
 					Data []struct {
 						FundingRate string `json:"fundingRate"`
@@ -1395,14 +1416,16 @@ func (t *QuoteTool) fetchCryptoQuote(ctx context.Context, base string) (*quoteSn
 					sn.FundingRate = fmt.Sprintf("%+.4f%%/8h", fr)
 				}
 			}
+			frCancel()
 			return sn, nil
 		}
 	}
 
-	// 2. Binance fallback
-	pair := base + "USDT"
+	// 4. Binance main API fallback.
+	bnCtx, bnCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer bnCancel()
 	bnURL := "https://api.binance.com/api/v3/ticker/24hr?symbol=" + url.QueryEscape(pair)
-	raw, _, code, err := netutil.FetchLimited(ctx, t.httpClient(), bnURL, 256<<10, nil)
+	raw, _, code, err = netutil.FetchLimited(bnCtx, t.httpClient(), bnURL, 256<<10, nil)
 	if err != nil {
 		return nil, fmt.Errorf("crypto quote %s failed: %w", base, err)
 	}
@@ -1414,6 +1437,55 @@ func (t *QuoteTool) fetchCryptoQuote(ctx context.Context, base string) (*quoteSn
 		return nil, fmt.Errorf("crypto quote %s: empty response", base)
 	}
 	return sn, nil
+}
+
+func parseGateIOTicker(raw []byte, base string) *quoteSnapshot {
+	var list []struct {
+		Last             string `json:"last"`
+		ChangePercentage string `json:"change_percentage"`
+		BaseVolume       string `json:"base_volume"`
+		QuoteVolume      string `json:"quote_volume"`
+		High24h          string `json:"high_24h"`
+		Low24h           string `json:"low_24h"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil || len(list) == 0 {
+		return nil
+	}
+	d := list[0]
+	last := parseFloatSafe(d.Last)
+	if last <= 0 {
+		return nil
+	}
+	pct := parseFloatSafe(d.ChangePercentage)
+	var prev, chg float64
+	if 1+pct/100 > 0 {
+		prev = last / (1 + pct/100)
+		chg = last - prev
+	}
+	qVol := parseFloatSafe(d.QuoteVolume)
+	turnover := ""
+	if qVol >= 1e8 {
+		turnover = fmt.Sprintf("$%.2f亿(24h)", qVol/1e8)
+	} else if qVol >= 1e4 {
+		turnover = fmt.Sprintf("$%.1f万(24h)", qVol/1e4)
+	}
+	return &quoteSnapshot{
+		Symbol:    "crypto:" + base,
+		Name:      base + "/USDT",
+		Code:      base + "_USDT",
+		Market:    "crypto",
+		Price:     last,
+		PrevClose: prev,
+		Open:      prev,
+		High:      parseFloatSafe(d.High24h),
+		Low:       parseFloatSafe(d.Low24h),
+		Change:    chg,
+		ChangePct: pct,
+		Volume:    formatCompactVol(parseFloatSafe(d.BaseVolume)) + " " + base,
+		Turnover:  turnover,
+		Timestamp: time.Now().Format("2006-01-02 15:04"),
+		Status:    "24/7交易中",
+	}
 }
 
 func parseOKXTicker(raw []byte, base string) *quoteSnapshot {
@@ -1511,21 +1583,95 @@ func parseBinanceTicker(raw []byte, base string) *quoteSnapshot {
 	}
 }
 
+func parseBinanceKlines(raw []byte) ([]Candle, error) {
+	var rows [][]any
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil, err
+	}
+	candles := make([]Candle, 0, len(rows))
+	for _, row := range rows {
+		if len(row) < 6 {
+			continue
+		}
+		tsMs := int64(anyToFloat(row[0]))
+		candles = append(candles, Candle{
+			Label:  time.UnixMilli(tsMs).Format("2006-01-02"),
+			Open:   anyToFloat(row[1]),
+			High:   anyToFloat(row[2]),
+			Low:    anyToFloat(row[3]),
+			Close:  anyToFloat(row[4]),
+			Volume: anyToFloat(row[5]),
+		})
+	}
+	return candles, nil
+}
+
+func parseGateIOKlines(raw []byte) ([]Candle, error) {
+	// Gate.io candlesticks row order: [ts_sec, quote_vol, close, high, low, open, base_vol, is_closed]
+	var rows [][]string
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil, err
+	}
+	candles := make([]Candle, 0, len(rows))
+	for _, row := range rows {
+		if len(row) < 6 {
+			continue
+		}
+		tsSec, _ := strconv.ParseInt(row[0], 10, 64)
+		vol := 0.0
+		if len(row) >= 7 {
+			vol = parseFloatSafe(row[6])
+		}
+		candles = append(candles, Candle{
+			Label:  time.Unix(tsSec, 0).Format("2006-01-02"),
+			Open:   parseFloatSafe(row[5]),
+			High:   parseFloatSafe(row[3]),
+			Low:    parseFloatSafe(row[4]),
+			Close:  parseFloatSafe(row[2]),
+			Volume: vol,
+		})
+	}
+	return candles, nil
+}
+
 func (t *QuoteTool) fetchCryptoKlines(ctx context.Context, base, period string, days int) ([]Candle, error) {
-	okxBar, bnInt := "1D", "1d"
+	okxBar, bnInt, gateInt := "1D", "1d", "1d"
 	switch period {
 	case "week":
-		okxBar, bnInt = "1W", "1w"
+		okxBar, bnInt, gateInt = "1W", "1w", "7d"
 	case "month":
-		okxBar, bnInt = "1M", "1M"
+		okxBar, bnInt, gateInt = "1M", "1M", "30d"
 	}
+
+	// 1. Binance Vision public mirror (fast & globally reachable).
+	visionURL := fmt.Sprintf("https://data-api.binance.vision/api/v3/klines?symbol=%sUSDT&interval=%s&limit=%d",
+		url.QueryEscape(base), bnInt, days)
+	if raw, _, code, err := netutil.FetchLimited(ctx, t.httpClient(), visionURL, 1<<20, nil); err == nil && code == 200 {
+		if candles, perr := parseBinanceKlines(raw); perr == nil && len(candles) > 0 {
+			return candles, nil
+		}
+	}
+
+	// 2. Gate.io public candlesticks.
+	gateURL := fmt.Sprintf("https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=%s_USDT&interval=%s&limit=%d",
+		url.QueryEscape(base), gateInt, days)
+	if raw, _, code, err := netutil.FetchLimited(ctx, t.httpClient(), gateURL, 1<<20, nil); err == nil && code == 200 {
+		if candles, perr := parseGateIOKlines(raw); perr == nil && len(candles) > 0 {
+			return candles, nil
+		}
+	}
+
+	// 3. OKX public candles (short sub-timeout).
 	limit := days
 	if limit > 100 {
 		limit = 100 // OKX single-page limit
 	}
+	okxCtx, okxCancel := context.WithTimeout(ctx, 4*time.Second)
 	okxURL := fmt.Sprintf("https://www.okx.com/api/v5/market/candles?instId=%s-USDT&bar=%s&limit=%d",
 		url.QueryEscape(base), okxBar, limit)
-	if raw, _, code, err := netutil.FetchLimited(ctx, t.httpClient(), okxURL, 1<<20, nil); err == nil && code == 200 {
+	raw, _, code, err := netutil.FetchLimited(okxCtx, t.httpClient(), okxURL, 1<<20, nil)
+	okxCancel()
+	if err == nil && code == 200 {
 		var parsed struct {
 			Data [][]string `json:"data"`
 		}
@@ -1552,32 +1698,16 @@ func (t *QuoteTool) fetchCryptoKlines(ctx context.Context, base, period string, 
 		}
 	}
 
+	// 4. Binance main API fallback.
+	bnCtx, bnCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer bnCancel()
 	bnURL := fmt.Sprintf("https://api.binance.com/api/v3/klines?symbol=%sUSDT&interval=%s&limit=%d",
 		url.QueryEscape(base), bnInt, days)
-	raw, _, code, err := netutil.FetchLimited(ctx, t.httpClient(), bnURL, 1<<20, nil)
+	raw, _, code, err = netutil.FetchLimited(bnCtx, t.httpClient(), bnURL, 1<<20, nil)
 	if err != nil || code >= 400 {
 		return nil, err
 	}
-	var rows [][]any
-	if err := json.Unmarshal(raw, &rows); err != nil {
-		return nil, err
-	}
-	candles := make([]Candle, 0, len(rows))
-	for _, row := range rows {
-		if len(row) < 6 {
-			continue
-		}
-		tsMs := int64(anyToFloat(row[0]))
-		candles = append(candles, Candle{
-			Label:  time.UnixMilli(tsMs).Format("2006-01-02"),
-			Open:   anyToFloat(row[1]),
-			High:   anyToFloat(row[2]),
-			Low:    anyToFloat(row[3]),
-			Close:  anyToFloat(row[4]),
-			Volume: anyToFloat(row[5]),
-		})
-	}
-	return candles, nil
+	return parseBinanceKlines(raw)
 }
 
 // --- CN Mutual Fund (Tiantian Fund) ---

@@ -48,9 +48,12 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("store: migrate schema: %w", err)
 	}
-	// Idempotent additive migrations for existing SQLite databases.
+	// Idempotent additive/cleanup migrations for existing SQLite databases.
 	_, _ = writeDB.Exec(`ALTER TABLE profiles ADD COLUMN style_note TEXT NOT NULL DEFAULT ''`)
 	_, _ = writeDB.Exec(`ALTER TABLE schedules ADD COLUMN market_days_only TEXT NOT NULL DEFAULT ''`)
+	// idx_messages_dedup (~15% of DB size) is redundant with idx_messages_chan_ts(channel_id, created_at DESC)
+	// because millisecond created_at equality narrows ingest dedup lookups to ~1 row already.
+	_, _ = writeDB.Exec(`DROP INDEX IF EXISTS idx_messages_dedup`)
 
 	readDSN := buildDSN(dbPath, true)
 	readDB, err := sql.Open("sqlite", readDSN)
@@ -2440,11 +2443,17 @@ func (s *Store) AddCalibratorSample(ctx context.Context, sample CalibratorSample
 	if err != nil {
 		return err
 	}
-	// Amortize rolling window pruning to every 16 inserts instead of running a subquery DELETE on every turn.
+	// Amortize rolling window pruning to every 16 inserts, pruning text-only (image_count=0)
+	// and multimodal (image_count>0) buckets independently so multimodal turns never starve text calibration.
 	if s.calSampleCnt.Add(1)%16 == 0 {
 		_, _ = s.writeDB.ExecContext(ctx,
-			`DELETE FROM calibrator_samples WHERE model_key = ? AND id NOT IN (
-				SELECT id FROM calibrator_samples WHERE model_key = ? ORDER BY id DESC LIMIT 128
+			`DELETE FROM calibrator_samples WHERE model_key = ? AND image_count = 0 AND id NOT IN (
+				SELECT id FROM calibrator_samples WHERE model_key = ? AND image_count = 0 ORDER BY id DESC LIMIT 64
+			)`, sample.ModelKey, sample.ModelKey,
+		)
+		_, _ = s.writeDB.ExecContext(ctx,
+			`DELETE FROM calibrator_samples WHERE model_key = ? AND image_count > 0 AND id NOT IN (
+				SELECT id FROM calibrator_samples WHERE model_key = ? AND image_count > 0 ORDER BY id DESC LIMIT 128
 			)`, sample.ModelKey, sample.ModelKey,
 		)
 	}
@@ -2458,6 +2467,44 @@ func (s *Store) RecentCalibratorSamples(ctx context.Context, modelKey string, li
 	rows, err := s.readDB.QueryContext(ctx,
 		`SELECT model_key, est_text, actual_tok, image_count, created_at FROM calibrator_samples WHERE model_key = ? ORDER BY id DESC LIMIT ?`,
 		modelKey, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CalibratorSample
+	for rows.Next() {
+		var cs CalibratorSample
+		var tsMs int64
+		if err := rows.Scan(&cs.ModelKey, &cs.EstText, &cs.ActualTok, &cs.ImageCount, &tsMs); err != nil {
+			return nil, err
+		}
+		cs.CreatedAt = time.UnixMilli(tsMs)
+		out = append(out, cs)
+	}
+	return out, rows.Err()
+}
+
+// RecentCalibratorSamplesBalanced returns recent pure-text (image_count=0) and multimodal (image_count>0)
+// samples separately so heavy multimodal traffic never starves text multiplier calibration.
+func (s *Store) RecentCalibratorSamplesBalanced(ctx context.Context, modelKey string, textLimit, mmLimit int) ([]CalibratorSample, error) {
+	if textLimit <= 0 {
+		textLimit = 48
+	}
+	if mmLimit <= 0 {
+		mmLimit = 96
+	}
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT model_key, est_text, actual_tok, image_count, created_at FROM (
+			SELECT model_key, est_text, actual_tok, image_count, created_at FROM calibrator_samples
+			WHERE model_key = ? AND image_count = 0 ORDER BY id DESC LIMIT ?
+		)
+		UNION ALL
+		SELECT model_key, est_text, actual_tok, image_count, created_at FROM (
+			SELECT model_key, est_text, actual_tok, image_count, created_at FROM calibrator_samples
+			WHERE model_key = ? AND image_count > 0 ORDER BY id DESC LIMIT ?
+		)`,
+		modelKey, textLimit, modelKey, mmLimit,
 	)
 	if err != nil {
 		return nil, err

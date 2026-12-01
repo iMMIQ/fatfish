@@ -120,6 +120,28 @@ func (cb *CircuitBreaker) Record(err error) {
 	}
 }
 
+// Trip immediately opens the breaker for at least cooldown (e.g. on HTTP 503 unified-memory
+// exhaustion), avoiding repeated heavy retries against an already-saturated local GPU.
+func (cb *CircuitBreaker) Trip(err error, cooldown time.Duration) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	cb.totalErrors++
+	if err != nil {
+		cb.lastError = err.Error()
+	}
+	cb.failures++
+	cb.probeInFlight = false
+	cb.state = StateOpen
+	if cooldown < cb.openDuration {
+		cooldown = cb.openDuration
+	}
+	until := time.Now().Add(cooldown)
+	if until.After(cb.openUntil) {
+		cb.openUntil = until
+	}
+}
+
 // Snapshot returns the current diagnostic snapshot.
 func (cb *CircuitBreaker) Snapshot() BreakerSnapshot {
 	cb.mu.Lock()

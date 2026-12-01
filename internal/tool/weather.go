@@ -95,6 +95,8 @@ var extraGeoCities = []struct {
 	{[]string{"惠州", "huizhou", "南昆山"}, "惠州", "中国·广东", 23.1118, 114.4162, "Asia/Shanghai"},
 	{[]string{"从化", "conghua"}, "从化", "中国·广东", 23.5489, 113.5866, "Asia/Shanghai"},
 	{[]string{"清远", "qingyuan"}, "清远", "中国·广东", 23.6820, 113.0560, "Asia/Shanghai"},
+	{[]string{"韶关", "shaoguan"}, "韶关", "中国·广东", 24.8104, 113.5972, "Asia/Shanghai"},
+	{[]string{"新丰", "xinfeng"}, "新丰", "中国·广东", 24.0593, 114.2054, "Asia/Shanghai"},
 	{[]string{"潮汕", "汕头", "shantou", "chaoshan"}, "汕头(潮汕)", "中国·广东", 23.3541, 116.6819, "Asia/Shanghai"},
 	{[]string{"潮州", "chaozhou"}, "潮州", "中国·广东", 23.6569, 116.6226, "Asia/Shanghai"},
 	{[]string{"南京", "nanjing"}, "南京", "中国·江苏", 32.0603, 118.7969, "Asia/Shanghai"},
@@ -169,13 +171,12 @@ var extraGeoCities = []struct {
 	{[]string{"皇后镇", "queenstown"}, "皇后镇", "新西兰", -45.0312, 168.6626, "Pacific/Auckland"},
 }
 
-func lookupBuiltinGeo(query string) (geoPlace, bool) {
-	q := strings.TrimSpace(query)
+func lookupBuiltinGeoExact(q string) (geoPlace, bool) {
+	q = strings.TrimSpace(q)
 	if q == "" {
 		return geoPlace{}, false
 	}
-	// Strip common Chinese administrative suffixes for fuzzy lookup (e.g. "厦门市" -> "厦门").
-	qStripped := strings.TrimRight(q, "市县区")
+	qStripped := strings.TrimRight(q, "市县区镇")
 	if qStripped == "" {
 		qStripped = q
 	}
@@ -213,6 +214,70 @@ func lookupBuiltinGeo(query string) (geoPlace, bool) {
 	return geoPlace{}, false
 }
 
+// compoundSubQueries generates narrower suffix (district/county) and parent-city fallback candidates
+// for Chinese compound queries like "广州从化", "广东韶关新丰", or "杭州·桐庐".
+func compoundSubQueries(query string) (suffixes []string, prefixes []string) {
+	cleaned := strings.TrimSpace(query)
+	for _, sep := range []string{"·", "/", "-", ",", "，", " "} {
+		if parts := strings.Split(cleaned, sep); len(parts) >= 2 {
+			var nonEmpty []string
+			for _, part := range parts {
+				if p := strings.TrimSpace(part); p != "" {
+					nonEmpty = append(nonEmpty, p)
+				}
+			}
+			if len(nonEmpty) >= 2 {
+				// Most specific part is usually last (e.g. "广东 韶关 新丰" -> "新丰", then "韶关").
+				for i := len(nonEmpty) - 1; i >= 1; i-- {
+					suffixes = append(suffixes, nonEmpty[i])
+				}
+				prefixes = append(prefixes, nonEmpty[0])
+				return suffixes, prefixes
+			}
+		}
+	}
+	// Strip optional leading province/municipality marker before splitting contiguous CJK strings.
+	q := strings.TrimRight(cleaned, "市县区镇")
+	runes := []rune(q)
+	if len(runes) < 4 {
+		return nil, nil
+	}
+	allCJK := true
+	for _, r := range runes {
+		if r < 0x4E00 || r > 0x9FFF {
+			allCJK = false
+			break
+		}
+	}
+	if !allCJK {
+		return nil, nil
+	}
+	// Prefer suffix (district/county, 2-3 runes) before parent city prefix (2 runes).
+	if len(runes) >= 5 {
+		suffixes = append(suffixes, string(runes[len(runes)-3:]))
+	}
+	suffixes = append(suffixes, string(runes[len(runes)-2:]))
+	prefixes = append(prefixes, string(runes[:2]))
+	if len(runes) >= 5 {
+		prefixes = append(prefixes, string(runes[:3]))
+	}
+	return suffixes, prefixes
+}
+
+func lookupBuiltinGeo(query string) (geoPlace, bool) {
+	if p, ok := lookupBuiltinGeoExact(query); ok {
+		return p, true
+	}
+	// Try more specific suffix (e.g. "广州从化" -> "从化") before broader prefix ("广州").
+	suffixes, _ := compoundSubQueries(query)
+	for _, s := range suffixes {
+		if p, ok := lookupBuiltinGeoExact(s); ok {
+			return p, true
+		}
+	}
+	return geoPlace{}, false
+}
+
 func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace, error) {
 	if p, ok := lookupBuiltinGeo(query); ok {
 		return p, nil
@@ -222,6 +287,22 @@ func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace,
 	}
 	if p, ok := t.geocodeNominatim(ctx, query); ok {
 		return p, nil
+	}
+	// Fallback for compound Chinese names (e.g. "广州从化", "韶关新丰"): try suffix sub-district first,
+	// then parent city prefix via builtin atlas and Open-Meteo geocoding.
+	suffixes, prefixes := compoundSubQueries(query)
+	for _, sub := range suffixes {
+		if p, ok := t.geocodeOpenMeteo(ctx, sub); ok {
+			return p, nil
+		}
+	}
+	for _, pref := range prefixes {
+		if p, ok := lookupBuiltinGeoExact(pref); ok {
+			return p, nil
+		}
+		if p, ok := t.geocodeOpenMeteo(ctx, pref); ok {
+			return p, nil
+		}
 	}
 	return geoPlace{}, fmt.Errorf("weather: could not locate %q (try standard city name or English/Pinyin)", query)
 }

@@ -545,13 +545,55 @@ func FormatUserTurnWithLimits(msgs []model.Message, loc *time.Location, newMembe
 	if len(newMemberDelta) > 0 {
 		lines = append(lines, "[New Member Context] "+strings.Join(newMemberDelta, "; "))
 	}
+	// Identify trigger message index and timestamp so background images can be bounded
+	// to recent context (<=5m before trigger) and prioritize the most recent images over stale ones.
+	trigIdx := len(msgs) - 1
+	if triggerPlatformMsgID != "" {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].PlatformMsgID == triggerPlatformMsgID {
+				trigIdx = i
+				break
+			}
+		}
+	}
+	var trigTime time.Time
+	if trigIdx >= 0 && trigIdx < len(msgs) {
+		trigTime = msgs[trigIdx].CreatedAt
+	}
+
+	// Pre-select at most maxBgImgs recent background images (newest first, within 5 minutes of trigger).
+	const maxBgImgAge = 5 * time.Minute
+	type imgSlot struct {
+		msgIdx  int
+		partIdx int
+	}
+	selectedBg := make(map[imgSlot]bool)
+	if maxBgImgs > 0 {
+		picked := 0
+		for i := len(msgs) - 1; i >= 0 && picked < maxBgImgs; i-- {
+			isTrigger := (triggerPlatformMsgID != "" && msgs[i].PlatformMsgID == triggerPlatformMsgID) || (triggerPlatformMsgID == "" && i == len(msgs)-1)
+			if isTrigger {
+				continue
+			}
+			if !trigTime.IsZero() && !msgs[i].CreatedAt.IsZero() && trigTime.Sub(msgs[i].CreatedAt) > maxBgImgAge {
+				continue
+			}
+			for j := len(msgs[i].Parts) - 1; j >= 0 && picked < maxBgImgs; j-- {
+				p := msgs[i].Parts[j]
+				if p.Kind == model.PartImage && p.SHA256 != "" && p.MimeType != "" {
+					selectedBg[imgSlot{msgIdx: i, partIdx: j}] = true
+					picked++
+				}
+			}
+		}
+	}
+
 	var imgs []MediaRef
-	bgImgsUsed := 0
 	for i, m := range msgs {
 		ts := m.CreatedAt.In(loc).Format("15:04")
 		isTrigger := (triggerPlatformMsgID != "" && m.PlatformMsgID == triggerPlatformMsgID) || (triggerPlatformMsgID == "" && i == len(msgs)-1)
 		var parts []string
-		for _, p := range m.Parts {
+		for j, p := range m.Parts {
 			switch p.Kind {
 			case model.PartText:
 				if t := strings.TrimSpace(p.Text); t != "" {
@@ -560,17 +602,14 @@ func FormatUserTurnWithLimits(msgs []model.Message, loc *time.Location, newMembe
 			case model.PartImage:
 				if p.SHA256 != "" && p.MimeType != "" {
 					allowImg := true
-					if !isTrigger && maxBgImgs > 0 && bgImgsUsed >= maxBgImgs {
-						allowImg = false
+					if !isTrigger && maxBgImgs > 0 {
+						allowImg = selectedBg[imgSlot{msgIdx: i, partIdx: j}]
 					}
 					if maxTotalImgs > 0 && len(imgs) >= maxTotalImgs {
 						allowImg = false
 					}
 					if allowImg {
 						imgs = append(imgs, MediaRef{MediaID: p.MediaID, SHA256: p.SHA256, MimeType: p.MimeType})
-						if !isTrigger {
-							bgImgsUsed++
-						}
 					}
 					parts = append(parts, fmt.Sprintf("[图片 media_id=%s]", p.MediaID))
 				} else {
@@ -777,7 +816,7 @@ func (b *Builder) CalibratedBudget(ctx context.Context, modelKey string) (textMu
 	if b.store == nil || modelKey == "" {
 		return textMult, imgReserve
 	}
-	samples, err := b.store.RecentCalibratorSamples(ctx, modelKey, 96)
+	samples, err := b.store.RecentCalibratorSamplesBalanced(ctx, modelKey, 48, 96)
 	if err != nil || len(samples) == 0 {
 		b.calMu.Lock()
 		if b.calCache == nil {
