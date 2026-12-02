@@ -482,3 +482,56 @@ func TestFetchBilibiliVideoMP4SizeLimitsAndDowngrade(t *testing.T) {
 		t.Fatalf("expected 0 CDN downloads when declared size > maxBytes, got delta=%d", loHits.Load()-loBefore)
 	}
 }
+
+func TestBilibiliOpusWBISignAndSSRFallback(t *testing.T) {
+	var sawWRID atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/web-interface/nav":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": -101,
+				"data": map[string]any{
+					"wbi_img": map[string]any{
+						"img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+						"sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+					},
+				},
+			})
+		case "/x/frontend/finger/spi":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"b_3": "b3_demo", "b_4": "b4_demo"},
+			})
+		case "/x/polymer/web-dynamic/v1/detail":
+			if r.URL.Query().Get("w_rid") != "" {
+				sawWRID.Store(true)
+			}
+			// Simulate risk-limited -352 response to verify SSR fallback kicks in cleanly.
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": -352, "message": "-352"})
+		case "/opus/987654321098765432":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><head><title>测试号动态</title><script>window.__INITIAL_STATE__={"detail":{"modules":[{"module_type":"MODULE_TYPE_AUTHOR","module_author":{"name":"官方动态号"}},{"module_type":"MODULE_TYPE_CONTENT","module_content":{"paragraphs":[{"text":{"nodes":[{"word":{"words":"新品周边今日开启预售！"}}]}},{"pic":{"pics":[{"url":"//i0.hdslb.com/bfs/new_dyn/pic1.jpg","width":1080,"height":1350}]}}]}},{"module_type":"MODULE_TYPE_STAT","module_stat":{"like":{"count":2085},"comment":{"count":304},"forward":{"count":41}}}]}};</script></head><body></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	svc := NewService(Options{AllowHosts: []string{"127.0.0.1"}, Timeout: 5 * time.Second})
+	svc.bilibiliAPIBase = srv.URL
+	svc.bilibiliWebBase = srv.URL
+
+	res, err := svc.Parse(context.Background(), "https://www.bilibili.com/opus/987654321098765432", ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse bilibili opus SSR fallback: %v", err)
+	}
+	if !sawWRID.Load() {
+		t.Fatal("expected /x/polymer/web-dynamic/v1/detail request to carry WBI w_rid signature")
+	}
+	if res.Platform != "bilibili" || res.Author != "官方动态号" || !strings.Contains(res.Summary, "新品周边今日开启预售") {
+		t.Fatalf("unexpected opus SSR result: %+v", res)
+	}
+	if len(res.Images) != 1 || res.Images[0].URL != "https://i0.hdslb.com/bfs/new_dyn/pic1.jpg" || !strings.Contains(res.Stats, "2085赞") {
+		t.Fatalf("unexpected opus SSR images/stats: imgs=%+v stats=%q", res.Images, res.Stats)
+	}
+}

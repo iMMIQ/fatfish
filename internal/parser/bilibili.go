@@ -854,7 +854,9 @@ func (s *Service) fetchBilibiliAIConclusion(
 		return "", ""
 	}
 	if resp.Code != 0 {
-		if resp.Code == -352 || resp.Code == -403 || resp.Code == -412 {
+		if resp.Code == -101 {
+			s.bili.warnThrottled(s, "ai_conclusion_unauth", "bilibili ai conclusion requires login cookie (code=-101); set BILIBILI_COOKIE to enable", "bvid", bvid)
+		} else if resp.Code == -352 || resp.Code == -403 || resp.Code == -412 {
 			s.bili.warnThrottled(s, "ai_conclusion_risk", "bilibili ai conclusion risk-limited", "code", resp.Code, "bvid", bvid)
 		}
 		return "", ""
@@ -1290,7 +1292,9 @@ type biliDynamicItem struct {
 						Text string `json:"text"`
 					} `json:"summary"`
 					Pics []struct {
-						URL string `json:"url"`
+						URL    string `json:"url"`
+						Width  int    `json:"width"`
+						Height int    `json:"height"`
 					} `json:"pics"`
 				} `json:"opus"`
 				Archive struct {
@@ -1302,7 +1306,9 @@ type biliDynamicItem struct {
 				} `json:"archive"`
 				Draw struct {
 					Items []struct {
-						Src string `json:"src"`
+						Src    string `json:"src"`
+						Width  int    `json:"width"`
+						Height int    `json:"height"`
 					} `json:"items"`
 				} `json:"draw"`
 			} `json:"major"`
@@ -1317,26 +1323,39 @@ type biliDynamicItem struct {
 }
 
 func (s *Service) extractBilibiliOpus(ctx context.Context, cli *http.Client, id string, baseHeaders map[string]string, userCookie string) (*Result, error) {
-	_, guestCK := s.ensureBilibiliSession(ctx, cli, baseHeaders)
+	mixinKey, guestCK := s.ensureBilibiliSession(ctx, cli, baseHeaders)
 	headers := cloneMap(baseHeaders)
 	if mergedCK := mergeBilibiliCookie(userCookie, guestCK); mergedCK != "" {
 		headers["Cookie"] = mergedCK
 	}
 
-	apiURL := fmt.Sprintf("%s/x/polymer/web-dynamic/v1/detail?id=%s&features=itemOpusStyle", s.bilibiliAPIBase, url.QueryEscape(id))
-	body, _, code, err := netutil.FetchLimited(ctx, cli, apiURL, 2<<20, headers)
-	if err != nil || code >= 400 {
-		return nil, fmt.Errorf("bilibili opus fetch failed: %v (HTTP %d)", err, code)
+	params := url.Values{}
+	params.Set("id", id)
+	params.Set("features", "itemOpusStyle")
+	params.Set("web_location", "333.1368")
+	var apiURL string
+	if mixinKey != "" {
+		apiURL = s.bilibiliAPIBase + "/x/polymer/web-dynamic/v1/detail?" + signWBIParams(params, mixinKey, time.Now())
+	} else {
+		apiURL = fmt.Sprintf("%s/x/polymer/web-dynamic/v1/detail?id=%s&features=itemOpusStyle", s.bilibiliAPIBase, url.QueryEscape(id))
 	}
+	body, _, code, err := netutil.FetchLimited(ctx, cli, apiURL, 2<<20, headers)
 	var resp struct {
 		Code int `json:"code"`
 		Data struct {
 			Item biliDynamicItem `json:"item"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil || resp.Code != 0 {
+	apiOK := err == nil && code < 400 && json.Unmarshal(body, &resp) == nil && resp.Code == 0
+	if !apiOK {
 		if resp.Code == -352 || resp.Code == -403 {
-			s.bili.warnThrottled(s, "opus_risk", "bilibili dynamic api risk-limited", "code", resp.Code, "id", id)
+			s.bili.warnThrottled(s, "opus_risk", "bilibili dynamic api risk-limited, falling back to opus SSR", "code", resp.Code, "id", id)
+		}
+		if ssrRes, ssrErr := s.extractBilibiliOpusSSR(ctx, cli, id, headers); ssrErr == nil && ssrRes != nil {
+			return ssrRes, nil
+		}
+		if err != nil || code >= 400 {
+			return nil, fmt.Errorf("bilibili opus fetch failed: %v (HTTP %d)", err, code)
 		}
 		return nil, ErrEmptyContent
 	}
@@ -1361,7 +1380,7 @@ func (s *Service) extractBilibiliOpus(ctx context.Context, cli *http.Client, id 
 				break
 			}
 			if u := normalizeBiliAssetURL(pic.URL); u != "" {
-				images = append(images, MediaAsset{Kind: MediaImage, URL: u, Headers: cloneMap(biliImgHeaders)})
+				images = append(images, MediaAsset{Kind: MediaImage, URL: u, Headers: cloneMap(biliImgHeaders), Width: pic.Width, Height: pic.Height})
 			}
 		}
 	} else if len(mods.ModuleDynamic.Major.Draw.Items) > 0 {
@@ -1372,7 +1391,7 @@ func (s *Service) extractBilibiliOpus(ctx context.Context, cli *http.Client, id 
 				break
 			}
 			if u := normalizeBiliAssetURL(it.Src); u != "" {
-				images = append(images, MediaAsset{Kind: MediaImage, URL: u, Headers: cloneMap(biliImgHeaders)})
+				images = append(images, MediaAsset{Kind: MediaImage, URL: u, Headers: cloneMap(biliImgHeaders), Width: it.Width, Height: it.Height})
 			}
 		}
 	}
@@ -1395,6 +1414,7 @@ func (s *Service) extractBilibiliOpus(ctx context.Context, cli *http.Client, id 
 
 	// Parse reposted original dynamic when present.
 	var origBlock string
+	var repost *Result
 	if item.Orig != nil {
 		om := item.Orig.Modules
 		oAuthor := strings.TrimSpace(om.ModuleAuthor.Name)
@@ -1414,10 +1434,36 @@ func (s *Service) extractBilibiliOpus(ctx context.Context, cli *http.Client, id 
 			} else {
 				origBlock = "转发原动态: " + collapseSpaces(oText)
 			}
+			repost = &Result{
+				Platform: "bilibili",
+				Author:   oAuthor,
+				Summary:  clipRunesCompact(collapseSpaces(oText), 240),
+			}
+		}
+		if len(images) == 0 {
+			if len(om.ModuleDynamic.Major.Opus.Pics) > 0 {
+				for i, pic := range om.ModuleDynamic.Major.Opus.Pics {
+					if i >= 9 {
+						break
+					}
+					if u := normalizeBiliAssetURL(pic.URL); u != "" {
+						images = append(images, MediaAsset{Kind: MediaImage, URL: u, Headers: cloneMap(biliImgHeaders), Width: pic.Width, Height: pic.Height})
+					}
+				}
+			} else if len(om.ModuleDynamic.Major.Draw.Items) > 0 {
+				for i, it := range om.ModuleDynamic.Major.Draw.Items {
+					if i >= 9 {
+						break
+					}
+					if u := normalizeBiliAssetURL(it.Src); u != "" {
+						images = append(images, MediaAsset{Kind: MediaImage, URL: u, Headers: cloneMap(biliImgHeaders), Width: it.Width, Height: it.Height})
+					}
+				}
+			}
 		}
 		if cover == "" {
-			if len(om.ModuleDynamic.Major.Opus.Pics) > 0 {
-				cover = normalizeBiliAssetURL(om.ModuleDynamic.Major.Opus.Pics[0].URL)
+			if len(images) > 0 {
+				cover = images[0].URL
 			} else if om.ModuleDynamic.Major.Archive.Cover != "" {
 				cover = normalizeBiliAssetURL(om.ModuleDynamic.Major.Archive.Cover)
 			}
@@ -1465,6 +1511,181 @@ func (s *Service) extractBilibiliOpus(ctx context.Context, cli *http.Client, id 
 		RawText:      fmt.Sprintf("Bilibili Dynamic %s\nAuthor: %s\nTitle: %s\nStats: %s\nContent:\n%s", id, mods.ModuleAuthor.Name, title, stats, clipRunesCompact(fullContent, 6000)),
 		CoverURL:     cover,
 		CoverHeaders: map[string]string{"Referer": "https://www.bilibili.com/"},
+		Images:       images,
+		Repost:       repost,
+	}, nil
+}
+
+// extractBilibiliOpusSSR parses www.bilibili.com/opus/<id> SSR window.__INITIAL_STATE__ as a risk-free fallback.
+func (s *Service) extractBilibiliOpusSSR(ctx context.Context, cli *http.Client, id string, headers map[string]string) (*Result, error) {
+	pageURL := fmt.Sprintf("%s/opus/%s", s.bilibiliWebBase, url.PathEscape(id))
+	body, ct, code, err := netutil.FetchLimited(ctx, cli, pageURL, 4<<20, headers)
+	if err != nil || code >= 400 || len(body) == 0 {
+		return nil, ErrEmptyContent
+	}
+	htmlStr := decodeHTMLToUTF8(body, ct)
+	rawJSON, ok := extractAssignedJSON(htmlStr, "window.__INITIAL_STATE__")
+	if !ok {
+		return nil, ErrEmptyContent
+	}
+	cleanJSON := replaceJSUndefinedWithNull(rawJSON)
+
+	var st struct {
+		Detail struct {
+			Modules []struct {
+				ModuleType   string `json:"module_type"`
+				ModuleAuthor *struct {
+					Name string `json:"name"`
+				} `json:"module_author"`
+				ModuleTitle *struct {
+					Text string `json:"text"`
+				} `json:"module_title"`
+				ModuleTop *struct {
+					Display struct {
+						Album struct {
+							Pics []struct {
+								URL    string `json:"url"`
+								Width  int    `json:"width"`
+								Height int    `json:"height"`
+							} `json:"pics"`
+						} `json:"album"`
+					} `json:"display"`
+				} `json:"module_top"`
+				ModuleContent *struct {
+					Paragraphs []struct {
+						Text *struct {
+							Nodes []struct {
+								Word *struct {
+									Words string `json:"words"`
+								} `json:"word"`
+							} `json:"nodes"`
+						} `json:"text"`
+						Pic *struct {
+							Pics []struct {
+								URL    string `json:"url"`
+								Width  int    `json:"width"`
+								Height int    `json:"height"`
+							} `json:"pics"`
+						} `json:"pic"`
+					} `json:"paragraphs"`
+				} `json:"module_content"`
+				ModuleStat *struct {
+					Like    struct{ Count int `json:"count"` } `json:"like"`
+					Comment struct{ Count int `json:"count"` } `json:"comment"`
+					Forward struct{ Count int `json:"count"` } `json:"forward"`
+				} `json:"module_stat"`
+			} `json:"modules"`
+		} `json:"detail"`
+	}
+	if err := json.Unmarshal([]byte(cleanJSON), &st); err != nil || len(st.Detail.Modules) == 0 {
+		return nil, ErrEmptyContent
+	}
+
+	biliImgHeaders := map[string]string{"Referer": "https://www.bilibili.com/"}
+	var author, title string
+	var textLines []string
+	var images []MediaAsset
+	seenImg := make(map[string]struct{})
+	addImg := func(raw string, w, h int) {
+		u := normalizeBiliAssetURL(raw)
+		if u == "" {
+			return
+		}
+		if _, dup := seenImg[u]; dup {
+			return
+		}
+		seenImg[u] = struct{}{}
+		if len(images) < 9 {
+			images = append(images, MediaAsset{Kind: MediaImage, URL: u, Headers: cloneMap(biliImgHeaders), Width: w, Height: h})
+		}
+	}
+	var likes, comments, forwards int
+
+	for _, m := range st.Detail.Modules {
+		switch m.ModuleType {
+		case "MODULE_TYPE_AUTHOR":
+			if m.ModuleAuthor != nil {
+				author = strings.TrimSpace(m.ModuleAuthor.Name)
+			}
+		case "MODULE_TYPE_TITLE":
+			if m.ModuleTitle != nil {
+				title = strings.TrimSpace(m.ModuleTitle.Text)
+			}
+		case "MODULE_TYPE_TOP":
+			if m.ModuleTop != nil {
+				for _, pic := range m.ModuleTop.Display.Album.Pics {
+					addImg(pic.URL, pic.Width, pic.Height)
+				}
+			}
+		case "MODULE_TYPE_CONTENT":
+			if m.ModuleContent != nil {
+				for _, para := range m.ModuleContent.Paragraphs {
+					if para.Text != nil {
+						var pb strings.Builder
+						for _, nd := range para.Text.Nodes {
+							if nd.Word != nil {
+								pb.WriteString(nd.Word.Words)
+							}
+						}
+						if line := strings.TrimSpace(pb.String()); line != "" {
+							textLines = append(textLines, line)
+						}
+					}
+					if para.Pic != nil {
+						for _, pic := range para.Pic.Pics {
+							addImg(pic.URL, pic.Width, pic.Height)
+						}
+					}
+				}
+			}
+		case "MODULE_TYPE_STAT":
+			if m.ModuleStat != nil {
+				likes = m.ModuleStat.Like.Count
+				comments = m.ModuleStat.Comment.Count
+				forwards = m.ModuleStat.Forward.Count
+			}
+		}
+	}
+
+	fullContent := strings.TrimSpace(strings.Join(textLines, "\n"))
+	if title == "" && fullContent == "" && len(images) == 0 {
+		return nil, ErrEmptyContent
+	}
+	if title == "" {
+		if fullContent != "" {
+			title = clipRunesCompact(collapseSpaces(fullContent), 48)
+		} else if author != "" {
+			title = author + " 的动态"
+		} else {
+			title = "B站动态 " + id
+		}
+	}
+	var statSegs []string
+	if likes > 0 || comments > 0 || forwards > 0 {
+		statSegs = append(statSegs,
+			formatCountCN(likes)+"赞",
+			formatCountCN(comments)+"评",
+			formatCountCN(forwards)+"转发",
+		)
+	}
+	if len(images) > 0 {
+		statSegs = append(statSegs, fmt.Sprintf("含%d张图", len(images)))
+	}
+	stats := strings.Join(statSegs, " · ")
+	cover := ""
+	if len(images) > 0 {
+		cover = images[0].URL
+	}
+	return &Result{
+		Platform:     "bilibili",
+		CanonicalURL: "https://www.bilibili.com/opus/" + id,
+		Title:        title,
+		Author:       author,
+		Stats:        stats,
+		Summary:      clipRunesCompact(collapseSpaces(fullContent), 280),
+		RawText:      fmt.Sprintf("Bilibili Dynamic %s\nAuthor: %s\nTitle: %s\nStats: %s\nContent:\n%s", id, author, title, stats, clipRunesCompact(fullContent, 6000)),
+		CoverURL:     cover,
+		CoverHeaders: biliImgHeaders,
 		Images:       images,
 	}, nil
 }

@@ -273,3 +273,113 @@ func TestRenderLinkCardPNG(t *testing.T) {
 		t.Fatalf("unexpected PNG dimensions: %v", dec.Bounds())
 	}
 }
+
+func TestExtractXiaohongshuMobileNoteDataAndVideo(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("User-Agent"), "iPhone") {
+			t.Errorf("expected mobile UA for Xiaohongshu SSR, got %q", r.Header.Get("User-Agent"))
+		}
+		switch r.URL.Path {
+		case "/discovery/item/6b01234567890abcdef12345":
+			html := `<html><head><title>小红书</title><script>window.__INITIAL_STATE__={"noteData":{"data":{"noteData":{"noteId":"6b01234567890abcdef12345","type":"normal","title":"高铁直达实测","desc":"周末出行体验 #高铁[话题]##旅行[话题]# 干货满满","time":1730000000000,"user":{"nickName":"旅行达人"},"interactInfo":{"likedCount":"350","collectedCount":"81","commentCount":"73"},"imageList":[{"url":"http://sns-webpic-qc.xhscdn.com/p1.jpg","width":1080,"height":1440},{"url":"http://sns-webpic-qc.xhscdn.com/p2.jpg","width":1080,"height":1440}]}}}}</script></head></html>`
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(html))
+		case "/discovery/item/6b09999999999abcdef12345":
+			html := `<html><head><script>window.__INITIAL_STATE__={"noteData":{"data":{"noteData":{"noteId":"6b09999999999abcdef12345","type":"video","title":"短视频实测","desc":"测试视频流","user":{"nickName":"视频博主"},"video":{"media":{"video":{"duration":74},"stream":{"h264":[{"width":720,"height":1280,"videoDuration":73800,"masterUrl":"http://sns-video-v6.xhscdn.com/demo.mp4"}]}}}}}}}</script></head></html>`
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(html))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	svc := NewService(Options{AllowHosts: []string{"127.0.0.1"}, Timeout: 5 * time.Second})
+	u1, _ := url.Parse(srv.URL + "/discovery/item/6b01234567890abcdef12345?xsec_token=tok1")
+	res1, err := svc.extractXiaohongshu(context.Background(), svc.fastClient, u1, u1.String(), "")
+	if err != nil {
+		t.Fatalf("extractXiaohongshu mobile gallery: %v", err)
+	}
+	if res1.Author != "旅行达人" || len(res1.Images) != 2 || res1.Images[0].URL != "https://sns-webpic-qc.xhscdn.com/p1.jpg" {
+		t.Fatalf("unexpected mobile gallery result: %+v", res1)
+	}
+	if strings.Contains(res1.Summary, "[话题]") || !strings.Contains(res1.Summary, "#高铁") {
+		t.Fatalf("expected [话题] cleaned from summary, got %q", res1.Summary)
+	}
+
+	u2, _ := url.Parse(srv.URL + "/discovery/item/6b09999999999abcdef12345?xsec_token=tok2")
+	res2, err := svc.extractXiaohongshu(context.Background(), svc.fastClient, u2, u2.String(), "")
+	if err != nil {
+		t.Fatalf("extractXiaohongshu mobile video: %v", err)
+	}
+	if res2.DurationSec != 74 || res2.Video == nil || res2.Video.URL != "https://sns-video-v6.xhscdn.com/demo.mp4" {
+		t.Fatalf("unexpected mobile video result: %+v", res2)
+	}
+}
+
+func TestExtractWeiboPrefixedDetailPath(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/statuses/show" && r.URL.Query().Get("id") == "5099887766554433" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": 1,
+				"data": map[string]any{
+					"id":              "5099887766554433",
+					"mid":             "5099887766554433",
+					"text":            "前缀路径详情页解析测试",
+					"user":            map[string]any{"screen_name": "测试大V"},
+					"attitudes_count": 42,
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	svc := NewService(Options{AllowHosts: []string{"127.0.0.1"}, Timeout: 5 * time.Second})
+	svc.SetWeiboMobileBaseForTest(srv.URL)
+
+	res, err := svc.Parse(context.Background(), "https://weibo.com/2/detail/5099887766554433", ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse weibo /2/detail/: %v", err)
+	}
+	if res.Platform != "weibo" || res.Author != "测试大V" || !strings.Contains(res.Summary, "前缀路径详情页解析测试") {
+		t.Fatalf("unexpected weibo result: %+v", res)
+	}
+}
+
+func TestExtractDouyinSSRFallbackWhenRouterDataMissingVideoInfo(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/share/video/7712345678901234567/" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if strings.Contains(r.Header.Get("User-Agent"), "Googlebot") {
+			_, _ = w.Write([]byte(`<html><head>
+				<title>严苛训练实拍 #科幻测试 - 抖音</title>
+				<meta name="description" content="严苛训练实拍 #科幻测试 - 测试官方号于20261201发布在抖音，已经收获了12.3万个喜欢，来抖音，记录美好生活！"/>
+				<meta name="lark:url:video_title" content="严苛训练实拍 #科幻测试 - 抖音"/>
+				<meta name="lark:url:video_cover_image_url" content="https://p3-pc-sign.douyinpic.com/cover_demo.jpg"/>
+			</head><body></body></html>`))
+			return
+		}
+		// Standard mobile UA now returns _ROUTER_DATA without videoInfoRes.
+		_, _ = w.Write([]byte(`<html><head><title>在抖音记录美好生活 - 抖音</title><script>window._ROUTER_DATA = {"loaderData":{"video_layout":null,"video_(id)/page":{"itemId":"7712345678901234567","renderInSSR":1}}};</script></head><body></body></html>`))
+	}))
+	defer srv.Close()
+
+	svc := NewService(Options{AllowHosts: []string{"127.0.0.1"}, Timeout: 5 * time.Second})
+	svc.SetDouyinShareBaseForTest(srv.URL)
+
+	res, err := svc.Parse(context.Background(), "https://www.douyin.com/video/7712345678901234567", ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse douyin SSR fallback: %v", err)
+	}
+	if res.Platform != "douyin" || res.Title != "严苛训练实拍 #科幻测试" || res.Author != "测试官方号" {
+		t.Fatalf("unexpected douyin fallback result: %+v", res)
+	}
+	if res.PublishedAt != "2026-12-01" || !strings.Contains(res.Stats, "12.3万赞") || res.CoverURL != "https://p3-pc-sign.douyinpic.com/cover_demo.jpg" {
+		t.Fatalf("unexpected douyin fallback meta: pub=%q stats=%q cover=%q", res.PublishedAt, res.Stats, res.CoverURL)
+	}
+}

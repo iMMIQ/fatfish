@@ -251,4 +251,129 @@ func TestTier1ExtractorsAndCache(t *testing.T) {
 	if !isLowValueGenericPage("爱发电 · 连接创作者与粉丝的会员制平台", "将创作的自由还给创作者！爱发电是让创作者简单地获得稳定收入的粉丝赞助平台。", "") {
 		t.Fatal("expected SPA shell with generic site slogan description and empty body to be flagged as low-value")
 	}
+	if !isLowValueGenericPage("腾讯文档", "腾讯文档-空白页", "腾讯文档-空白页") {
+		t.Fatal("expected blank Tencent Docs shell to be flagged as low-value")
+	}
+	if !isLowValueGenericPage("美团", "", "在 美团App 内打开下载 美团App美团 备案号：京ICP备10211739号-17A 应用权限隐私政策") {
+		t.Fatal("expected app-evoke ICP boilerplate shell to be flagged as low-value")
+	}
+	if !isLowValueGenericPage("小黑盒 - 玩家高能聚集地", "小黑盒 - 玩家高能聚集地", "") {
+		t.Fatal("expected bare Xiaoheihe shell to be flagged as low-value")
+	}
+}
+
+func TestExtractWeixinImagesTwitterArticleAndGenericClean(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wx-rich":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><head>
+				<meta property="og:title" content="模型推理框架实测周报"/>
+				<meta property="og:image" content="http://mmbiz.qpic.cn/mmbiz_jpg/cover123/0"/>
+				<script>var ct = "1764500000"; var cgiData = { nick_name: '架构手记' };</script>
+			</head><body>
+				<div id="js_content">
+					<p>这是一篇图文并茂的公众号深度实测文章。</p>
+					<img data-src="http://mmbiz.qpic.cn/mmbiz_png/chart1/640" data-w="800" data-h="600"/>
+					<img data-src="https://mmbiz.qpic.cn/mmbiz_gif/divider/640?wx_fmt=gif" data-w="800" data-h="20"/>
+					<img data-src="https://mmbiz.qpic.cn/mmbiz_jpg/banner/640" data-ratio="0.08" data-w="1000"/>
+					<img data-src="https://mmbiz.qpic.cn/mmbiz_jpg/chart2/640" data-w="900" data-h="500"/>
+				</div>
+			</body></html>`))
+		case "/author_x/status/222333":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"tweet": map[string]any{
+					"text":       "https://x.com/i/article/999888",
+					"created_at": "2026-11-30",
+					"likes":      140,
+					"retweets":   22,
+					"views":      9500,
+					"author":     map[string]any{"name": "DevWriter", "screen_name": "author_x"},
+					"article": map[string]any{
+						"title":        "为什么多数多 Agent 分工都是错的",
+						"preview_text": "先看真实协作瓶颈。",
+						"cover_media": map[string]any{
+							"media_info": map[string]any{
+								"original_img_url":    "https://pbs.twimg.com/media/article_cover.jpg",
+								"original_img_width":  1600,
+								"original_img_height": 900,
+							},
+						},
+						"content": map[string]any{
+							"blocks": []map[string]any{
+								{"text": "第一段：不要按传统公司组织架构硬拆七八个角色。"},
+								{"text": "第二段：按共享状态和任务边界做最小闭环才是正解。"},
+							},
+						},
+						"media_entities": []map[string]any{
+							{"media_info": map[string]any{"original_img_url": "https://pbs.twimg.com/media/fig1.jpg", "original_img_width": 1200, "original_img_height": 800}},
+						},
+					},
+				},
+			})
+		case "/news-clean":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><head>
+				<title>快讯日报</title>
+				<meta property="og:description" content="&#60;p&#62;研究员威尔&amp;middot;德普在播客中谈到了最新进展。&#60;/p&#62;"/>
+				<meta property="og:image" content="//img.example.com/news_cover.jpg"/>
+			</head><body><article>
+				<h1>新一代推理引擎性能翻倍的关键设计</h1>
+				<p>正文详细介绍了内存池复用与零拷贝张量调度方案，整体吞吐提升超过一倍，并且在低显存设备上保持稳定延迟表现。</p>
+				<img data-src="https://img.example.com/diagram.png" width="900" height="540"/>
+			</article></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	svc := NewService(Options{
+		AllowHosts:     []string{"127.0.0.1"},
+		Timeout:        5 * time.Second,
+		TwitterAPIBase: srv.URL,
+	})
+	svc.twitterFallbackBase = ""
+	ctx := context.Background()
+
+	// 1. WeChat article with nick_name fallback + cover + filtered content images
+	_, fastCli, _, _ := svc.snapshotConfig()
+	wxRes, err := svc.extractWeixin(ctx, fastCli, srv.URL+"/wx-rich", false)
+	if err != nil {
+		t.Fatalf("extractWeixin rich: %v", err)
+	}
+	if wxRes.Title != "模型推理框架实测周报" || wxRes.Author != "架构手记" || wxRes.CoverURL != "https://mmbiz.qpic.cn/mmbiz_jpg/cover123/0" {
+		t.Fatalf("unexpected weixin metadata: %+v", wxRes)
+	}
+	if len(wxRes.Images) != 2 || wxRes.Images[0].URL != "https://mmbiz.qpic.cn/mmbiz_png/chart1/640" {
+		t.Fatalf("expected 2 substantive images (skipping gif/divider), got %+v", wxRes.Images)
+	}
+
+	// 2. X Article extraction & group formatting
+	twRes, err := svc.Parse(ctx, "https://x.com/author_x/status/222333", ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse X Article: %v", err)
+	}
+	if twRes.Title != "为什么多数多 Agent 分工都是错的" || len(twRes.Images) != 2 || !strings.Contains(twRes.Summary, "第一段") {
+		t.Fatalf("unexpected X Article result: %+v", twRes)
+	}
+	if !strings.Contains(twRes.FormatForGroupText(), "为什么多数多 Agent 分工都是错的") || strings.Contains(twRes.Summary, "x.com/i/article") {
+		t.Fatalf("unexpected X Article group text: %s", twRes.FormatForGroupText())
+	}
+
+	// 3. Generic HTML: h1 title promotion, double-entity unescape, tag strip, og:image + article img
+	genRes, err := svc.Parse(ctx, srv.URL+"/news-clean", ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse generic clean: %v", err)
+	}
+	if genRes.Title != "新一代推理引擎性能翻倍的关键设计" || genRes.Author != "快讯日报" {
+		t.Fatalf("expected h1 promotion and site author, got title=%q author=%q", genRes.Title, genRes.Author)
+	}
+	if strings.Contains(genRes.Summary, "<p>") || strings.Contains(genRes.Summary, "&middot;") || !strings.Contains(genRes.Summary, "威尔·德普") {
+		t.Fatalf("expected cleaned meta summary, got %q", genRes.Summary)
+	}
+	if genRes.CoverURL != "https://img.example.com/news_cover.jpg" || len(genRes.Images) != 1 {
+		t.Fatalf("expected cover + 1 article image, got cover=%q imgs=%+v", genRes.CoverURL, genRes.Images)
+	}
 }

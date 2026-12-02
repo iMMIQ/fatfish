@@ -1,12 +1,14 @@
 package room
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"log/slog"
 	"math/rand"
 	"net/http"
@@ -459,6 +461,7 @@ type parsedLinkItem struct {
 	videoBvid    string
 	videoCid     int64
 	durationSec  int
+	coverBytes   []byte
 	result       *parser.Result
 }
 
@@ -880,6 +883,38 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 					var textSentOK atomic.Bool
 					var cardSent atomic.Bool
 
+					// Send emoji reaction only after link parsing actually succeeded (avoids ghost reactions on blocked/failed links).
+					if trigMsg.PlatformMsgID != "" {
+						if emojiID := strings.TrimSpace(cfg.LinkParser.ReactionEmojiID); emojiID != "" {
+							mid := trigMsg.PlatformMsgID
+							target := strings.TrimSpace(trigMsg.SenderName)
+							if target == "" {
+								target = "群友"
+							}
+							r.pendingMsgs = append(r.pendingMsgs, model.Message{
+								ChannelID:    r.ch,
+								SenderID:     "system",
+								SenderName:   "系统",
+								SilentNotice: true,
+								Parts: []model.Part{{
+									Kind: model.PartText,
+									Text: fmt.Sprintf("[系统注记: 你刚刚给 %s 的链接消息贴了一个「%s」QQ表情反应]", target, qqEmojiDisplayName(emojiID)),
+								}},
+								CreatedAt: now,
+							})
+							if len(r.pendingMsgs) > 60 {
+								r.pendingMsgs = r.pendingMsgs[len(r.pendingMsgs)-60:]
+							}
+							r.mgr.wg.Add(1)
+							go func() {
+								defer r.mgr.wg.Done()
+								rctx, rcancel := context.WithTimeout(r.mgr.shutdownCtx, 2*time.Second)
+								defer rcancel()
+								_ = r.mgr.tr.SendReaction(rctx, r.ch, mid, emojiID)
+							}()
+						}
+					}
+
 					// Pick at most one eligible short/medium video (Bilibili, Douyin, Xiaohongshu, Weibo, Kuaishou, X)
 					// OR one image gallery to download IN PARALLEL with preview delivery.
 					var videoTarget *parsedLinkItem
@@ -912,8 +947,10 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 					}
 
 					var cardTarget *parser.Result
-					if len(fresh) == 1 && fresh[0].result != nil && shouldRenderLinkCard(cfg.LinkParser.RenderMode, fresh[0].result) {
+					var prefetchedCover []byte
+					if len(fresh) == 1 && fresh[0].result != nil && shouldRenderLinkCard(cfg.LinkParser.RenderMode, fresh[0].result, cfg.LinkParser.MaxVideoDurationSec) {
 						cardTarget = fresh[0].result
+						prefetchedCover = fresh[0].coverBytes
 					}
 
 					r.mgr.wg.Add(1)
@@ -933,14 +970,14 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 						deliveredAsCard := false
 						previewStart := time.Now()
 						if cardTarget != nil && strings.TrimSpace(cfg.Tools.ChartFontPath) != "" {
-							var coverBytes []byte
-							if cardTarget.CoverURL != "" && r.mgr.parser != nil {
-								cctx, ccancel := context.WithTimeout(r.mgr.shutdownCtx, 3*time.Second)
+							coverBytes := prefetchedCover
+							if len(coverBytes) == 0 && cardTarget.CoverURL != "" && r.mgr.parser != nil {
+								cctx, ccancel := context.WithTimeout(r.mgr.shutdownCtx, 4*time.Second)
 								coverBytes, _ = r.mgr.parser.FetchMedia(cctx, parser.MediaAsset{
 									Kind:    parser.MediaImage,
 									URL:     cardTarget.CoverURL,
 									Headers: cardTarget.CoverHeaders,
-								}, 3<<20)
+								}, 8<<20)
 								ccancel()
 							}
 							if pngBytes, rerr := parser.RenderLinkCard(cardTarget, coverBytes, cfg.Tools.ChartFontPath); rerr == nil && len(pngBytes) > 0 {
@@ -1024,19 +1061,28 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 	return 0, false
 }
 
-func shouldRenderLinkCard(mode string, res *parser.Result) bool {
+func shouldRenderLinkCard(mode string, res *parser.Result, maxVideoDur int) bool {
 	if res == nil {
 		return false
+	}
+	if maxVideoDur <= 0 {
+		maxVideoDur = 300
 	}
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "card":
 		return true
 	case "auto":
 		switch res.Platform {
-		case "xiaohongshu", "weibo", "twitter", "github", "arxiv", "huggingface", "netease":
+		case "xiaohongshu", "weibo", "twitter", "weixin", "github", "arxiv", "huggingface", "netease":
 			return true
+		case "douyin":
+			// Render rich cover card when there is no playable MP4 stream (SSR fallback or image slides).
+			return res.Video == nil || len(res.Images) > 0
 		case "bilibili":
-			return res.AISummary != "" || len(res.Images) > 0
+			// Render card for opus galleries, videos with AI summary, or long videos that skip direct MP4 delivery.
+			return res.AISummary != "" || len(res.Images) > 0 || (res.VideoBvid != "" && res.DurationSec > maxVideoDur && res.CoverURL != "")
+		case "generic":
+			return res.CoverURL != "" && len(res.Images) > 0
 		}
 	}
 	return false
@@ -1191,13 +1237,20 @@ func (r *Room) downloadAndSendLinkGallery(
 	dlCtx, dlCancel := context.WithTimeout(r.mgr.shutdownCtx, 25*time.Second)
 	rawList := make([][]byte, len(assets))
 	var totalBytes atomic.Int64
-	const perImgCap = 4 << 20
-	const totalCap = 18 << 20
+	const perImgCap = 8 << 20
+	const totalCap = 24 << 20
 
 	g, gctx := errgroup.WithContext(dlCtx)
 	g.SetLimit(3)
 	for i := range assets {
 		idx, asset := i, assets[i]
+		// Reuse cover bytes already fetched during vision perception to avoid a duplicate download.
+		if idx == 0 && len(it.coverBytes) > 0 && asset.URL != "" && asset.URL == it.result.CoverURL {
+			if totalBytes.Add(int64(len(it.coverBytes))) <= totalCap {
+				rawList[idx] = it.coverBytes
+				continue
+			}
+		}
 		g.Go(func() error {
 			if totalBytes.Load() >= totalCap {
 				return nil
@@ -1236,9 +1289,17 @@ func (r *Room) downloadAndSendLinkGallery(
 	if !textSentOK.Load() || r.epoch.Load() != expEpoch || r.isMuted(time.Now()) {
 		return
 	}
-	// If the single image was already rendered into the link preview card, skip sending a duplicate image.
+	// If the single image is landscape (height/width <= 0.75) and was already rendered cleanly
+	// inside the preview card, skip sending a duplicate. Tall/portrait images (e.g. vertical screenshots,
+	// infographics, or XHS photos) are cropped inside the card, so still send the full uncropped image.
 	if len(imgs) == 1 && cardSent.Load() {
-		return
+		if cfgImg, _, derr := image.DecodeConfig(bytes.NewReader(imgs[0])); derr == nil && cfgImg.Width > 0 && cfgImg.Height > 0 {
+			if float64(cfgImg.Height)/float64(cfgImg.Width) <= 0.75 {
+				return
+			}
+		} else {
+			return
+		}
 	}
 
 	if r.ch.IsGroup() && cfg.Policy.MaxMsgsPerMin > 0 && r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin) <= 0 {
@@ -1578,37 +1639,6 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 				blockingTurn:           blockingTurn,
 				linkProactiveCandidate: linkCandidate,
 				msgCntAtIngress:        msgCntAtIngress,
-			}
-		}
-		// Instant non-blocking emoji reaction feedback while parsing candidate links.
-		if hasLinkCandidate && linkCandidate && r.mgr.tr != nil && msgCopy.PlatformMsgID != "" && !r.isMuted(time.Now()) {
-			if emojiID := strings.TrimSpace(cfg.LinkParser.ReactionEmojiID); emojiID != "" {
-				mid := msgCopy.PlatformMsgID
-				target := strings.TrimSpace(msgCopy.SenderName)
-				if target == "" {
-					target = "群友"
-				}
-				r.pendingMsgs = append(r.pendingMsgs, model.Message{
-					ChannelID:    r.ch,
-					SenderID:     "system",
-					SenderName:   "系统",
-					SilentNotice: true,
-					Parts: []model.Part{{
-						Kind: model.PartText,
-						Text: fmt.Sprintf("[系统注记: 你刚刚给 %s 的链接消息贴了一个「%s」QQ表情反应]", target, qqEmojiDisplayName(emojiID)),
-					}},
-					CreatedAt: time.Now(),
-				})
-				if len(r.pendingMsgs) > 60 {
-					r.pendingMsgs = r.pendingMsgs[len(r.pendingMsgs)-60:]
-				}
-				r.mgr.wg.Add(1)
-				go func() {
-					defer r.mgr.wg.Done()
-					rctx, rcancel := context.WithTimeout(r.mgr.shutdownCtx, 2*time.Second)
-					defer rcancel()
-					_ = r.mgr.tr.SendReaction(rctx, r.ch, mid, emojiID)
-				}()
 			}
 		}
 		r.mgr.wg.Add(1)
@@ -2237,7 +2267,13 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 		if visionBudget < 0 {
 			visionBudget = 0
 		}
-		visionAttached := 0
+		type visionTask struct {
+			linkIdx int
+			isCover bool
+			url     string
+			headers map[string]string
+		}
+		var vTasks []visionTask
 		for _, res := range linkResults {
 			maxCompact := 450
 			if res.Platform == "bilibili" {
@@ -2260,6 +2296,7 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 				Summary: res.Summary,
 				Text:    compact,
 			})
+			linkIdx := len(parsedLinks)
 			parsedLinks = append(parsedLinks, parsedLinkItem{
 				canonicalURL: res.CanonicalURL,
 				previewText:  res.FormatForGroupText(),
@@ -2271,28 +2308,67 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 			})
 			changed = true
 
-			// On-demand visual perception for parsed links (gallery images or covers) before frame freezing
-			// so multimodal models see link visuals while preserving KV prefix cache invariants.
-			if !hasExistingImg && visionAttached < visionBudget && r.mgr.store != nil {
+			// Queue up to visionBudget link visuals for concurrent fetch before frame freezing,
+			// reusing cover bytes for RenderLinkCard to eliminate duplicate downloads.
+			if !hasExistingImg && len(vTasks) < visionBudget && r.mgr.store != nil {
 				if len(res.Images) > 0 {
 					for _, imgAsset := range res.Images {
-						if visionAttached >= visionBudget {
+						if len(vTasks) >= visionBudget {
 							break
 						}
-						if imgPart, ok := r.fetchLinkImagePart(ctx, msg.SenderID, imgAsset.URL, imgAsset.Headers, cfg, retention); ok {
-							msg.Parts = append(msg.Parts, imgPart)
-							visionAttached++
-						}
+						vTasks = append(vTasks, visionTask{
+							linkIdx: linkIdx,
+							isCover: imgAsset.URL == res.CoverURL || res.CoverURL == "",
+							url:     imgAsset.URL,
+							headers: imgAsset.Headers,
+						})
 					}
 				} else if res.CoverURL != "" && (isDirectTrigger || !res.HasTranscript) {
 					hdrs := res.CoverHeaders
 					if len(hdrs) == 0 && res.Platform == "bilibili" {
 						hdrs = map[string]string{"Referer": "https://www.bilibili.com/"}
 					}
-					if coverPart, ok := r.fetchLinkImagePart(ctx, msg.SenderID, res.CoverURL, hdrs, cfg, retention); ok {
-						msg.Parts = append(msg.Parts, coverPart)
-						visionAttached++
+					vTasks = append(vTasks, visionTask{
+						linkIdx: linkIdx,
+						isCover: true,
+						url:     res.CoverURL,
+						headers: hdrs,
+					})
+				}
+			}
+		}
+
+		if len(vTasks) > 0 {
+			// Tight shared timeout so unreachable overseas CDNs never stall preview delivery sequentially.
+			vCtx, vCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+			fetchedParts := make([]model.Part, len(vTasks))
+			fetchedRaw := make([][]byte, len(vTasks))
+			fetchedOK := make([]bool, len(vTasks))
+			var vg errgroup.Group
+			vg.SetLimit(3)
+			for i := range vTasks {
+				idx, tk := i, vTasks[i]
+				vg.Go(func() error {
+					if part, raw, ok := r.fetchLinkImagePartWithRaw(vCtx, msg.SenderID, tk.url, tk.headers, cfg, retention); ok {
+						fetchedParts[idx] = part
+						if tk.isCover && len(raw) <= 8<<20 {
+							fetchedRaw[idx] = raw
+						}
+						fetchedOK[idx] = true
 					}
+					return nil
+				})
+			}
+			_ = vg.Wait()
+			vCancel()
+
+			for i, tk := range vTasks {
+				if !fetchedOK[i] {
+					continue
+				}
+				msg.Parts = append(msg.Parts, fetchedParts[i])
+				if len(fetchedRaw[i]) > 0 && tk.linkIdx >= 0 && tk.linkIdx < len(parsedLinks) && len(parsedLinks[tk.linkIdx].coverBytes) == 0 {
+					parsedLinks[tk.linkIdx].coverBytes = fetchedRaw[i]
 				}
 			}
 		}
@@ -2306,12 +2382,17 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 }
 
 func (r *Room) fetchLinkImagePart(ctx context.Context, senderID, imgURL string, headers map[string]string, cfg *config.Config, retention time.Duration) (model.Part, bool) {
+	part, _, ok := r.fetchLinkImagePartWithRaw(ctx, senderID, imgURL, headers, cfg, retention)
+	return part, ok
+}
+
+func (r *Room) fetchLinkImagePartWithRaw(ctx context.Context, senderID, imgURL string, headers map[string]string, cfg *config.Config, retention time.Duration) (model.Part, []byte, bool) {
 	if r.mgr.store == nil || imgURL == "" {
-		return model.Part{}, false
+		return model.Part{}, nil, false
 	}
-	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
 	defer cancel()
-	maxBytes := int64(4 << 20)
+	maxBytes := int64(8 << 20)
 	if cfg != nil && cfg.Frame.MaxImageMiB > 0 && int64(cfg.Frame.MaxImageMiB)<<20 < maxBytes {
 		maxBytes = int64(cfg.Frame.MaxImageMiB) << 20
 	}
@@ -2331,15 +2412,15 @@ func (r *Room) fetchLinkImagePart(ctx context.Context, senderID, imgURL string, 
 		}
 	}
 	if err != nil || len(raw) == 0 {
-		return model.Part{}, false
+		return model.Part{}, nil, false
 	}
 	blob, err := r.mgr.store.Blobs().PutImage(raw)
 	if err != nil {
-		return model.Part{}, false
+		return model.Part{}, nil, false
 	}
 	asset, err := r.mgr.store.RegisterMediaAsset(cctx, r.ch, senderID, blob, retention)
 	if err != nil {
-		return model.Part{}, false
+		return model.Part{}, nil, false
 	}
 	return model.Part{
 		Kind:     model.PartImage,
@@ -2349,7 +2430,7 @@ func (r *Room) fetchLinkImagePart(ctx context.Context, senderID, imgURL string, 
 		MimeType: asset.MimeType,
 		Width:    asset.Width,
 		Height:   asset.Height,
-	}, true
+	}, raw, true
 }
 
 func (r *Room) collectFreshLinks(items []parsedLinkItem, now time.Time, ttl time.Duration) []parsedLinkItem {
@@ -2855,7 +2936,7 @@ func (r *Room) runTurnWorker(
 	} else if trig.kind == "nickname" && !advisoryMode {
 		ephemeralHint = "[提示: 群友提到了你的昵称；若是在叫你或调侃你就自然短句接一句，若只是在和别人第三人称顺带提到你、没必要插嘴则直接输出 [[skip]]。]"
 	} else if trig.kind == "link" {
-		ephemeralHint = "[提示: 系统已将这条链接的纯文本基础解析发到群里了，不要重复复读标题和播放量等基础信息；只按你的性格顺口吐槽、接梗或补一句有意思的点评，觉得解析本身已经够清楚、没必要再补话就直接输出 [[skip]]。]"
+		ephemeralHint = "[提示: 系统已将这条链接的解析预览（文字/卡片/图文或视频）发到群里了，不要重复复读标题和播放量等基础信息；只按你的性格顺口吐槽、接梗或补一句有意思的点评，觉得解析本身已经够清楚、没必要再补话就直接输出 [[skip]]。]"
 	} else if advisoryDomain == AdvisoryDomainTravel {
 		ephemeralHint = "[提示: 群友在认真问旅游/出行/酒店/美食/航旅攻略，切入“嘴硬但真懂行的旅行老哥”模式：1) 先注意对方群名片或上下文里的常驻地、出发日期、航班车次和预算；2) 先并发核验：做海外/长线/多日路线或片区选址时，并发调 kb_search（拿地理片区、经典动线骨架与人文深度）和 web_search_prime(content_size=\"high\", search_recency_filter=\"oneYear\")（核验今年最新营业状态、价格、预约、闭馆日与签证退税新政，绝不照搬旧书价格或过时店名），需要未来天气/日落调 weather，需要外币换算调 quote，顺手可用 recall(mode=\"memory\"或\"raw\", query=\"目的地\") 翻本群群友近期去过的实测经验；3) 先甩结论，按地理分区排顺路动线不折返跑，落到具体片区/地铁站或店名，补1~2条实战避坑，查不到实时房价舱位就坦诚说明并给查价动作绝不瞎编；4) 多日行程或酒店对比可直接用 compute 的 chart.card/chart.table 出图，正文保持高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。]"
 	} else if advisoryMode {

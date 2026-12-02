@@ -22,12 +22,14 @@ const defaultMobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) 
 // --- Site Matchers for Domestic Social & Media Platforms ---
 
 var (
-	douyinIDRe     = regexp.MustCompile(`/(?:video|note|slides|share/video|share/note)/(\d{10,25})`)
-	xhsNoteIDRe    = regexp.MustCompile(`/(?:explore|discovery/item|user/profile/[^/]+)/([0-9a-zA-Z]{16,32})`)
-	weiboStatusRe  = regexp.MustCompile(`^/(?:detail|status|statuses)/([0-9A-Za-z]+)`)
-	weiboUserBidRe = regexp.MustCompile(`^/\d+/([0-9A-Za-z]{6,20})(?:/|$)`)
-	ksPhotoIDRe    = regexp.MustCompile(`/(?:short-video|photo|fw/photo)/([0-9A-Za-z_-]+)`)
-	neteaseSongRe  = regexp.MustCompile(`/song/(\d+)`)
+	douyinIDRe         = regexp.MustCompile(`/(?:video|note|slides|share/video|share/note)/(\d{10,25})`)
+	douyinMetaAuthorRe = regexp.MustCompile(`-\s*([^-]+?)于(\d{8})发布在抖音(?:，已经收获了([^个，。]+?)个喜欢)?`)
+	xhsNoteIDRe        = regexp.MustCompile(`/(?:explore|discovery/item|user/profile/[^/]+)/([0-9a-zA-Z]{16,32})`)
+	xhsTopicTagEndRe   = regexp.MustCompile(`\[话题\]#?`)
+	weiboStatusRe      = regexp.MustCompile(`^/(?:\d+/)?(?:detail|status|statuses)/([0-9A-Za-z]+)`)
+	weiboUserBidRe     = regexp.MustCompile(`^/\d+/([0-9A-Za-z]{6,20})(?:/|$)`)
+	ksPhotoIDRe        = regexp.MustCompile(`/(?:short-video|photo|fw/photo)/([0-9A-Za-z_-]+)`)
+	neteaseSongRe      = regexp.MustCompile(`/song/(\d+)`)
 )
 
 func matchDouyin(host, urlPath string) bool {
@@ -130,6 +132,9 @@ func (s *Service) extractDouyin(ctx context.Context, cli *http.Client, u *url.UR
 	htmlStr := decodeHTMLToUTF8(body, ct)
 	rawJSON, ok := extractAssignedJSON(htmlStr, "window._ROUTER_DATA")
 	if !ok {
+		if fbRes, ferr := s.extractDouyinSSRFallback(ctx, cli, shareBase+sharePath, awemeID, isNote); ferr == nil && fbRes != nil {
+			return fbRes, nil
+		}
 		return nil, ErrBlockedBySite
 	}
 
@@ -194,6 +199,11 @@ func (s *Service) extractDouyin(ctx context.Context, cli *http.Client, u *url.UR
 		}
 	}
 	if item == nil {
+		// Fallback: Douyin removed videoInfoRes from anonymous mobile SSR _ROUTER_DATA;
+		// retry with standard preview crawler UA to extract title, author, publish date, stats, and cover card.
+		if fbRes, ferr := s.extractDouyinSSRFallback(ctx, cli, shareBase+sharePath, awemeID, isNote); ferr == nil && fbRes != nil {
+			return fbRes, nil
+		}
 		return nil, ErrBlockedBySite
 	}
 
@@ -328,15 +338,108 @@ func (s *Service) extractDouyin(ctx context.Context, cli *http.Client, u *url.UR
 	}, nil
 }
 
-// --- 2. Xiaohongshu Extractor (window.__INITIAL_STATE__, preserves xsec_token, multi-image + video) ---
+func (s *Service) extractDouyinSSRFallback(ctx context.Context, cli *http.Client, shareURL, awemeID string, isNote bool) (*Result, error) {
+	headers := map[string]string{
+		"User-Agent":      "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+		"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		"Accept-Language": "zh-CN,zh;q=0.9",
+	}
+	body, ct, code, err := netutil.FetchLimited(ctx, cli, shareURL, 4<<20, headers)
+	if err != nil || code >= 400 || len(body) == 0 {
+		return nil, ErrBlockedBySite
+	}
+	htmlStr := decodeHTMLToUTF8(body, ct)
+	doc, derr := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
+	if derr != nil {
+		return nil, ErrBlockedBySite
+	}
+
+	rawTitle := metaContent(doc, "lark:url:video_title", "og:title")
+	if rawTitle == "" {
+		rawTitle = cleanMetaText(doc.Find("title").First().Text())
+	}
+	title := strings.TrimSpace(strings.TrimSuffix(rawTitle, " - 抖音"))
+	title = strings.TrimSpace(strings.TrimSuffix(title, "-抖音"))
+	if title == "" || strings.HasPrefix(title, "在抖音记录美好生活") || strings.HasPrefix(title, "抖音-记录美好生活") || isBlockedPageTitle(title) {
+		return nil, ErrBlockedBySite
+	}
+
+	metaDesc := metaContent(doc, "description", "og:description")
+	author := ""
+	pubStr := ""
+	var statSegs []string
+	if m := douyinMetaAuthorRe.FindStringSubmatch(metaDesc); len(m) >= 3 {
+		author = strings.TrimSpace(m[1])
+		d8 := m[2]
+		if len(d8) == 8 {
+			pubStr = d8[:4] + "-" + d8[4:6] + "-" + d8[6:8]
+		}
+		if len(m) >= 4 && strings.TrimSpace(m[3]) != "" {
+			statSegs = append(statSegs, strings.TrimSpace(m[3])+"赞")
+		}
+	}
+
+	coverURL := normalizeHTTPS(metaURLContent(doc, "lark:url:video_cover_image_url", "og:image"))
+	coverHeaders := map[string]string{
+		"User-Agent": defaultBrowserUA,
+		"Referer":    "https://www.douyin.com/",
+	}
+
+	canon := "https://www.douyin.com/video/" + awemeID
+	if isNote {
+		canon = "https://www.douyin.com/note/" + awemeID
+	}
+	stats := strings.Join(statSegs, " · ")
+
+	summary := title
+	if idx := strings.Index(metaDesc, " - "); idx > 0 {
+		if d := strings.TrimSpace(metaDesc[:idx]); d != "" {
+			summary = d
+		}
+	}
+
+	var raw strings.Builder
+	fmt.Fprintf(&raw, "Douyin %s\nTitle: %s\n", awemeID, title)
+	if author != "" {
+		fmt.Fprintf(&raw, "Author: %s\n", author)
+	}
+	if pubStr != "" {
+		fmt.Fprintf(&raw, "Published: %s\n", pubStr)
+	}
+	if stats != "" {
+		fmt.Fprintf(&raw, "Stats: %s\n", stats)
+	}
+	if metaDesc != "" {
+		fmt.Fprintf(&raw, "\nDescription:\n%s\n", metaDesc)
+	}
+
+	return &Result{
+		Platform:     "douyin",
+		CanonicalURL: canon,
+		Title:        clipRunesCompact(title, 60),
+		Author:       author,
+		PublishedAt:  pubStr,
+		Stats:        stats,
+		Summary:      clipRunesCompact(summary, 300),
+		RawText:      strings.TrimSpace(raw.String()),
+		CoverURL:     coverURL,
+		CoverHeaders: coverHeaders,
+	}, nil
+}
+
+// --- 2. Xiaohongshu Extractor (Mobile SSR noteData + PC noteDetailMap, preserves xsec_token, multi-image + video) ---
 
 func (s *Service) extractXiaohongshu(ctx context.Context, cli *http.Client, u *url.URL, targetURL, cookie string) (*Result, error) {
 	noteID := ""
 	if m := xhsNoteIDRe.FindStringSubmatch(u.Path); len(m) >= 2 {
 		noteID = m[1]
 	}
+
+	// Xiaohongshu redirects desktop UAs on /discovery/item/... to /login, whereas mobile Safari UA
+	// serves full SSR noteData (title, desc, author, stats, imageList, video stream) without login.
+	ua := defaultMobileUA
 	headers := map[string]string{
-		"User-Agent":      defaultBrowserUA,
+		"User-Agent":      ua,
 		"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 		"Accept-Language": "zh-CN,zh;q=0.9",
 		"Referer":         "https://www.xiaohongshu.com/",
@@ -355,7 +458,7 @@ func (s *Service) extractXiaohongshu(ctx context.Context, cli *http.Client, u *u
 	htmlStr := decodeHTMLToUTF8(body, ct)
 
 	xhsImgHeaders := map[string]string{
-		"User-Agent": defaultBrowserUA,
+		"User-Agent": defaultMobileUA,
 		"Referer":    "https://www.xiaohongshu.com/",
 	}
 
@@ -366,6 +469,22 @@ func (s *Service) extractXiaohongshu(ctx context.Context, cli *http.Client, u *u
 		}
 	}
 
+	// If an authenticated PC cookie was configured and mobile SSR returned empty, retry with desktop UA.
+	if cookie != "" {
+		pcHeaders := cloneMap(headers)
+		pcHeaders["User-Agent"] = defaultBrowserUA
+		if pcBody, pcCT, pcCode, pcErr := netutil.FetchLimited(ctx, cli, targetURL, 5<<20, pcHeaders); pcErr == nil && pcCode < 400 {
+			pcHTML := decodeHTMLToUTF8(pcBody, pcCT)
+			if rawJSON, ok := extractAssignedJSON(pcHTML, "window.__INITIAL_STATE__"); ok {
+				cleanJSON := replaceJSUndefinedWithNull(rawJSON)
+				if res := parseXiaohongshuState(cleanJSON, noteID, xhsImgHeaders); res != nil {
+					return res, nil
+				}
+			}
+			htmlStr = pcHTML
+		}
+	}
+
 	// Fallback to OG meta tags when page contains real note metadata (not login/slogan shell).
 	doc, derr := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
 	if derr != nil {
@@ -373,7 +492,7 @@ func (s *Service) extractXiaohongshu(ctx context.Context, cli *http.Client, u *u
 	}
 	title := strings.TrimSuffix(metaContent(doc, "og:title"), " - 小红书")
 	desc := metaContent(doc, "og:description", "description")
-	ogImg := normalizeHTTPS(metaContent(doc, "og:image"))
+	ogImg := normalizeHTTPS(metaURLContent(doc, "og:image"))
 	if isBlockedPageTitle(title) || isLowValueGenericPage(title, desc, "") {
 		return nil, ErrBlockedBySite
 	}
@@ -409,7 +528,8 @@ func parseXiaohongshuState(cleanJSON, hintNoteID string, mediaHeaders map[string
 		Time       int64  `json:"time"`
 		IPLocation string `json:"ipLocation"`
 		User       struct {
-			Nickname string `json:"nickname"`
+			Nickname  string `json:"nickname"`
+			NickName  string `json:"nickName"` // Mobile SSR uses camelCase nickName
 		} `json:"user"`
 		InteractInfo struct {
 			LikedCount     any `json:"likedCount"`
@@ -420,6 +540,11 @@ func parseXiaohongshuState(cleanJSON, hintNoteID string, mediaHeaders map[string
 		TagList []struct {
 			Name string `json:"name"`
 		} `json:"tagList"`
+		Cover struct {
+			URLDefault string `json:"urlDefault"`
+			URLPre     string `json:"urlPre"`
+			URL        string `json:"url"`
+		} `json:"cover"`
 		ImageList []struct {
 			URLDefault string `json:"urlDefault"`
 			URLPre     string `json:"urlPre"`
@@ -436,16 +561,21 @@ func parseXiaohongshuState(cleanJSON, hintNoteID string, mediaHeaders map[string
 				OriginVideoKey string `json:"originVideoKey"`
 			} `json:"consumer"`
 			Media struct {
+				Video struct {
+					Duration int `json:"duration"`
+				} `json:"video"`
 				Stream struct {
 					H264 []struct {
-						MasterURL string `json:"masterUrl"`
-						Width     int    `json:"width"`
-						Height    int    `json:"height"`
+						MasterURL     string `json:"masterUrl"`
+						Width         int    `json:"width"`
+						Height        int    `json:"height"`
+						VideoDuration int    `json:"videoDuration"` // milliseconds in mobile SSR
 					} `json:"h264"`
 					H265 []struct {
-						MasterURL string `json:"masterUrl"`
-						Width     int    `json:"width"`
-						Height    int    `json:"height"`
+						MasterURL     string `json:"masterUrl"`
+						Width         int    `json:"width"`
+						Height        int    `json:"height"`
+						VideoDuration int    `json:"videoDuration"`
 					} `json:"h265"`
 				} `json:"stream"`
 			} `json:"media"`
@@ -459,28 +589,52 @@ func parseXiaohongshuState(cleanJSON, hintNoteID string, mediaHeaders map[string
 			} `json:"noteDetailMap"`
 			Note xhsNote `json:"note"`
 		} `json:"note"`
+		NoteData struct {
+			Data struct {
+				NoteData xhsNote `json:"noteData"`
+			} `json:"data"`
+			NoteData xhsNote `json:"noteData"`
+		} `json:"noteData"`
 	}
 	if err := json.Unmarshal([]byte(cleanJSON), &state); err != nil {
 		return nil
 	}
 
+	hasNoteContent := func(n xhsNote) bool {
+		return strings.TrimSpace(n.Title) != "" ||
+			strings.TrimSpace(n.Desc) != "" ||
+			len(n.ImageList) > 0 ||
+			len(n.Video.Media.Stream.H264) > 0 ||
+			len(n.Video.Media.Stream.H265) > 0 ||
+			strings.TrimSpace(n.Video.Consumer.OriginVideoKey) != ""
+	}
+
 	var note *xhsNote
-	if hintNoteID != "" {
-		if ent, ok := state.Note.NoteDetailMap[hintNoteID]; ok && (ent.Note.Title != "" || ent.Note.Desc != "" || len(ent.Note.ImageList) > 0) {
+	// 1. Mobile SSR schema: window.__INITIAL_STATE__.noteData.data.noteData
+	if hasNoteContent(state.NoteData.Data.NoteData) {
+		n := state.NoteData.Data.NoteData
+		note = &n
+	} else if hasNoteContent(state.NoteData.NoteData) {
+		n := state.NoteData.NoteData
+		note = &n
+	}
+	// 2. PC SSR schema: window.__INITIAL_STATE__.note.noteDetailMap[id].note
+	if note == nil && hintNoteID != "" {
+		if ent, ok := state.Note.NoteDetailMap[hintNoteID]; ok && hasNoteContent(ent.Note) {
 			n := ent.Note
 			note = &n
 		}
 	}
 	if note == nil {
 		for _, ent := range state.Note.NoteDetailMap {
-			if ent.Note.Title != "" || ent.Note.Desc != "" || len(ent.Note.ImageList) > 0 {
+			if hasNoteContent(ent.Note) {
 				n := ent.Note
 				note = &n
 				break
 			}
 		}
 	}
-	if note == nil && (state.Note.Note.Title != "" || state.Note.Note.Desc != "" || len(state.Note.Note.ImageList) > 0) {
+	if note == nil && hasNoteContent(state.Note.Note) {
 		n := state.Note.Note
 		note = &n
 	}
@@ -492,14 +646,25 @@ func parseXiaohongshuState(cleanJSON, hintNoteID string, mediaHeaders map[string
 	if nid == "" {
 		nid = hintNoteID
 	}
-	title := collapseSpaces(note.Title)
-	desc := strings.TrimSpace(note.Desc)
-	author := strings.TrimSpace(note.User.Nickname)
+	title := cleanXHSText(note.Title)
+	desc := cleanXHSText(note.Desc)
+	author := firstNonEmpty(note.User.NickName, note.User.Nickname)
+
+	durSec := note.Video.Capa.Duration
+	if durSec <= 0 {
+		durSec = note.Video.Media.Video.Duration
+	}
+	if durSec <= 0 && len(note.Video.Media.Stream.H264) > 0 && note.Video.Media.Stream.H264[0].VideoDuration > 0 {
+		durSec = note.Video.Media.Stream.H264[0].VideoDuration / 1000
+	}
+	if durSec <= 0 && len(note.Video.Media.Stream.H265) > 0 && note.Video.Media.Stream.H265[0].VideoDuration > 0 {
+		durSec = note.Video.Media.Stream.H265[0].VideoDuration / 1000
+	}
 
 	var statSegs []string
 	if note.Type == "video" {
-		if note.Video.Capa.Duration > 0 {
-			statSegs = append(statSegs, "视频 "+formatDuration(note.Video.Capa.Duration))
+		if durSec > 0 {
+			statSegs = append(statSegs, "视频 "+formatDuration(durSec))
 		} else {
 			statSegs = append(statSegs, "视频")
 		}
@@ -530,7 +695,7 @@ func parseXiaohongshuState(cleanJSON, hintNoteID string, mediaHeaders map[string
 	}
 
 	var images []MediaAsset
-	coverURL := ""
+	coverURL := normalizeHTTPS(firstNonEmpty(note.Cover.URLDefault, note.Cover.URLPre, note.Cover.URL))
 	for i, im := range note.ImageList {
 		if i >= 9 {
 			break
@@ -553,7 +718,7 @@ func parseXiaohongshuState(cleanJSON, hintNoteID string, mediaHeaders map[string
 	}
 
 	var video *MediaAsset
-	if note.Type == "video" || len(note.Video.Media.Stream.H264) > 0 || note.Video.Consumer.OriginVideoKey != "" {
+	if note.Type == "video" || len(note.Video.Media.Stream.H264) > 0 || len(note.Video.Media.Stream.H265) > 0 || note.Video.Consumer.OriginVideoKey != "" {
 		vidURL := ""
 		vw, vh := 0, 0
 		if len(note.Video.Media.Stream.H264) > 0 && strings.TrimSpace(note.Video.Media.Stream.H264[0].MasterURL) != "" {
@@ -620,8 +785,17 @@ func parseXiaohongshuState(cleanJSON, hintNoteID string, mediaHeaders map[string
 		CoverHeaders: mediaHeaders,
 		Images:       images,
 		Video:        video,
-		DurationSec:  note.Video.Capa.Duration,
+		DurationSec:  durSec,
 	}
+}
+
+func cleanXHSText(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = xhsTopicTagEndRe.ReplaceAllString(s, " ")
+	return collapseSpaces(s)
 }
 
 // --- 3. Weibo Extractor (m.weibo.cn/statuses/show JSON, repost chain + 9-grid images + video) ---
@@ -631,7 +805,12 @@ func (s *Service) extractWeibo(ctx context.Context, cli *http.Client, u *url.URL
 	if m := weiboStatusRe.FindStringSubmatch(u.Path); len(m) >= 2 {
 		id = m[1]
 	} else if m := weiboUserBidRe.FindStringSubmatch(u.Path); len(m) >= 2 {
-		id = m[1]
+		cand := strings.ToLower(strings.TrimSpace(m[1]))
+		switch cand {
+		case "detail", "status", "statuses", "profile", "home":
+		default:
+			id = m[1]
+		}
 	}
 	if id == "" {
 		return s.extractGenericHTML(ctx, cli, targetURL, false)

@@ -116,14 +116,18 @@ func RenderLinkCard(res *Result, coverBytes []byte, fontPath string) ([]byte, er
 			b := dec.Bounds()
 			if b.Dx() >= 32 && b.Dy() >= 32 {
 				coverImg = dec
-				// Aspect-preserved height capped at [200, 360].
+				// Aspect-preserved height capped at [200, 360] for landscape and up to 440 for portrait covers.
 				ratio := float64(b.Dy()) / float64(b.Dx())
+				maxCoverH := 360
+				if ratio > 1.05 {
+					maxCoverH = 440
+				}
 				h := int(float64(contentW) * ratio)
 				if h < 200 {
 					h = 200
 				}
-				if h > 360 {
-					h = 360
+				if h > maxCoverH {
+					h = maxCoverH
 				}
 				coverH = h
 			}

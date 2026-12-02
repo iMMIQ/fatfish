@@ -204,14 +204,29 @@ func (r *Result) FormatForGroupText() string {
 
 	if r.Platform == "twitter" {
 		head := tag
-		if r.Author != "" {
-			head += " " + r.Author
-		} else if r.Title != "" {
-			head += " " + r.Title
-		}
-		lines = append(lines, head)
-		if r.Stats != "" {
-			lines = append(lines, r.Stats)
+		if r.Title != "" && !strings.HasSuffix(r.Title, " 的推文") {
+			head += " " + clipRunesCompact(r.Title, 90)
+			lines = append(lines, head)
+			var meta []string
+			if r.Author != "" {
+				meta = append(meta, r.Author)
+			}
+			if r.Stats != "" {
+				meta = append(meta, r.Stats)
+			}
+			if len(meta) > 0 {
+				lines = append(lines, strings.Join(meta, " | "))
+			}
+		} else {
+			if r.Author != "" {
+				head += " " + r.Author
+			} else if r.Title != "" {
+				head += " " + r.Title
+			}
+			lines = append(lines, head)
+			if r.Stats != "" {
+				lines = append(lines, r.Stats)
+			}
 		}
 		if s := strings.TrimSpace(r.Summary); s != "" {
 			lines = append(lines, clipRunesCompact(s, 220))
@@ -915,7 +930,14 @@ func (s *Service) expandShortURL(ctx context.Context, cli *http.Client, rawURL s
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", defaultBrowserUA)
+	ua := defaultBrowserUA
+	if u, perr := url.Parse(rawURL); perr == nil {
+		switch strings.ToLower(u.Hostname()) {
+		case "v.douyin.com", "xhslink.com", "xhslink.cn", "v.kuaishou.com":
+			ua = defaultMobileUA
+		}
+	}
+	req.Header.Set("User-Agent", ua)
 	resp, err := expandCli.Do(req)
 	if err != nil {
 		return "", err

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/PuerkitoBio/goquery"
 	"golang.org/x/net/html/charset"
@@ -21,7 +23,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/netutil"
 )
 
-const defaultBrowserUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+const defaultBrowserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 // --- Site Matchers ---
 
@@ -550,6 +552,31 @@ func (s *Service) fetchFxTwitter(ctx context.Context, cli *http.Client, base, us
 					} `json:"photos"`
 				} `json:"media"`
 			} `json:"quote"`
+			Article *struct {
+				Title       string `json:"title"`
+				PreviewText string `json:"preview_text"`
+				CoverMedia  *struct {
+					MediaInfo struct {
+						OriginalImgURL    string `json:"original_img_url"`
+						URL               string `json:"url"`
+						OriginalImgWidth  int    `json:"original_img_width"`
+						OriginalImgHeight int    `json:"original_img_height"`
+					} `json:"media_info"`
+				} `json:"cover_media"`
+				Content *struct {
+					Blocks []struct {
+						Text string `json:"text"`
+					} `json:"blocks"`
+				} `json:"content"`
+				MediaEntities []struct {
+					MediaInfo struct {
+						OriginalImgURL    string `json:"original_img_url"`
+						URL               string `json:"url"`
+						OriginalImgWidth  int    `json:"original_img_width"`
+						OriginalImgHeight int    `json:"original_img_height"`
+					} `json:"media_info"`
+				} `json:"media_entities"`
+			} `json:"article"`
 		} `json:"tweet"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil || payload.Tweet == nil {
@@ -557,7 +584,8 @@ func (s *Service) fetchFxTwitter(ctx context.Context, cli *http.Client, base, us
 	}
 	tw := payload.Tweet
 	text := strings.TrimSpace(tw.Text)
-	if text == "" && (tw.Media == nil || (len(tw.Media.Photos) == 0 && len(tw.Media.Videos) == 0)) {
+	hasArticle := tw.Article != nil && (strings.TrimSpace(tw.Article.Title) != "" || strings.TrimSpace(tw.Article.PreviewText) != "" || (tw.Article.Content != nil && len(tw.Article.Content.Blocks) > 0))
+	if text == "" && !hasArticle && (tw.Media == nil || (len(tw.Media.Photos) == 0 && len(tw.Media.Videos) == 0)) {
 		return nil, ErrEmptyContent
 	}
 	author := tw.Author.Name
@@ -569,6 +597,9 @@ func (s *Service) fetchFxTwitter(ctx context.Context, cli *http.Client, base, us
 		}
 	}
 	var statParts []string
+	if hasArticle {
+		statParts = append(statParts, "长文")
+	}
 	if tw.Likes > 0 {
 		statParts = append(statParts, "♥"+formatCountEN(tw.Likes))
 	}
@@ -583,23 +614,36 @@ func (s *Service) fetchFxTwitter(ctx context.Context, cli *http.Client, base, us
 	}
 
 	var images []MediaAsset
+	seenImg := make(map[string]struct{})
+	addImg := func(rawURL string, w, h int) {
+		u := normalizeHTTPS(rawURL)
+		if u == "" {
+			return
+		}
+		if _, dup := seenImg[u]; dup {
+			return
+		}
+		seenImg[u] = struct{}{}
+		if len(images) < 9 {
+			images = append(images, MediaAsset{
+				Kind:   MediaImage,
+				URL:    u,
+				Width:  w,
+				Height: h,
+			})
+		}
+	}
 	var video *MediaAsset
 	var coverURL string
 	var durSec int
 	if tw.Media != nil {
 		if len(tw.Media.Photos) > 0 {
-			statParts = append(statParts, fmt.Sprintf("附%d图", len(tw.Media.Photos)))
 			for _, p := range tw.Media.Photos {
-				if u := strings.TrimSpace(p.URL); u != "" {
+				if u := normalizeHTTPS(p.URL); u != "" {
 					if coverURL == "" {
 						coverURL = u
 					}
-					images = append(images, MediaAsset{
-						Kind:   MediaImage,
-						URL:    u,
-						Width:  p.Width,
-						Height: p.Height,
-					})
+					addImg(u, p.Width, p.Height)
 				}
 			}
 		}
@@ -616,24 +660,71 @@ func (s *Service) fetchFxTwitter(ctx context.Context, cli *http.Client, base, us
 				durSec = int(v0.Duration)
 			}
 			if coverURL == "" && strings.TrimSpace(v0.ThumbnailURL) != "" {
-				coverURL = strings.TrimSpace(v0.ThumbnailURL)
+				coverURL = normalizeHTTPS(v0.ThumbnailURL)
 			}
 		}
 	}
 	if len(images) == 0 && tw.Quote != nil && tw.Quote.Media != nil {
 		for _, p := range tw.Quote.Media.Photos {
-			if u := strings.TrimSpace(p.URL); u != "" {
+			if u := normalizeHTTPS(p.URL); u != "" {
 				if coverURL == "" {
 					coverURL = u
 				}
-				images = append(images, MediaAsset{
-					Kind:   MediaImage,
-					URL:    u,
-					Width:  p.Width,
-					Height: p.Height,
-				})
+				addImg(u, p.Width, p.Height)
 			}
 		}
+	}
+
+	// Parse X Article (long-form rich text + cover + embedded images) when present.
+	articleTitle := ""
+	if hasArticle {
+		articleTitle = collapseSpaces(tw.Article.Title)
+		var paras []string
+		if tw.Article.Content != nil {
+			for _, blk := range tw.Article.Content.Blocks {
+				if pt := strings.TrimSpace(blk.Text); pt != "" {
+					paras = append(paras, pt)
+				}
+			}
+		}
+		articleBody := strings.Join(paras, "\n")
+		if articleBody == "" {
+			articleBody = strings.TrimSpace(tw.Article.PreviewText)
+		}
+		// Replace bare x.com/i/article/... or t.co/... stub text with real article content.
+		lowText := strings.ToLower(strings.TrimSpace(text))
+		isArticleStub := lowText == "" ||
+			strings.HasPrefix(lowText, "https://x.com/i/article/") ||
+			strings.HasPrefix(lowText, "https://twitter.com/i/article/") ||
+			strings.HasPrefix(lowText, "https://t.co/")
+		if articleBody != "" {
+			if isArticleStub {
+				text = articleBody
+			} else {
+				text = text + "\n\n" + articleBody
+			}
+		}
+		if tw.Article.CoverMedia != nil {
+			mi := tw.Article.CoverMedia.MediaInfo
+			if cu := normalizeHTTPS(firstNonEmpty(mi.OriginalImgURL, mi.URL)); cu != "" {
+				if coverURL == "" {
+					coverURL = cu
+				}
+				addImg(cu, mi.OriginalImgWidth, mi.OriginalImgHeight)
+			}
+		}
+		for _, me := range tw.Article.MediaEntities {
+			mi := me.MediaInfo
+			if iu := normalizeHTTPS(firstNonEmpty(mi.OriginalImgURL, mi.URL)); iu != "" {
+				if coverURL == "" {
+					coverURL = iu
+				}
+				addImg(iu, mi.OriginalImgWidth, mi.OriginalImgHeight)
+			}
+		}
+	}
+	if len(images) > 0 {
+		statParts = append(statParts, fmt.Sprintf("附%d图", len(images)))
 	}
 	stats := strings.Join(statParts, " · ")
 
@@ -657,15 +748,19 @@ func (s *Service) fetchFxTwitter(ctx context.Context, cli *http.Client, base, us
 	if canonUser == "" {
 		canonUser = user
 	}
+	title := fmt.Sprintf("%s 的推文", author)
+	if articleTitle != "" {
+		title = articleTitle
+	}
 	return &Result{
 		Platform:     "twitter",
 		CanonicalURL: fmt.Sprintf("https://x.com/%s/status/%s", canonUser, id),
-		Title:        fmt.Sprintf("%s 的推文", author),
+		Title:        title,
 		Author:       author,
 		PublishedAt:  tw.CreatedAt,
 		Stats:        stats,
 		Summary:      clipRunesCompact(collapseSpaces(fullText), 360),
-		RawText:      fmt.Sprintf("X/Twitter Post by %s\nStats: %s\nDate: %s\n\n%s", author, stats, tw.CreatedAt, fullText),
+		RawText:      fmt.Sprintf("X/Twitter Post by %s\nTitle: %s\nStats: %s\nDate: %s\n\n%s", author, title, stats, tw.CreatedAt, clipRunesCompact(fullText, 6500)),
 		CoverURL:     coverURL,
 		Images:       images,
 		Video:        video,
@@ -743,15 +838,20 @@ func (s *Service) fetchVxTwitter(ctx context.Context, cli *http.Client, base, us
 // --- 6. WeChat Official Account (mp.weixin.qq.com) Extractor ---
 
 var (
-	wxMsgTitleRe = regexp.MustCompile(`var\s+msg_title\s*=\s*['"]([^'"]+)['"]`)
-	wxMsgDescRe  = regexp.MustCompile(`var\s+msg_desc\s*=\s*['"]([^'"]+)['"]`)
-	wxNickRe     = regexp.MustCompile(`var\s+nickname\s*=\s*htmlDecode\(['"]([^'"]+)['"]\)`)
+	wxMsgTitleRe = regexp.MustCompile(`var\s+msg_title\s*=\s*(?:htmlDecode\()?['"]([^'"]+)['"]`)
+	wxMsgDescRe  = regexp.MustCompile(`var\s+msg_desc\s*=\s*(?:htmlDecode\()?['"]([^'"]+)['"]`)
+	wxNickRe     = regexp.MustCompile(`(?:var\s+nickname\s*=\s*(?:htmlDecode\()?['"]([^'"]+)['"]|\bnick_name\s*[:=]\s*(?:JsDecode\()?['"]([^'"]+)['"])`)
+	wxCoverRe    = regexp.MustCompile(`var\s+msg_cdn_url\s*=\s*['"](https?://[^'"]+)['"]`)
+	wxCreateRe   = regexp.MustCompile(`(?:var\s+ct\s*=\s*['"](\d{9,11})['"]|\bcreate_time\s*[:=]\s*['"]?(\d{9,11})['"]?)`)
+	wxPicCDNRe   = regexp.MustCompile(`cdn_url\s*:\s*JsDecode\(['"](https?://[^'"]+)['"]\)`)
+	wxPicBlockRe = regexp.MustCompile(`(?s)picture_page_info_list\s*[:=]\s*\[(.*?)\]`)
 )
 
 func (s *Service) extractWeixin(ctx context.Context, cli *http.Client, targetURL string, deep bool) (*Result, error) {
-	maxBytes := int64(3 << 20)
+	// Modern WeChat article HTML routinely runs 3.5-4.5 MiB due to inlined JS/CSS bundles.
+	maxBytes := int64(8 << 20)
 	if deep {
-		maxBytes = 8 << 20
+		maxBytes = 10 << 20
 	}
 	headers := map[string]string{
 		"User-Agent":      defaultBrowserUA,
@@ -773,32 +873,117 @@ func (s *Service) extractWeixin(ctx context.Context, cli *http.Client, targetURL
 	if err != nil {
 		return nil, err
 	}
-	title := strings.TrimSpace(doc.Find("#activity-name").First().Text())
+	title := cleanMetaText(doc.Find("#activity-name").First().Text())
 	if title == "" {
 		title = metaContent(doc, "og:title", "twitter:title")
 	}
 	if title == "" {
 		if m := wxMsgTitleRe.FindStringSubmatch(utf8HTML); len(m) >= 2 {
-			title = strings.TrimSpace(m[1])
+			title = cleanMetaText(m[1])
 		}
 	}
-	author := strings.TrimSpace(doc.Find("#js_name").First().Text())
+	author := cleanMetaText(doc.Find("#js_name").First().Text())
 	if author == "" {
 		author = metaContent(doc, "author")
 	}
 	if author == "" {
-		if m := wxNickRe.FindStringSubmatch(utf8HTML); len(m) >= 2 {
-			author = strings.TrimSpace(m[1])
+		if m := wxNickRe.FindStringSubmatch(utf8HTML); len(m) >= 3 {
+			author = cleanMetaText(firstNonEmpty(m[1], m[2]))
 		}
 	}
 	desc := metaContent(doc, "og:description", "description")
 	if desc == "" {
 		if m := wxMsgDescRe.FindStringSubmatch(utf8HTML); len(m) >= 2 {
-			desc = strings.TrimSpace(m[1])
+			desc = cleanMetaText(m[1])
 		}
 	}
 
+	pubStr := ""
+	if m := wxCreateRe.FindStringSubmatch(utf8HTML); len(m) >= 3 {
+		if ts, perr := strconv.ParseInt(firstNonEmpty(m[1], m[2]), 10, 64); perr == nil && ts > 1_000_000_000 {
+			pubStr = time.Unix(ts, 0).Format("2006-01-02")
+		}
+	}
+
+	wxImgHeaders := map[string]string{
+		"User-Agent": defaultBrowserUA,
+		"Referer":    "https://mp.weixin.qq.com/",
+	}
+	coverURL := normalizeHTTPS(metaURLContent(doc, "og:image", "twitter:image"))
+	if coverURL == "" {
+		if m := wxCoverRe.FindStringSubmatch(utf8HTML); len(m) >= 2 {
+			coverURL = normalizeHTTPS(decodeWeixinJSURL(m[1]))
+		}
+	}
+
+	var images []MediaAsset
+	seenImg := make(map[string]struct{})
+	addWxImg := func(raw string, w, h int) {
+		u := normalizeHTTPS(decodeWeixinJSURL(raw))
+		if u == "" || !isLikelyContentImageURL(u) {
+			return
+		}
+		if _, dup := seenImg[u]; dup {
+			return
+		}
+		seenImg[u] = struct{}{}
+		if len(images) < 9 {
+			images = append(images, MediaAsset{
+				Kind:    MediaImage,
+				URL:     u,
+				Headers: cloneMap(wxImgHeaders),
+				Width:   w,
+				Height:  h,
+			})
+		}
+	}
+
+	// 1. Extract images from WeChat picture-post gallery (小绿书 picture_page_info_list) when non-empty.
+	if blk := wxPicBlockRe.FindStringSubmatch(utf8HTML); len(blk) >= 2 && strings.Contains(blk[1], "cdn_url") {
+		for _, m := range wxPicCDNRe.FindAllStringSubmatch(blk[1], 12) {
+			if len(m) >= 2 {
+				addWxImg(m[1], 0, 0)
+			}
+		}
+	}
+
+	// 2. Extract substantive content images from #js_content before stripping non-text elements.
 	contentSel := doc.Find("#js_content").First()
+	contentSel.Find("img").Each(func(_ int, sel *goquery.Selection) {
+		if len(images) >= 9 {
+			return
+		}
+		src := strings.TrimSpace(sel.AttrOr("data-src", ""))
+		if src == "" {
+			src = strings.TrimSpace(sel.AttrOr("src", ""))
+		}
+		if src == "" {
+			return
+		}
+		lowSrc := strings.ToLower(src)
+		if strings.Contains(lowSrc, "mmbiz_gif") || strings.Contains(lowSrc, "wx_fmt=gif") || strings.Contains(lowSrc, "wx_fmt=svg") {
+			return
+		}
+		if dt := strings.ToLower(strings.TrimSpace(sel.AttrOr("data-type", ""))); dt == "gif" || dt == "svg" {
+			return
+		}
+		w := parseIntAttr(sel, "data-w", "width")
+		h := parseIntAttr(sel, "data-h", "height")
+		if (w > 0 && w < 160) || (h > 0 && h < 100) {
+			return
+		}
+		// Skip thin horizontal divider strips (data-ratio is height/width in WeChat HTML).
+		if rStr := strings.TrimSpace(sel.AttrOr("data-ratio", "")); rStr != "" {
+			if ratio, rerr := strconv.ParseFloat(rStr, 64); rerr == nil && ratio > 0 && ratio < 0.18 {
+				return
+			}
+		}
+		addWxImg(src, w, h)
+	})
+	if coverURL == "" && len(images) > 0 {
+		coverURL = images[0].URL
+	}
+
 	contentSel.Find("script, style, noscript").Remove()
 	bodyText := collapseSpaces(contentSel.Text())
 	if title == "" && bodyText == "" {
@@ -812,10 +997,18 @@ func (s *Service) extractWeixin(ctx context.Context, cli *http.Client, targetURL
 	if summary == "" {
 		summary = collapseSpaces(desc)
 	}
+	stats := ""
+	if len(images) > 0 {
+		stats = fmt.Sprintf("含%d图", len(images))
+	}
+
 	var raw strings.Builder
 	fmt.Fprintf(&raw, "微信公众号文章\nTitle: %s\n", title)
 	if author != "" {
 		fmt.Fprintf(&raw, "Account: %s\n", author)
+	}
+	if pubStr != "" {
+		fmt.Fprintf(&raw, "Published: %s\n", pubStr)
 	}
 	if desc != "" {
 		fmt.Fprintf(&raw, "Description: %s\n", desc)
@@ -830,13 +1023,29 @@ func (s *Service) extractWeixin(ctx context.Context, cli *http.Client, targetURL
 		CanonicalURL: CanonicalizeURL(targetURL),
 		Title:        title,
 		Author:       author,
+		PublishedAt:  pubStr,
+		Stats:        stats,
 		Summary:      clipRunesCompact(summary, 360),
 		RawText:      strings.TrimSpace(raw.String()),
+		CoverURL:     coverURL,
+		CoverHeaders: wxImgHeaders,
+		Images:       images,
 	}, nil
 }
 
+func decodeWeixinJSURL(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, `\x26amp;`, "&")
+	s = strings.ReplaceAll(s, `\x26`, "&")
+	s = strings.ReplaceAll(s, `\/`, "/")
+	return html.UnescapeString(s)
+}
+
 func isWeixinCaptchaPage(htmlStr string) bool {
-	if strings.Contains(htmlStr, "js_content") && (strings.Contains(htmlStr, "activity-name") || strings.Contains(htmlStr, "msg_title")) {
+	if strings.Contains(htmlStr, "js_content") &&
+		(strings.Contains(htmlStr, "activity-name") ||
+			strings.Contains(htmlStr, "msg_title") ||
+			strings.Contains(htmlStr, `property="og:title"`)) {
 		return false
 	}
 	for _, marker := range []string{"环境异常", "去验证", "wappoc_appmsgcaptcha", "访问过于频繁", "此内容因违规无法查看"} {
@@ -892,10 +1101,11 @@ func (s *Service) extractGenericHTML(ctx context.Context, cli *http.Client, targ
 	}
 	title := metaContent(doc, "og:title", "twitter:title")
 	if title == "" {
-		title = collapseSpaces(doc.Find("title").First().Text())
+		title = cleanMetaText(doc.Find("title").First().Text())
 	}
+	h1Text := cleanMetaText(doc.Find("h1").First().Text())
 	if title == "" {
-		title = collapseSpaces(doc.Find("h1").First().Text())
+		title = h1Text
 	}
 	if isBlockedPageTitle(title) {
 		return nil, ErrBlockedBySite
@@ -904,12 +1114,48 @@ func (s *Service) extractGenericHTML(ctx context.Context, cli *http.Client, targ
 	author := metaContent(doc, "author", "article:author", "og:site_name")
 	desc := metaContent(doc, "og:description", "twitter:description", "description")
 
+	// When <title> is only a short site brand (e.g. "夸克日报") while an <h1> headline exists, promote <h1> to title.
+	if h1Text != "" && len([]rune(title)) <= 6 && len([]rune(h1Text)) >= 8 && len([]rune(h1Text)) <= 90 {
+		if author == "" {
+			author = title
+		}
+		title = h1Text
+	}
+
+	baseU, _ := url.Parse(targetURL)
+	resolveImg := func(raw string) string {
+		raw = strings.TrimSpace(html.UnescapeString(raw))
+		if raw == "" || strings.HasPrefix(strings.ToLower(raw), "data:") {
+			return ""
+		}
+		if strings.HasPrefix(raw, "//") {
+			return "https:" + raw
+		}
+		if baseU != nil {
+			if u, perr := baseU.Parse(raw); perr == nil && (u.Scheme == "http" || u.Scheme == "https") {
+				return normalizeHTTPS(u.String())
+			}
+		}
+		return normalizeHTTPS(raw)
+	}
+
+	coverHeaders := map[string]string{
+		"User-Agent": defaultBrowserUA,
+		"Referer":    targetURL,
+	}
+	coverURL := resolveImg(metaURLContent(doc, "og:image", "twitter:image", "twitter:image:src"))
+	if coverURL != "" && !isLikelyContentImageURL(coverURL) {
+		coverURL = ""
+	}
+
 	doc.Find("script, style, noscript, svg, nav, footer, header, aside, iframe, form").Remove()
 	mainText := ""
-	for _, sel := range []string{"article", "main", "[role='main']", ".article-content", ".post-content", "#content"} {
+	var mainNode *goquery.Selection
+	for _, sel := range []string{"article", "main", "[role='main']", ".article-content", ".post-content", "#content", ".d_post_content"} {
 		if node := doc.Find(sel).First(); node.Length() > 0 {
 			if txt := collapseSpaces(node.Text()); len([]rune(txt)) >= 60 {
 				mainText = txt
+				mainNode = node
 				break
 			}
 		}
@@ -922,6 +1168,40 @@ func (s *Service) extractGenericHTML(ctx context.Context, cli *http.Client, targ
 	}
 	if isBlockedBody(title, mainText) || isLowValueGenericPage(title, desc, mainText) {
 		return nil, ErrBlockedBySite
+	}
+
+	var images []MediaAsset
+	if mainNode != nil {
+		seen := make(map[string]struct{})
+		mainNode.Find("img").Each(func(_ int, sel *goquery.Selection) {
+			if len(images) >= 6 {
+				return
+			}
+			src := firstNonEmpty(sel.AttrOr("data-original", ""), sel.AttrOr("data-src", ""), sel.AttrOr("src", ""))
+			u := resolveImg(src)
+			if u == "" || !isLikelyContentImageURL(u) {
+				return
+			}
+			w := parseIntAttr(sel, "data-w", "width")
+			h := parseIntAttr(sel, "data-h", "height")
+			if (w > 0 && w < 160) || (h > 0 && h < 100) {
+				return
+			}
+			if _, dup := seen[u]; dup {
+				return
+			}
+			seen[u] = struct{}{}
+			images = append(images, MediaAsset{
+				Kind:    MediaImage,
+				URL:     u,
+				Headers: cloneMap(coverHeaders),
+				Width:   w,
+				Height:  h,
+			})
+		})
+	}
+	if coverURL == "" && len(images) > 0 {
+		coverURL = images[0].URL
 	}
 
 	summary := collapseSpaces(desc)
@@ -955,6 +1235,9 @@ func (s *Service) extractGenericHTML(ctx context.Context, cli *http.Client, targ
 		Author:       clipRunesCompact(author, 60),
 		Summary:      clipRunesCompact(summary, 320),
 		RawText:      strings.TrimSpace(raw.String()),
+		CoverURL:     coverURL,
+		CoverHeaders: coverHeaders,
+		Images:       images,
 	}, nil
 }
 
@@ -1001,20 +1284,82 @@ func decodeHTMLToUTF8(data []byte, contentType string) string {
 	return string(decoded)
 }
 
+func cleanMetaText(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = html.UnescapeString(s)
+	if strings.Contains(s, "<") && strings.Contains(s, ">") {
+		s = stripHTMLTagsSimple(s)
+	}
+	s = html.UnescapeString(s)
+	return collapseSpaces(s)
+}
+
 func metaContent(doc *goquery.Document, keys ...string) string {
 	for _, k := range keys {
 		if v, ok := doc.Find(fmt.Sprintf("meta[property='%s']", k)).First().Attr("content"); ok {
-			if t := collapseSpaces(v); t != "" {
+			if t := cleanMetaText(v); t != "" {
 				return t
 			}
 		}
 		if v, ok := doc.Find(fmt.Sprintf("meta[name='%s']", k)).First().Attr("content"); ok {
-			if t := collapseSpaces(v); t != "" {
+			if t := cleanMetaText(v); t != "" {
 				return t
 			}
 		}
 	}
 	return ""
+}
+
+func metaURLContent(doc *goquery.Document, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := doc.Find(fmt.Sprintf("meta[property='%s']", k)).First().Attr("content"); ok {
+			if t := strings.TrimSpace(html.UnescapeString(v)); t != "" {
+				return t
+			}
+		}
+		if v, ok := doc.Find(fmt.Sprintf("meta[name='%s']", k)).First().Attr("content"); ok {
+			if t := strings.TrimSpace(html.UnescapeString(v)); t != "" {
+				return t
+			}
+		}
+	}
+	return ""
+}
+
+func parseIntAttr(sel *goquery.Selection, keys ...string) int {
+	for _, k := range keys {
+		v := strings.TrimSpace(sel.AttrOr(k, ""))
+		if v == "" {
+			continue
+		}
+		v = strings.TrimSuffix(strings.ToLower(v), "px")
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			return int(f)
+		}
+	}
+	return 0
+}
+
+func isLikelyContentImageURL(raw string) bool {
+	u := strings.ToLower(strings.TrimSpace(raw))
+	if u == "" || (!strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://")) {
+		return false
+	}
+	for _, bad := range []string{
+		".svg", ".ico", "favicon", "/emoji/", "1x1", "spacer.", "blank.gif",
+		"pixel.gif", "/avatar/", "wx.qlogo.cn",
+	} {
+		if strings.Contains(u, bad) {
+			return false
+		}
+	}
+	return true
 }
 
 func isBlockedPageTitle(title string) bool {
@@ -1048,13 +1393,28 @@ func isBlockedPageTitle(title string) bool {
 }
 
 // isLowValueGenericPage rejects login-walled or SPA shell pages that only yield a bare site slogan/brand title
-// with no meaningful description or article content (e.g. "小红书 - 你的生活兴趣社区", "爱发电 · 连接创作者与粉丝的会员制平台").
+// with no meaningful description or article content (e.g. "小红书 - 你的生活兴趣社区", "腾讯文档-空白页", "美团App唤端页").
 func isLowValueGenericPage(title, desc, body string) bool {
-	bodyRunes := len([]rune(strings.TrimSpace(body)))
+	bodyClean := strings.TrimSpace(body)
+	bodyRunes := len([]rune(bodyClean))
 	descClean := strings.TrimSpace(desc)
 	descRunes := len([]rune(descClean))
 	low := strings.ToLower(strings.TrimSpace(title))
 	lowDesc := strings.ToLower(descClean)
+	lowBody := strings.ToLower(bodyClean)
+
+	// Reject explicit blank-page / app-evoke / ICP boilerplate shells regardless of boilerplate body length.
+	if strings.Contains(lowDesc, "腾讯文档-空白页") || (low == "腾讯文档" && bodyRunes < 120) {
+		return true
+	}
+	if bodyRunes < 260 &&
+		(strings.Contains(lowBody, "app 内打开") || strings.Contains(lowBody, "app内打开") || strings.Contains(lowBody, "在app内打开")) &&
+		(strings.Contains(lowBody, "备案号") || strings.Contains(lowBody, "隐私政策") || strings.Contains(lowBody, "应用权限")) {
+		return true
+	}
+	if strings.Contains(low, "小黑盒") && (lowDesc == low || descRunes < 20) && bodyRunes < 80 {
+		return true
+	}
 
 	// Reject SPA shell pages whose <meta description> is merely a generic site-wide marketing slogan
 	// while the rendered body is empty/minimal.
@@ -1063,6 +1423,7 @@ func isLowValueGenericPage(title, desc, body string) bool {
 			"将创作的自由还给创作者",
 			"让创作者简单地获得稳定收入的粉丝赞助平台",
 			"小红书，标记我的生活",
+			"玩家高能聚集地",
 		} {
 			if strings.Contains(lowDesc, slogan) {
 				return true
@@ -1083,6 +1444,10 @@ func isLowValueGenericPage(title, desc, body string) bool {
 		"知乎 - 有问题",
 		"抖音-记录美好生活",
 		"微博",
+		"腾讯文档",
+		"美团",
+		"大众点评",
+		"小黑盒",
 		"哔哩哔哩 (゜-゜)つロ 干杯",
 		"登录",
 		"注册",

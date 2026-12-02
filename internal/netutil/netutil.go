@@ -394,7 +394,7 @@ func FetchLimited(ctx context.Context, client *http.Client, rawURL string, maxBy
 		return nil, "", 0, err
 	}
 	if _, hasUA := client.Transport.(*uaRoundTripper); !hasUA {
-		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)

@@ -1,13 +1,18 @@
 package room
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -451,5 +456,147 @@ tools:
 	}
 	if gotImgs != 1 || gotVid != "DOUYIN_CLEAN_MP4" {
 		t.Fatalf("unexpected card/video payload: imgs=%d vid=%q", gotImgs, gotVid)
+	}
+}
+
+func TestFailedLinkParseSkipsGhostReactionAndPortraitSingleImageSendsFull(t *testing.T) {
+	fontPath := filepath.Join("..", "..", "assets", "fonts", "NotoSansSC-Regular.ttf")
+	if _, err := os.Stat(fontPath); err != nil {
+		t.Skipf("font asset not found at %s", fontPath)
+	}
+	// Build a real 100x240 portrait PNG (aspect h/w = 2.4 > 0.75) so card rendering crops it
+	// and gallery MUST still deliver the full uncropped image after the card!
+	pImg := image.NewRGBA(image.Rect(0, 0, 100, 240))
+	for y := 0; y < 240; y++ {
+		for x := 0; x < 100; x++ {
+			pImg.SetRGBA(x, y, color.RGBA{30, 140, 210, 255})
+		}
+	}
+	var portraitBuf bytes.Buffer
+	_ = png.Encode(&portraitBuf, pImg)
+	portraitBytes := portraitBuf.Bytes()
+
+	var imgHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/blocked-page":
+			w.WriteHeader(http.StatusForbidden)
+		case "/statuses/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": 1,
+				"data": map[string]any{
+					"id":              "5088880001",
+					"bid":             "WbTall001",
+					"text":            "一张竖长信息图实测",
+					"user":            map[string]any{"screen_name": "竖图博主"},
+					"attitudes_count": 66,
+					"pics":            []map[string]any{{"url": "http://" + r.Host + "/tall.png"}},
+				},
+			})
+		case "/tall.png":
+			imgHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(portraitBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	yamlCfg := `data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "UTC"
+policy:
+  rules:
+    reply_gate: "false"
+link_parser:
+  enabled: true
+  proactive_reply: false
+  send_images: true
+  render_mode: "card"
+  reaction_emoji_id: "269"
+  vision_images: 1
+  cooldown_sec: 0
+  night_proactive: true
+tools:
+  chart_font_path: "` + filepath.ToSlash(fontPath) + `"
+  ssrf_allow_hosts: ["127.0.0.1"]
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfgMgr, _ := config.NewManager(cfgPath, policy.ValidateConfig)
+	st, _ := store.Open(dir, 512, 5)
+	defer st.Close()
+	pol, _ := policy.NewEngine(cfgMgr.Get().Policy)
+	psvc := parser.NewService(parser.Options{AllowHosts: []string{"127.0.0.1"}, Timeout: 5 * time.Second})
+	psvc.SetWeiboMobileBaseForTest(srv.URL)
+
+	tr := &orderedMediaTransport{}
+	mgr := NewManager(Dependencies{
+		Config:    cfgMgr,
+		Store:     st,
+		Policy:    pol,
+		Parser:    psvc,
+		Transport: tr,
+	})
+	defer mgr.Drain(3 * time.Second)
+
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "900004")
+
+	// 1. Failed link parse (HTTP 403) MUST NOT emit a ghost reaction emoji.
+	mgr.Dispatch(&model.Message{
+		ChannelID:     ch,
+		PlatformMsgID: "m_fail_1",
+		SenderID:      "u1",
+		SenderName:    "群友D",
+		Parts:         []model.Part{{Kind: model.PartText, Text: "打不开的链接 " + srv.URL + "/blocked-page"}},
+		CreatedAt:     time.Now(),
+	})
+	time.Sleep(250 * time.Millisecond)
+	tr.mu.Lock()
+	failReacts := append([]string(nil), tr.reactions...)
+	tr.mu.Unlock()
+	if len(failReacts) != 0 {
+		t.Fatalf("expected 0 reactions on failed link parse, got %v", failReacts)
+	}
+
+	// 2. Single portrait image + card mode: sends BOTH card image AND full uncropped portrait image,
+	// AND reuses the single pre-fetched image bytes without redundant HTTP downloads!
+	mgr.Dispatch(&model.Message{
+		ChannelID:     ch,
+		PlatformMsgID: "m_tall_1",
+		SenderID:      "u1",
+		SenderName:    "群友D",
+		Parts:         []model.Part{{Kind: model.PartText, Text: "看这张竖图 https://weibo.com/12345/WbTall001"}},
+		CreatedAt:     time.Now(),
+	})
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		tr.mu.Lock()
+		nImgs := len(tr.sentImages)
+		nReacts := len(tr.reactions)
+		tr.mu.Unlock()
+		if nImgs >= 2 && nReacts >= 1 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	tr.mu.Lock()
+	gotImgs := len(tr.sentImages)
+	gotReacts := append([]string(nil), tr.reactions...)
+	tr.mu.Unlock()
+
+	if gotImgs != 2 {
+		t.Fatalf("expected 2 images (preview card + uncropped portrait image), got %d", gotImgs)
+	}
+	if len(gotReacts) != 1 || gotReacts[0] != "m_tall_1:269" {
+		t.Fatalf("expected reaction only for successful parse m_tall_1:269, got %v", gotReacts)
+	}
+	if imgHits.Load() != 1 {
+		t.Fatalf("expected portrait image to be fetched only once (reused by vision + card + gallery), got %d HTTP hits", imgHits.Load())
 	}
 }
