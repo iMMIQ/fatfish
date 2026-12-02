@@ -226,19 +226,29 @@ func TestExtractSkipMarker(t *testing.T) {
 	if skip3 || clean3 != "行吧" {
 		t.Fatalf("expected text+skip to strip marker without skipping, got clean=%q skip=%v", clean3, skip3)
 	}
+	clean4, skip4 := ExtractSkipMarker("不是点名我 不插话")
+	if !skip4 || clean4 != "" {
+		t.Fatalf("expected leaked skip narration to skip cleanly, got clean=%q skip=%v", clean4, skip4)
+	}
 }
 
 func TestExtractStickerMarkerSingleBracketAndCanonicalFrameHistory(t *testing.T) {
-	// Standard double-bracket, malformed single-bracket, and full-width colon must all extract cleanly.
+	// Standard double-bracket, triple-bracket, malformed single-bracket, Chinese aliases, and full-width brackets.
 	cases := []struct {
 		in         string
 		wantClean  string
 		wantIntent string
 	}{
 		{"[[sticker: 得意叉腰]]", "", "得意叉腰"},
+		{"[[[sticker: 无语白眼]]]", "", "无语白眼"},
+		{"[[[sticker: 无语白眼]]", "", "无语白眼"},
+		{"[[贴纸：被戳一下的肥鱼]]", "", "被戳一下的肥鱼"},
+		{"【贴纸：暗中观察】", "", "暗中观察"},
 		{"[sticker:气鼓鼓炸毛]", "", "气鼓鼓炸毛"},
 		{"哼 [sticker：护住饭碗]", "哼", "护住饭碗"},
 		{"好吧 [[sticker：偷笑吃瓜]]", "好吧", "偷笑吃瓜"},
+		{"？", "？", ""},
+		{"[]", "", ""},
 	}
 	for _, tc := range cases {
 		gotClean, gotIntent := ExtractStickerMarker(tc.in)
@@ -246,6 +256,28 @@ func TestExtractStickerMarkerSingleBracketAndCanonicalFrameHistory(t *testing.T)
 			t.Fatalf("ExtractStickerMarker(%q) = (%q, %q), want (%q, %q)",
 				tc.in, gotClean, gotIntent, tc.wantClean, tc.wantIntent)
 		}
+	}
+
+	// Verify capToolOutput preserves closing </external_data> tag when clipping huge tool output.
+	huge := "<external_data source=\"web_search:bing\">\n" + strings.Repeat("甲", 15000) + "\n</external_data>"
+	capped := capToolOutput(huge, 2000)
+	if len([]rune(capped)) > 2050 || !strings.HasSuffix(capped, "</external_data>") {
+		t.Fatalf("expected capped external_data with preserved closing tag, got len=%d tail=%q", len([]rune(capped)), capped[len(capped)-30:])
+	}
+
+	// Verify appendEphemeralHint appends a new trailing text part after image_url instead of mutating caption.
+	imgMsg := infer.ChatMessage{
+		Role: "user",
+		Content: []infer.ContentPart{
+			{Type: "text", Text: "msg body"},
+			{Type: "text", Text: "[附图1: 来自 Alice]"},
+			{Type: "image_url", ImageURL: &infer.ImageURL{URL: "data:image/png;base64,AAAA"}},
+		},
+	}
+	appendEphemeralHint(&imgMsg, "[提示: test]")
+	parts := imgMsg.Content.([]infer.ContentPart)
+	if len(parts) != 4 || parts[1].Text != "[附图1: 来自 Alice]" || parts[3].Text != "[提示: test]" {
+		t.Fatalf("expected ephemeral hint appended after image_url without mutating caption, got %+v", parts)
 	}
 
 	// Sticker-only turn must persist canonical double-bracket [[sticker: ...]] in FrozenFrames

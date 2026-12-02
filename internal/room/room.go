@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/sync/errgroup"
 
@@ -385,6 +387,9 @@ type Room struct {
 
 	// Recent non-advisory group replies (rolling 3m window for solo-monologue spam guard)
 	recentBotTurns []botTurnStamp
+
+	// Recent trailing emojis emitted in the active segment (breaks autoregressive suffix lock-in like 20x "😤")
+	recentTailEmojis []string
 }
 
 type botTurnStamp struct {
@@ -439,6 +444,7 @@ type turnOutcome struct {
 	uncommittedBatch     []model.Message
 	segID                int64
 	seenMembers          []string
+	tailEmoji            string
 }
 
 type senderStamp struct {
@@ -1448,8 +1454,28 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	// Persist L0 raw message immediately so seq is strictly monotonic.
 	_ = r.mgr.store.AppendMessage(ctx, msg)
 
-	// Ignore configured ignored bots for trigger logic (after persisting to L0).
+	// Ignore configured ignored bots for trigger logic (after persisting to L0),
+	// while keeping a compact read-only text summary in pendingMsgs so group replies
+	// directed at other bots never look like broken half-conversations.
 	if r.mgr.policy.IsIgnoredBot(msg.SenderID) {
+		if r.ch.IsGroup() {
+			if summary := clipSingleLineRunes(msg.TextOnly(), 120); summary != "" {
+				r.pendingMsgs = append(r.pendingMsgs, model.Message{
+					ChannelID:     r.ch,
+					Seq:           msg.Seq,
+					PlatformMsgID: msg.PlatformMsgID,
+					SenderID:      msg.SenderID,
+					SenderName:    msg.SenderName,
+					SenderRole:    "ignored_bot",
+					SilentNotice:  true,
+					Parts:         []model.Part{{Kind: model.PartText, Text: summary}},
+					CreatedAt:     msg.CreatedAt,
+				})
+				if len(r.pendingMsgs) > 60 {
+					r.pendingMsgs = r.pendingMsgs[len(r.pendingMsgs)-60:]
+				}
+			}
+		}
 		return 0, false
 	}
 
@@ -1558,6 +1584,24 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		if hasLinkCandidate && linkCandidate && r.mgr.tr != nil && msgCopy.PlatformMsgID != "" && !r.isMuted(time.Now()) {
 			if emojiID := strings.TrimSpace(cfg.LinkParser.ReactionEmojiID); emojiID != "" {
 				mid := msgCopy.PlatformMsgID
+				target := strings.TrimSpace(msgCopy.SenderName)
+				if target == "" {
+					target = "群友"
+				}
+				r.pendingMsgs = append(r.pendingMsgs, model.Message{
+					ChannelID:    r.ch,
+					SenderID:     "system",
+					SenderName:   "系统",
+					SilentNotice: true,
+					Parts: []model.Part{{
+						Kind: model.PartText,
+						Text: fmt.Sprintf("[系统注记: 你刚刚给 %s 的链接消息贴了一个「%s」QQ表情反应]", target, qqEmojiDisplayName(emojiID)),
+					}},
+					CreatedAt: time.Now(),
+				})
+				if len(r.pendingMsgs) > 60 {
+					r.pendingMsgs = r.pendingMsgs[len(r.pendingMsgs)-60:]
+				}
 				r.mgr.wg.Add(1)
 				go func() {
 					defer r.mgr.wg.Done()
@@ -1699,7 +1743,15 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 			threadWindowSec = cfg.Policy.Advisory.ThreadContinuationSec
 		}
 	}
+	dismissedBot := r.ch.IsGroup() && !msg.MentionedBot && isDismissalPhrase(plain) && (r.threadUserID == msg.SenderID || msg.RepliedToBot)
+	if dismissedBot {
+		r.threadUserID = ""
+		r.threadTurns = 0
+		r.threadAdvisory = false
+		r.threadAdvisoryDomain = AdvisoryDomainNone
+	}
 	inThread := !mentionOnly &&
+		!dismissedBot &&
 		!isPokeOnly &&
 		r.threadUserID == msg.SenderID &&
 		!mentionedOther &&
@@ -1736,7 +1788,9 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 
 	shouldReply := !r.ch.IsGroup() || plusOneBreakTriggered // Always reply in DMs or +1 chain break
 	pokeBystanderTriggered := false
-	if r.ch.IsGroup() && !plusOneBreakTriggered {
+	if dismissedBot {
+		shouldReply = false
+	} else if r.ch.IsGroup() && !plusOneBreakTriggered {
 		if mentionOnly {
 			shouldReply = msg.MentionedBot
 		} else if pokeBystander {
@@ -1903,9 +1957,46 @@ func (r *Room) resolveQuoteChain(ctx context.Context, msg *model.Message, maxDep
 		if depth == 0 && prev.FromBot {
 			msg.RepliedToBot = true
 		}
+		prevSender := prev.SenderName
+		if prev.FromBot {
+			prevSender += "(你自己)"
+		}
 		txt := strings.TrimSpace(prev.PlainText())
+		if txt == "" {
+			txt = summarizeNonTextParts(prev.Parts)
+		}
 		if txt != "" {
-			chain = append(chain, fmt.Sprintf("%s: %s", prev.SenderName, txt))
+			chain = append(chain, fmt.Sprintf("%s: %s", prevSender, txt))
+		}
+		// For the directly quoted message, surface its cached image/sticker directly onto the trigger
+		// message (tagged with RefMsgID) so VLM sees the exact quoted visual instead of grabbing a stale background image.
+		if depth == 0 && r.mgr.store != nil && r.mgr.store.Blobs() != nil {
+			existingSHAs := make(map[string]bool)
+			for _, ep := range msg.Parts {
+				if ep.Kind == model.PartImage && ep.SHA256 != "" {
+					existingSHAs[ep.SHA256] = true
+				}
+			}
+			for _, pp := range prev.Parts {
+				if pp.Kind != model.PartImage || pp.SHA256 == "" || pp.MimeType == "" || existingSHAs[pp.SHA256] {
+					continue
+				}
+				if _, serr := os.Stat(r.mgr.store.Blobs().PathFor(pp.SHA256, pp.MimeType)); serr != nil {
+					continue
+				}
+				qImg := pp
+				qImg.RefMsgID = prev.PlatformMsgID
+				if qImg.RefMsgID == "" {
+					qImg.RefMsgID = curID
+				}
+				desc := "原发送者: " + prevSender
+				if t := strings.TrimSpace(pp.Text); t != "" && !strings.HasPrefix(t, "[sticker:") {
+					desc = t + ", " + desc
+				}
+				qImg.Text = desc
+				msg.Parts = append(msg.Parts, qImg)
+				break // At most 1 quoted image attached per quote chain
+			}
 		}
 		if prev.ReplyToMsgID == "" || prev.ReplyToMsgID == curID {
 			break
@@ -2082,6 +2173,18 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 			g.Go(func() error {
 				p := &msg.Parts[idx]
 				if nodes, ferr := r.mgr.tr.GetForward(gctx, p.FileID, 20); ferr == nil && len(nodes) > 0 {
+					imgHeaders := map[string]string{
+						"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+					}
+					for ni := range nodes {
+						if nodes[ni].Kind == model.PartImage && nodes[ni].URL != "" && nodes[ni].SHA256 == "" {
+							if fetched, ok := r.fetchLinkImagePart(gctx, msg.SenderID, nodes[ni].URL, imgHeaders, cfg, retention); ok {
+								senderName := nodes[ni].Text
+								nodes[ni] = fetched
+								nodes[ni].Text = senderName
+							}
+						}
+					}
 					p.Nodes = nodes
 					changedFlag.Store(true)
 				}
@@ -2450,6 +2553,7 @@ func (r *Room) startTurn(trig triggerState) {
 	for k, v := range r.seenInSegment {
 		seenCopy[k] = v
 	}
+	tailEmojisCopy := append([]string(nil), r.recentTailEmojis...)
 	lastSegID := r.lastSegID
 
 	// Determine whether proactive gate is allowed to emit an emoji reaction on this turn:
@@ -2484,7 +2588,7 @@ func (r *Room) startTurn(trig triggerState) {
 	go func() {
 		defer r.mgr.wg.Done()
 		defer cancel()
-		out := r.runTurnWorker(turnCtx, trig, batch, startEpoch, lastSegID, seenCopy, cfg)
+		out := r.runTurnWorker(turnCtx, trig, batch, startEpoch, lastSegID, seenCopy, tailEmojisCopy, cfg)
 		select {
 		case r.turnDoneCh <- out:
 		case <-r.stopCh:
@@ -2537,6 +2641,7 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 		if out.segID != r.lastSegID {
 			r.lastSegID = out.segID
 			r.seenInSegment = make(map[string]bool)
+			r.recentTailEmojis = nil
 		}
 		for _, id := range out.seenMembers {
 			r.seenInSegment[id] = true
@@ -2544,6 +2649,14 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 	}
 	if out.committed {
 		now := time.Now()
+		if out.tailEmoji != "" {
+			r.recentTailEmojis = append(r.recentTailEmojis, out.tailEmoji)
+			if len(r.recentTailEmojis) > 3 {
+				r.recentTailEmojis = r.recentTailEmojis[len(r.recentTailEmojis)-3:]
+			}
+		} else {
+			r.recentTailEmojis = nil
+		}
 		if out.trig.kind == "link" {
 			r.lastLinkProactive = now
 		} else if out.trig.kind == "poke" {
@@ -2588,6 +2701,7 @@ func (r *Room) runTurnWorker(
 	startEpoch int64,
 	lastSegID int64,
 	seenInSegment map[string]bool,
+	recentTailEmojis []string,
 	cfg *config.Config,
 ) turnOutcome {
 	outcome := turnOutcome{
@@ -2655,6 +2769,21 @@ func (r *Room) runTurnWorker(
 			if r.mgr.travel != nil && r.mgr.travel.Enabled() {
 				snap.TravelStatus = r.mgr.travel.SnapshotForChannel(sctx, r.ch, now, cfg.Location())
 			}
+			selfID := ""
+			if r.mgr.tr != nil {
+				selfID = strings.TrimSpace(r.mgr.tr.SelfID())
+			}
+			if selfID == "" {
+				if _, botID, _, _, ok := model.ParseChannelID(r.ch); ok {
+					selfID = strings.TrimSpace(botID)
+				}
+			}
+			botName := r.botDisplayName(cfg)
+			if selfID != "" {
+				snap.BotIdentity = fmt.Sprintf("群内昵称: %s | 你的 QQ 号(ID): %s", botName, selfID)
+			} else if botName != "" {
+				snap.BotIdentity = fmt.Sprintf("群内昵称: %s", botName)
+			}
 			return snap, nil
 		},
 		func(sctx context.Context, closed *store.SegmentRecord) string {
@@ -2679,6 +2808,7 @@ func (r *Room) runTurnWorker(
 	outcome.segID = seg.ID
 	if seg.ID != lastSegID {
 		seenInSegment = make(map[string]bool)
+		recentTailEmojis = nil
 		for _, id := range activeMembers {
 			seenInSegment[id] = true
 		}
@@ -2687,7 +2817,7 @@ func (r *Room) runTurnWorker(
 	// Mid-segment new member compact one-time delta lines (keeps msg[1] byte-identical!).
 	var newMemberDelta []string
 	for _, m := range batch {
-		if m.FromBot || m.SenderID == "system" || seenInSegment[m.SenderID] {
+		if m.FromBot || m.SenderID == "system" || m.SenderRole == "ignored_bot" || seenInSegment[m.SenderID] {
 			continue
 		}
 		seenInSegment[m.SenderID] = true
@@ -2805,6 +2935,10 @@ func (r *Room) runTurnWorker(
 
 	// Build TurnPlan with natural output formatting using LIVE message displacement count.
 	cleanOutText := SanitizeReplyMarkdown(out.Text)
+	if !advisoryMode && cleanOutText != "" {
+		cleanOutText = stripRepeatedTailEmoji(cleanOutText, recentTailEmojis)
+	}
+	outcome.tailEmoji = extractTrailingEmoji(cleanOutText)
 	if cleanOutText != out.Text && len(out.NewFrames) > 0 && out.NewFrames[len(out.NewFrames)-1].Role == "assistant" {
 		if cleanOutText != "" {
 			out.NewFrames[len(out.NewFrames)-1].Text = cleanOutText
@@ -3172,6 +3306,7 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 							Text:          "[sticker:" + hit.Sticker.StickerID + "]",
 							SentAt:        time.Now().UnixMilli(),
 						})
+						stkSHA, stkMime := r.cacheStickerBlob(hit.Sticker, raw, mime)
 						_ = r.mgr.store.AppendMessage(ctx, &model.Message{
 							ChannelID:     r.ch,
 							PlatformMsgID: pid,
@@ -3180,9 +3315,9 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 							FromBot:       true,
 							Parts: []model.Part{{
 								Kind:     model.PartImage,
-								SHA256:   hit.Sticker.SHA256,
-								MimeType: mime,
-								Text:     "[sticker:" + hit.Sticker.StickerID + "]",
+								SHA256:   stkSHA,
+								MimeType: stkMime,
+								Text:     formatStickerL0Text(hit.Sticker, plan.StickerIntent),
 							}},
 							CreatedAt: time.Now(),
 						})
@@ -3222,7 +3357,9 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 							return err
 						}
 						r.recordOutbound(time.Now())
-						// Record sent reaction sticker into public L0 media timeline (SPEC §9).
+						// Record sent reaction sticker into public L0 media timeline (SPEC §9) and BlobStore
+						// so quoting the bot's own sticker immediately surfaces both its visual and intent.
+						stkSHA, stkMime := r.cacheStickerBlob(st, imgBytes, mime)
 						_ = r.mgr.store.AppendMessage(sctx, &model.Message{
 							ChannelID:     r.ch,
 							PlatformMsgID: pid,
@@ -3231,9 +3368,9 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 							FromBot:       true,
 							Parts: []model.Part{{
 								Kind:     model.PartImage,
-								SHA256:   st.SHA256,
-								MimeType: mime,
-								Text:     "[sticker:" + st.StickerID + "]",
+								SHA256:   stkSHA,
+								MimeType: stkMime,
+								Text:     formatStickerL0Text(st, plan.StickerIntent),
 							}},
 							CreatedAt: time.Now(),
 						})
@@ -3710,6 +3847,8 @@ func qqEmojiDisplayName(id string) string {
 		return "续火"
 	case "181":
 		return "戳一戳"
+	case "269":
+		return "思考"
 	case "319":
 		return "比心"
 	default:
@@ -3923,7 +4062,7 @@ func uniqueSenders(msgs []model.Message) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	for _, m := range msgs {
-		if m.FromBot || m.SenderID == "" || m.SenderID == "system" {
+		if m.FromBot || m.SenderID == "" || m.SenderID == "system" || m.SenderRole == "ignored_bot" {
 			continue
 		}
 		if _, ok := seen[m.SenderID]; !ok {
@@ -3932,6 +4071,155 @@ func uniqueSenders(msgs []model.Message) []string {
 		}
 	}
 	return out
+}
+
+func (r *Room) cacheStickerBlob(st model.Sticker, raw []byte, fallbackMime string) (sha, mime string) {
+	sha, mime = st.SHA256, fallbackMime
+	if r.mgr.store != nil && r.mgr.store.Blobs() != nil && len(raw) > 0 {
+		if blob, err := r.mgr.store.Blobs().PutImage(raw); err == nil && blob.SHA256 != "" {
+			return blob.SHA256, blob.MimeType
+		}
+	}
+	return sha, mime
+}
+
+func formatStickerL0Text(st model.Sticker, intent string) string {
+	desc := strings.TrimSpace(st.IntentText)
+	if desc == "" {
+		desc = strings.TrimSpace(intent)
+	}
+	if desc == "" {
+		desc = strings.TrimSpace(st.ContentText)
+	}
+	if desc != "" {
+		desc = clipSingleLineRunes(desc, 24)
+		return fmt.Sprintf("[表情包: %s | sticker:%s]", desc, st.StickerID)
+	}
+	return "[sticker:" + st.StickerID + "]"
+}
+
+func summarizeNonTextParts(parts []model.Part) string {
+	var items []string
+	for _, p := range parts {
+		switch p.Kind {
+		case model.PartImage:
+			if t := strings.TrimSpace(p.Text); t != "" {
+				items = append(items, t)
+			} else if p.MediaID != "" {
+				items = append(items, fmt.Sprintf("[图片 media_id=%s]", p.MediaID))
+			} else {
+				items = append(items, "[图片]")
+			}
+		case model.PartForward:
+			items = append(items, "[合并转发]")
+		case model.PartAudio:
+			items = append(items, "[语音]")
+		case model.PartVideo:
+			items = append(items, "[视频]")
+		case model.PartFile:
+			if p.Title != "" {
+				items = append(items, "[文件: "+p.Title+"]")
+			} else {
+				items = append(items, "[文件]")
+			}
+		}
+		if len(items) >= 2 {
+			break
+		}
+	}
+	return strings.Join(items, " ")
+}
+
+func clipSingleLineRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	fields := strings.Fields(s)
+	collapsed := strings.Join(fields, " ")
+	r := []rune(collapsed)
+	if maxRunes > 0 && len(r) > maxRunes {
+		return string(r[:maxRunes]) + "..."
+	}
+	return collapsed
+}
+
+var dismissalExactPhrases = map[string]struct{}{
+	"退下": {}, "退下吧": {}, "你也退下": {}, "你也退下吧": {}, "你退下": {}, "你退下吧": {},
+	"闭嘴": {}, "闭嘴吧": {}, "你闭嘴": {}, "别说了": {}, "别插嘴": {}, "别插话": {}, "别接话": {},
+	"不用你管": {}, "没问你": {}, "没叫你": {}, "没让你说": {}, "一边去": {}, "一边玩去": {},
+	"先闭嘴": {}, "你先别说话": {}, "别说话": {}, "滚": {}, "爬": {}, "算了别说了": {},
+}
+
+func isDismissalPhrase(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || len([]rune(trimmed)) > 14 {
+		return false
+	}
+	clean := strings.TrimRight(trimmed, "。！!？?~～，, ")
+	if _, ok := dismissalExactPhrases[clean]; ok {
+		return true
+	}
+	for _, pref := range []string{"你也退下", "你退下", "先退下", "别插嘴", "别插话", "没问你", "没叫你"} {
+		if strings.HasPrefix(clean, pref) && len([]rune(clean)) <= 10 {
+			return true
+		}
+	}
+	return false
+}
+
+func isEmojiRune(r rune) bool {
+	switch {
+	case r >= 0x1F300 && r <= 0x1FAFF:
+		return true
+	case r >= 0x2600 && r <= 0x27BF:
+		return true
+	case r >= 0x1F000 && r <= 0x1F02F:
+		return true
+	default:
+		return false
+	}
+}
+
+// extractTrailingEmoji returns the final emoji grapheme at the end of s (ignoring trailing spaces),
+// or "" if the reply does not end with an emoji.
+func extractTrailingEmoji(s string) string {
+	trimmed := strings.TrimRightFunc(s, unicode.IsSpace)
+	if trimmed == "" {
+		return ""
+	}
+	end := len(trimmed)
+	cur := end
+	// Strip trailing variation selector (FE0F) / skin tone modifier (1F3FB-1F3FF)
+	r, sz := utf8.DecodeLastRuneInString(trimmed[:cur])
+	for sz > 0 && (r == 0xFE0F || (r >= 0x1F3FB && r <= 0x1F3FF)) {
+		cur -= sz
+		r, sz = utf8.DecodeLastRuneInString(trimmed[:cur])
+	}
+	if sz == 0 || !isEmojiRune(r) {
+		return ""
+	}
+	start := cur - sz
+	return trimmed[start:end]
+}
+
+// stripRepeatedTailEmoji breaks autoregressive emoji suffix lock-in (e.g. 20+ consecutive replies
+// ending with "😤"): if the previous 2+ committed replies in this segment all ended with the exact
+// same emoji and this reply ends with it again, strip the repeated suffix when text remains.
+func stripRepeatedTailEmoji(text string, recent []string) string {
+	tail := extractTrailingEmoji(text)
+	if tail == "" || len(recent) < 2 {
+		return text
+	}
+	if recent[len(recent)-1] != tail || recent[len(recent)-2] != tail {
+		return text
+	}
+	trimmed := strings.TrimRightFunc(text, unicode.IsSpace)
+	stripped := strings.TrimRightFunc(strings.TrimSuffix(trimmed, tail), unicode.IsSpace)
+	if stripped == "" {
+		return text
+	}
+	return stripped
 }
 
 func (r *Room) mentionsIgnoredBot(msg *model.Message) bool {
@@ -3998,6 +4286,7 @@ func (r *Room) dispatchLightPokeResponse(msg *model.Message, cfg *config.Config)
 					return err
 				}
 				r.recordOutbound(time.Now())
+				stkSHA, stkMime := r.cacheStickerBlob(st, imgBytes, mime)
 				_ = r.mgr.store.AppendMessage(sctx, &model.Message{
 					ChannelID:     r.ch,
 					PlatformMsgID: pid,
@@ -4006,9 +4295,9 @@ func (r *Room) dispatchLightPokeResponse(msg *model.Message, cfg *config.Config)
 					FromBot:       true,
 					Parts: []model.Part{{
 						Kind:     model.PartImage,
-						SHA256:   st.SHA256,
-						MimeType: mime,
-						Text:     "[sticker:" + st.StickerID + "]",
+						SHA256:   stkSHA,
+						MimeType: stkMime,
+						Text:     formatStickerL0Text(st, intent),
 					}},
 					CreatedAt: time.Now(),
 				})

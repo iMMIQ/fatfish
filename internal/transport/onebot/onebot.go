@@ -1095,6 +1095,8 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 	if err := json.Unmarshal(resp.Data, &data); err != nil {
 		return nil, err
 	}
+	const maxForwardImages = 3
+	fwdImgCount := 0
 	nodes := make([]model.Part, 0, min(len(data.Messages), maxNodes))
 	for _, m := range data.Messages {
 		if len(nodes) >= maxNodes {
@@ -1104,7 +1106,12 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 		if len(rawMsg) == 0 {
 			rawMsg = m.Content
 		}
+		sender := strings.TrimSpace(m.Sender.Nickname)
+		if sender == "" {
+			sender = anyToString(m.Sender.UserID)
+		}
 		var txt string
+		var imgParts []model.Part
 		var segs []struct {
 			Type string         `json:"type"`
 			Data map[string]any `json:"data"`
@@ -1117,7 +1124,24 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 						parts = append(parts, t)
 					}
 				} else if s.Type == "image" {
-					parts = append(parts, "[图片]")
+					imgURL := strings.TrimSpace(anyToString(s.Data["url"]))
+					if imgURL == "" {
+						cand := strings.TrimSpace(anyToString(s.Data["file"]))
+						if strings.HasPrefix(cand, "http://") || strings.HasPrefix(cand, "https://") {
+							imgURL = cand
+						}
+					}
+					if imgURL != "" && fwdImgCount < maxForwardImages {
+						fwdImgCount++
+						imgParts = append(imgParts, model.Part{
+							Kind: model.PartImage,
+							URL:  imgURL,
+							Text: sender,
+						})
+						parts = append(parts, "[转发内图片]")
+					} else {
+						parts = append(parts, "[转发内图片，当前不可见]")
+					}
 				} else if s.Type == "json" {
 					if card := parseQQJSONCard(anyToString(s.Data["data"])); card != nil {
 						parts = append(parts, strings.TrimSpace(fmt.Sprintf("[卡片: %s %s %s]", card.Title, card.Summary, card.URL)))
@@ -1129,17 +1153,18 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 			_ = json.Unmarshal(rawMsg, &txt)
 		}
 		txt = strings.TrimSpace(txt)
-		if txt == "" {
-			continue
+		if txt != "" {
+			nodes = append(nodes, model.Part{
+				Kind: model.PartText,
+				Text: fmt.Sprintf("%s: %s", sender, txt),
+			})
 		}
-		sender := strings.TrimSpace(m.Sender.Nickname)
-		if sender == "" {
-			sender = anyToString(m.Sender.UserID)
+		for _, ip := range imgParts {
+			if len(nodes) >= maxNodes+maxForwardImages {
+				break
+			}
+			nodes = append(nodes, ip)
 		}
-		nodes = append(nodes, model.Part{
-			Kind: model.PartText,
-			Text: fmt.Sprintf("%s: %s", sender, txt),
-		})
 	}
 	return nodes, nil
 }

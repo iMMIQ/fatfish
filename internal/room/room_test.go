@@ -1418,3 +1418,135 @@ frame:
 		t.Fatalf("expected active segment #%d to be closed, got %+v err=%v", activeSeg.ID, got, err)
 	}
 }
+
+func TestQuoteImageResolutionDismissalAndEmojiBreaker(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	yamlCfg := `data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "UTC"
+policy:
+  ignored_bots: ["9990001"]
+  thread_continuation_sec: 60
+  thread_min_interval_sec: 0
+  thread_max_turns: 3
+  rules:
+    reply_gate: "mentioned || replied_to_bot || (in_thread && thread_turns < 3)"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfgMgr, err := config.NewManager(cfgPath, policy.ValidateConfig)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	st, err := store.Open(dir, 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	pol, _ := policy.NewEngine(cfgMgr.Get().Policy)
+	mgr := NewManager(Dependencies{
+		Config: cfgMgr,
+		Store:  st,
+		Policy: pol,
+		Frames: frame.NewBuilder(st, cfgMgr.Get().Frame),
+	})
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "88888")
+	ctx := context.Background()
+
+	// 1. Store a bot sticker message (empty PlainText, cached blob) and quote it -> must resolve text AND attach image.
+	blob, err := st.Blobs().PutImage(tinyPNGBytes())
+	if err != nil {
+		t.Fatalf("PutImage: %v", err)
+	}
+	_ = st.AppendMessage(ctx, &model.Message{
+		ChannelID:     ch,
+		PlatformMsgID: "bot_stk_1",
+		SenderID:      "10001",
+		SenderName:    "大肥鱼",
+		FromBot:       true,
+		Parts: []model.Part{{
+			Kind:     model.PartImage,
+			SHA256:   blob.SHA256,
+			MimeType: blob.MimeType,
+			Text:     "[表情包: 得意叉腰 | sticker:stk_1]",
+		}},
+		CreatedAt: time.Now().Add(-10 * time.Second),
+	})
+
+	r := newRoom(mgr, ch)
+	quoteMsg := &model.Message{
+		ChannelID:    ch,
+		SenderID:     "u1",
+		SenderName:   "Alice",
+		ReplyToMsgID: "bot_stk_1",
+		Parts: []model.Part{
+			{Kind: model.PartQuote, RefMsgID: "bot_stk_1"},
+			{Kind: model.PartText, Text: "这个是哪里偷的"},
+		},
+		CreatedAt: time.Now(),
+	}
+	r.resolveQuoteChain(ctx, quoteMsg, 3)
+	if !quoteMsg.RepliedToBot {
+		t.Fatal("expected quoting bot sticker to mark RepliedToBot=true")
+	}
+	if !strings.Contains(quoteMsg.Parts[0].Text, "大肥鱼(你自己)") || !strings.Contains(quoteMsg.Parts[0].Text, "得意叉腰") {
+		t.Fatalf("expected quote summary to preserve bot sticker description, got %q", quoteMsg.Parts[0].Text)
+	}
+	hasAttachedQuotedImg := false
+	for _, p := range quoteMsg.Parts {
+		if p.Kind == model.PartImage && p.SHA256 == blob.SHA256 && p.RefMsgID == "bot_stk_1" {
+			hasAttachedQuotedImg = true
+		}
+	}
+	if !hasAttachedQuotedImg {
+		t.Fatalf("expected quoted sticker blob attached onto trigger message, parts=%+v", quoteMsg.Parts)
+	}
+
+	// 2. Dismissal phrase clears active thread and suppresses reply.
+	r.threadUserID = "u1"
+	r.threadTurns = 1
+	r.threadLastAt = time.Now().Add(-5 * time.Second)
+	_, armDismiss := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u1",
+		SenderName: "Alice",
+		Parts:      []model.Part{{Kind: model.PartText, Text: "你也退下吧"}},
+		CreatedAt:  time.Now(),
+	})
+	if armDismiss || r.threadUserID != "" {
+		t.Fatalf("expected dismissal to suppress reply and clear threadUserID, got arm=%v threadUserID=%q", armDismiss, r.threadUserID)
+	}
+
+	// 3. Ignored bot appends passive summary into pendingMsgs without triggering.
+	beforeLen := len(r.pendingMsgs)
+	_, armIgnored := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "9990001",
+		SenderName: "OtherBot",
+		Parts:      []model.Part{{Kind: model.PartText, Text: "今天深圳多云 24度"}},
+		CreatedAt:  time.Now(),
+	})
+	if armIgnored || len(r.pendingMsgs) != beforeLen+1 || r.pendingMsgs[len(r.pendingMsgs)-1].SenderRole != "ignored_bot" {
+		t.Fatalf("expected ignored_bot passive context appended without triggering, arm=%v len=%d", armIgnored, len(r.pendingMsgs))
+	}
+
+	// 4. Trailing emoji breaker strips 3rd consecutive identical suffix while allowing 1st/2nd.
+	if got := stripRepeatedTailEmoji("行吧 😤", []string{"😤"}); got != "行吧 😤" {
+		t.Fatalf("expected 2nd occurrence preserved, got %q", got)
+	}
+	if got := stripRepeatedTailEmoji("行吧 😤", []string{"😤", "😤"}); got != "行吧" {
+		t.Fatalf("expected 3rd consecutive trailing emoji stripped, got %q", got)
+	}
+	if got := stripRepeatedTailEmoji("😤", []string{"😤", "😤"}); got != "😤" {
+		t.Fatalf("expected pure emoji reply preserved, got %q", got)
+	}
+}
+
+func tinyPNGBytes() []byte {
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	img.Set(0, 0, color.RGBA{R: 120, G: 180, B: 240, A: 255})
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}

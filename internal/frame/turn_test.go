@@ -1,11 +1,18 @@
 package frame
 
 import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/png"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/iMMIQ/fatfish/internal/config"
+	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/store"
 )
 
 func TestFormatUserTurnPureMentionNotEmpty(t *testing.T) {
@@ -22,5 +29,158 @@ func TestFormatUserTurnPureMentionNotEmpty(t *testing.T) {
 
 	if !strings.Contains(p.Text, "Alice(u1): [@了你]") {
 		t.Fatalf("expected pure @bot mention placeholder, got %q", p.Text)
+	}
+}
+
+func TestFormatUserTurnContextWindowingImageGuardsAndForward(t *testing.T) {
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "55555")
+	now := time.Unix(1760003600, 0)
+
+	// 1. Messages >15m old must be pruned, earlier @bot downgraded to [早期@你],
+	//    and unrelated other-sender image omitted on explicit text-only mention.
+	p := FormatUserTurnWithLimits([]model.Message{
+		{
+			ChannelID: ch, PlatformMsgID: "ancient", SenderID: "u1", SenderName: "OldUser",
+			MentionedBot: true,
+			Parts:        []model.Part{{Kind: model.PartText, Text: "42分钟前的旧问题"}},
+			CreatedAt:    now.Add(-42 * time.Minute),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "old_at", SenderID: "u2", SenderName: "Bob",
+			MentionedBot: true,
+			Parts: []model.Part{
+				{Kind: model.PartText, Text: "顺口提一句"},
+				{Kind: model.PartImage, MediaID: "m_bg", SHA256: "sha_bg", MimeType: "image/jpeg"},
+			},
+			CreatedAt: now.Add(-1 * time.Minute),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "other_bot", SenderID: "b2", SenderName: "OtherBot", SenderRole: "ignored_bot",
+			Parts:     []model.Part{{Kind: model.PartText, Text: "天气晴"}},
+			CreatedAt: now.Add(-30 * time.Second),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "trig", SenderID: "u3", SenderName: "Carol",
+			MentionedBot: true,
+			Parts:        []model.Part{{Kind: model.PartText, Text: "你是群友么"}},
+			CreatedAt:    now,
+		},
+	}, time.UTC, nil, "trig", 1, 10)
+
+	if strings.Contains(p.Text, "42分钟前的旧问题") {
+		t.Fatalf("expected >15m stale message pruned, got:\n%s", p.Text)
+	}
+	if !strings.Contains(p.Text, "[近期群聊背景]") || !strings.Contains(p.Text, "[当前触发消息]") {
+		t.Fatalf("expected background/trigger visual separation, got:\n%s", p.Text)
+	}
+	if !strings.Contains(p.Text, "[早期@你]") {
+		t.Fatalf("expected earlier @mention downgraded to [早期@你], got:\n%s", p.Text)
+	}
+	if !strings.Contains(p.Text, "[其他Bot] OtherBot(b2): 天气晴") {
+		t.Fatalf("expected ignored_bot passive label, got:\n%s", p.Text)
+	}
+	if len(p.Images) != 0 {
+		t.Fatalf("expected unrelated other-sender image skipped on explicit text-only mention, got %+v", p.Images)
+	}
+	if !strings.Contains(p.Text, "[图片已省略]") {
+		t.Fatalf("expected omitted background image placeholder, got:\n%s", p.Text)
+	}
+
+	// 2. Same-sender recent image followed by explicit @bot text-only mention IS attached with label.
+	pSame := FormatUserTurnWithLimits([]model.Message{
+		{
+			ChannelID: ch, PlatformMsgID: "u3_img", SenderID: "u3", SenderName: "Carol",
+			Parts:     []model.Part{{Kind: model.PartImage, MediaID: "m_self", SHA256: "sha_self", MimeType: "image/png"}},
+			CreatedAt: now.Add(-30 * time.Second),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "trig2", SenderID: "u3", SenderName: "Carol",
+			MentionedBot: true,
+			Parts:        []model.Part{{Kind: model.PartText, Text: "帮我翻译"}},
+			CreatedAt:    now,
+		},
+	}, time.UTC, nil, "trig2", 1, 10)
+	if len(pSame.Images) != 1 || pSame.Images[0].MediaID != "m_self" || !strings.Contains(pSame.Images[0].Label, "Carol") {
+		t.Fatalf("expected same-sender recent image attached with sender label, got %+v", pSame.Images)
+	}
+
+	// 3. Trigger with merged-forward images must NOT pull in unrelated background fox sticker.
+	pFwd := FormatUserTurnWithLimits([]model.Message{
+		{
+			ChannelID: ch, PlatformMsgID: "fox", SenderID: "u1", SenderName: "FoxUser",
+			Parts:     []model.Part{{Kind: model.PartImage, MediaID: "m_fox", SHA256: "sha_fox", MimeType: "image/jpeg"}},
+			CreatedAt: now.Add(-1 * time.Minute),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "fwd_trig", SenderID: "u2", SenderName: "ExamUser",
+			Parts: []model.Part{
+				{Kind: model.PartText, Text: "你会做吗"},
+				{
+					Kind: model.PartForward,
+					Nodes: []model.Part{
+						{Kind: model.PartText, Text: "ExamUser: [转发内图片]"},
+						{Kind: model.PartImage, MediaID: "m_exam", SHA256: "sha_exam", MimeType: "image/jpeg", Text: "ExamUser"},
+					},
+				},
+			},
+			CreatedAt: now,
+		},
+	}, time.UTC, nil, "fwd_trig", 1, 10)
+	if len(pFwd.Images) != 1 || pFwd.Images[0].MediaID != "m_exam" || !strings.Contains(pFwd.Images[0].Label, "合并转发") {
+		t.Fatalf("expected only merged-forward image m_exam attached, got %+v", pFwd.Images)
+	}
+}
+
+func TestPinnedSnapshotIncludesBotIdentity(t *testing.T) {
+	b := NewBuilder(nil, defaultFrameCfgForTest())
+	snap := b.BuildPinnedSnapshot(SnapshotInput{
+		SessionTime: "2026-12-02 周三 上午 10:00",
+		BotIdentity: "群内昵称: 大肥鱼 | 你的 QQ 号(ID): 100000001",
+	})
+	if !strings.Contains(snap, "[Your Identity]\n群内昵称: 大肥鱼 | 你的 QQ 号(ID): 100000001") {
+		t.Fatalf("expected BotIdentity section in pinned snapshot, got:\n%s", snap)
+	}
+}
+
+func TestRehydratePayloadAnchorsImageLabels(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	img.Set(0, 0, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	blob, err := st.Blobs().PutImage(buf.Bytes())
+	if err != nil {
+		t.Fatalf("PutImage: %v", err)
+	}
+	b := NewBuilder(st, defaultFrameCfgForTest())
+	cm, loaded := b.rehydratePayload(StoredFramePayload{
+		Role: "user",
+		Text: "[10:00] Alice(u1): 看看图",
+		Images: []MediaRef{{
+			MediaID:  "m_1",
+			SHA256:   blob.SHA256,
+			MimeType: blob.MimeType,
+			Label:    "来自 Alice, media_id=m_1",
+		}},
+	}, true)
+	if loaded != 1 {
+		t.Fatalf("expected 1 loaded image, got %d", loaded)
+	}
+	parts, ok := cm.Content.([]infer.ContentPart)
+	if !ok || len(parts) != 3 {
+		t.Fatalf("expected 3 content parts (body + caption + image_url), got %+v", cm.Content)
+	}
+	if parts[1].Type != "text" || parts[1].Text != "[附图1: 来自 Alice, media_id=m_1]" || parts[2].Type != "image_url" {
+		t.Fatalf("expected inline image caption anchor before image_url, got %+v", parts)
+	}
+}
+
+func defaultFrameCfgForTest() config.FrameConfig {
+	return config.FrameConfig{
+		InputTokenBudget: 32768,
 	}
 }

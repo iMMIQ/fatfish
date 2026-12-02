@@ -133,7 +133,7 @@ func (t *WebSearchTool) Execute(ctx context.Context, _ ToolContext, args WebSear
 	if err != nil {
 		return ToolResult{}, err
 	}
-	return ToolResult{TextForLLM: netutil.WrapExternalData("web_search:"+eng, out)}, nil
+	return ToolResult{TextForLLM: netutil.WrapExternalData("web_search:"+eng, clipRunes(out, 6000))}, nil
 }
 
 func (t *WebSearchTool) searchBing(ctx context.Context, q string, limit int) (string, error) {
@@ -148,10 +148,11 @@ func (t *WebSearchTool) searchBing(ctx context.Context, q string, limit int) (st
 	}
 	var lines []string
 	doc.Find("li.b_algo").EachWithBreak(func(_ int, s *goquery.Selection) bool {
-		a := s.Find("h2 a")
-		title := strings.TrimSpace(a.Text())
+		a := s.Find("h2 a").First()
+		title := clipRunes(strings.TrimSpace(a.Text()), 160)
 		href, _ := a.Attr("href")
-		snip := strings.TrimSpace(s.Find("p").First().Text())
+		href = clipRunes(strings.TrimSpace(href), 300)
+		snip := clipRunes(strings.TrimSpace(s.Find("p").First().Text()), 300)
 		if title != "" && href != "" {
 			lines = append(lines, fmt.Sprintf("- %s\n  URL: %s\n  %s", title, href, snip))
 		}
@@ -176,12 +177,10 @@ func (t *WebSearchTool) searchBaidu(ctx context.Context, q string, limit int) (s
 	var lines []string
 	doc.Find("div.result, div.c-container").EachWithBreak(func(_ int, s *goquery.Selection) bool {
 		a := s.Find("h3 a").First()
-		title := strings.TrimSpace(a.Text())
+		title := clipRunes(strings.TrimSpace(a.Text()), 160)
 		href, _ := a.Attr("href")
-		snip := strings.TrimSpace(s.Text())
-		if len([]rune(snip)) > 160 {
-			snip = string([]rune(snip)[:160]) + "..."
-		}
+		href = clipRunes(strings.TrimSpace(href), 300)
+		snip := clipRunes(strings.TrimSpace(s.Text()), 220)
 		if title != "" {
 			lines = append(lines, fmt.Sprintf("- %s (%s)\n  %s", title, href, snip))
 		}
@@ -213,7 +212,7 @@ func (t *WebSearchTool) searchGitHub(ctx context.Context, q string, limit int) (
 	}
 	var lines []string
 	for _, it := range parsed.Items {
-		lines = append(lines, fmt.Sprintf("- %s [%s ★%d] %s\n  %s", it.FullName, it.Language, it.Stars, it.HTMLURL, it.Description))
+		lines = append(lines, fmt.Sprintf("- %s [%s ★%d] %s\n  %s", it.FullName, it.Language, it.Stars, clipRunes(it.HTMLURL, 260), clipRunes(strings.TrimSpace(it.Description), 260)))
 	}
 	if len(lines) == 0 {
 		return "(no repositories found)", nil

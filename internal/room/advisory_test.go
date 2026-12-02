@@ -222,6 +222,38 @@ func TestSanitizeReplyMarkdownAndGuideTitle(t *testing.T) {
 	if gotClean := SanitizeReplyMarkdown(leakedOnly); gotClean != "" {
 		t.Fatalf("expected pure leaked synthetic line to sanitize to empty, got %q", gotClean)
 	}
+
+	// Literal \n unescaping outside code/inline backticks/Windows paths, plus short transcript & empty bracket cleanup.
+	escapedChat := `我发啥表情了\n自己吓自己还赖我头上`
+	if gotClean := SanitizeReplyMarkdown(escapedChat); gotClean != "我发啥表情了\n自己吓自己还赖我头上" {
+		t.Fatalf("expected literal \\n unescaped to real newline, got %q", gotClean)
+	}
+	preservedInline := "用 `\\n` 隔开就行，路径 `C:\\new\\a.txt` 或 C:\\new\\b.txt 保持原样"
+	if gotClean := SanitizeReplyMarkdown(preservedInline); gotClean != preservedInline {
+		t.Fatalf("expected inline code and Windows path preserved, got %q", gotClean)
+	}
+	shortTranscript := "[16:13] 镜中： iwara是啥"
+	if gotClean := SanitizeReplyMarkdown(shortTranscript); gotClean != "iwara是啥" {
+		t.Fatalf("expected short leaked transcript prefix stripped, got %q", gotClean)
+	}
+	scheduleLine := "[09:00] 上午：出发去清水寺"
+	if gotClean := SanitizeReplyMarkdown(scheduleLine); gotClean != scheduleLine {
+		t.Fatalf("expected legitimate travel schedule line preserved, got %q", gotClean)
+	}
+	if gotClean := SanitizeReplyMarkdown("[]"); gotClean != "" {
+		t.Fatalf("expected empty brackets sanitized to empty, got %q", gotClean)
+	}
+	if gotClean := SanitizeReplyMarkdown("不是点名我 不插话"); gotClean != "" {
+		t.Fatalf("expected leaked meta-skip line sanitized to empty, got %q", gotClean)
+	}
+
+	// Time-sensitive macro/finance/hotel-tier questions should activate advisory verification mode.
+	if dom := DetectAdvisoryDomainWithPrev("美联储现在还在降息周期吗？", "mention", false, AdvisoryDomainNone); dom != AdvisoryDomainGeneral {
+		t.Fatalf("expected macro rate query to trigger AdvisoryDomainGeneral, got %q", dom)
+	}
+	if dom := DetectAdvisoryDomainWithPrev("上海外滩茂悦现在凯悦几级多少钱一晚", "mention", false, AdvisoryDomainNone); dom != AdvisoryDomainTravel {
+		t.Fatalf("expected hotel tier/price query to trigger AdvisoryDomainTravel, got %q", dom)
+	}
 }
 
 func TestAdvisoryDynamicParamsAndForwardDelivery(t *testing.T) {

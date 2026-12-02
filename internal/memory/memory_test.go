@@ -385,6 +385,23 @@ func TestBuildSnapshotLoadsActiveSpeakerBeyondTop30AndFiltersDirtyEntries(t *tes
 	if !isValidProfileFact("常驻杭州") || !isValidProfileFact("lives in Tokyo") {
 		t.Fatal("expected valid concise profile facts to pass isValidProfileFact")
 	}
+
+	// Legacy dirty English meta-jokes and NSFW noise must be filtered out both on write and during card rendering.
+	dirtyCard := FormatMemberCardWithFamiliarity(model.MemberProfile{
+		MemberID:  "u_dirty",
+		StyleNote: "爱互怼",
+		Jokes: []model.ProfileJoke{
+			{Text: "Repeatedly posting 'Bull is coming' whenever BTC moves"},
+			{Text: "喜欢讲黄段子开车"},
+			{Text: "自称群里首席摸鱼官"},
+		},
+	}, "Dave", "活跃群友")
+	if strings.Contains(dirtyCard, "Bull is coming") || strings.Contains(dirtyCard, "黄段子") {
+		t.Fatalf("expected dirty English/NSFW jokes filtered on render, got %q", dirtyCard)
+	}
+	if !strings.Contains(dirtyCard, "自称群里首席摸鱼官") {
+		t.Fatalf("expected clean Chinese joke retained, got %q", dirtyCard)
+	}
 }
 
 func TestDistillAdaptiveHalvingWindowCapAndEmbedBackfill(t *testing.T) {

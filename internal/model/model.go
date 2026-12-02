@@ -460,6 +460,7 @@ type KVMetric struct {
 // Lives in internal/model so internal/memory does not need to import internal/frame (SPEC §2 DAG).
 type SnapshotInput struct {
 	SessionTime      string // Local date/weekday/period anchor frozen at segment start
+	BotIdentity      string // Immutable bot display name + self platform ID frozen at segment start
 	TravelStatus     string // Optional global bot travel state + local clock + weather + recent micro-diary
 	Lore             []LoreEntry
 	PinnedNotes      []Note

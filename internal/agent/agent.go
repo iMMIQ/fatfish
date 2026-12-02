@@ -23,13 +23,19 @@ import (
 	"github.com/iMMIQ/fatfish/internal/tool"
 )
 
-const maxToolIterations = 6
+const (
+	maxToolIterations  = 6
+	maxToolOutputRunes = 12000
+)
 
 var (
-	stickerMarkerRe       = regexp.MustCompile(`(?i)\[\[\s*sticker\s*[:：]\s*([^\]]+?)\s*\]\]`)
-	singleStickerMarkerRe = regexp.MustCompile(`(?i)\[\s*sticker\s*[:：]\s*([^\[\]\n]{1,40}?)\s*\]`)
-	skipMarkerRe          = regexp.MustCompile(`(?i)\[\[\s*skip\s*\]\]`)
-	externalDataBlockRe   = regexp.MustCompile(`(?is)<external_data[^>]*>.*?</external_data>`)
+	stickerMarkerRe          = regexp.MustCompile(`(?i)\[{2,3}\s*(?:sticker|贴纸|表情包?)\s*[:：]\s*([^\]\n]+?)\s*\]{2,3}`)
+	singleStickerMarkerRe    = regexp.MustCompile(`(?i)\[\s*(?:sticker|贴纸|表情包?)\s*[:：]\s*([^\[\]\n]{1,40}?)\s*\]`)
+	fullwidthStickerMarkerRe = regexp.MustCompile(`(?i)【{1,2}\s*(?:sticker|贴纸|表情包?)\s*[:：]\s*([^】\n]{1,40}?)\s*】{1,2}`)
+	emptyBracketResidueRe    = regexp.MustCompile(`^[\[\]【】\(\)\s]+$`)
+	skipMarkerRe             = regexp.MustCompile(`(?i)\[{1,3}\s*skip\s*\]{1,3}`)
+	leakedSkipNarrationRe    = regexp.MustCompile(`^(?:不是|没|没有)(?:点名|叫|艾特|@)我[，,\s]*(?:不插话|不插嘴|跳过|闭嘴|先潜水|不回复)[。！!]*$`)
+	externalDataBlockRe      = regexp.MustCompile(`(?is)<external_data[^>]*>.*?</external_data>`)
 )
 
 // Runner executes a single LLM turn (with optional multi-step tool calling, parallel read-only tool
@@ -481,7 +487,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			if res.SideEffect != "" {
 				r.log.Info("tool side effect", "channel", in.ChannelID, "tool", call.Function.Name, "effect", res.SideEffect)
 			}
-			outText := res.TextForLLM
+			outText := capToolOutput(res.TextForLLM, maxToolOutputRunes)
 			if len(res.DirectMedia) > 0 {
 				directMedia = append(directMedia, res.DirectMedia...)
 				desc := make([]string, 0, len(res.DirectMedia))
@@ -673,8 +679,8 @@ func isEmptySearchPayload(text string) bool {
 	return false
 }
 
-// ExtractStickerMarker strips optional [[sticker: intent]] (and malformed single-bracket [sticker: intent])
-// markers without extra LLM round-trips.
+// ExtractStickerMarker strips optional [[sticker: intent]] (and malformed 1-3 bracket or Chinese alias
+// markers such as [[[sticker: ...]]], [sticker: ...], [[贴纸：...]]) without extra LLM round-trips.
 func ExtractStickerMarker(s string) (clean string, intent string) {
 	if matches := stickerMarkerRe.FindAllStringSubmatch(s, -1); len(matches) > 0 {
 		intent = strings.TrimSpace(matches[len(matches)-1][1])
@@ -686,16 +692,60 @@ func ExtractStickerMarker(s string) (clean string, intent string) {
 		}
 		s = singleStickerMarkerRe.ReplaceAllString(s, "")
 	}
-	return strings.TrimSpace(s), intent
+	if matches := fullwidthStickerMarkerRe.FindAllStringSubmatch(s, -1); len(matches) > 0 {
+		if intent == "" {
+			intent = strings.TrimSpace(matches[len(matches)-1][1])
+		}
+		s = fullwidthStickerMarkerRe.ReplaceAllString(s, "")
+	}
+	clean = strings.TrimSpace(s)
+	// Strip stray empty bracket residue (e.g. "[]" left behind by malformed "[[[sticker: ...]]").
+	if clean != "" && emptyBracketResidueRe.MatchString(clean) {
+		clean = ""
+	}
+	return clean, intent
 }
 
-// ExtractSkipMarker detects and strips [[skip]] when the model chooses a natural silent close.
+// ExtractSkipMarker detects and strips [[skip]] (and leaked skip-rule self-narration)
+// when the model chooses a natural silent close.
 func ExtractSkipMarker(s string) (clean string, skipped bool) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed != "" && leakedSkipNarrationRe.MatchString(trimmed) {
+		return "", true
+	}
 	if !skipMarkerRe.MatchString(s) {
-		return strings.TrimSpace(s), false
+		return trimmed, false
 	}
 	clean = strings.TrimSpace(skipMarkerRe.ReplaceAllString(s, ""))
+	if clean != "" && emptyBracketResidueRe.MatchString(clean) {
+		clean = ""
+	}
 	return clean, clean == ""
+}
+
+func capToolOutput(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	const closeTag = "</external_data>"
+	trimmed := strings.TrimSpace(s)
+	if strings.HasSuffix(trimmed, closeTag) {
+		rTrim := []rune(trimmed)
+		tagLen := len([]rune(closeTag))
+		keep := maxRunes - tagLen - 48
+		if keep < 200 {
+			keep = 200
+		}
+		if keep > len(rTrim)-tagLen {
+			keep = len(rTrim) - tagLen
+		}
+		return string(rTrim[:keep]) + fmt.Sprintf("\n...(truncated, %d runes total)\n%s", len(r), closeTag)
+	}
+	return string(r[:maxRunes]) + fmt.Sprintf("\n...(truncated, %d runes total)", len(r))
 }
 
 func appendEphemeralHint(msg *infer.ChatMessage, hint string) {
@@ -712,16 +762,14 @@ func appendEphemeralHint(msg *infer.ChatMessage, hint string) {
 		}
 	case []infer.ContentPart:
 		cloned := append([]infer.ContentPart(nil), c...)
-		for i := len(cloned) - 1; i >= 0; i-- {
-			if cloned[i].Type == "text" {
-				if strings.TrimSpace(cloned[i].Text) == "" {
-					cloned[i].Text = hint
-				} else {
-					cloned[i].Text += "\n" + hint
-				}
-				msg.Content = cloned
-				return
+		if n := len(cloned); n > 0 && cloned[n-1].Type == "text" {
+			if strings.TrimSpace(cloned[n-1].Text) == "" {
+				cloned[n-1].Text = hint
+			} else {
+				cloned[n-1].Text += "\n" + hint
 			}
+			msg.Content = cloned
+			return
 		}
 		cloned = append(cloned, infer.ContentPart{Type: "text", Text: hint})
 		msg.Content = cloned

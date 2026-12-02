@@ -313,9 +313,9 @@ func FormatMemberCardWithFamiliarity(p model.MemberProfile, displayName, familia
 	}
 	var ranked []scoredFact
 	for _, f := range p.Facts {
-		if !f.Tentative && f.Confidence >= 0.5 && strings.TrimSpace(f.Text) != "" {
+		if !f.Tentative && f.Confidence >= 0.5 && isValidProfileFact(f.Text) {
 			ranked = append(ranked, scoredFact{
-				text:  f.Text,
+				text:  strings.TrimSpace(f.Text),
 				score: decayedFactScore(f, nowMs),
 			})
 		}
@@ -329,8 +329,23 @@ func FormatMemberCardWithFamiliarity(p model.MemberProfile, displayName, familia
 		}
 	}
 	style := strings.TrimSpace(p.StyleNote)
+	if isEnglishMetaJoke(style) {
+		style = ""
+	}
 	fam := strings.TrimSpace(familiarity)
-	if len(facts) == 0 && len(p.Jokes) == 0 && style == "" && fam == "" {
+	var jokes []string
+	if len(p.Jokes) > 0 {
+		for i := len(p.Jokes) - 1; i >= 0 && len(jokes) < 2; i-- {
+			t := strings.TrimSpace(p.Jokes[i].Text)
+			if t != "" && !isEnglishMetaJoke(t) && !isLowQualityProfileNoise(t) {
+				jokes = append(jokes, t)
+			}
+		}
+		for i, j := 0, len(jokes)-1; i < j; i, j = i+1, j-1 {
+			jokes[i], jokes[j] = jokes[j], jokes[i]
+		}
+	}
+	if len(facts) == 0 && len(jokes) == 0 && style == "" && fam == "" {
 		return ""
 	}
 	label := p.MemberID
@@ -347,20 +362,8 @@ func FormatMemberCardWithFamiliarity(p model.MemberProfile, displayName, familia
 	if len(facts) > 0 {
 		parts = append(parts, strings.Join(facts, "; "))
 	}
-	if len(p.Jokes) > 0 {
-		start := len(p.Jokes) - 2
-		if start < 0 {
-			start = 0
-		}
-		var jokes []string
-		for _, j := range p.Jokes[start:] {
-			if t := strings.TrimSpace(j.Text); t != "" {
-				jokes = append(jokes, t)
-			}
-		}
-		if len(jokes) > 0 {
-			parts = append(parts, "梗: "+strings.Join(jokes, " / "))
-		}
+	if len(jokes) > 0 {
+		parts = append(parts, "梗: "+strings.Join(jokes, " / "))
 	}
 	return fmt.Sprintf("- %s: %s", label, strings.Join(parts, " | "))
 }
@@ -940,13 +943,13 @@ Rules:
 1. Key every participant strictly by their immutable member_id shown in parentheses, NEVER by nickname.
 2. candidate_facts: ONLY enduring personal traits of THAT member expressed as short canonical Chinese tags (<=15 chars, e.g. "常驻杭州", "从事后端开发", "持有希尔顿钻卡", "患有痛风", "喜欢日料/摄影"). STRICTLY FORBIDDEN: third-party news headlines, company/model/product commentary, one-off opinions, stock/crypto prices, single trades, bot commands, or sarcasm/jokes. If a message only comments on external news or tech models, output an empty candidate_facts array.
 3. In summary: when members discuss trips, hotels, restaurants, airlines, visas, or tax-refund pitfalls, keep concrete destination names, specific hotel/shop names, approximate prices, and real pros/cons or pitfall warnings so future travel recall can reuse them.
-4. Separate jokes/sarcasm/shitposting into candidate_jokes or candidate_lore (STRICTLY in concise Chinese, NEVER English meta-commentary); NEVER record sarcasm as candidate_facts.
+4. Separate recurring group jokes/memes into candidate_jokes or candidate_lore (STRICTLY concise Simplified Chinese <=16 chars, NEVER English commentary or one-off low-value banter/vulgar jokes); NEVER record sarcasm as candidate_facts.
 5. Never extract candidate_facts, candidate_jokes, or member_styles for the bot itself or other bots.
 6. candidate_lore: ONLY genuine group-specific slang, inside jokes, or member nicknames (at most 3 items). NEVER record standalone numbers/prices, ordinary dictionary words, universal internet memes (like "V我50", "赤石", "大的要来了"), the bot's own nicknames, or generic product/library names.
-7. For member_styles, capture brief interaction vibe with the group/bot when clear (e.g. "爱互怼的熟人", "爱聊技术的老哥", "话少但爱发图"), at most 12 chars.
+7. For member_styles, capture brief interaction vibe with the group/bot in Simplified Chinese when clear (e.g. "爱互怼的熟人", "爱聊技术的老哥", "话少但爱发图"), at most 12 chars.
 8. Keep arrays compact (at most 5 items each) so the JSON stays concise and valid.
-9. Keep all summaries, facts, jokes, and lore SFW and neutral: if chat contains explicit sexual, vulgar, or politically sensitive details, abstract them neutrally in Chinese (e.g. "成人玩笑", "敏感话题调侃") and NEVER copy explicit sexual/vulgar/political terms verbatim into lore, summary, or facts.
-9. Output ONLY valid compact JSON matching:
+9. Keep all summaries, facts, jokes, and lore strictly SFW and neutral: if chat contains explicit sexual, vulgar, or politically sensitive details, OMIT them from candidate_facts/candidate_jokes/candidate_lore completely and abstract neutrally in summary if needed.
+10. Output ONLY valid compact JSON matching:
 {"topic":"...","summary":"...","participants":[{"id":"...","role_in_topic":"..."}],"notable_quotes":["..."],"candidate_facts":[{"member_id":"...","fact":"...","serious":true}],"candidate_jokes":[{"member_id":"...","joke":"..."}],"member_styles":[{"member_id":"...","style":"..."}],"candidate_lore":[{"term":"...","meaning":"..."}]}`
 
 	resp, err := s.hub.Chat(ctx, role, infer.ChatRequest{
@@ -1061,6 +1064,9 @@ func isValidProfileFact(fact string) bool {
 	}
 	low := strings.ToLower(s)
 	if strings.Contains(low, "http://") || strings.Contains(low, "https://") || strings.Contains(low, "www.") {
+		return false
+	}
+	if isLowQualityProfileNoise(s) {
 		return false
 	}
 	// Reject English multi-word news/quote sentences while allowing short personal tags like "lives in Tokyo".
@@ -1305,9 +1311,14 @@ func isEnglishMetaJoke(s string) bool {
 	if low == "" {
 		return true
 	}
-	if strings.Contains(low, "is likely bait") || strings.Contains(low, "bait or shitpost") ||
-		strings.Contains(low, "exaggerated lore") || strings.Contains(low, "is a joke about") {
-		return true
+	for _, cue := range []string{
+		"is likely bait", "bait or shitpost", "exaggerated lore", "is a joke about",
+		"repeatedly posting", "constantly posting", "joked about", "joking about",
+		"frequently asks", "claiming to be", "pretending to be", "mocking ", "trolling ",
+	} {
+		if strings.Contains(low, cue) {
+			return true
+		}
 	}
 	hanCount := 0
 	asciiLetters := 0
@@ -1318,12 +1329,32 @@ func isEnglishMetaJoke(s string) bool {
 			asciiLetters++
 		}
 	}
-	return hanCount == 0 && asciiLetters >= 35
+	// Reject verbose English-only narrative jokes (>=4 English words or >=30 ASCII letters with 0 Han).
+	return hanCount == 0 && (asciiLetters >= 30 || (asciiLetters >= 16 && len(strings.Fields(low)) >= 4))
+}
+
+func isLowQualityProfileNoise(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return true
+	}
+	if len([]rune(low)) > 48 {
+		return true
+	}
+	for _, bad := range []string{
+		"黄段子", "开车段子", "成人玩笑", "色情", "约炮", "口交", "自慰", "嫖娼", "草逼", "操逼", "牛子", "鸡巴", "jb",
+		"nsfw", "explicit sexual", "vulgar", "shitpost",
+	} {
+		if strings.Contains(low, bad) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) AddProfileJoke(ctx context.Context, ch model.ChannelID, memberID, jokeText string, episodeID int64) error {
 	trimmed := strings.TrimSpace(jokeText)
-	if isEnglishMetaJoke(trimmed) {
+	if isEnglishMetaJoke(trimmed) || isLowQualityProfileNoise(trimmed) {
 		return nil
 	}
 	lk := s.profileLock(ch, memberID)
@@ -1347,6 +1378,10 @@ func (s *Service) AddProfileJoke(ctx context.Context, ch model.ChannelID, member
 
 // UpdateProfileStyle updates the concise interaction vibe note for a channel member.
 func (s *Service) UpdateProfileStyle(ctx context.Context, ch model.ChannelID, memberID, style string) error {
+	trimmed := strings.TrimSpace(style)
+	if isEnglishMetaJoke(trimmed) || isLowQualityProfileNoise(trimmed) {
+		return nil
+	}
 	lk := s.profileLock(ch, memberID)
 	lk.Lock()
 	defer lk.Unlock()
@@ -1355,7 +1390,7 @@ func (s *Service) UpdateProfileStyle(ctx context.Context, ch model.ChannelID, me
 	if err != nil {
 		return err
 	}
-	p.StyleNote = truncateText(strings.TrimSpace(style), 24)
+	p.StyleNote = truncateText(trimmed, 24)
 	return s.store.SaveProfile(ctx, p)
 }
 

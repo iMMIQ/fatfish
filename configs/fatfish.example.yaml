@@ -23,15 +23,19 @@ models:
     api_key: "${LLM_API_KEY}"
     model: "glm-5.4"
     multimodal: true
-    temperature: 0.9
-    presence_penalty: 0.2
+    temperature: 0.72
+    top_p: 0.90
+    presence_penalty: 0.0
+    frequency_penalty: 0.0
     reasoning_effort: "low"
     timeout_sec: 90
   primary_fallback:
     model: "glm-5.3-flash" # Inherits primary base_url/api_key if omitted
     multimodal: true
-    temperature: 0.9
-    presence_penalty: 0.2
+    temperature: 0.72
+    top_p: 0.90
+    presence_penalty: 0.0
+    frequency_penalty: 0.0
     reasoning_effort: "low"
     timeout_sec: 90
   fast:

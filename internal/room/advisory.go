@@ -39,6 +39,7 @@ var (
 	travelTopicKeywords = []string{
 		"旅游", "旅行", "出游", "行程", "路线", "攻略", "景点", "景区", "打卡", "特种兵",
 		"酒店", "民宿", "房晚", "青旅", "度假村", "温泉", "洗浴", "汤泉", "水疗",
+		"凯悦", "万豪", "希尔顿", "洲际", "茂悦", "君悦", "柏悦", "丽思", "康莱德", "华尔道夫",
 		"美食", "好吃的", "必吃", "必吃榜", "餐厅", "饭店", "餐馆", "馆子", "苍蝇馆子", "探店", "夜市", "小吃", "宵夜", "早茶", "特产", "到店",
 		"机票", "航班", "航司", "转机", "连程", "联程", "延误险", "高铁站", "火车站", "机场",
 		"签证", "免签", "落地签", "过境签", "退税", "周游券", "通票", "西瓜卡", "租车", "自驾",
@@ -95,10 +96,25 @@ var (
 	mdUnderscoreRe  = regexp.MustCompile(`__([^_\n]+?)__`)
 	mdQuoteLineRe   = regexp.MustCompile(`^\s*>\s?`)
 
-	// Guard against models echoing synthetic chat-log prefixes ("[12:23] Name(123456): ...") or pseudo-mentions ("[@Name]").
-	leakedTranscriptLineRe = regexp.MustCompile(`^\s*\[\d{1,2}:\d{2}\]\s+[^:\n]{1,60}\((?:\d{5,15}|你自己)\):\s*(.*)$`)
-	leakedSyntheticEventRe = regexp.MustCompile(`^\[(戳了[^\]]*|戳一戳|撤回了[^\]]*|图片[^\]]*|语音[^\]]*|卡片[^\]]*|文件[^\]]*|合并转发[^\]]*)\]$`)
-	leakedBracketMentionRe = regexp.MustCompile(`^\s*\[@[^\]\n]{1,40}\]\s*`)
+	// Time-sensitive macro/finance/hardware-price fact verification topics paired with an ask cue.
+	factVerifyTopicKeywords = []string{
+		"美联储", "降息", "加息", "利率", "cpi", "非农", "汇率", "国债", "通胀",
+		"显卡", "rtx", "pro 6000", "5090", "5080", "4090", "b200", "h100", "h200", "mac mini", "m4",
+		"凯悦", "万豪", "希尔顿", "洲际", "房晚", "等级", "c4", "c5", "c6", "c7", "c8",
+	}
+	factVerifyAskCues = []string{
+		"多少钱", "多少", "什么价", "报价", "现价", "行情", "现在", "最新", "今年", "目前",
+		"周期", "降了吗", "加了吗", "几级", "哪档", "几个点", "起步", "一晚", "怎么查",
+		"是不是", "还在", "还有", "?", "？",
+	}
+
+	// Guard against models echoing synthetic chat-log prefixes ("[12:23] Name(123456): ..." or "[12:23] Name： ...") or pseudo-mentions ("[@Name]").
+	leakedTranscriptLineRe      = regexp.MustCompile(`^\s*\[\d{1,2}:\d{2}\]\s+[^:：\n]{1,60}\((?:\d{5,15}|你自己)\)\s*[:：]\s*(.*)$`)
+	leakedShortTranscriptLineRe = regexp.MustCompile(`^\s*\[\d{1,2}:\d{2}\]\s+([^\s:：\n]{1,18})\s*[:：]\s*(.*)$`)
+	leakedSyntheticEventRe      = regexp.MustCompile(`^\[(戳了[^\]]*|戳一戳|撤回了[^\]]*|图片[^\]]*|语音[^\]]*|卡片[^\]]*|文件[^\]]*|合并转发[^\]]*)\]$`)
+	leakedBracketMentionRe      = regexp.MustCompile(`^\s*\[@[^\]\n]{1,40}\]\s*`)
+	leakedMetaSkipLineRe        = regexp.MustCompile(`^(?:不是|没|没有)(?:点名|叫|艾特|@)我[，,\s]*(?:不插话|不插嘴|跳过|闭嘴|先潜水|不回复)[。！!]*$`)
+	emptyBracketOnlyRe          = regexp.MustCompile(`^[\[\]【】\(\)\s]+$`)
 )
 
 // DetectAdvisoryIntent identifies explicit guide, recommendation, buying-advice, or troubleshooting turns
@@ -191,6 +207,15 @@ func detectFreshAdvisoryDomain(clean, low string, runeLen int) AdvisoryDomain {
 		return AdvisoryDomainGeneral
 	}
 
+	// Time-sensitive macro, finance, hardware-price, or hotel-tier queries route through advisory mode
+	// for lower temperature (0.55) and mandatory web/quote verification.
+	if hasAnySubstr(low, factVerifyTopicKeywords) && hasAnySubstr(low, factVerifyAskCues) {
+		if !isTravelBanter && hasAnySubstr(low, travelTopicKeywords) {
+			return AdvisoryDomainTravel
+		}
+		return AdvisoryDomainGeneral
+	}
+
 	// Long explicit technical/planning question with explicit ask markers.
 	if runeLen >= 22 && strings.ContainsAny(clean, "?？") {
 		for _, cue := range []string{"怎么", "如何", "怎样", "请问", "帮忙", "帮看", "有啥", "有什么", "求"} {
@@ -214,9 +239,10 @@ func hasAnySubstr(s string, list []string) bool {
 	return false
 }
 
-// SanitizeReplyMarkdown removes raw Markdown formatting (**bold**, ### headings, > quotes)
-// and strips leaked chat-log transcript prefixes / synthetic [@Name] markers outside fenced code blocks
-// so QQ chat bubbles and forward cards stay clean plain text.
+// SanitizeReplyMarkdown removes raw Markdown formatting (**bold**, ### headings, > quotes),
+// unescapes literal `\n` sequences outside code blocks/inline code/Windows paths,
+// and strips leaked chat-log transcript prefixes, synthetic [@Name] markers, empty bracket residue,
+// and leaked skip-rule narrations so QQ chat bubbles and FrozenFrames stay clean.
 func SanitizeReplyMarkdown(text string) string {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -225,41 +251,107 @@ func SanitizeReplyMarkdown(text string) string {
 	lines := strings.Split(text, "\n")
 	outLines := make([]string, 0, len(lines))
 	inCode := false
-	for _, ln := range lines {
-		trimmed := strings.TrimSpace(ln)
+	for _, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
 		if strings.HasPrefix(trimmed, "```") {
 			inCode = !inCode
-			outLines = append(outLines, ln)
+			outLines = append(outLines, rawLine)
 			continue
 		}
 		if inCode {
-			outLines = append(outLines, ln)
+			outLines = append(outLines, rawLine)
 			continue
 		}
-		if tm := leakedTranscriptLineRe.FindStringSubmatch(ln); len(tm) == 2 {
-			rest := strings.TrimSpace(tm[1])
-			if rest == "" || leakedSyntheticEventRe.MatchString(rest) {
-				continue
-			}
-			ln = rest
-		}
-		ln = leakedBracketMentionRe.ReplaceAllString(ln, "")
-		if m := mdHeadingLineRe.FindStringSubmatch(ln); len(m) == 2 {
-			heading := strings.TrimSpace(mdBoldRe.ReplaceAllString(m[1], "$1"))
-			if heading != "" {
-				if !strings.HasPrefix(heading, "【") {
-					heading = "【" + heading + "】"
+		// Unescape accidental literal "\n" emitted by models (outside inline `code` and Windows paths)
+		// before per-line sanitization so split lines also run through transcript/markdown guards.
+		subLines := strings.Split(unescapeLiteralNewlines(rawLine), "\n")
+		for _, ln := range subLines {
+			if tm := leakedTranscriptLineRe.FindStringSubmatch(ln); len(tm) == 2 {
+				rest := strings.TrimSpace(tm[1])
+				if rest == "" || leakedSyntheticEventRe.MatchString(rest) {
+					continue
 				}
-				outLines = append(outLines, heading)
+				ln = rest
+			} else if stm := leakedShortTranscriptLineRe.FindStringSubmatch(ln); len(stm) == 3 && !isScheduleLabel(stm[1]) {
+				rest := strings.TrimSpace(stm[2])
+				if rest == "" || leakedSyntheticEventRe.MatchString(rest) {
+					continue
+				}
+				ln = rest
+			}
+			ln = leakedBracketMentionRe.ReplaceAllString(ln, "")
+			if leakedMetaSkipLineRe.MatchString(strings.TrimSpace(ln)) {
 				continue
 			}
+			if m := mdHeadingLineRe.FindStringSubmatch(ln); len(m) == 2 {
+				heading := strings.TrimSpace(mdBoldRe.ReplaceAllString(m[1], "$1"))
+				if heading != "" {
+					if !strings.HasPrefix(heading, "【") {
+						heading = "【" + heading + "】"
+					}
+					outLines = append(outLines, heading)
+					continue
+				}
+			}
+			clean := mdQuoteLineRe.ReplaceAllString(ln, "")
+			clean = mdBoldRe.ReplaceAllString(clean, "$1")
+			clean = mdUnderscoreRe.ReplaceAllString(clean, "$1")
+			outLines = append(outLines, clean)
 		}
-		clean := mdQuoteLineRe.ReplaceAllString(ln, "")
-		clean = mdBoldRe.ReplaceAllString(clean, "$1")
-		clean = mdUnderscoreRe.ReplaceAllString(clean, "$1")
-		outLines = append(outLines, clean)
 	}
-	return strings.TrimSpace(strings.Join(outLines, "\n"))
+	res := strings.TrimSpace(strings.Join(outLines, "\n"))
+	if res == "" || emptyBracketOnlyRe.MatchString(res) {
+		return ""
+	}
+	return res
+}
+
+func isScheduleLabel(s string) bool {
+	switch strings.TrimSpace(s) {
+	case "上午", "下午", "中午", "晚上", "傍晚", "清晨", "凌晨", "出发", "抵达", "入住", "退房", "午餐", "晚餐", "早餐", "交通", "路线", "行程", "景点", "酒店":
+		return true
+	}
+	return false
+}
+
+// unescapeLiteralNewlines converts accidental literal `\n` sequences in plain chat text into real
+// newlines while preserving inline backtick code spans (e.g. `` `\n` ``), escaped `\\n`, and Windows paths (`C:\new`).
+func unescapeLiteralNewlines(line string) string {
+	if !strings.Contains(line, `\n`) {
+		return line
+	}
+	var b strings.Builder
+	b.Grow(len(line))
+	inBacktick := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if ch == '`' {
+			inBacktick = !inBacktick
+			b.WriteByte(ch)
+			continue
+		}
+		if !inBacktick && ch == '\\' && i+1 < len(line) && line[i+1] == 'n' {
+			// Skip already-escaped \\n
+			if i > 0 && line[i-1] == '\\' {
+				b.WriteByte(ch)
+				continue
+			}
+			// Skip Windows drive paths like C:\new or \node_modules when followed by lowercase ASCII word + backslash
+			if i >= 2 && line[i-1] == ':' && ((line[i-2] >= 'A' && line[i-2] <= 'Z') || (line[i-2] >= 'a' && line[i-2] <= 'z')) {
+				b.WriteByte(ch)
+				continue
+			}
+			if i+2 < len(line) && line[i+2] >= 'a' && line[i+2] <= 'z' && strings.Contains(line[i+2:], `\`) {
+				b.WriteByte(ch)
+				continue
+			}
+			b.WriteByte('\n')
+			i++ // consume 'n'
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
 }
 
 // ExtractGuideTitle derives a concise forward-card title from the guide text (e.g. "大肥鱼 · 关西4日攻略"),
