@@ -212,8 +212,15 @@ func (m *Manager) ActiveChannels() []model.ChannelID {
 // segment_idle_minutes while their channel is idle, eliminating the 1-6s inline summary wait
 // on the next user message.
 func (m *Manager) PrecloseIdleSegments(ctx context.Context, now time.Time) int {
+	return len(m.PrecloseIdleSegmentsDetailed(ctx, now))
+}
+
+// PrecloseIdleSegmentsDetailed closes idle open segments and returns the closed channel IDs.
+// Empty 0-frame segments (e.g. from skipped/failed turns) are pruned directly without wasting
+// summary or online-distill calls.
+func (m *Manager) PrecloseIdleSegmentsDetailed(ctx context.Context, now time.Time) []model.ChannelID {
 	if m.store == nil || m.cfgMgr == nil || m.draining.Load() {
-		return 0
+		return nil
 	}
 	cfg := m.cfgMgr.Get()
 	idleMins := cfg.Frame.SegmentIdleMinutes
@@ -223,9 +230,9 @@ func (m *Manager) PrecloseIdleSegments(ctx context.Context, now time.Time) int {
 	idleCutoff := now.Add(-time.Duration(idleMins) * time.Minute)
 	segs, err := m.store.ListIdleOpenSegments(ctx, idleCutoff, 10)
 	if err != nil || len(segs) == 0 {
-		return 0
+		return nil
 	}
-	closedCount := 0
+	var closedChs []model.ChannelID
 	for _, seg := range segs {
 		if ctx.Err() != nil || m.draining.Load() {
 			break
@@ -236,6 +243,13 @@ func (m *Manager) PrecloseIdleSegments(ctx context.Context, now time.Time) int {
 		if r != nil && r.turnBusy.Load() {
 			continue
 		}
+		if fcnt, ferr := m.store.CountSegmentFrames(ctx, seg.ID); ferr == nil && fcnt == 0 {
+			deleted, _ := m.store.DeleteEmptySegment(ctx, seg.ChannelID, seg.ID)
+			if !deleted {
+				_ = m.store.CloseSegment(ctx, seg.ID, "")
+			}
+			continue
+		}
 		sumCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		summary := m.generateSegmentSummary(sumCtx, seg)
 		cancel()
@@ -243,14 +257,14 @@ func (m *Manager) PrecloseIdleSegments(ctx context.Context, now time.Time) int {
 			continue
 		}
 		seg.SummaryText = summary
-		closedCount++
+		closedChs = append(closedChs, seg.ChannelID)
 		m.wg.Add(1)
 		go func(cseg *store.SegmentRecord) {
 			defer m.wg.Done()
 			m.summarizeClosedSegment(cseg)
 		}(seg)
 	}
-	return closedCount
+	return closedChs
 }
 
 // Drain stops accepting new events and waits up to timeout for in-flight turns, deliveries,
@@ -833,9 +847,17 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 			!(r.mgr.policy != nil && r.mgr.policy.IsMentionOnly(r.ch)) &&
 			!(r.pendingTrigger != nil && !r.pendingTrigger.proactive) {
 			var previews []string
+			var previewPlatforms []string
+			seenPlat := make(map[string]struct{}, len(fresh))
 			for _, item := range fresh {
 				if t := strings.TrimSpace(item.previewText); t != "" {
 					previews = append(previews, t)
+					if p := strings.TrimSpace(item.platform); p != "" {
+						if _, dup := seenPlat[p]; !dup {
+							seenPlat[p] = struct{}{}
+							previewPlatforms = append(previewPlatforms, p)
+						}
+					}
 				}
 			}
 			linkCooldownOK := r.lastLinkProactive.IsZero() || now.Sub(r.lastLinkProactive) >= time.Duration(cfg.LinkParser.CooldownSec)*time.Second
@@ -903,6 +925,7 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 						var pid string
 						var serr error
 						deliveredAsCard := false
+						previewStart := time.Now()
 						if cardTarget != nil && strings.TrimSpace(cfg.Tools.ChartFontPath) != "" {
 							var coverBytes []byte
 							if cardTarget.CoverURL != "" && r.mgr.parser != nil {
@@ -948,7 +971,13 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 							}
 							_ = r.mgr.store.AppendMessage(r.mgr.shutdownCtx, &bm)
 							botMsg = &bm
-							r.mgr.log.Info("link preview sent", "channel", r.ch, "count", len(previews), "card", deliveredAsCard)
+							r.mgr.log.Info("link preview sent",
+								"channel", r.ch,
+								"count", len(previews),
+								"platforms", strings.Join(previewPlatforms, ","),
+								"card", deliveredAsCard,
+								"elapsed_ms", time.Since(previewStart).Milliseconds(),
+							)
 						} else {
 							r.mgr.log.Warn("link preview send failed", "channel", r.ch, "err", serr)
 						}
@@ -2590,7 +2619,9 @@ func (r *Room) runTurnWorker(
 			if r.mgr.tr != nil && trig.msg.PlatformMsgID != "" && emoji != "" {
 				if err := r.mgr.tr.SendReaction(ctx, r.ch, trig.msg.PlatformMsgID, emoji); errors.Is(err, transport.ErrRiskMuted) {
 					r.engageMuteWithErr(ctx, cfg, err)
-				} else if err == nil {
+				} else if err != nil {
+					r.mgr.log.Warn("proactive gate reaction failed", "channel", r.ch, "emoji", emoji, "err", err)
+				} else {
 					outcome.proactiveActed = true
 					outcome.proactiveReactEmoji = emoji
 					outcome.proactiveReactTarget = trig.msg.SenderName
@@ -2740,7 +2771,21 @@ func (r *Room) runTurnWorker(
 
 	// Graceful natural silence when the model outputs [[skip]] with no text/media/sticker.
 	if out.Skipped && out.Text == "" && len(out.DirectMedia) == 0 && out.StickerIntent == "" {
-		r.mgr.log.Info("turn skipped gracefully", "channel", r.ch, "trigger", trig.kind)
+		r.mgr.log.Info("turn skipped gracefully",
+			"channel", r.ch,
+			"trigger", trig.kind,
+			"solo_monologue", trig.soloMonologue,
+			"seg_id", seg.ID,
+			"prompt_tok", out.Stats.PromptTokens,
+			"cached_tok", out.Stats.CachedTokens,
+			"latency_ms", out.Stats.TotalLatencyMs,
+		)
+		// Avoid leaving an empty 0-frame shell segment open when a brand-new segment skipped immediately.
+		if seg.ID != lastSegID && r.mgr.store != nil {
+			if deleted, _ := r.mgr.store.DeleteEmptySegment(ctx, r.ch, seg.ID); deleted {
+				outcome.segID = lastSegID
+			}
+		}
 		if trig.kind == "thread" {
 			outcome.skippedThread = true
 		}
@@ -3235,6 +3280,7 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 	}
 	logArgs := []any{
 		"channel", r.ch,
+		"seg_id", seg.ID,
 		"trigger", trig.kind,
 		"advisory", plan.Advisory,
 		"status", status,
@@ -3250,6 +3296,12 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 		"bubbles", len(sent),
 		"forward", len(plan.ForwardNodes) >= 2,
 		"sticker", plan.StickerIntent != "",
+	}
+	if stats.FirstMissReason != "" {
+		logArgs = append(logArgs, "miss_reason", stats.FirstMissReason)
+	}
+	if stats.ToolErrors > 0 {
+		logArgs = append(logArgs, "tool_errs", stats.ToolErrors)
 	}
 	if deliveryErr != nil {
 		logArgs = append(logArgs, "err", deliveryErr.Error())
@@ -3355,10 +3407,10 @@ func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *con
 		if len(trig.recentReactEmojis) > 0 {
 			recentHint = "\n近期本群刚贴过的表情ID（绝不要重复使用最近用过的ID，尤其禁止连续刷 182）：" + strings.Join(trig.recentReactEmojis, ", ")
 		}
-		gatePrompt = fmt.Sprintf(`你是群友“%s”，正在潜水看群聊。判断对最新一条消息应该怎么反应，核心原则是“默认潜水、有好梗再冒泡、拒绝机械贴笑哭”：
-- "ignore"：默认首选！普通灌水、日常闲聊、行情播报、别人正在互怼或你刚发过言，保持潜水。
+		gatePrompt = fmt.Sprintf(`你是群友“%s”，正在潜水看群聊。判断对最新一条消息应该怎么反应，核心原则是“默认潜水、有梗再冒泡、善用无声贴表情”：
+- "ignore"：默认首选！普通灌水、常规闲聊、行情播报、别人正在私聊或你刚发过言，保持潜水。
 - "reply"：当真的有极佳接梗/吐槽/反击点，或大家聊得很热且你顺口接一句 2~10 字短评会很有意思时选择（不要打断别人明显在 @ 别人的对话）。
-- "react"：极克制使用！仅当内容特别适合无声表态且不值得打字时才选；切忌逢消息就贴笑哭 182，更不要把该 ignore 的普通消息凑数改成 react。
+- "react"：当消息有槽点、笑点、吃瓜点、离谱反转、晒图/分享好东西或气氛很热，不值得打字但顺手贴一个贴合语境的 QQ 表情表态很像活人时选择！优先按语境选用 271(吃瓜)/179(doge)/357(裂开)/76(赞)/424(热闹)/66(爱心)，切忌机械连刷 182(笑哭)。
 
 若选 "react"，emoji_id 必须从以下数字 ID 中选一个：
 271(吃瓜), 179(doge/狗头), 357(裂开/无语), 76(赞), 424(续火/热闹), 66(爱心), 181(戳一戳), 319(比心), 182(笑哭，仅真正爆笑时偶尔用)%s

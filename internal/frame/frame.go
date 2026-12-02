@@ -691,10 +691,11 @@ func FormatUserTurnWithLimits(msgs []model.Message, loc *time.Location, newMembe
 
 func (b *Builder) rehydratePayload(p StoredFramePayload, includeImages bool) (infer.ChatMessage, int) {
 	cm := infer.ChatMessage{
-		Role:       p.Role,
-		ToolCalls:  p.ToolCalls,
-		ToolCallID: p.ToolCallID,
-		Name:       p.Name,
+		Role:             p.Role,
+		ReasoningContent: p.ReasoningContent,
+		ToolCalls:        p.ToolCalls,
+		ToolCallID:       p.ToolCallID,
+		Name:             p.Name,
 	}
 	if !includeImages || len(p.Images) == 0 || b.store == nil {
 		cm.Content = p.Text
@@ -731,6 +732,9 @@ func (b *Builder) rehydratePayload(p StoredFramePayload, includeImages bool) (in
 
 func estimatePayloadTextTokens(p StoredFramePayload) int {
 	raw := EstimateTextTokens(p.Text)
+	if p.ReasoningContent != "" {
+		raw += EstimateTextTokens(p.ReasoningContent)
+	}
 	for _, tc := range p.ToolCalls {
 		raw += EstimateTextTokens(tc.Function.Name + tc.Function.Arguments)
 	}

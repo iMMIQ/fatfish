@@ -1362,3 +1362,59 @@ link_parser:
 		t.Fatalf("expected explicit @bot to trigger kind=mention, got arm=%v trig=%+v", arm, r.pendingTrigger)
 	}
 }
+
+func TestPrecloseIdleSegmentsPrunesEmptyShellAndReturnsNonEmptyChannels(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	yamlCfg := `data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "Asia/Shanghai"
+frame:
+  segment_idle_minutes: 30
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfgMgr, err := config.NewManager(cfgPath, policy.ValidateConfig)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	st, err := store.Open(dir, 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st})
+	ctx := context.Background()
+	oldTime := time.Now().Add(-2 * time.Hour)
+
+	chEmpty := model.MakeChannelID("onebot", "1", model.ChannelGroup, "801")
+	chActive := model.MakeChannelID("onebot", "1", model.ChannelGroup, "802")
+	_, _ = st.EnsureChannel(ctx, chEmpty)
+	_, _ = st.EnsureChannel(ctx, chActive)
+
+	emptySeg := &store.SegmentRecord{ChannelID: chEmpty, Epoch: 1, ScopeHash: "s", PinnedSnapshot: "snap", CreatedAt: oldTime, LastActiveAt: oldTime}
+	if err := st.CreateSegment(ctx, emptySeg); err != nil {
+		t.Fatalf("CreateSegment empty: %v", err)
+	}
+	activeSeg := &store.SegmentRecord{ChannelID: chActive, Epoch: 1, ScopeHash: "s", PinnedSnapshot: "snap", CreatedAt: oldTime, LastActiveAt: oldTime}
+	if err := st.CreateSegment(ctx, activeSeg); err != nil {
+		t.Fatalf("CreateSegment active: %v", err)
+	}
+	if err := st.CommitTurnFrames(ctx, activeSeg.ID, -1, []store.FrameRecord{{
+		SegmentID: activeSeg.ID, ChannelID: chActive, Role: "user", PayloadJSON: `{"role":"user","text":"hello"}`, EstTokens: 10, CreatedAt: oldTime,
+	}}, oldTime); err != nil {
+		t.Fatalf("CommitTurnFrames: %v", err)
+	}
+
+	closedChs := mgr.PrecloseIdleSegmentsDetailed(ctx, time.Now())
+	if len(closedChs) != 1 || closedChs[0] != chActive {
+		t.Fatalf("expected only non-empty channel closed, got %v", closedChs)
+	}
+	if _, err := st.GetSegment(ctx, emptySeg.ID); err == nil {
+		t.Fatalf("expected empty 0-frame idle segment #%d to be pruned", emptySeg.ID)
+	}
+	if got, err := st.GetSegment(ctx, activeSeg.ID); err != nil || got.ClosedAt.IsZero() {
+		t.Fatalf("expected active segment #%d to be closed, got %+v err=%v", activeSeg.ID, got, err)
+	}
+}

@@ -272,11 +272,20 @@ func (c *Client) runLoop(ctx context.Context, onMessage func(*model.Message)) {
 	}
 }
 
+const (
+	wsPingInterval = 30 * time.Second
+	wsPongTimeout  = 90 * time.Second
+)
+
 func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, onMessage func(*model.Message)) {
+	_ = conn.SetReadDeadline(time.Now().Add(wsPongTimeout))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(wsPongTimeout))
+	})
 	pingDone := make(chan struct{})
 	defer close(pingDone)
 	go func() {
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(wsPingInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -303,6 +312,7 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, onMessage f
 			}
 			return
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(wsPongTimeout))
 		c.handleFrame(payload, onMessage)
 	}
 }

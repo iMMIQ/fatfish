@@ -669,8 +669,14 @@ type EpisodeExtraction struct {
 	} `json:"candidate_lore"`
 }
 
-// PartitionWindows groups messages into meaningful conversational episodes separated by >maxGap silence
-// or >=maxMsgs valid messages, skipping noisy short fragments (<minMsgs) and media-only spam windows.
+const (
+	maxDistillMsgRunes        = 500
+	maxDistillTranscriptRunes = 14000
+)
+
+// PartitionWindows groups messages into meaningful conversational episodes separated by >maxGap silence,
+// >=maxMsgs valid messages, or transcript length exceeding maxDistillTranscriptRunes, skipping noisy
+// short fragments (<minMsgs) and media-only spam windows.
 func PartitionWindows(msgs []model.Message, maxGap time.Duration, maxMsgs, minMsgs int) [][]model.Message {
 	if maxGap <= 0 {
 		maxGap = 30 * time.Minute
@@ -703,12 +709,14 @@ func PartitionWindows(msgs []model.Message, maxGap time.Duration, maxMsgs, minMs
 	var windows [][]model.Message
 	var cur []model.Message
 	curText := 0
+	curRunes := 0
 	flush := func() {
 		if len(cur) >= minMsgs && curText >= minTextMsgs {
 			windows = append(windows, cur)
 		}
 		cur = nil
 		curText = 0
+		curRunes = 0
 	}
 	for _, m := range msgs {
 		txt := strings.TrimSpace(m.PlainText())
@@ -716,13 +724,19 @@ func PartitionWindows(msgs []model.Message, maxGap time.Duration, maxMsgs, minMs
 		if len([]rune(txt)) <= 1 && len(m.Parts) == 1 && m.Parts[0].Kind == model.PartText {
 			continue
 		}
+		msgRunes := len([]rune(txt))
+		if msgRunes > maxDistillMsgRunes {
+			msgRunes = maxDistillMsgRunes
+		}
+		msgRunes += 32 // timestamp + sender header overhead
 		if len(cur) > 0 {
 			gap := m.CreatedAt.Sub(cur[len(cur)-1].CreatedAt)
-			if gap > maxGap || len(cur) >= maxMsgs {
+			if gap > maxGap || len(cur) >= maxMsgs || (len(cur) >= minMsgs && curRunes+msgRunes > maxDistillTranscriptRunes) {
 				flush()
 			}
 		}
 		cur = append(cur, m)
+		curRunes += msgRunes
 		if hasSubstantiveText(m) {
 			curText++
 		}
@@ -776,6 +790,7 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 
 	var mu sync.Mutex
 	created := 0
+	doneWins := 0
 	winDone := make([]bool, len(windows))
 	contiguousIdx := 0
 	var contiguousSeq int64 = afterSeq
@@ -786,7 +801,7 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 		winNo := idx + 1
 		totalWins := len(windows)
 		g.Go(func() error {
-			ep, err := s.distillWindowWithRetry(gctx, ch, win, role)
+			nCreated, err := s.distillWindowAdaptive(gctx, ch, win, role, 0)
 			if err != nil {
 				if errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
 					s.log.Warn("distill aborted: upstream capacity or circuit unavailable", "channel", ch, "window", winNo, "err", err)
@@ -799,7 +814,8 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 				return nil
 			}
 			mu.Lock()
-			created++
+			created += nCreated
+			doneWins++
 			winDone[winIdx] = true
 			for contiguousIdx < len(windows) && winDone[contiguousIdx] {
 				endSeq := windows[contiguousIdx][len(windows[contiguousIdx])-1].Seq
@@ -808,12 +824,11 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 				}
 				contiguousIdx++
 			}
-			_ = ep
-			if created%10 == 0 || winNo == totalWins {
+			if doneWins%10 == 0 || winNo == totalWins {
 				if contiguousSeq > afterSeq {
 					_ = s.store.SetDistillCheckpoint(ctx, ch, contiguousSeq)
 				}
-				s.log.Info("distill progress", "channel", ch, "done", created, "total_windows", totalWins, "checkpoint_seq", contiguousSeq)
+				s.log.Info("distill progress", "channel", ch, "done", doneWins, "created", created, "total_windows", totalWins, "checkpoint_seq", contiguousSeq)
 			}
 			mu.Unlock()
 			return nil
@@ -829,8 +844,31 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 	return created, nil
 }
 
+// distillWindowAdaptive runs distillWindowWithRetry and halves oversized windows when the local
+// inference server reports single-request device memory exhaustion, avoiding global breaker trips.
+func (s *Service) distillWindowAdaptive(ctx context.Context, ch model.ChannelID, win []model.Message, role string, depth int) (int, error) {
+	ep, err := s.distillWindowWithRetry(ctx, ch, win, role)
+	if err == nil {
+		if ep != nil {
+			return 1, nil
+		}
+		return 0, nil
+	}
+	if infer.IsDeviceMemoryExceeded(err) && len(win) >= 4 && depth < 2 && ctx.Err() == nil {
+		mid := len(win) / 2
+		s.log.Warn("distill window exceeded device memory, splitting in half", "channel", ch, "msgs", len(win), "depth", depth+1)
+		n1, err1 := s.distillWindowAdaptive(ctx, ch, win[:mid], role, depth+1)
+		if err1 != nil {
+			return n1, err1
+		}
+		n2, err2 := s.distillWindowAdaptive(ctx, ch, win[mid:], role, depth+1)
+		return n1 + n2, err2
+	}
+	return 0, err
+}
+
 // distillWindowWithRetry retries transient network/decode errors once, but aborts immediately
-// on open circuit or HTTP 503 capacity exhaustion instead of hammering an overloaded local GPU.
+// on open circuit, HTTP 503 capacity exhaustion, or single-request device memory overflow.
 func (s *Service) distillWindowWithRetry(ctx context.Context, ch model.ChannelID, win []model.Message, role string) (*model.Episode, error) {
 	const maxAttempts = 2
 	var lastErr error
@@ -843,7 +881,7 @@ func (s *Service) distillWindowWithRetry(ctx context.Context, ch model.ChannelID
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
+		if errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) || infer.IsDeviceMemoryExceeded(err) {
 			return nil, err
 		}
 		if attempt == maxAttempts {
@@ -896,7 +934,7 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 			distillMsgs = filtered
 		}
 	}
-	transcript := formatMessages(distillMsgs)
+	transcript := truncateText(formatMessages(distillMsgs), maxDistillTranscriptRunes+2000)
 	sysPrompt := `Extract a concise structured JSON summary of this chat episode STRICTLY in Simplified Chinese (keep English only for proper acronyms/tickers).
 Rules:
 1. Key every participant strictly by their immutable member_id shown in parentheses, NEVER by nickname.
@@ -950,10 +988,14 @@ Rules:
 	var embedBlob []byte
 	var rawVec []float32
 	if s.hub != nil {
-		if embs, err := s.hub.Embed(ctx, []string{ep.Topic + "\n" + ep.Summary}); err == nil && len(embs) == 1 && len(embs[0]) == s.dim {
+		embs, embErr := s.hub.Embed(ctx, []string{ep.Topic + "\n" + ep.Summary})
+		if embErr == nil && len(embs) == 1 && len(embs[0]) == s.dim {
 			rawVec = embs[0]
 			vec.NormalizeInPlace(rawVec)
 			embedBlob = vec.EncodeFloat16(rawVec)
+		} else {
+			s.log.Warn("episode embed failed during distill; will backfill later",
+				"channel", ch, "start_seq", ep.StartSeq, "end_seq", ep.EndSeq, "err", embErr)
 		}
 	}
 	if err := s.store.SaveEpisode(ctx, ep, embedBlob); err != nil {
@@ -1349,6 +1391,54 @@ func (s *Service) ReindexEmbeddings(ctx context.Context) (int, error) {
 	return s.LoadIndex(ctx)
 }
 
+// BackfillMissingEmbeddings embeds up to limit episodes lacking valid float16 embeddings
+// and upserts them directly into the live per-channel RAM indices without full index reloads.
+func (s *Service) BackfillMissingEmbeddings(ctx context.Context, limit int) (int, error) {
+	if s.hub == nil || s.store == nil {
+		return 0, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	missing, err := s.store.EpisodesMissingEmbed(ctx, s.dim*2, limit)
+	if err != nil || len(missing) == 0 {
+		return 0, err
+	}
+	texts := make([]string, len(missing))
+	for i, ep := range missing {
+		texts[i] = ep.Topic + "\n" + ep.Summary
+	}
+	embs, err := s.hub.Embed(ctx, texts)
+	if err != nil {
+		return 0, err
+	}
+	filled := 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, ep := range missing {
+		if i >= len(embs) || len(embs[i]) != s.dim {
+			continue
+		}
+		rawVec := embs[i]
+		vec.NormalizeInPlace(rawVec)
+		if uerr := s.store.UpdateEpisodeEmbed(ctx, ep.ID, vec.EncodeFloat16(rawVec)); uerr != nil {
+			continue
+		}
+		idx := s.epIndices[ep.ChannelID]
+		if idx == nil {
+			idx = vec.NewFlatF16Index(s.dim, 0.0)
+			s.epIndices[ep.ChannelID] = idx
+		}
+		idx.Upsert(episodeKey(ep.ID), rawVec)
+		s.epLoadedCnt++
+		if ep.ID > s.epLoadedMaxID {
+			s.epLoadedMaxID = ep.ID
+		}
+		filled++
+	}
+	return filled, nil
+}
+
 func episodeKey(id int64) string { return "ep:" + strconv.FormatInt(id, 10) }
 
 func parseEpisodeKey(k string) (int64, error) {
@@ -1358,10 +1448,11 @@ func parseEpisodeKey(k string) (int64, error) {
 func formatMessages(msgs []model.Message) string {
 	lines := make([]string, 0, len(msgs))
 	for _, m := range msgs {
-		txt := m.PlainText()
+		txt := strings.TrimSpace(m.PlainText())
 		if txt == "" {
 			continue
 		}
+		txt = truncateText(txt, maxDistillMsgRunes)
 		lines = append(lines, fmt.Sprintf("[%s] %s(%s): %s", m.CreatedAt.Format("2006-01-02 15:04"), m.SenderName, m.SenderID, txt))
 	}
 	return strings.Join(lines, "\n")

@@ -34,6 +34,18 @@ type MemoryHooks interface {
 	ReloadIndex(ctx context.Context) (int, error)
 }
 
+// episodeEmbedBackfiller is an optional extension implemented by memory.Service
+// to heal episodes whose embedding call failed transiently during local GPU contention.
+type episodeEmbedBackfiller interface {
+	BackfillMissingEmbeddings(ctx context.Context, limit int) (int, error)
+}
+
+// detailedSegmentHooks is an optional extension implemented by room.Manager
+// returning the specific channels whose idle segments were closed for clearer logs.
+type detailedSegmentHooks interface {
+	PrecloseIdleSegmentsDetailed(ctx context.Context, now time.Time) []model.ChannelID
+}
+
 // ChannelFilter restricts background memory maintenance to enabled channels.
 type ChannelFilter interface {
 	ChannelAllowed(ch model.ChannelID) bool
@@ -348,10 +360,50 @@ func (s *Scheduler) Start(ctx context.Context) {
 			go func(t time.Time) {
 				defer wg.Done()
 				defer s.segBusy.Store(false)
+				if det, ok := sh.(detailedSegmentHooks); ok {
+					if chs := det.PrecloseIdleSegmentsDetailed(ctx, t); len(chs) > 0 {
+						names := make([]string, len(chs))
+						for i, c := range chs {
+							names[i] = string(c)
+						}
+						s.log.Info("preclosed idle segments in background", "count", len(chs), "channels", strings.Join(names, ","))
+					}
+					return
+				}
 				if n := sh.PrecloseIdleSegments(ctx, t); n > 0 {
 					s.log.Info("preclosed idle segments in background", "count", n)
 				}
 			}(ts)
+		}
+	}
+
+	const (
+		distillRetryDelay = 12 * time.Minute
+		maxDistillRetries = 3
+	)
+	distillRetrySig := make(chan struct{}, 1)
+	var distillRetryTimer *time.Timer
+	var distillRetryCh <-chan time.Time
+	distillRetriesInHour := 0
+	defer func() {
+		if distillRetryTimer != nil {
+			distillRetryTimer.Stop()
+		}
+	}()
+
+	launchDistill := func() {
+		if s.distillBusy.CompareAndSwap(false, true) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer s.distillBusy.Store(false)
+				if aborted := s.runIncrementalDistill(ctx); aborted && ctx.Err() == nil {
+					select {
+					case distillRetrySig <- struct{}{}:
+					default:
+					}
+				}
+			}()
 		}
 	}
 
@@ -384,14 +436,26 @@ func (s *Scheduler) Start(ctx context.Context) {
 				}(now)
 			}
 		case <-distillTicker.C:
-			if s.distillBusy.CompareAndSwap(false, true) {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					defer s.distillBusy.Store(false)
-					s.RunIncrementalDistill(ctx)
-				}()
+			distillRetriesInHour = 0
+			if distillRetryTimer != nil {
+				distillRetryTimer.Stop()
+				distillRetryCh = nil
 			}
+			launchDistill()
+		case <-distillRetrySig:
+			if distillRetriesInHour < maxDistillRetries && distillRetryCh == nil {
+				distillRetriesInHour++
+				if distillRetryTimer == nil {
+					distillRetryTimer = time.NewTimer(distillRetryDelay)
+				} else {
+					distillRetryTimer.Reset(distillRetryDelay)
+				}
+				distillRetryCh = distillRetryTimer.C
+				s.log.Info("scheduled short retry for interrupted incremental distill", "attempt", distillRetriesInHour, "retry_in", distillRetryDelay.String())
+			}
+		case <-distillRetryCh:
+			distillRetryCh = nil
+			launchDistill()
 		case now := <-maintTicker.C:
 			if s.maintBusy.CompareAndSwap(false, true) {
 				wg.Add(1)
@@ -409,19 +473,41 @@ func (s *Scheduler) Start(ctx context.Context) {
 // and incrementally distills new messages sequentially across allowed channels to avoid
 // unified-memory contention on local inference servers, aborting promptly on open circuit.
 func (s *Scheduler) RunIncrementalDistill(ctx context.Context) {
+	_ = s.runIncrementalDistill(ctx)
+}
+
+func (s *Scheduler) runIncrementalDistill(ctx context.Context) (abortedCapacity bool) {
 	if s.memHooks == nil {
-		return
+		return false
 	}
 	if n, err := s.memHooks.ReloadIndex(ctx); err == nil {
 		s.log.Info("reloaded episode vector index", "count", n)
 	}
+	// Opportunistically backfill any episodes whose embedding failed transiently during GPU contention.
+	if bf, ok := s.memHooks.(episodeEmbedBackfiller); ok && (s.hub == nil || !s.hub.IsCircuitOpen("embed")) {
+		if filled, err := bf.BackfillMissingEmbeddings(ctx, 20); err == nil && filled > 0 {
+			s.log.Info("backfilled missing episode embeddings", "count", filled)
+		}
+	}
 	if s.hub != nil && s.hub.IsCircuitOpen("distill") {
-		s.log.Warn("skipping hourly incremental distill: distill circuit breaker is open")
-		return
+		// If the breaker cooldown is almost over (<=45s), wait briefly instead of dropping an entire hour.
+		if rem := s.hub.CircuitRemaining("distill"); rem > 0 && rem <= 45*time.Second {
+			wait := rem + time.Second
+			s.log.Info("waiting briefly for distill circuit cooldown before hourly run", "wait_ms", wait.Milliseconds())
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return false
+			}
+		}
+		if s.hub.IsCircuitOpen("distill") {
+			s.log.Warn("skipping hourly incremental distill: distill circuit breaker is open")
+			return true
+		}
 	}
 	chs, err := s.store.ListChannels(ctx)
 	if err != nil {
-		return
+		return false
 	}
 	var total int
 	for _, c := range chs {
@@ -437,6 +523,7 @@ func (s *Scheduler) RunIncrementalDistill(ctx context.Context) {
 		if err != nil {
 			if errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
 				s.log.Warn("stopping hourly incremental distill: distill capacity/circuit unavailable", "channel", chID, "err", err)
+				abortedCapacity = true
 				break
 			}
 			s.log.Warn("incremental distill failed", "channel", chID, "err", err)
@@ -445,6 +532,7 @@ func (s *Scheduler) RunIncrementalDistill(ctx context.Context) {
 	if total > 0 {
 		s.log.Info("hourly incremental distill finished", "new_episodes", total)
 	}
+	return abortedCapacity
 }
 
 // needsDailyDigestCheck returns false in O(1) without DB/goroutine overhead once yesterday's digest is done.
@@ -587,6 +675,11 @@ func (s *Scheduler) runMaintenance(ctx context.Context, now time.Time) {
 	}
 	if prunedHist, err := s.store.PruneHistoricalData(ctx, now); err == nil && prunedHist > 0 {
 		s.log.Info("pruned historical telemetry/frames", "rows", prunedHist)
+	}
+	if bf, ok := s.memHooks.(episodeEmbedBackfiller); ok && (s.hub == nil || !s.hub.IsCircuitOpen("embed")) {
+		if filled, err := bf.BackfillMissingEmbeddings(ctx, 20); err == nil && filled > 0 {
+			s.log.Info("backfilled missing episode embeddings", "count", filled)
+		}
 	}
 	if err := s.store.Checkpoint(ctx, "TRUNCATE"); err != nil {
 		s.log.Warn("wal checkpoint failed", "err", err)

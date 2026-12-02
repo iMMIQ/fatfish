@@ -25,9 +25,24 @@ var ErrContentFiltered = errors.New("infer: content filtered")
 // ErrCapacityUnavailable indicates upstream refused the request due to memory or loaded-model capacity exhaustion (e.g. HTTP 503).
 var ErrCapacityUnavailable = errors.New("infer: upstream capacity unavailable")
 
+// ErrDeviceMemoryExceeded indicates a single request exceeded available local GPU/device memory
+// (the server itself is healthy, so the caller should shrink/split the request instead of tripping the global breaker).
+var ErrDeviceMemoryExceeded = errors.New("infer: request exceeds available device memory")
+
 // IsCapacityUnavailable reports whether err represents upstream memory/capacity exhaustion.
 func IsCapacityUnavailable(err error) bool {
 	return err != nil && errors.Is(err, ErrCapacityUnavailable)
+}
+
+// IsDeviceMemoryExceeded reports whether err indicates a single oversized prompt exceeded local GPU memory.
+func IsDeviceMemoryExceeded(err error) bool {
+	return err != nil && errors.Is(err, ErrDeviceMemoryExceeded)
+}
+
+func isDeviceMemoryExceededBody(b []byte) bool {
+	low := strings.ToLower(string(b))
+	return strings.Contains(low, "exceeds available device memory") ||
+		strings.Contains(low, "exceeds device memory")
 }
 
 func isCapacityUnavailableBody(b []byte) bool {
@@ -35,6 +50,7 @@ func isCapacityUnavailableBody(b []byte) bool {
 	return strings.Contains(low, "service_unavailable") ||
 		strings.Contains(low, "insufficient unified memory") ||
 		strings.Contains(low, "loaded-model capacity") ||
+		strings.Contains(low, "resource lock is busy") ||
 		strings.Contains(low, "overloaded")
 }
 
@@ -48,6 +64,16 @@ func IsContentFiltered(err error) bool {
 	}
 	s := err.Error()
 	return strings.Contains(s, "contentFilter") || strings.Contains(s, `"code":"1301"`) || strings.Contains(s, "content_filter")
+}
+
+// IsAssistantContentFiltered reports whether a content-filter error was triggered exclusively
+// on the generated assistant output (not on user input), making a conservative-temperature retry viable.
+func IsAssistantContentFiltered(err error) bool {
+	if !IsContentFiltered(err) {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, `"role":"assistant"`) && !strings.Contains(s, `"role":"user"`)
 }
 
 func isContentFilterBody(b []byte) bool {
@@ -257,6 +283,19 @@ func (h *Hub) IsCircuitOpen(role string) bool {
 	return cb.Snapshot().State == StateOpen
 }
 
+// CircuitRemaining returns the remaining open cooldown duration for role's circuit breaker
+// (0 if closed, half-open, or expired).
+func (h *Hub) CircuitRemaining(role string) time.Duration {
+	if h == nil {
+		return 0
+	}
+	cb, ok := h.breakers[role]
+	if !ok || cb == nil {
+		return 0
+	}
+	return cb.RemainingCooldown()
+}
+
 func (h *Hub) endpoint(role string) (config.ModelEndpointConfig, *CircuitBreaker, error) {
 	h.mu.RLock()
 	cfg := h.cfg
@@ -423,6 +462,12 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 			// A content-filter rejection on one channel's payload must not trip the global breaker.
 			cb.AbortProbe()
 			return nil, fmt.Errorf("%w: chat %s HTTP %d: %s", ErrContentFiltered, role, resp.StatusCode, truncateStr(string(respBytes), 400))
+		}
+		if resp.StatusCode == http.StatusServiceUnavailable && isDeviceMemoryExceededBody(respBytes) {
+			// Single oversized request exceeded local GPU memory; do not trip the global breaker so
+			// other channels proceed and the caller can split/shrink this window.
+			cb.AbortProbe()
+			return nil, fmt.Errorf("%w: chat %s HTTP %d: %s", ErrDeviceMemoryExceeded, role, resp.StatusCode, truncateStr(string(respBytes), 400))
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable && isCapacityUnavailableBody(respBytes) {
 			apiErr := fmt.Errorf("%w: chat %s HTTP %d: %s", ErrCapacityUnavailable, role, resp.StatusCode, truncateStr(string(respBytes), 400))

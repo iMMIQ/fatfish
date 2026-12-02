@@ -1128,6 +1128,44 @@ func (s *Store) CloseSegment(ctx context.Context, segID int64, summary string) e
 	return err
 }
 
+// CountSegmentFrames returns the number of committed frames in a segment.
+func (s *Store) CountSegmentFrames(ctx context.Context, segID int64) (int, error) {
+	var cnt int
+	err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM frames WHERE segment_id = ?`, segID).Scan(&cnt)
+	return cnt, err
+}
+
+// DeleteEmptySegment removes a 0-frame segment atomically and clears active_segment_id
+// if the channel still points to it (preventing empty shell segments on [[skip]] turns).
+func (s *Store) DeleteEmptySegment(ctx context.Context, ch model.ChannelID, segID int64) (bool, error) {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var cnt int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM frames WHERE segment_id = ?`, segID).Scan(&cnt); err != nil {
+		return false, err
+	}
+	if cnt > 0 {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM segments WHERE id = ?`, segID); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE channels SET active_segment_id = 0, updated_at = ? WHERE channel_id = ? AND active_segment_id = ?`,
+		time.Now().UnixMilli(), string(ch), segID,
+	); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // ListIdleOpenSegments returns open segments whose last_active_at is before idleCutoff,
 // enabling background pre-closing & summarization so the next turn has 0ms summary wait.
 func (s *Store) ListIdleOpenSegments(ctx context.Context, idleCutoff time.Time, limit int) ([]*SegmentRecord, error) {
@@ -1442,6 +1480,25 @@ func (s *Store) EpisodeEmbedStats(ctx context.Context) (count int, maxID int64, 
 		`SELECT COUNT(*), COALESCE(MAX(id), 0) FROM episodes WHERE embed_f16 IS NOT NULL`,
 	).Scan(&count, &maxID)
 	return count, maxID, err
+}
+
+// EpisodesMissingEmbed returns up to limit newest episodes lacking a valid float16 embedding blob
+// so periodic maintenance can backfill vectors without scanning the whole episodes table.
+func (s *Store) EpisodesMissingEmbed(ctx context.Context, expectedBytes, limit int) ([]model.Episode, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.readDB.QueryContext(ctx,
+		`SELECT id, channel_id, start_seq, end_seq, start_ts, end_ts, topic, summary, participants_json, notable_json, embed_f16, created_at
+		 FROM episodes WHERE embed_f16 IS NULL OR length(embed_f16) != ? ORDER BY id DESC LIMIT ?`,
+		expectedBytes, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	eps, _, err := scanEpisodes(rows)
+	return eps, err
 }
 
 // StreamEpisodeEmbeds streams only (id, channel_id, embed_f16) from episodes without

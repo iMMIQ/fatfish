@@ -237,6 +237,48 @@ func (h *circuitOpenHooks) DistillIncremental(context.Context, model.ChannelID) 
 	return 0, infer.ErrCircuitOpen
 }
 
+type backfillHooks struct {
+	reloaded  int
+	backfills int
+	distills  int
+}
+
+func (h *backfillHooks) ReloadIndex(context.Context) (int, error) {
+	h.reloaded++
+	return 10, nil
+}
+func (h *backfillHooks) DistillIncremental(context.Context, model.ChannelID) (int, error) {
+	h.distills++
+	return 1, nil
+}
+func (h *backfillHooks) BackfillMissingEmbeddings(context.Context, int) (int, error) {
+	h.backfills++
+	return 2, nil
+}
+
+func TestRunIncrementalDistillBackfillsEmbeddings(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "700")
+	_, _ = st.EnsureChannel(ctx, ch)
+
+	sc := NewScheduler(st, nil, &captureDisp{}, time.UTC, 10, 5, 4, nil)
+	hooks := &backfillHooks{}
+	sc.SetMemoryHooks(hooks, filterWithBots{})
+
+	aborted := sc.runIncrementalDistill(ctx)
+	if aborted {
+		t.Fatal("expected aborted=false on healthy incremental distill")
+	}
+	if hooks.reloaded != 1 || hooks.backfills != 1 || hooks.distills != 1 {
+		t.Fatalf("expected reload=1 backfill=1 distill=1, got %+v", hooks)
+	}
+}
+
 func TestDailyDigestExcludesIgnoredBotsAndUniformlySamples(t *testing.T) {
 	st, err := store.Open(t.TempDir(), 512, 5)
 	if err != nil {

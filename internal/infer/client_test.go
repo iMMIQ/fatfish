@@ -308,4 +308,51 @@ func TestDistill503CapacityTripsBreakerImmediately(t *testing.T) {
 	if !errors.Is(err2, ErrCircuitOpen) || hits.Load() != 1 {
 		t.Fatalf("expected immediate ErrCircuitOpen with hits=1, got err=%v hits=%d", err2, hits.Load())
 	}
+	if rem := hub.CircuitRemaining("distill"); rem <= 0 {
+		t.Fatalf("expected positive remaining cooldown on open distill circuit, got %v", rem)
+	}
+}
+
+func TestDistill503DeviceMemoryOverflowDoesNotTripGlobalBreaker(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"Request exceeds available device memory","code":"service_unavailable"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`))
+	}))
+	defer srv.Close()
+
+	hub := NewHub(config.ModelsConfig{
+		Distill: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "qwen-flash-next", TimeoutSec: 5, MaxConcurrent: 1},
+	})
+	_, err := hub.Chat(context.Background(), "distill", ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "huge window"}},
+	})
+	if !IsDeviceMemoryExceeded(err) {
+		t.Fatalf("expected ErrDeviceMemoryExceeded, got %v", err)
+	}
+	if IsCapacityUnavailable(err) {
+		t.Fatalf("single-request device memory overflow must NOT classify as global ErrCapacityUnavailable")
+	}
+	if hub.IsCircuitOpen("distill") {
+		t.Fatal("single-request device memory overflow must NOT trip global distill circuit breaker")
+	}
+	resp, err2 := hub.Chat(context.Background(), "distill", ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "smaller half"}},
+	})
+	if err2 != nil || resp.Content != "ok" {
+		t.Fatalf("expected subsequent smaller request to succeed, got resp=%+v err=%v", resp, err2)
+	}
+
+	// Verify assistant-vs-user content filter helper distinction.
+	asstErr := errors.New(`infer: content filtered: {"contentFilter":[{"level":1,"role":"assistant"}],"error":{"code":"1301"}}`)
+	userErr := errors.New(`infer: content filtered: {"contentFilter":[{"level":2,"role":"user"}],"error":{"code":"1301"}}`)
+	if !IsAssistantContentFiltered(asstErr) || IsAssistantContentFiltered(userErr) {
+		t.Fatalf("unexpected IsAssistantContentFiltered classification")
+	}
 }

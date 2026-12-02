@@ -332,7 +332,7 @@ func (s *Service) RefreshWeatherNow(ctx context.Context) (*WeatherInfo, error) {
 
 func (s *Service) refreshWeatherLocked(ctx context.Context, st *model.TravelState, city model.TravelCity, now time.Time) (*WeatherInfo, error) {
 	_, _, _, _, cli, baseURL := s.snapshotConfig()
-	wCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	wCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	w, err := FetchWeather(wCtx, cli, baseURL, city.Lat, city.Lon)
 	if err != nil {

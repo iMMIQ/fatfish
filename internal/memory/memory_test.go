@@ -2,11 +2,17 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/iMMIQ/fatfish/internal/config"
+	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/model"
 	"github.com/iMMIQ/fatfish/internal/store"
 )
@@ -378,5 +384,131 @@ func TestBuildSnapshotLoadsActiveSpeakerBeyondTop30AndFiltersDirtyEntries(t *tes
 	}
 	if !isValidProfileFact("常驻杭州") || !isValidProfileFact("lives in Tokyo") {
 		t.Fatal("expected valid concise profile facts to pass isValidProfileFact")
+	}
+}
+
+func TestDistillAdaptiveHalvingWindowCapAndEmbedBackfill(t *testing.T) {
+	// 1. PartitionWindows must split oversized transcripts and formatMessages must cap per-message length.
+	baseTS := time.Now().Add(-10 * time.Minute)
+	hugeText := strings.Repeat("这是一段超长测试内容", 120) // 1200 runes > maxDistillMsgRunes (500)
+	longMsgs := make([]model.Message, 40)
+	for i := range longMsgs {
+		longMsgs[i] = model.Message{
+			Seq:        int64(i + 1),
+			SenderID:   "u1",
+			SenderName: "Alice",
+			Parts:      []model.Part{{Kind: model.PartText, Text: hugeText}},
+			CreatedAt:  baseTS.Add(time.Duration(i) * time.Second),
+		}
+	}
+	wins := PartitionWindows(longMsgs, 30*time.Minute, 100, 8)
+	if len(wins) < 2 {
+		t.Fatalf("expected oversized 40-msg burst to split into >=2 windows, got %d", len(wins))
+	}
+	if got := len([]rune(formatMessages(longMsgs[:1]))); got > maxDistillMsgRunes+80 {
+		t.Fatalf("expected formatMessages to cap per-message runes near %d, got %d", maxDistillMsgRunes, got)
+	}
+
+	// 2. Adaptive halving on ErrDeviceMemoryExceeded + silent embed failure backfill + overlap non-inflation.
+	var chatCalls atomic.Int32
+	var failEmbed atomic.Bool
+	failEmbed.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/chat/completions":
+			n := chatCalls.Add(1)
+			if n == 1 {
+				// Simulate first full window exceeding GPU VRAM.
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"Request exceeds available device memory","code":"service_unavailable"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"content": fmt.Sprintf(`{"topic":"话题%d","summary":"讨论总结%d"}`, n, n)},
+				}},
+			})
+		case "/embeddings":
+			if failEmbed.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"embed busy"}}`))
+				return
+			}
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			data := make([]map[string]any, len(req.Input))
+			for i := range req.Input {
+				data[i] = map[string]any{"index": i, "embedding": []float32{0.6, 0.8, 0, 0}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{
+		Distill: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "qwen-flash-next", TimeoutSec: 5, MaxConcurrent: 1},
+		Embed:   config.ModelEndpointConfig{BaseURL: srv.URL, Model: "embed-1b", Dim: 4, MaxBatch: 8, TimeoutSec: 5},
+	})
+	svc := NewService(st, hub, 4, nil)
+
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "303")
+	_, _ = st.EnsureChannel(ctx, ch)
+	for i := 0; i < 10; i++ {
+		_ = st.AppendMessage(ctx, &model.Message{
+			ChannelID:  ch,
+			SenderID:   "u1",
+			SenderName: "Alice",
+			Parts:      []model.Part{{Kind: model.PartText, Text: fmt.Sprintf("有效讨论消息编号 %d", i)}},
+			CreatedAt:  baseTS.Add(time.Duration(i*10) * time.Second),
+		})
+	}
+
+	created, err := svc.DistillChannel(ctx, DistillOptions{ChannelID: ch, MaxEpisodes: 5, Concurrency: 1})
+	if err != nil {
+		t.Fatalf("DistillChannel adaptive halving failed: %v", err)
+	}
+	if created != 2 {
+		t.Fatalf("expected 2 halved episodes created, got %d", created)
+	}
+	if hub.IsCircuitOpen("distill") {
+		t.Fatal("device memory overflow during halving must not open global distill breaker")
+	}
+
+	// Re-running from seq 0 over already-distilled range must return created=0 (not inflated!).
+	_ = st.SetDistillCheckpoint(ctx, ch, 0)
+	dupCreated, err := svc.DistillChannel(ctx, DistillOptions{ChannelID: ch, MaxEpisodes: 5, Concurrency: 1})
+	if err != nil || dupCreated != 0 {
+		t.Fatalf("expected overlapping re-distill to report created=0, got created=%d err=%v", dupCreated, err)
+	}
+
+	// Both episodes currently lack embeddings because failEmbed was true; now heal via BackfillMissingEmbeddings.
+	missing, err := st.EpisodesMissingEmbed(ctx, 4*2, 10)
+	if err != nil || len(missing) != 2 {
+		t.Fatalf("expected 2 episodes missing embeddings, got len=%d err=%v", len(missing), err)
+	}
+	failEmbed.Store(false)
+	filled, err := svc.BackfillMissingEmbeddings(ctx, 10)
+	if err != nil || filled != 2 {
+		t.Fatalf("expected BackfillMissingEmbeddings to heal 2 episodes, got filled=%d err=%v", filled, err)
+	}
+	missingAfter, _ := st.EpisodesMissingEmbed(ctx, 4*2, 10)
+	if len(missingAfter) != 0 {
+		t.Fatalf("expected 0 missing embeddings after backfill, got %d", len(missingAfter))
+	}
+	cnt, _, _ := st.EpisodeEmbedStats(ctx)
+	if cnt != 2 {
+		t.Fatalf("expected 2 embedded episodes in DB, got %d", cnt)
 	}
 }

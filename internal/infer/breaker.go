@@ -142,6 +142,21 @@ func (cb *CircuitBreaker) Trip(err error, cooldown time.Duration) {
 	}
 }
 
+// RemainingCooldown returns how long the breaker remains open before half-open probing,
+// or 0 if closed, half-open, or already past its cooldown window.
+func (cb *CircuitBreaker) RemainingCooldown() time.Duration {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state != StateOpen {
+		return 0
+	}
+	rem := time.Until(cb.openUntil)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
 // Snapshot returns the current diagnostic snapshot.
 func (cb *CircuitBreaker) Snapshot() BreakerSnapshot {
 	cb.mu.Lock()

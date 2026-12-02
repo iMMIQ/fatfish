@@ -48,7 +48,7 @@ func FetchWeather(ctx context.Context, cli *http.Client, baseURL string, lat, lo
 			lastErr = ctx.Err()
 			break
 		}
-		attCtx, attCancel := context.WithTimeout(ctx, 9*time.Second)
+		attCtx, attCancel := context.WithTimeout(ctx, 5*time.Second)
 		req, err := http.NewRequestWithContext(attCtx, http.MethodGet, u, nil)
 		if err != nil {
 			attCancel()
@@ -81,7 +81,7 @@ func FetchWeather(ctx context.Context, cli *http.Client, baseURL string, lat, lo
 		}
 		if attempt == 0 && ctx.Err() == nil {
 			select {
-			case <-time.After(400 * time.Millisecond):
+			case <-time.After(300 * time.Millisecond):
 			case <-ctx.Done():
 			}
 		}

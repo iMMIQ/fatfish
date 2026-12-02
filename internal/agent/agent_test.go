@@ -690,4 +690,153 @@ func TestWebSearchPrimeAutoFallbackToBuiltinWebSearch(t *testing.T) {
 	if !strings.Contains(res2.TextForLLM, "fallback results") || fallbackCalls.Load() != 2 {
 		t.Fatalf("expected automatic fallback on empty [] result, got res=%+v calls=%d", res2, fallbackCalls.Load())
 	}
+	if !strings.Contains(res1.TextForLLM, `"engine":"bing"`) || !strings.Contains(res1.TextForLLM, `"limit":5`) {
+		t.Fatalf("expected fallback args to use engine=bing and limit=5, got %s", res1.TextForLLM)
+	}
+}
+
+func TestToolCallReasoningContentPersistsAcrossTurnsForKVCache(t *testing.T) {
+	var calls atomic.Int32
+	var turn2SawReasoning bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		var req infer.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"content":           "",
+						"reasoning_content": "plan tool lookup",
+						"tool_calls": []map[string]any{{
+							"id": "c1", "type": "function",
+							"function": map[string]any{"name": "read_a", "arguments": `{"x":"k"}`},
+						}},
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 10},
+			})
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"content": "turn 1 answer"},
+				}},
+				"usage": map[string]any{"prompt_tokens": 140, "completion_tokens": 8, "prompt_tokens_details": map[string]any{"cached_tokens": 100}},
+			})
+		default:
+			for _, m := range req.Messages {
+				if m.Role == "assistant" && len(m.ToolCalls) == 1 && m.ReasoningContent == "plan tool lookup" {
+					turn2SawReasoning = true
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"content": "turn 2 answer"},
+				}},
+				"usage": map[string]any{"prompt_tokens": 160, "completion_tokens": 6, "prompt_tokens_details": map[string]any{"cached_tokens": 140}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := store.Open(t.TempDir(), 512, 5)
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "test-model", TimeoutSec: 5},
+	})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, TrimHighWater: 0.8, TrimLowWater: 0.5, SegmentIdleMinutes: 30, MaxImagesPerRequest: 6, ImageTokenReserve: 1600})
+	reg := tool.NewRegistry(5 * time.Second)
+	var running, maxConc atomic.Int32
+	_ = tool.Register[stubArgs](reg, &stubReadTool{name: "read_a", running: &running, maxConc: &maxConc})
+	reg.Freeze()
+
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "91")
+	seg, _, _ := fb.EnsureActiveSegment(ctx, ch, 1, frame.ScopeHash("p", reg.Hash(), "test-model"), nil)
+
+	runner := NewRunner(hub, st, fb, reg, nil)
+	out1, err := runner.Run(ctx, TurnInput{
+		ChannelID:   ch,
+		Epoch:       1,
+		Segment:     seg,
+		PersonaText: "persona",
+		UserPayload: frame.StoredFramePayload{Role: "user", Text: "q1"},
+	})
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	if err := fb.AppendFrozenFramesWithTrim(ctx, seg, out1.TrimUpToIndex, out1.NewFrames...); err != nil {
+		t.Fatalf("AppendFrozenFramesWithTrim: %v", err)
+	}
+	_, err = runner.Run(ctx, TurnInput{
+		ChannelID:   ch,
+		Epoch:       1,
+		Segment:     seg,
+		PersonaText: "persona",
+		UserPayload: frame.StoredFramePayload{Role: "user", Text: "q2"},
+	})
+	if err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if !turn2SawReasoning {
+		t.Fatal("expected turn 2 request to rehydrate persisted ReasoningContent on tool-call assistant frame")
+	}
+}
+
+func TestAssistantSideContentFilterRetriesFallbackWithoutRotatingSegment(t *testing.T) {
+	var primaryHits, fallbackHits atomic.Int32
+	var fbTemp *float64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req infer.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Model == "glm-5.4" {
+			primaryHits.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"contentFilter":[{"level":1,"role":"assistant"}],"error":{"code":"1301","message":"blocked"}}`))
+			return
+		}
+		fallbackHits.Add(1)
+		fbTemp = req.Temperature
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "safe fallback reply"},
+			}},
+			"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 5},
+		})
+	}))
+	defer srv.Close()
+
+	st, _ := store.Open(t.TempDir(), 512, 5)
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary:         config.ModelEndpointConfig{BaseURL: srv.URL, Model: "glm-5.4", TimeoutSec: 5},
+		PrimaryFallback: config.ModelEndpointConfig{Model: "glm-5.3-flash"},
+	})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "92")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, "h", nil)
+
+	out, err := NewRunner(hub, st, fb, nil, nil).Run(context.Background(), TurnInput{
+		ChannelID:   ch,
+		Epoch:       1,
+		Segment:     seg,
+		PersonaText: "persona",
+		UserPayload: frame.StoredFramePayload{Role: "user", Text: "hello"},
+	})
+	if err != nil {
+		t.Fatalf("expected assistant-side 1301 retry to succeed, got %v", err)
+	}
+	if out.Text != "safe fallback reply" || !out.Stats.FallbackUsed || out.ContentFilterRecovered {
+		t.Fatalf("unexpected outcome: text=%q fallback=%v recovered=%v", out.Text, out.Stats.FallbackUsed, out.ContentFilterRecovered)
+	}
+	if primaryHits.Load() != 1 || fallbackHits.Load() != 1 || fbTemp == nil || *fbTemp != 0.3 {
+		t.Fatalf("expected primary=1 fallback=1 temp=0.3, got primary=%d fallback=%d temp=%v", primaryHits.Load(), fallbackHits.Load(), fbTemp)
+	}
 }

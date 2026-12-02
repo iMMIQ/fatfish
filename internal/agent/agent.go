@@ -172,10 +172,12 @@ type TurnStats struct {
 	FallbackUsed     bool
 	Iterations       int
 	ToolNames        []string
+	ToolErrors       int
 	PromptTokens     int
 	CachedTokens     int
 	CompletionTokens int
 	TotalLatencyMs   int64
+	FirstMissReason  string
 }
 
 // TurnOutput returns the text reply, direct media, optional async sticker intent,
@@ -279,36 +281,55 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		}
 		resp, err := r.hub.Chat(ctx, "primary", req)
 		if err != nil {
-			// Self-heal poisoned segment history / pinned snapshot / external link media when upstream
-			// rejects with content filter (e.g. 1301):
-			// 1) Retry once with only immutable system prompt + current turn so a dirty segment cannot brick a channel.
+			// Self-heal content filter rejections (e.g. Zhipu 1301):
+			// 0) If triggered strictly on generated assistant output (not user input), retry once at conservative
+			//    temperature (preferring primary_fallback if available) without discarding clean segment history.
+			// 1) Otherwise retry once with only immutable system prompt + current turn so a dirty segment cannot brick a channel.
 			// 2) If that still triggers content filter and the current turn carries images or <external_data> blocks
 			//    (e.g. scraped link preview / cover image), strip them and retry once as plain user text.
 			if iter == 1 && infer.IsContentFiltered(err) && len(msgs) >= 2 {
-				curMsg := msgs[len(msgs)-1]
 				retryErr := err
-				if len(msgs) > 2 {
-					r.log.Warn("content filter triggered on segment context, retrying without pinned history", "channel", in.ChannelID, "segment", in.Segment.ID)
-					safeMsgs := []infer.ChatMessage{msgs[0], curMsg}
-					safeResp, safeErr := r.hub.Chat(ctx, "primary", buildReq(safeMsgs, defs))
-					if safeErr == nil {
-						msgs = safeMsgs
-						resp = safeResp
+				if infer.IsAssistantContentFiltered(err) {
+					safeTemp := 0.3
+					calmerReq := buildReq(msgs, defs)
+					calmerReq.Temperature = &safeTemp
+					r.log.Warn("assistant-side content filter triggered, retrying with conservative sampling", "channel", in.ChannelID, "segment", in.Segment.ID)
+					if fbResp, fbErr := r.hub.Chat(ctx, "primary_fallback", calmerReq); fbErr == nil {
+						fbResp.FallbackUsed = true
+						resp = fbResp
 						err = nil
-						contentFilterRecovered = true
+					} else if pResp, pErr := r.hub.Chat(ctx, "primary", calmerReq); pErr == nil {
+						resp = pResp
+						err = nil
 					} else {
-						retryErr = safeErr
+						retryErr = pErr
 					}
 				}
 				if err != nil && infer.IsContentFiltered(retryErr) {
-					if strippedMsg, changed := stripExternalAndMedia(curMsg); changed {
-						r.log.Warn("content filter persisted, retrying without attached media/external preview", "channel", in.ChannelID, "segment", in.Segment.ID)
-						safeMsgs := []infer.ChatMessage{msgs[0], strippedMsg}
-						if safeResp, safeErr := r.hub.Chat(ctx, "primary", buildReq(safeMsgs, defs)); safeErr == nil {
+					curMsg := msgs[len(msgs)-1]
+					if len(msgs) > 2 {
+						r.log.Warn("content filter triggered on segment context, retrying without pinned history", "channel", in.ChannelID, "segment", in.Segment.ID)
+						safeMsgs := []infer.ChatMessage{msgs[0], curMsg}
+						safeResp, safeErr := r.hub.Chat(ctx, "primary", buildReq(safeMsgs, defs))
+						if safeErr == nil {
 							msgs = safeMsgs
 							resp = safeResp
 							err = nil
 							contentFilterRecovered = true
+						} else {
+							retryErr = safeErr
+						}
+					}
+					if err != nil && infer.IsContentFiltered(retryErr) {
+						if strippedMsg, changed := stripExternalAndMedia(curMsg); changed {
+							r.log.Warn("content filter persisted, retrying without attached media/external preview", "channel", in.ChannelID, "segment", in.Segment.ID)
+							safeMsgs := []infer.ChatMessage{msgs[0], strippedMsg}
+							if safeResp, safeErr := r.hub.Chat(ctx, "primary", buildReq(safeMsgs, defs)); safeErr == nil {
+								msgs = safeMsgs
+								resp = safeResp
+								err = nil
+								contentFilterRecovered = true
+							}
 						}
 					}
 				}
@@ -348,6 +369,10 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			}
 		}
 
+		if iter == 1 && missReason != "" {
+			stats.FirstMissReason = missReason
+		}
+
 		// Record KV telemetry & first-attempt calibrator sample off the hot turn path when async enabled.
 		metric := model.KVMetric{
 			ChannelID:        in.ChannelID,
@@ -385,7 +410,8 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			break
 		}
 
-		// Append assistant tool-call frame (preserving reasoning_content in live messages for provider continuity).
+		// Append assistant tool-call frame (preserving reasoning_content both in live messages and
+		// persisted FrozenFrames so subsequent turns retain 100% KV prefix cache across tool loops).
 		msgs = append(msgs, infer.ChatMessage{
 			Role:             "assistant",
 			Content:          resp.Content,
@@ -393,9 +419,10 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			ToolCalls:        resp.ToolCalls,
 		})
 		newFrames = append(newFrames, frame.StoredFramePayload{
-			Role:      "assistant",
-			Text:      resp.Content,
-			ToolCalls: resp.ToolCalls,
+			Role:             "assistant",
+			Text:             resp.Content,
+			ReasoningContent: resp.ReasoningContent,
+			ToolCalls:        resp.ToolCalls,
 		})
 
 		// Execute tool calls: parallel via errgroup when all calls in this batch are ReadOnly.
@@ -448,6 +475,9 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		for i, call := range resp.ToolCalls {
 			stats.ToolNames = append(stats.ToolNames, call.Function.Name)
 			res := results[i]
+			if res.SoftError != "" {
+				stats.ToolErrors++
+			}
 			if res.SideEffect != "" {
 				r.log.Info("tool side effect", "channel", in.ChannelID, "tool", call.Function.Name, "effect", res.SideEffect)
 			}
@@ -599,8 +629,8 @@ func (r *Runner) executeSingleCall(ctx context.Context, tc tool.ToolContext, c i
 			if q := extractSearchQueryArg(c.Function.Arguments); q != "" && ctx.Err() == nil {
 				fbArgs, _ := json.Marshal(map[string]any{
 					"query":  q,
-					"engine": "auto",
-					"count":  5,
+					"engine": "bing",
+					"limit":  5,
 				})
 				if fbRes, fbErr := r.registry.Execute(ctx, tc, "web_search", string(fbArgs)); fbErr == nil &&
 					fbRes.SoftError == "" && strings.TrimSpace(fbRes.TextForLLM) != "" {
