@@ -533,16 +533,10 @@ func (s *Service) SnapshotForChannel(ctx context.Context, ch model.ChannelID, no
 		}
 	}
 
-	if entries, err := s.store.ListTravelJournal(ctx, 2); err == nil && len(entries) > 0 {
-		lines = append(lines, "近期随手记:")
-		for _, e := range entries {
-			ts := e.LocalTime
-			if ts == "" {
-				ts = e.CreatedAt.In(curLoc).Format("01-02 15:04")
-			}
-			lines = append(lines, fmt.Sprintf("- [%s %s] %s", e.CityName, ts, e.Content))
-		}
-	}
+	// Keep pinned travel snapshot ultra-compact (location + weather + channel attribution only)
+	// so ambient diary details never bleed into unrelated group chats; the model can call
+	// travel(action="status") whenever someone actually asks about recent travel details.
+	lines = append(lines, "（仅作背景音，平时勿主动提及；被问近况/位置时可顺口带一句或调 travel(action=\"status\") 看随手记）")
 	return strings.Join(lines, "\n")
 }
 
@@ -725,10 +719,17 @@ func (s *Service) pickNextCity(ctx context.Context, current model.TravelCity, ro
 // generateJournalEntry invokes the configured model (default: primary chat model) to write one
 // concise, grounded, persona-voiced micro-diary line without any AI tourist-brochure flavor.
 func (s *Service) generateJournalEntry(ctx context.Context, st *model.TravelState, city model.TravelCity, kind string, now time.Time) *model.TravelJournalEntry {
-	cfg, _, personaHint, _, _, _ := s.snapshotConfig()
+	cfg, groupLoc, personaHint, _, _, _ := s.snapshotConfig()
 	loc := loadCityLocation(city.Timezone)
 	localNow := now.In(loc)
 	localTimeStr := localNow.Format("01-02 15:04")
+	isHomeCity := strings.EqualFold(strings.TrimSpace(cfg.HomeCity), strings.TrimSpace(city.ID))
+	sameTimezone := false
+	if groupLoc != nil {
+		_, gOff := now.In(groupLoc).Zone()
+		_, cOff := localNow.Zone()
+		sameTimezone = gOff == cOff
+	}
 
 	var recentLines []string
 	if prev, err := s.store.ListTravelJournal(ctx, 4); err == nil {
@@ -750,11 +751,20 @@ func (s *Service) generateJournalEntry(ctx context.Context, st *model.TravelStat
 			}
 		}
 
-		sysPrompt := "你是正在独自环球旅行中的角色，用第一人称写一条极短的私人旅行随手记（18~55字，口语、接地气、略带吐槽或具体生活体感）。" +
+		var modeRule string
+		switch {
+		case isHomeCity:
+			modeRule = "\n5. 你目前就在自己的常驻出发地本地休整/摸鱼，严禁写“倒时差”“住青旅”“酒店前台”“游客”等违和设定。"
+		case sameTimezone:
+			modeRule = "\n5. 当前城市与北京无时差，严禁写“倒时差”。"
+		}
+
+		sysPrompt := "你是正在环球摸鱼中的角色，用第一人称写一条极短的私人随手记（18~55字，口语、接地气、略带吐槽或具体生活体感）。" +
 			"\n要求：\n1. 绝不要写旅游攻略、百科科普或鸡汤感叹（禁止“风景如画”“推荐打卡”“令人流连忘返”）。" +
-			"\n2. 写具体微小细节：吃到了什么、迷路、物价、天气体感、倒时差、候机/坐车、路边小事。" +
+			"\n2. 轮换不同生活切片：天气体感、路边见闻、交通插曲、宅着发呆、逛小店/书店、听路人闲聊、偶遇小动物或偶尔吃喝；严禁连续几条都套用“几点出门+买小吃+报多少钱”的固定模板。" +
 			"\n3. 不加引号、不加日期前缀、不加标签、不提及任何具体人名或群聊，只输出这一句正文。" +
-			"\n4. 大多数时候像普通旅人一样自然记录真实体感，不要每条都硬凑角色外貌或种族谐音梗（如反复提尾巴、鱼鳍、鱼嘴、鱼干等）。"
+			"\n4. 大多数时候像普通人一样自然记录真实体感，不要每条都硬凑角色外貌或种族谐音梗（如反复提尾巴、鱼鳍、鱼嘴、鱼干等）。" +
+			modeRule
 		if personaHint != "" {
 			sysPrompt += "\n角色口吻参考：" + personaHint
 		}

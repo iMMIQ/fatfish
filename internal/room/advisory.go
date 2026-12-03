@@ -57,7 +57,7 @@ var (
 		"?", "？",
 	}
 
-	// Concrete general guide / recommendation / troubleshooting keywords.
+	// Concrete general guide / recommendation / troubleshooting / equity-research keywords.
 	advisoryStrongKeywords = []string{
 		"攻略", "路线", "行程", "怎么玩", "几天游", "自由行", "旅游规划", "玩几天",
 		"怎么选", "选哪个", "买哪个", "推荐个", "推荐一款", "求推荐", "选购", "选购指南",
@@ -66,6 +66,7 @@ var (
 		"配装", "配置单", "装机", "出装", "加点", "阵容", "怎么打", "过关", "打法",
 		"教程", "步骤", "怎么搞", "怎么搭", "怎么配", "怎么装", "怎么解决", "怎么修",
 		"排查", "报错", "故障", "优化方案", "架构", "方案", "建议", "规划", "清单", "预算",
+		"财报", "前瞻", "基本面", "估值", "市盈率", "盈利能力", "分析下", "分析一下", "看涨还是看跌", "抄底", "总结一下",
 		"recommend", "guide", "itinerary", "compare", "troubleshoot", "which one",
 	}
 
@@ -98,14 +99,15 @@ var (
 
 	// Time-sensitive macro/finance/hardware-price fact verification topics paired with an ask cue.
 	factVerifyTopicKeywords = []string{
-		"美联储", "降息", "加息", "利率", "cpi", "非农", "汇率", "国债", "通胀",
+		"美联储", "议息", "降息", "加息", "利率", "cpi", "非农", "汇率", "国债", "通胀",
+		"美股", "港股", "a股", "夜盘", "盘前", "btc", "eth", "市盈率", "市值", "持仓",
 		"显卡", "rtx", "pro 6000", "5090", "5080", "4090", "b200", "h100", "h200", "mac mini", "m4",
 		"凯悦", "万豪", "希尔顿", "洲际", "房晚", "等级", "c4", "c5", "c6", "c7", "c8",
 	}
 	factVerifyAskCues = []string{
 		"多少钱", "多少", "什么价", "报价", "现价", "行情", "现在", "最新", "今年", "目前",
 		"周期", "降了吗", "加了吗", "几级", "哪档", "几个点", "起步", "一晚", "怎么查",
-		"是不是", "还在", "还有", "?", "？",
+		"是不是", "还在", "还有", "为什么", "原因", "怎么看", "如何", "看涨", "看跌", "?", "？",
 	}
 
 	// Guard against models echoing synthetic chat-log prefixes ("[12:23] Name(123456): ..." or "[12:23] Name： ...") or pseudo-mentions ("[@Name]").
@@ -186,7 +188,7 @@ func DetectAdvisoryDomainWithPrev(text, trigKind string, inAdvisoryThread bool, 
 
 func detectFreshAdvisoryDomain(clean, low string, runeLen int) AdvisoryDomain {
 	// Require enough substance so 2-4 char casual jokes don't trigger heavy advisory mode.
-	if runeLen < 6 {
+	if runeLen < 5 {
 		return AdvisoryDomainNone
 	}
 

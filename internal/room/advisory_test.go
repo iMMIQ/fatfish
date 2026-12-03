@@ -38,6 +38,10 @@ func TestDetectAdvisoryIntentRegression(t *testing.T) {
 		{name: "followup budget refine", text: "预算加到5000呢", trigKind: "thread", inAdvisoryThread: true, want: true},
 		{name: "followup elder constraint", text: "如果带老人去呢？", trigKind: "thread", inAdvisoryThread: true, want: true},
 		{name: "long explicit question", text: "我在Linux服务器上部署了一个Go服务但是重启后环境变量全丢了，请问有什么靠谱的持久化方法吗？", trigKind: "mention", want: true},
+		{name: "equity analysis short", text: "分析下万科", trigKind: "mention", want: true},
+		{name: "earnings preview", text: "给点avgo财报前瞻", trigKind: "mention", want: true},
+		{name: "earnings review", text: "Marvell财报如何", trigKind: "mention", want: true},
+		{name: "valuation question", text: "spcx是亏损的但远期市盈率并不高，未来收入怎么算的", trigKind: "mention", want: true},
 
 		// Negative casual banter / trolling / non-explicit trigger guards
 		{name: "vague banter recommend", text: "来点推荐", trigKind: "mention", want: false},

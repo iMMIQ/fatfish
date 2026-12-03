@@ -93,15 +93,33 @@ func TestIncrementalDistillAndDailyDigestHooks(t *testing.T) {
 	_, _ = st.EnsureChannel(ctx, chAllowed)
 	_, _ = st.EnsureChannel(ctx, chDenied)
 
-	// Append a message from "yesterday" so daily digest has content.
+	// Append enough messages from "yesterday" in chAllowed (and only 1 in a quiet channel)
+	// so daily digest generates for active channels and skips near-empty dormant channels.
 	now := time.Date(2026, 11, 28, 0, 20, 0, 0, time.UTC)
+	chQuiet := model.MakeChannelID("onebot", "1", model.ChannelGroup, "101")
+	_, _ = st.EnsureChannel(ctx, chQuiet)
 	_ = st.AppendMessage(ctx, &model.Message{
-		ChannelID:  chAllowed,
+		ChannelID:  chQuiet,
 		SenderID:   "u1",
 		SenderName: "Alice",
-		Parts:      []model.Part{{Kind: model.PartText, Text: "yesterday discussion"}},
+		Parts:      []model.Part{{Kind: model.PartText, Text: "是的"}},
 		CreatedAt:  now.Add(-6 * time.Hour),
 	})
+	for i := 0; i < 10; i++ {
+		sender := "u1"
+		name := "Alice"
+		if i%2 == 1 {
+			sender = "u2"
+			name = "Bob"
+		}
+		_ = st.AppendMessage(ctx, &model.Message{
+			ChannelID:  chAllowed,
+			SenderID:   sender,
+			SenderName: name,
+			Parts:      []model.Part{{Kind: model.PartText, Text: fmt.Sprintf("yesterday discussion %d", i)}},
+			CreatedAt:  now.Add(-6*time.Hour + time.Duration(i)*time.Minute),
+		})
+	}
 
 	sc := NewScheduler(st, nil, &captureDisp{}, time.UTC, 10, 5, 4, nil)
 	hooks := &mockMemHooks{}
@@ -109,16 +127,19 @@ func TestIncrementalDistillAndDailyDigestHooks(t *testing.T) {
 
 	// Incremental distill must reload index and skip denied channel.
 	sc.RunIncrementalDistill(ctx)
-	if hooks.reloads != 1 || len(hooks.distilled) != 1 || hooks.distilled[0] != chAllowed {
+	if hooks.reloads != 1 || len(hooks.distilled) != 2 {
 		t.Fatalf("unexpected incremental distill run: reloads=%d distilled=%+v", hooks.reloads, hooks.distilled)
 	}
 
-	// Daily digest fires once after 00:15 and is idempotent on repeat ticks.
+	// Daily digest fires once after 00:15 for active channels, skips dormant 1-msg channels, and is idempotent.
 	sc.maybeRunDailyDigests(ctx, now)
 	sc.maybeRunDailyDigests(ctx, now.Add(time.Minute))
 	digests, err := st.ListDailyDigests(ctx, chAllowed, 5)
 	if err != nil || len(digests) != 1 || digests[0].DayKey != "2026-11-27" {
 		t.Fatalf("expected 1 daily digest for 2026-11-27, got %+v err=%v", digests, err)
+	}
+	if quietDigests, err := st.ListDailyDigests(ctx, chQuiet, 5); err != nil || len(quietDigests) != 0 {
+		t.Fatalf("expected dormant 1-msg channel to skip daily digest, got %+v err=%v", quietDigests, err)
 	}
 }
 

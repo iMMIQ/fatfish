@@ -234,8 +234,12 @@ func TestFactDecayHalfLifeAndOverlappingEpisodeDedup(t *testing.T) {
 }
 
 func TestLoreCorroborationPruningAndTermFilter(t *testing.T) {
-	if isValidLoreTerm("75000") || isValidLoreTerm("67") || isValidLoreTerm("➗") || isValidLoreTerm("x") {
-		t.Fatal("expected pure numeric/symbol/single-char lore terms to be rejected")
+	if isValidLoreTerm("75000") || isValidLoreTerm("67") || isValidLoreTerm("➗") || isValidLoreTerm("x") ||
+		isValidLoreTerm("沪爷") || isValidLoreTerm("Oncall") || isValidLoreTerm("老师") || isValidLoreTerm("补药") {
+		t.Fatal("expected pure numeric/symbol/single-char/generic-slang lore terms to be rejected")
+	}
+	if !isLowQualityProfileNoise("询问是否加入高空性爱俱乐部") || !isLowQualityProfileNoise("发裸照给群友") {
+		t.Fatal("expected explicit NSFW profile jokes to be rejected")
 	}
 	if !isValidLoreTerm("牛回") || !isValidLoreTerm("大肥鱼") || !isValidLoreTerm("A11") {
 		t.Fatal("expected valid group lore terms to be accepted")

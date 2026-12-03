@@ -720,7 +720,9 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 			allLines = append(allLines, fmt.Sprintf("[%s] %s: %s", m.CreatedAt.In(s.loc).Format("15:04"), m.SenderName, txt))
 		}
 	}
-	if totalMsgs == 0 {
+	// Skip dormant / near-empty channels (<10 non-bot messages or <8 substantive text lines)
+	// so nightly digests never waste LLM calls hallucinating reports from 1-2 stray messages.
+	if totalMsgs < 10 || len(allLines) < 8 {
 		return nil, nil
 	}
 	// Uniformly stride-sample up to 200 messages across the entire 24h day so busy groups

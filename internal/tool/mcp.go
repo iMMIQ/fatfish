@@ -379,6 +379,7 @@ func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, r
 			}
 			return lastResult, nil
 		}
+		joined = compactMCPSearchOutput(serverName, remoteName, joined)
 		joined = trimMCPOutput(ctx, hub, joined, argMap, maxRunes)
 		return ToolResult{TextForLLM: netutil.WrapExternalData("mcp:"+serverName+":"+remoteName, joined)}, nil
 	}
@@ -436,6 +437,100 @@ func extractMCPQueryHint(argMap map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// compactMCPSearchOutput unwraps double-encoded JSON search arrays (e.g. Zhipu web_search_prime)
+// into a compact, readable numbered list, stripping opaque tracking redirects and redundant metadata
+// to save ~35-50% prompt tokens across multi-turn segments.
+func compactMCPSearchOutput(serverName, remoteName, raw string) string {
+	s := strings.ToLower(strings.TrimSpace(serverName + " " + remoteName))
+	if !strings.Contains(s, "search") {
+		return raw
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	// Many MCP search servers return a JSON-encoded string containing a JSON array.
+	var unwrapped string
+	if strings.HasPrefix(trimmed, `"`) && json.Unmarshal([]byte(trimmed), &unwrapped) == nil {
+		trimmed = strings.TrimSpace(unwrapped)
+	}
+	if !strings.HasPrefix(trimmed, "[") {
+		return raw
+	}
+	type searchItem struct {
+		Title       string `json:"title"`
+		Link        string `json:"link"`
+		URL         string `json:"url"`
+		Content     string `json:"content"`
+		Snippet     string `json:"snippet"`
+		Media       string `json:"media"`
+		Source      string `json:"source"`
+		PublishDate string `json:"publish_date"`
+		Date        string `json:"date"`
+	}
+	var items []searchItem
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil || len(items) == 0 {
+		return raw
+	}
+	var b strings.Builder
+	written := 0
+	for _, it := range items {
+		title := strings.Join(strings.Fields(strings.TrimSpace(it.Title)), " ")
+		body := strings.Join(strings.Fields(strings.TrimSpace(it.Content)), " ")
+		if body == "" {
+			body = strings.Join(strings.Fields(strings.TrimSpace(it.Snippet)), " ")
+		}
+		link := strings.TrimSpace(it.Link)
+		if link == "" {
+			link = strings.TrimSpace(it.URL)
+		}
+		if title == "" && body == "" {
+			continue
+		}
+		written++
+		var meta []string
+		src := strings.TrimSpace(it.Media)
+		if src == "" {
+			src = strings.TrimSpace(it.Source)
+		}
+		if src != "" {
+			meta = append(meta, src)
+		}
+		dt := strings.TrimSpace(it.PublishDate)
+		if dt == "" {
+			dt = strings.TrimSpace(it.Date)
+		}
+		if dt != "" {
+			meta = append(meta, dt)
+		}
+		fmt.Fprintf(&b, "%d. %s", written, title)
+		if len(meta) > 0 {
+			fmt.Fprintf(&b, " (%s)", strings.Join(meta, " | "))
+		}
+		b.WriteByte('\n')
+		if body != "" {
+			b.WriteString(clipRunes(body, 280))
+			b.WriteByte('\n')
+		}
+		if link != "" && !isOpaqueSearchRedirect(link) && len(link) <= 180 {
+			b.WriteString(link)
+			b.WriteByte('\n')
+		}
+	}
+	if written == 0 {
+		return raw
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func isOpaqueSearchRedirect(u string) bool {
+	low := strings.ToLower(strings.TrimSpace(u))
+	return strings.Contains(low, "google.com/goto?") ||
+		strings.Contains(low, "google.com/url?") ||
+		strings.Contains(low, "baidu.com/link?url=") ||
+		strings.Contains(low, "bing.com/ck/a?")
 }
 
 func (b *MCPBridge) connect(ctx context.Context, scfg config.MCPServerConfig) (*mcp.ClientSession, error) {

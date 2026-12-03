@@ -184,7 +184,7 @@ func (r *Result) CompactForContext(maxRunes int) string {
 		}
 		b.WriteString(s)
 	}
-	if r.PinnedComment != "" {
+	if r.PinnedComment != "" && !strings.Contains(b.String(), "UP置顶:") {
 		b.WriteString("\nUP置顶: " + clipRunesCompact(r.PinnedComment, 140))
 	}
 	if r.TopComments != "" && !strings.Contains(b.String(), "热评(") {
@@ -270,7 +270,7 @@ func (r *Result) FormatForGroupText() string {
 		} else if s := strings.TrimSpace(r.Summary); s != "" {
 			lines = append(lines, clipRunesCompact(s, 200))
 		}
-		if r.PinnedComment != "" {
+		if r.PinnedComment != "" && !strings.Contains(strings.Join(lines, "\n"), "UP置顶:") {
 			lines = append(lines, "UP置顶: "+clipRunesCompact(r.PinnedComment, 110))
 		} else if r.TopComments != "" && r.AISummary != "" {
 			firstLine := strings.SplitN(r.TopComments, "\n", 2)[0]
@@ -635,6 +635,22 @@ func (s *Service) ExtractMessageLinks(msg *model.Message, maxURLs int) []Extract
 // ParseMessageLinks parses up to maxURLs candidate links from msg concurrently while preserving order.
 func (s *Service) ParseMessageLinks(ctx context.Context, msg *model.Message, maxURLs int) []*Result {
 	links := s.ExtractMessageLinks(msg, maxURLs)
+	return s.parseExtractedLinks(ctx, links)
+}
+
+// ParseRawURLs validates and parses a slice of raw URLs (e.g. extracted from a QR code image)
+// using the service's current ignore/allow lists, concurrency, and canonical deduplication.
+func (s *Service) ParseRawURLs(ctx context.Context, rawURLs []string, maxURLs int) []*Result {
+	if len(rawURLs) == 0 {
+		return nil
+	}
+	syn := &model.Message{
+		Parts: []model.Part{{Kind: model.PartText, Text: strings.Join(rawURLs, " ")}},
+	}
+	return s.ParseMessageLinks(ctx, syn, maxURLs)
+}
+
+func (s *Service) parseExtractedLinks(ctx context.Context, links []ExtractedLink) []*Result {
 	if len(links) == 0 {
 		return nil
 	}
@@ -972,21 +988,30 @@ var (
 )
 
 var builtInIgnoreHosts = map[string]struct{}{
-	"gchat.qpic.cn":            {},
-	"multimedia.nt.qq.com.cn":  {},
-	"c2cpicdw.qpic.cn":         {},
-	"p.qpic.cn":                {},
-	"qlogo.cn":                 {},
-	"q1.qlogo.cn":              {},
-	"q2.qlogo.cn":              {},
-	"q4.qlogo.cn":              {},
-	"thirdqq.qlogo.cn":         {},
-	"i0.hdslb.com":             {},
-	"i1.hdslb.com":             {},
-	"i2.hdslb.com":             {},
-	"mmbiz.qpic.cn":            {},
-	"wx.qlogo.cn":              {},
-	"pbs.twimg.com":            {},
+	"gchat.qpic.cn":                 {},
+	"multimedia.nt.qq.com.cn":       {},
+	"c2cpicdw.qpic.cn":              {},
+	"p.qpic.cn":                     {},
+	"qlogo.cn":                      {},
+	"q1.qlogo.cn":                   {},
+	"q2.qlogo.cn":                   {},
+	"q4.qlogo.cn":                   {},
+	"thirdqq.qlogo.cn":              {},
+	"vip.qq.com":                    {},
+	"zb.vip.qq.com":                 {},
+	"club.vip.qq.com":               {},
+	"gxh.vip.qq.com":                {},
+	"qun.qq.com":                    {},
+	"ti.qq.com":                     {},
+	"qm.qq.com":                     {},
+	"jq.qq.com":                     {},
+	"im.qq.com":                     {},
+	"i0.hdslb.com":                  {},
+	"i1.hdslb.com":                  {},
+	"i2.hdslb.com":                  {},
+	"mmbiz.qpic.cn":                 {},
+	"wx.qlogo.cn":                   {},
+	"pbs.twimg.com":                 {},
 	"avatars.githubusercontent.com": {},
 }
 

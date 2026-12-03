@@ -201,16 +201,19 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 
 	var lore, fallbackLore []model.LoreEntry
 	for _, l := range rawLore {
-		if l.Confidence >= 0.55 {
+		if !isValidLoreTerm(l.Term) || isLowQualityProfileNoise(l.Term+" "+l.Meaning) {
+			continue
+		}
+		if l.Confidence >= 0.60 {
 			lore = append(lore, l)
-		} else {
+		} else if l.Confidence >= 0.45 {
 			fallbackLore = append(fallbackLore, l)
 		}
 	}
-	if len(lore) < 5 {
+	if len(lore) < 3 {
 		for _, l := range fallbackLore {
 			lore = append(lore, l)
-			if len(lore) >= 15 {
+			if len(lore) >= 5 {
 				break
 			}
 		}
@@ -945,7 +948,7 @@ Rules:
 3. In summary: when members discuss trips, hotels, restaurants, airlines, visas, or tax-refund pitfalls, keep concrete destination names, specific hotel/shop names, approximate prices, and real pros/cons or pitfall warnings so future travel recall can reuse them.
 4. Separate recurring group jokes/memes into candidate_jokes or candidate_lore (STRICTLY concise Simplified Chinese <=16 chars, NEVER English commentary or one-off low-value banter/vulgar jokes); NEVER record sarcasm as candidate_facts.
 5. Never extract candidate_facts, candidate_jokes, or member_styles for the bot itself or other bots.
-6. candidate_lore: ONLY genuine group-specific slang, inside jokes, or member nicknames (at most 3 items). NEVER record standalone numbers/prices, ordinary dictionary words, universal internet memes (like "V我50", "赤石", "大的要来了"), the bot's own nicknames, or generic product/library names.
+6. candidate_lore: ONLY genuine group-specific slang, inside jokes, or member nicknames (at most 3 items). NEVER record standalone numbers/prices, ordinary dictionary words, universal internet memes/slang (like "V我50", "赤石", "大的要来了", "沪爷", "补药", "二游", "同担", "Oncall", "复读机", "亏麻了"), third-party bot command keywords (like "老师"), the bot's own nicknames, or generic product/library names.
 7. For member_styles, capture brief interaction vibe with the group/bot in Simplified Chinese when clear (e.g. "爱互怼的熟人", "爱聊技术的老哥", "话少但爱发图"), at most 12 chars.
 8. Keep arrays compact (at most 5 items each) so the JSON stays concise and valid.
 9. Keep all summaries, facts, jokes, and lore strictly SFW and neutral: if chat contains explicit sexual, vulgar, or politically sensitive details, OMIT them from candidate_facts/candidate_jokes/candidate_lore completely and abstract neutrally in summary if needed.
@@ -1269,6 +1272,9 @@ func (s *Service) DistillIncremental(ctx context.Context, ch model.ChannelID) (i
 var genericLoreStopTerms = map[string]struct{}{
 	"v我50": {}, "v50": {}, "赤石": {}, "大的要来了": {},
 	"ai": {}, "bot": {}, "机器人": {}, "群友": {}, "群主": {}, "管理员": {},
+	"沪爷": {}, "京爷": {}, "补药": {}, "oncall": {}, "二游": {}, "男娘": {},
+	"同担": {}, "复读机": {}, "亏麻了": {}, "老师": {}, "赛博养鱼": {},
+	"宛平南路600号": {}, "破防": {}, "难绷": {},
 }
 
 func isValidLoreTerm(term string) bool {
@@ -1343,6 +1349,8 @@ func isLowQualityProfileNoise(s string) bool {
 	}
 	for _, bad := range []string{
 		"黄段子", "开车段子", "成人玩笑", "色情", "约炮", "口交", "自慰", "嫖娼", "草逼", "操逼", "牛子", "鸡巴", "jb",
+		"性爱", "高空性爱", "睾丸", "生殖器", "裸照", "鸭王", "草死你", "处男", "飞机杯", "发黄图", "清水健",
+		"免费的杯子", "免费杯子", "肉棒", "做爱", "私密幻想", "亲密互动",
 		"nsfw", "explicit sexual", "vulgar", "shitpost",
 	} {
 		if strings.Contains(low, bad) {

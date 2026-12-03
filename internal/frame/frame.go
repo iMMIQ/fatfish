@@ -159,13 +159,6 @@ func (b *Builder) BuildPinnedSnapshot(in SnapshotInput) string {
 		sections = append(sections, "[Your Identity]\n"+id)
 	}
 
-	if tr := strings.TrimSpace(in.TravelStatus); tr != "" {
-		trBudget := defaultIfNonPos(cfg.PinnedSnapshotBudgets.Travel, 140)
-		if sec := truncateToTokens(tr, trBudget); sec != "" {
-			sections = append(sections, "[Current Journey]\n"+sec)
-		}
-	}
-
 	if len(in.Lore) > 0 {
 		lines := make([]string, 0, len(in.Lore))
 		for _, l := range in.Lore {
@@ -210,6 +203,15 @@ func (b *Builder) BuildPinnedSnapshot(in SnapshotInput) string {
 		sort.Strings(sorted)
 		if sec := truncateToTokens(strings.Join(sorted, "\n"), cfg.PinnedSnapshotBudgets.Profiles); sec != "" {
 			sections = append(sections, "[Active Members]\n"+sec)
+		}
+	}
+
+	// Keep ambient travel state near the bottom so it stays subtle background context
+	// rather than dominating attention at the top of unrelated channel discussions.
+	if tr := strings.TrimSpace(in.TravelStatus); tr != "" {
+		trBudget := defaultIfNonPos(cfg.PinnedSnapshotBudgets.Travel, 140)
+		if sec := truncateToTokens(tr, trBudget); sec != "" {
+			sections = append(sections, "[Current Journey]\n"+sec)
 		}
 	}
 
@@ -546,22 +548,44 @@ func FormatUserTurn(msgs []model.Message, loc *time.Location, newMemberDelta []s
 // background/trigger visual separation, maxBackgroundImages (for non-trigger messages),
 // forward/quoted image binding, and maxTotalImages deterministically prior to freezing.
 func FormatUserTurnWithLimits(msgs []model.Message, loc *time.Location, newMemberDelta []string, triggerPlatformMsgID string, maxBgImgs, maxTotalImgs int) StoredFramePayload {
+	var trigIDs []string
+	if triggerPlatformMsgID != "" {
+		trigIDs = []string{triggerPlatformMsgID}
+	}
+	return FormatUserTurnWithTriggers(msgs, loc, newMemberDelta, trigIDs, maxBgImgs, maxTotalImgs)
+}
+
+// FormatUserTurnWithTriggers extends FormatUserTurnWithLimits to preserve multiple concurrent
+// explicit trigger messages (e.g. two users @mentioning the bot within the debounce window)
+// inside [当前触发消息] instead of demoting earlier mentions to background context.
+func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMemberDelta []string, triggerPlatformMsgIDs []string, maxBgImgs, maxTotalImgs int) StoredFramePayload {
 	if loc == nil {
 		loc = time.UTC
 	}
-	// Identify trigger message index and timestamp so stale messages (>15m) and stale/unrelated
+	trigIDSet := make(map[string]struct{}, len(triggerPlatformMsgIDs))
+	for _, id := range triggerPlatformMsgIDs {
+		if id != "" {
+			trigIDSet[id] = struct{}{}
+		}
+	}
+
+	// Identify trigger message indices and latest timestamp so stale messages (>15m) and stale/unrelated
 	// background images never derail the active turn.
+	trigIdxSet := make(map[int]bool, len(trigIDSet))
 	trigIdx := -1
-	if triggerPlatformMsgID != "" {
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if msgs[i].PlatformMsgID == triggerPlatformMsgID {
-				trigIdx = i
-				break
+	if len(trigIDSet) > 0 {
+		for i, m := range msgs {
+			if m.PlatformMsgID != "" {
+				if _, ok := trigIDSet[m.PlatformMsgID]; ok {
+					trigIdxSet[i] = true
+					trigIdx = i
+				}
 			}
 		}
 	}
 	if trigIdx < 0 && len(msgs) > 0 {
 		trigIdx = len(msgs) - 1
+		trigIdxSet[trigIdx] = true
 	}
 	var trigTime time.Time
 	if trigIdx >= 0 && trigIdx < len(msgs) {
@@ -571,11 +595,16 @@ func FormatUserTurnWithLimits(msgs []model.Message, loc *time.Location, newMembe
 	const maxBgMsgAge = 15 * time.Minute
 	if len(msgs) > 1 && trigIdx > 0 && !trigTime.IsZero() {
 		filtered := make([]model.Message, 0, len(msgs))
+		newTrigSet := make(map[int]bool, len(trigIdxSet))
 		newTrigIdx := -1
 		for i, m := range msgs {
-			if i >= trigIdx || m.CreatedAt.IsZero() || trigTime.Sub(m.CreatedAt) <= maxBgMsgAge {
+			if trigIdxSet[i] || i >= trigIdx || m.CreatedAt.IsZero() || trigTime.Sub(m.CreatedAt) <= maxBgMsgAge {
+				ni := len(filtered)
+				if trigIdxSet[i] {
+					newTrigSet[ni] = true
+				}
 				if i == trigIdx {
-					newTrigIdx = len(filtered)
+					newTrigIdx = ni
 				}
 				filtered = append(filtered, m)
 			}
@@ -583,14 +612,15 @@ func FormatUserTurnWithLimits(msgs []model.Message, loc *time.Location, newMembe
 		if len(filtered) > 0 && newTrigIdx >= 0 {
 			msgs = filtered
 			trigIdx = newTrigIdx
+			trigIdxSet = newTrigSet
 		}
 	}
 
 	isTriggerAt := func(i int) bool {
-		if trigIdx >= 0 {
-			return i == trigIdx
+		if len(trigIdxSet) > 0 {
+			return trigIdxSet[i]
 		}
-		return (triggerPlatformMsgID != "" && msgs[i].PlatformMsgID == triggerPlatformMsgID) || (triggerPlatformMsgID == "" && i == len(msgs)-1)
+		return i == len(msgs)-1
 	}
 
 	// Guard against attaching unrelated background images when:
@@ -826,11 +856,15 @@ func FormatUserTurnWithLimits(msgs []model.Message, loc *time.Location, newMembe
 					formatted = fmt.Sprintf("[%s] [系统注记: %s]", ts, joinedParts)
 				}
 			case m.SenderRole == "ignored_bot":
+				// Keep third-party bot broadcasts compact so repeated quote tables never bloat context.
+				if !isTrigger {
+					joinedParts = clipSingleLineCompact(joinedParts, 100)
+				}
 				formatted = fmt.Sprintf("[%s] [其他Bot] %s(%s): %s", ts, m.SenderName, m.SenderID, joinedParts)
 			default:
 				formatted = fmt.Sprintf("[%s] %s(%s): %s", ts, m.SenderName, m.SenderID, joinedParts)
 			}
-			if trigIdx > 0 && i < trigIdx {
+			if !isTrigger && trigIdx > 0 && i < trigIdx {
 				bgLines = append(bgLines, formatted)
 			} else {
 				trigLines = append(trigLines, formatted)
@@ -898,6 +932,15 @@ func mentionsVisualCue(text string) bool {
 		}
 	}
 	return false
+}
+
+func clipSingleLineCompact(s string, maxRunes int) string {
+	collapsed := strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	r := []rune(collapsed)
+	if maxRunes > 0 && len(r) > maxRunes {
+		return string(r[:maxRunes]) + "..."
+	}
+	return collapsed
 }
 
 func (b *Builder) rehydratePayload(p StoredFramePayload, includeImages bool) (infer.ChatMessage, int) {

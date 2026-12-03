@@ -380,9 +380,16 @@ type Room struct {
 	threadAdvisory       bool
 	threadAdvisoryDomain AdvisoryDomain
 
-	// +1 repeater state
-	plusOnePhrase string
-	plusOneUsers  map[string]struct{}
+	// Annoyance/dismissal cooloff & recent bot reply timestamp (suppresses unsolicited follow-ups after complaints)
+	proactiveBackoffUntil time.Time
+	lastBotReplyAt        time.Time
+
+	// +1 repeater state & adaptive third-party bot command avoidance
+	plusOnePhrase        string
+	plusOneUsers         map[string]struct{}
+	lastHumanShortPhrase string
+	lastHumanShortAt     time.Time
+	botCommandPhrases    map[string]time.Time
 
 	// Burst user tracking (rolling 30s window for PolicyEnv.BurstUsers)
 	recentSenders []senderStamp
@@ -482,7 +489,8 @@ const (
 
 type triggerState struct {
 	msg               model.Message
-	kind              string // "mention" | "reply" | "poke" | "thread" | "nickname" | "proactive" | "dm" | "cron"
+	extraTriggers     []model.Message // concurrent explicit mention/reply triggers from other senders within debounce window
+	kind              string          // "mention" | "reply" | "poke" | "thread" | "nickname" | "proactive" | "dm" | "cron"
 	proactive         bool
 	reactAllowed      bool
 	recentReactEmojis []string
@@ -495,18 +503,19 @@ type triggerState struct {
 
 func newRoom(mgr *Manager, ch model.ChannelID) *Room {
 	r := &Room{
-		mgr:           mgr,
-		ch:            ch,
-		mailbox:       make(chan model.InboundEvent, 256),
-		percPatchCh:   make(chan perceptionPatch, 64),
-		linkDoneCh:    make(chan linkPreviewOutcome, 16),
-		turnDoneCh:    make(chan turnOutcome, 1),
-		stopCh:        make(chan struct{}),
-		recentLinks:   make(map[string]time.Time),
-		seenInSegment: make(map[string]bool),
-		memberCache:   make(map[string]memberCacheItem),
-		inflightPerc:  make(map[int64]*inflightPerception),
-		plusOneUsers:  make(map[string]struct{}),
+		mgr:               mgr,
+		ch:                ch,
+		mailbox:           make(chan model.InboundEvent, 256),
+		percPatchCh:       make(chan perceptionPatch, 64),
+		linkDoneCh:        make(chan linkPreviewOutcome, 16),
+		turnDoneCh:        make(chan turnOutcome, 1),
+		stopCh:            make(chan struct{}),
+		recentLinks:       make(map[string]time.Time),
+		seenInSegment:     make(map[string]bool),
+		memberCache:       make(map[string]memberCacheItem),
+		inflightPerc:      make(map[int64]*inflightPerception),
+		plusOneUsers:      make(map[string]struct{}),
+		botCommandPhrases: make(map[string]time.Time),
 	}
 	r.epoch.Store(1)
 	return r
@@ -1130,7 +1139,13 @@ func (r *Room) downloadAndSendLinkVideo(
 	}
 
 	started := time.Now()
-	dlCtx, dlCancel := context.WithTimeout(r.mgr.shutdownCtx, 45*time.Second)
+	dlTimeout := 45 * time.Second
+	if it.platform == "twitter" && strings.TrimSpace(cfg.LinkParser.ProxyURL) == "" &&
+		it.result != nil && it.result.Video != nil && strings.Contains(strings.ToLower(it.result.Video.URL), "twimg.com") {
+		// Without an overseas proxy configured, fail fast on blocked twimg video CDNs instead of holding videoSem for 45s.
+		dlTimeout = 10 * time.Second
+	}
+	dlCtx, dlCancel := context.WithTimeout(r.mgr.shutdownCtx, dlTimeout)
 	var videoBytes []byte
 	var err error
 	if it.platform == "bilibili" && it.videoBvid != "" && it.videoCid > 0 {
@@ -1175,7 +1190,7 @@ func (r *Room) downloadAndSendLinkVideo(
 	}
 
 	sendCtx, sendCancel := context.WithTimeout(r.mgr.shutdownCtx, 60*time.Second)
-	_, serr := r.mgr.tr.SendVideo(sendCtx, r.ch, videoBytes, transport.SendOptions{})
+	pid, serr := r.mgr.tr.SendVideo(sendCtx, r.ch, videoBytes, transport.SendOptions{})
 	sendCancel()
 	if errors.Is(serr, transport.ErrRiskMuted) {
 		r.engageMuteWithErr(r.mgr.shutdownCtx, cfg, serr)
@@ -1187,6 +1202,28 @@ func (r *Room) downloadAndSendLinkVideo(
 		return
 	}
 	r.recordOutbound(time.Now())
+	// Persist the sent link video into L0 and actor pendingMsgs so quoting/asking about it never causes bot self-amnesia.
+	vidLabel := "[已发送链接视频]"
+	if it.result != nil && strings.TrimSpace(it.result.Title) != "" {
+		vidLabel = fmt.Sprintf("[已发送链接视频: %s]", clipSingleLineRunes(it.result.Title, 48))
+	}
+	botMsg := model.Message{
+		ChannelID:     r.ch,
+		PlatformMsgID: pid,
+		SenderID:      r.mgr.tr.SelfID(),
+		SenderName:    r.botDisplayName(cfg),
+		FromBot:       true,
+		Parts:         []model.Part{{Kind: model.PartVideo, Text: vidLabel}},
+		CreatedAt:     time.Now(),
+	}
+	if r.mgr.store != nil {
+		_ = r.mgr.store.AppendMessage(r.mgr.shutdownCtx, &botMsg)
+	}
+	select {
+	case r.linkDoneCh <- linkPreviewOutcome{epoch: expEpoch, botMsg: &botMsg, triggerCommentary: false}:
+	case <-r.stopCh:
+	case <-r.mgr.shutdownCtx.Done():
+	}
 	r.mgr.log.Info("link video sent",
 		"channel", r.ch, "platform", it.platform, "size_kb", len(videoBytes)/1024, "elapsed_ms", time.Since(started).Milliseconds())
 }
@@ -1314,9 +1351,12 @@ func (r *Room) downloadAndSendLinkGallery(
 	sendCtx, sendCancel := context.WithTimeout(r.mgr.shutdownCtx, 45*time.Second)
 	defer sendCancel()
 
-	var serr error
+	var (
+		pid  string
+		serr error
+	)
 	if len(imgs) == 1 {
-		_, serr = r.mgr.tr.SendImage(sendCtx, r.ch, imgs[0], "image/jpeg", transport.SendOptions{})
+		pid, serr = r.mgr.tr.SendImage(sendCtx, r.ch, imgs[0], "image/jpeg", transport.SendOptions{})
 	} else {
 		selfID := r.mgr.tr.SelfID()
 		nodes := make([]transport.ForwardNode, 0, len(imgs)+1)
@@ -1339,7 +1379,7 @@ func (r *Room) downloadAndSendLinkGallery(
 		if it.result.Title != "" {
 			summary = it.result.Title
 		}
-		_, serr = r.mgr.tr.SendForward(sendCtx, r.ch, nodes, summary)
+		pid, serr = r.mgr.tr.SendForward(sendCtx, r.ch, nodes, summary)
 	}
 	if errors.Is(serr, transport.ErrRiskMuted) {
 		r.engageMuteWithErr(r.mgr.shutdownCtx, cfg, serr)
@@ -1350,6 +1390,27 @@ func (r *Room) downloadAndSendLinkGallery(
 		return
 	}
 	r.recordOutbound(time.Now())
+	galLabel := fmt.Sprintf("[已发送链接图集 (%d张)]", len(imgs))
+	if it.result != nil && strings.TrimSpace(it.result.Title) != "" {
+		galLabel = fmt.Sprintf("[已发送链接图集: %s (%d张)]", clipSingleLineRunes(it.result.Title, 48), len(imgs))
+	}
+	botMsg := model.Message{
+		ChannelID:     r.ch,
+		PlatformMsgID: pid,
+		SenderID:      r.mgr.tr.SelfID(),
+		SenderName:    botName,
+		FromBot:       true,
+		Parts:         []model.Part{{Kind: model.PartText, Text: galLabel}},
+		CreatedAt:     time.Now(),
+	}
+	if r.mgr.store != nil {
+		_ = r.mgr.store.AppendMessage(r.mgr.shutdownCtx, &botMsg)
+	}
+	select {
+	case r.linkDoneCh <- linkPreviewOutcome{epoch: expEpoch, botMsg: &botMsg, triggerCommentary: false}:
+	case <-r.stopCh:
+	case <-r.mgr.shutdownCtx.Done():
+	}
 	r.mgr.log.Info("link gallery sent", "channel", r.ch, "platform", it.platform, "count", len(imgs), "elapsed_ms", time.Since(started).Milliseconds())
 }
 
@@ -1520,7 +1581,12 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	// directed at other bots never look like broken half-conversations.
 	if r.mgr.policy.IsIgnoredBot(msg.SenderID) {
 		if r.ch.IsGroup() {
-			if summary := clipSingleLineRunes(msg.TextOnly(), 120); summary != "" {
+			// If a short human phrase was sent right before an ignored bot replied, record it
+			// as a third-party bot command trigger so +1 echo never accidentally fires that bot.
+			if r.lastHumanShortPhrase != "" && now.Sub(r.lastHumanShortAt) <= 4*time.Second {
+				r.recordBotCommandPhrase(r.lastHumanShortPhrase, now)
+			}
+			if summary := clipSingleLineRunes(msg.TextOnly(), 100); summary != "" {
 				r.pendingMsgs = append(r.pendingMsgs, model.Message{
 					ChannelID:     r.ch,
 					Seq:           msg.Seq,
@@ -1738,6 +1804,12 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		}
 	}
 
+	// Track short human phrases so immediate ignored_bot replies teach +1 which words are third-party commands.
+	if r.ch.IsGroup() && !msg.FromBot && plain != "" && len([]rune(plain)) <= 16 && !strings.Contains(plain, "\n") {
+		r.lastHumanShortPhrase = strings.ToLower(plain)
+		r.lastHumanShortAt = now
+	}
+
 	// Zero-latency +1 repeater & playful chain break (group only, >= min_users distinct users).
 	plusOneBreakTriggered := false
 	if r.ch.IsGroup() && !mentionOnly && cfg.Policy.PlusOne.Enabled && !msg.MentionedBot && !msg.RepliedToBot && !pokedForPolicy {
@@ -1763,6 +1835,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	mentionedOther := msg.MentionedOther()
 	repliedToOther := msg.RepliedToOther()
 	mentionedIgnoredBot := r.mentionsIgnoredBot(msg)
+	hitNickname := !mentionedIgnoredBot && r.mgr.policy.HitNickname(msg.TextOnly())
 	threadMax := r.mgr.policy.ThreadMaxTurns(r.ch)
 	threadWindowSec := cfg.Policy.ThreadContinuationSec
 	if r.threadAdvisory && cfg.Policy.Advisory.IsEnabled() {
@@ -1773,12 +1846,21 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 			threadWindowSec = cfg.Policy.Advisory.ThreadContinuationSec
 		}
 	}
-	dismissedBot := r.ch.IsGroup() && !msg.MentionedBot && isDismissalPhrase(plain) && (r.threadUserID == msg.SenderID || msg.RepliedToBot)
+	textOnly := strings.TrimSpace(msg.TextOnly())
+	recentlySpoke := !r.lastBotReplyAt.IsZero() && now.Sub(r.lastBotReplyAt) <= 90*time.Second
+	dismissedDirect := r.ch.IsGroup() && isDismissalPhrase(textOnly) && (r.threadUserID == msg.SenderID || msg.RepliedToBot || msg.MentionedBot || hitNickname)
+	complainedAboutBot := r.ch.IsGroup() && isBotComplaintPhrase(textOnly, hitNickname, recentlySpoke || r.threadUserID == msg.SenderID || msg.RepliedToBot)
+	dismissedBot := dismissedDirect || complainedAboutBot
 	if dismissedBot {
 		r.threadUserID = ""
 		r.threadTurns = 0
 		r.threadAdvisory = false
 		r.threadAdvisoryDomain = AdvisoryDomainNone
+		// Give the room breathing room after any dismissal or annoyance complaint instead of jumping back in.
+		backoffUntil := now.Add(12 * time.Minute)
+		if backoffUntil.After(r.proactiveBackoffUntil) {
+			r.proactiveBackoffUntil = backoffUntil
+		}
 	}
 	inThread := !mentionOnly &&
 		!dismissedBot &&
@@ -1790,7 +1872,8 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		time.Since(r.threadLastAt) <= time.Duration(threadWindowSec)*time.Second &&
 		time.Since(r.threadLastAt) >= time.Duration(cfg.Policy.ThreadMinIntervalSec*float64(time.Second))
 	cooldownSec := r.mgr.policy.ProactiveCooldownSec(r.ch)
-	cooldownOK := time.Since(r.lastProactive) >= time.Duration(cooldownSec)*time.Second
+	cooldownOK := time.Since(r.lastProactive) >= time.Duration(cooldownSec)*time.Second &&
+		(r.proactiveBackoffUntil.IsZero() || !now.Before(r.proactiveBackoffUntil))
 
 	env := policy.PolicyEnv{
 		IsGroup:        r.ch.IsGroup(),
@@ -1801,7 +1884,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		RepliedToBot:   msg.RepliedToBot,
 		RepliedToOther: repliedToOther,
 		Poked:          pokedForPolicy,
-		HitNickname:    !mentionedIgnoredBot && r.mgr.policy.HitNickname(msg.TextOnly()),
+		HitNickname:    hitNickname && !dismissedBot,
 		InThread:       inThread,
 		ThreadTurns:    r.threadTurns,
 		CooldownOK:     cooldownOK,
@@ -1929,8 +2012,26 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		}
 	}
 
+	// Preserve concurrent explicit triggers from other senders within the debounce/in-flight window
+	// so two people @mentioning/replying to the bot back-to-back never drop the earlier question.
+	var extraTriggers []model.Message
+	isExplicitKind := func(k string) bool {
+		return k == "mention" || k == "reply" || k == "dm"
+	}
+	if r.pendingTrigger != nil && isExplicitKind(r.pendingTrigger.kind) && isExplicitKind(trigKind) {
+		if r.pendingTrigger.msg.SenderID != msg.SenderID ||
+			(r.pendingTrigger.msg.PlatformMsgID != "" && r.pendingTrigger.msg.PlatformMsgID != msg.PlatformMsgID) {
+			extraTriggers = append(extraTriggers, r.pendingTrigger.extraTriggers...)
+			extraTriggers = append(extraTriggers, r.pendingTrigger.msg)
+			if len(extraTriggers) > 3 {
+				extraTriggers = extraTriggers[len(extraTriggers)-3:]
+			}
+		}
+	}
+
 	r.pendingTrigger = &triggerState{
 		msg:              cloneMessage(*msg),
+		extraTriggers:    extraTriggers,
 		kind:             trigKind,
 		proactive:        proactive,
 		soloMonologue:    soloMonologue,
@@ -2027,6 +2128,19 @@ func (r *Room) resolveQuoteChain(ctx context.Context, msg *model.Message, maxDep
 				msg.Parts = append(msg.Parts, qImg)
 				break // At most 1 quoted image attached per quote chain
 			}
+			// Also carry over a parsed link (including QR-decoded article links) from the directly quoted message.
+			hasLinkURL := make(map[string]bool)
+			for _, ep := range msg.Parts {
+				if ep.Kind == model.PartLink && ep.URL != "" {
+					hasLinkURL[ep.URL] = true
+				}
+			}
+			for _, pp := range prev.Parts {
+				if pp.Kind == model.PartLink && pp.Text != "" && !hasLinkURL[pp.URL] {
+					msg.Parts = append(msg.Parts, pp)
+					break
+				}
+			}
 		}
 		if prev.ReplyToMsgID == "" || prev.ReplyToMsgID == curID {
 			break
@@ -2076,7 +2190,28 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 		changedFlag atomic.Bool
 		maxImgKB    atomic.Int64
 		linkResults []*parser.Result
+		qrMu        sync.Mutex
+		qrURLs      []string
 	)
+	recordQRURLs := func(found []string) {
+		if len(found) == 0 {
+			return
+		}
+		qrMu.Lock()
+		for _, u := range found {
+			dup := false
+			for _, ex := range qrURLs {
+				if ex == u {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				qrURLs = append(qrURLs, u)
+			}
+		}
+		qrMu.Unlock()
+	}
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(4)
@@ -2152,6 +2287,19 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 				p.Width = asset.Width
 				p.Height = asset.Height
 				changedFlag.Store(true)
+
+				// Pure-Go QR code URL extraction (e.g. WeChat article / poster QR screenshots).
+				if r.mgr.parser != nil && cfg.LinkParser.Enabled && !linkChannelDisabled(cfg.LinkParser.DisabledChannels, r.ch) {
+					if found := parser.DecodeQRURLs(raw, cfg.LinkParser.IgnoreDomains, cfg.Tools.SSRFAllowHosts, cfg.LinkParser.MaxURLsPerMsg); len(found) > 0 {
+						recordQRURLs(found)
+						qrNote := "[图片含二维码链接: " + strings.Join(found, ", ") + "]"
+						if strings.TrimSpace(p.Text) == "" {
+							p.Text = qrNote
+						} else if !strings.Contains(p.Text, found[0]) {
+							p.Text = strings.TrimSpace(p.Text) + " " + qrNote
+						}
+					}
+				}
 
 				// Optional auto-collect candidate sticker when enabled and policy expr passes (SPEC §5.2).
 				if cfg.Sticker.AutoCollect && r.mgr.policy != nil {
@@ -2249,14 +2397,81 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 
 	_ = g.Wait()
 
+	// If the message carried a pre-cached image (e.g. a quoted QR screenshot copied by resolveQuoteChain)
+	// and has no parsed link yet, decode QR URLs directly from the cached blob.
+	if r.mgr.parser != nil && cfg.LinkParser.Enabled && !linkChannelDisabled(cfg.LinkParser.DisabledChannels, r.ch) &&
+		len(linkResults) == 0 && len(qrURLs) == 0 && r.mgr.store != nil && r.mgr.store.Blobs() != nil {
+		hasParsedLink := false
+		for _, p := range msg.Parts {
+			if p.Kind == model.PartLink {
+				hasParsedLink = true
+				break
+			}
+		}
+		if !hasParsedLink {
+			for i := range msg.Parts {
+				p := &msg.Parts[i]
+				if p.Kind != model.PartImage || p.SHA256 == "" || p.MimeType == "" {
+					continue
+				}
+				if raw, rerr := os.ReadFile(r.mgr.store.Blobs().PathFor(p.SHA256, p.MimeType)); rerr == nil && len(raw) > 0 {
+					if found := parser.DecodeQRURLs(raw, cfg.LinkParser.IgnoreDomains, cfg.Tools.SSRFAllowHosts, cfg.LinkParser.MaxURLsPerMsg); len(found) > 0 {
+						recordQRURLs(found)
+						qrNote := "[图片含二维码链接: " + strings.Join(found, ", ") + "]"
+						if strings.TrimSpace(p.Text) == "" {
+							p.Text = qrNote
+						} else if !strings.Contains(p.Text, found[0]) {
+							p.Text = strings.TrimSpace(p.Text) + " " + qrNote
+						}
+						changedFlag.Store(true)
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Parse any URLs extracted from QR code images so the bot can immediately read/summarize them.
+	if len(qrURLs) > 0 && r.mgr.parser != nil && cfg.LinkParser.Enabled && !linkChannelDisabled(cfg.LinkParser.DisabledChannels, r.ch) {
+		lTimeout := time.Duration(cfg.LinkParser.TimeoutSec) * time.Second
+		if lTimeout <= 0 {
+			lTimeout = 12 * time.Second
+		}
+		lCtx, lCancel := context.WithTimeout(ctx, lTimeout)
+		qrResults := r.mgr.parser.ParseRawURLs(lCtx, qrURLs, cfg.LinkParser.MaxURLsPerMsg)
+		lCancel()
+		if len(qrResults) > 0 {
+			seenCanon := make(map[string]struct{}, len(linkResults))
+			for _, ex := range linkResults {
+				if ex != nil && ex.CanonicalURL != "" {
+					seenCanon[ex.CanonicalURL] = struct{}{}
+				}
+			}
+			for _, qrRes := range qrResults {
+				if qrRes == nil {
+					continue
+				}
+				if qrRes.CanonicalURL != "" {
+					if _, dup := seenCanon[qrRes.CanonicalURL]; dup {
+						continue
+					}
+					seenCanon[qrRes.CanonicalURL] = struct{}{}
+				}
+				linkResults = append(linkResults, qrRes)
+			}
+		}
+	}
+
 	changed := changedFlag.Load()
 	var parsedLinks []parsedLinkItem
 	if len(linkResults) > 0 {
 		hasRichCard := false
 		hasExistingImg := false
+		var cardSummaryText string
 		for _, p := range msg.Parts {
 			if p.Kind == model.PartCard && strings.TrimSpace(p.Title) != "" {
 				hasRichCard = true
+				cardSummaryText += " " + strings.TrimSpace(p.Title) + " " + strings.TrimSpace(p.Summary)
 			}
 			if p.Kind == model.PartImage {
 				hasExistingImg = true
@@ -2283,9 +2498,11 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 			if compact == "" {
 				continue
 			}
-			// Skip redundant low-info generic preview when the QQ share card already carries title/summary.
+			// Skip redundant low-info or verbatim-duplicate generic preview when the QQ share card already carries it.
+			resSum := strings.TrimSpace(res.Summary)
 			isRedundantGeneric := res.Platform == "generic" && hasRichCard &&
-				strings.TrimSpace(res.Summary) == "" && strings.TrimSpace(res.Author) == "" && strings.TrimSpace(res.Stats) == ""
+				((resSum == "" && strings.TrimSpace(res.Author) == "" && strings.TrimSpace(res.Stats) == "") ||
+					cardCoversGenericSummary(cardSummaryText, resSum))
 			if isRedundantGeneric {
 				continue
 			}
@@ -2506,9 +2723,58 @@ func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw [
 	}, nil, nil)
 }
 
+func (r *Room) recordBotCommandPhrase(normPhrase string, now time.Time) {
+	if normPhrase == "" {
+		return
+	}
+	if r.botCommandPhrases == nil {
+		r.botCommandPhrases = make(map[string]time.Time)
+	}
+	r.botCommandPhrases[normPhrase] = now
+	if len(r.botCommandPhrases) > 128 {
+		cutoff := now.Add(-6 * time.Hour)
+		for k, ts := range r.botCommandPhrases {
+			if ts.Before(cutoff) {
+				delete(r.botCommandPhrases, k)
+			}
+		}
+	}
+}
+
+func (r *Room) isObservedBotCommand(txt string, now time.Time) bool {
+	if len(r.botCommandPhrases) == 0 {
+		return false
+	}
+	ts, ok := r.botCommandPhrases[strings.ToLower(strings.TrimSpace(txt))]
+	if !ok {
+		return false
+	}
+	return now.Sub(ts) <= 6*time.Hour
+}
+
+func isLikelyBotCommandPhrase(txt string) bool {
+	s := strings.TrimSpace(txt)
+	if s == "" {
+		return true
+	}
+	low := strings.ToLower(s)
+	for _, pref := range []string{"/", "!", ".", "！", "。", "bn", "poly ", "fx "} {
+		if strings.HasPrefix(low, pref) {
+			return true
+		}
+	}
+	switch low {
+	case "fx", "poly", "help", "ping", "status":
+		return true
+	}
+	return false
+}
+
 func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.Config) plusOneAction {
 	txt := strings.TrimSpace(msg.PlainText())
-	if txt == "" || len([]rune(txt)) > 24 || strings.Contains(txt, "\n") {
+	runes := []rune(txt)
+	if txt == "" || len(runes) < 2 || len(runes) > 24 || strings.Contains(txt, "\n") ||
+		isLikelyBotCommandPhrase(txt) || r.isObservedBotCommand(txt, time.Now()) {
 		r.plusOnePhrase = ""
 		r.plusOneUsers = make(map[string]struct{})
 		return plusOneNone
@@ -2730,6 +2996,7 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 	}
 	if out.committed {
 		now := time.Now()
+		r.lastBotReplyAt = now
 		if out.tailEmoji != "" {
 			r.recentTailEmojis = append(r.recentTailEmojis, out.tailEmoji)
 			if len(r.recentTailEmojis) > 3 {
@@ -2748,8 +3015,11 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 		if r.ch.IsGroup() && out.trig.msg.SenderID != "" && out.trig.msg.SenderID != "system" {
 			r.recordRecentBotTurn(out.trig.msg.SenderID, out.advisory, now)
 		}
+		// Only explicit user-initiated interactions open or extend a thread continuation window.
+		// Unsolicited interjections (proactive/nickname/link/recall_gossip/plus_one_break/poke) must NEVER
+		// hijack a human's subsequent messages into unsolicited multi-turn chatter.
 		if out.trig.msg.SenderID != "" && out.trig.msg.SenderID != "system" &&
-			out.trig.kind != "poke" && out.trig.kind != "poke_bystander" {
+			(out.trig.kind == "mention" || out.trig.kind == "reply" || out.trig.kind == "thread" || out.trig.kind == "dm") {
 			// Reset threadTurns to 1 on a fresh explicit mention/reply so a user is never permanently locked out.
 			if r.threadUserID == out.trig.msg.SenderID && out.trig.kind == "thread" {
 				r.threadTurns++
@@ -2912,13 +3182,30 @@ func (r *Room) runTurnWorker(
 		outcome.seenMembers = append(outcome.seenMembers, id)
 	}
 
-	userPayload := frame.FormatUserTurnWithLimits(
-		batch, cfg.Location(), newMemberDelta, trig.msg.PlatformMsgID,
+	trigIDs := make([]string, 0, len(trig.extraTriggers)+1)
+	for _, em := range trig.extraTriggers {
+		if em.PlatformMsgID != "" {
+			trigIDs = append(trigIDs, em.PlatformMsgID)
+		}
+	}
+	if trig.msg.PlatformMsgID != "" {
+		trigIDs = append(trigIDs, trig.msg.PlatformMsgID)
+	}
+	userPayload := frame.FormatUserTurnWithTriggers(
+		batch, cfg.Location(), newMemberDelta, trigIDs,
 		cfg.Frame.MaxBackgroundImages, cfg.Frame.MaxImagesPerRequest,
 	)
 	advisoryDomain := AdvisoryDomainNone
 	if cfg.Policy.Advisory.IsEnabled() {
 		advisoryDomain = DetectAdvisoryDomainWithPrev(trig.msg.TextOnly(), trig.kind, trig.inAdvisoryThread, trig.advisoryDomain)
+		if advisoryDomain == AdvisoryDomainNone {
+			for _, em := range trig.extraTriggers {
+				if d := DetectAdvisoryDomainWithPrev(em.TextOnly(), trig.kind, false, AdvisoryDomainNone); d != AdvisoryDomainNone {
+					advisoryDomain = d
+					break
+				}
+			}
+		}
 	}
 	advisoryMode := advisoryDomain != AdvisoryDomainNone
 	outcome.advisory = advisoryMode
@@ -2928,21 +3215,31 @@ func (r *Room) runTurnWorker(
 	if trig.soloMonologue && !advisoryMode {
 		ephemeralHint = "[提示: 过去几分钟里你已经连续和同一位群友刷了好几轮闲聊，为避免霸屏惹烦其他群友，本轮务必极简冷处理（1~6字收尾，或仅发一个表情包；若是反复表白/调戏/连戳则直接输出 [[skip]] 闭嘴），绝不要分多条刷屏或陪演戏。]"
 	} else if trig.kind == "plus_one_break" {
-		ephemeralHint = "[提示: 多名群友正在刷屏复读同一句话，用一句简短俏皮的话自然打断复读。]"
+		ephemeralHint = "[提示: 多名群友正在刷屏复读同一句话（并不是在抄你的话），用一句简短俏皮的话自然打断复读队列即可（1~15字）。]"
 	} else if trig.kind == "poke_bystander" {
 		ephemeralHint = "[提示: 这是群友之间互戳，不是戳你；觉得有节目效果就随口吃瓜调侃一句，没必要接就回复 [[skip]]。]"
 	} else if trig.kind == "recall_gossip" {
 		ephemeralHint = "[提示: 群友刚秒撤回了一条消息，顺口吃瓜调侃一句（1~12字，别原封不动复述敏感或隐私内容），没意思就直接输出 [[skip]]。]"
 	} else if trig.kind == "nickname" && !advisoryMode {
-		ephemeralHint = "[提示: 群友提到了你的昵称；若是在叫你或调侃你就自然短句接一句，若只是在和别人第三人称顺带提到你、没必要插嘴则直接输出 [[skip]]。]"
+		ephemeralHint = "[提示: 群友提到了你的昵称；若是在叫你或调侃你就自然短句接一句，若只是在和别人第三人称顺带提到你、或带抱怨嫌烦语气，直接输出 [[skip]] 闭嘴。]"
+	} else if trig.kind == "proactive" && !advisoryMode {
+		ephemeralHint = "[提示: 你正在主动插话（没人点名你），务必极简轻松（最多1条短句，3~18字），只接明显好玩/有梗的点；绝不要说教、挑衅拱火，也不要抢答别人明显在问其他群友或吐槽发泄的话，觉得插嘴多余就直接输出 [[skip]]。]"
 	} else if trig.kind == "link" {
 		ephemeralHint = "[提示: 系统已将这条链接的解析预览（文字/卡片/图文或视频）发到群里了，不要重复复读标题和播放量等基础信息；只按你的性格顺口吐槽、接梗或补一句有意思的点评，觉得解析本身已经够清楚、没必要再补话就直接输出 [[skip]]。]"
 	} else if advisoryDomain == AdvisoryDomainTravel {
 		ephemeralHint = "[提示: 群友在认真问旅游/出行/酒店/美食/航旅攻略，切入“嘴硬但真懂行的旅行老哥”模式：1) 先注意对方群名片或上下文里的常驻地、出发日期、航班车次和预算；2) 先并发核验：做海外/长线/多日路线或片区选址时，并发调 kb_search（拿地理片区、经典动线骨架与人文深度）和 web_search_prime(content_size=\"high\", search_recency_filter=\"oneYear\")（核验今年最新营业状态、价格、预约、闭馆日与签证退税新政，绝不照搬旧书价格或过时店名），需要未来天气/日落调 weather，需要外币换算调 quote，顺手可用 recall(mode=\"memory\"或\"raw\", query=\"目的地\") 翻本群群友近期去过的实测经验；3) 先甩结论，按地理分区排顺路动线不折返跑，落到具体片区/地铁站或店名，补1~2条实战避坑，查不到实时房价舱位就坦诚说明并给查价动作绝不瞎编；4) 多日行程或酒店对比可直接用 compute 的 chart.card/chart.table 出图，正文保持高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。]"
 	} else if advisoryMode {
-		ephemeralHint = "[提示: 群友在认真问攻略/建议，切入“嘴硬但真懂行的群友”模式：先给结论、给带取舍条件的方案、补1~2条实战避坑（涉及时效价格/版本/新规先并发查证再答）；做多款参数横评或多日行程表可直接用 compute 的 chart.table/chart.card 出图，正文保持高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。]"
+		ephemeralHint = "[提示: 群友在认真问攻略/建议/研判，切入“嘴硬但真懂行的群友”模式：先给结论、给带取舍条件的方案、补1~2条实战避坑（涉及时效价格/财报/版本/新规先并发查证再答）；做多款参数横评或多日行程表可直接用 compute 的 chart.table/chart.card 出图，正文保持高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。]"
 	} else if trig.kind == "thread" && !hasRichMediaPart(trig.msg) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6 {
 		ephemeralHint = "[提示: 这是续聊且对方回复很简短，若已自然收尾可直接输出 [[skip]] 闭嘴，或只输出 [[sticker: 情绪]] 纯发表情包，不必硬接文字。]"
+	}
+	if len(trig.extraTriggers) > 0 {
+		multiNote := "[提示: 本轮有两位及以上群友同时找你（均列在 [当前触发消息] 中），请顺手分别简短回应各自的问题，别漏掉前一位。]"
+		if ephemeralHint != "" {
+			ephemeralHint += "\n" + multiNote
+		} else {
+			ephemeralHint = multiNote
+		}
 	}
 	turnIn := agent.TurnInput{
 		ChannelID:     r.ch,
@@ -3584,10 +3881,14 @@ func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *con
 	for i := len(recent) - 1; i >= 0; i-- {
 		m := recent[i]
 		sender := m.SenderName
+		txt := m.PlainText()
 		if m.FromBot {
 			sender = "你(" + botName + ")"
+		} else if r.mgr.policy != nil && r.mgr.policy.IsIgnoredBot(m.SenderID) {
+			sender = "[其他Bot] " + m.SenderName
+			txt = clipSingleLineRunes(txt, 80)
 		}
-		line := fmt.Sprintf("%s: %s", sender, m.PlainText())
+		line := fmt.Sprintf("%s: %s", sender, txt)
 		tok := frame.EstimateTextTokens(line)
 		if usedTok+tok > budget && len(lines) > 0 {
 			break
@@ -3834,14 +4135,14 @@ func (m *Manager) generateSegmentSummary(ctx context.Context, seg *store.Segment
 }
 
 func stripRuntimeHintLines(s string) string {
-	if !strings.Contains(s, "[提示:") && !strings.Contains(s, "[系统注记:") {
+	if !strings.Contains(s, "[提示:") && !strings.Contains(s, "[系统注记:") && !strings.Contains(s, "[其他Bot]") {
 		return strings.TrimSpace(s)
 	}
 	parts := strings.Split(s, "\n")
 	kept := make([]string, 0, len(parts))
 	for _, line := range parts {
 		tr := strings.TrimSpace(line)
-		if strings.HasPrefix(tr, "[提示:") || strings.HasPrefix(tr, "[系统注记:") {
+		if strings.HasPrefix(tr, "[提示:") || strings.HasPrefix(tr, "[系统注记:") || strings.Contains(tr, "] [其他Bot] ") {
 			continue
 		}
 		kept = append(kept, line)
@@ -4229,24 +4530,82 @@ var dismissalExactPhrases = map[string]struct{}{
 	"退下": {}, "退下吧": {}, "你也退下": {}, "你也退下吧": {}, "你退下": {}, "你退下吧": {},
 	"闭嘴": {}, "闭嘴吧": {}, "你闭嘴": {}, "别说了": {}, "别插嘴": {}, "别插话": {}, "别接话": {},
 	"不用你管": {}, "没问你": {}, "没叫你": {}, "没让你说": {}, "一边去": {}, "一边玩去": {},
-	"先闭嘴": {}, "你先别说话": {}, "别说话": {}, "滚": {}, "爬": {}, "算了别说了": {},
+	"先闭嘴": {}, "你先别说话": {}, "别说话": {}, "滚": {}, "滚蛋": {}, "爬": {}, "算了别说了": {},
 }
 
 func isDismissalPhrase(s string) bool {
 	trimmed := strings.TrimSpace(s)
-	if trimmed == "" || len([]rune(trimmed)) > 14 {
+	if trimmed == "" || len([]rune(trimmed)) > 16 {
 		return false
 	}
 	clean := strings.TrimRight(trimmed, "。！!？?~～，, ")
 	if _, ok := dismissalExactPhrases[clean]; ok {
 		return true
 	}
+	rLen := len([]rune(clean))
 	for _, pref := range []string{"你也退下", "你退下", "先退下", "别插嘴", "别插话", "没问你", "没叫你"} {
-		if strings.HasPrefix(clean, pref) && len([]rune(clean)) <= 10 {
+		if strings.HasPrefix(clean, pref) && rLen <= 10 {
 			return true
 		}
 	}
+	// Catch prefixed dismissals like "猪鼻闭嘴", "肥鱼闭嘴吧", "快滚" while keeping length bounded.
+	if rLen <= 10 {
+		for _, suf := range []string{"闭嘴", "闭嘴吧", "别插嘴", "别插话", "退下吧"} {
+			if strings.HasSuffix(clean, suf) {
+				return true
+			}
+		}
+	}
 	return false
+}
+
+// isBotComplaintPhrase detects user annoyance or moderation complaints directed at the bot
+// (e.g. "这个大肥鱼好烦啊", "能不能禁言了", "都屏蔽了", "随机乱入", "给他踢了") so the bot backs off
+// silently instead of triggering on its nickname or continuing an unsolicited thread.
+func isBotComplaintPhrase(s string, hitNickname bool, recentlyEngaged bool) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || len([]rune(trimmed)) > 36 {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	if hitNickname {
+		for _, kw := range []string{
+			"好烦", "太烦", "真烦", "烦死", "闭嘴", "屏蔽", "禁言", "踢了", "踢掉", "踢出去",
+			"不想理", "拉黑", "吵死", "刷屏", "乱入", "拱火", "别理", "滚", "爬", "关掉", "关了",
+		} {
+			if strings.Contains(low, kw) {
+				return true
+			}
+		}
+	}
+	if recentlyEngaged {
+		for _, kw := range []string{
+			"好烦啊", "太烦了", "能不能禁言", "给他踢了", "把它踢了", "给它踢了", "都屏蔽了", "已屏蔽",
+			"屏蔽了", "随机乱入", "草泥马", "cnm", "别插嘴", "别插话", "吵死了",
+		} {
+			if strings.Contains(low, kw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// cardCoversGenericSummary reports whether a QQ share card's existing title/summary already
+// contains the generic webpage summary verbatim, avoiding redundant duplicate previews.
+func cardCoversGenericSummary(cardText, resSummary string) bool {
+	c := strings.Join(strings.Fields(strings.TrimSpace(cardText)), "")
+	s := strings.Join(strings.Fields(strings.TrimSpace(resSummary)), "")
+	cr, sr := []rune(c), []rune(s)
+	if len(cr) < 24 || len(sr) < 16 {
+		return false
+	}
+	probeLen := 24
+	if len(sr) < probeLen {
+		probeLen = len(sr)
+	}
+	probe := string(sr[:probeLen])
+	return strings.Contains(c, probe) && len(sr) <= len(cr)+40
 }
 
 func isEmojiRune(r rune) bool {

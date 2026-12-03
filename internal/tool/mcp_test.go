@@ -103,4 +103,14 @@ func TestMCPReadOnlyAndOutputTrim(t *testing.T) {
 	if len([]rune(trimmed)) > 230 || !strings.Contains(trimmed, "truncated") {
 		t.Fatalf("expected clipped MCP output around 200 runes, got len=%d", len([]rune(trimmed)))
 	}
+
+	// Verify double-encoded JSON search arrays are unwrapped, compacted, and stripped of opaque tracking URLs.
+	rawSearchJSON := `"[{\"title\":\"测试文章标题\",\"link\":\"https://example.com/a/1\",\"content\":\"核心内容摘要\",\"media\":\"某媒体\",\"publish_date\":\"2026-12-02\",\"refer\":\"ref_1\"},{\"title\":\"重定向结果\",\"link\":\"https://www.google.com/goto?url=CAESdQHE1234567890&gsessionid=abc\",\"content\":\"另一段摘要\",\"refer\":\"ref_2\"}]"`
+	compacted := compactMCPSearchOutput("web_search_prime", "web_search_prime", rawSearchJSON)
+	if !strings.Contains(compacted, "1. 测试文章标题 (某媒体 | 2026-12-02)") ||
+		!strings.Contains(compacted, "https://example.com/a/1") ||
+		strings.Contains(compacted, "google.com/goto?") ||
+		strings.Contains(compacted, `\"title\"`) {
+		t.Fatalf("unexpected compacted MCP search output:\n%s", compacted)
+	}
 }

@@ -1543,6 +1543,154 @@ policy:
 	}
 }
 
+func TestSocialHygieneThreadsComplaintsPlusOneAndMultiMention(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	yamlCfg := `data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "UTC"
+policy:
+  ignored_bots: ["9990001"]
+  nicknames: ["大肥鱼", "肥鱼"]
+  proactive_cooldown_sec: 0
+  thread_continuation_sec: 60
+  thread_min_interval_sec: 0
+  thread_max_turns: 3
+  plus_one:
+    enabled: true
+    min_users: 2
+    repeat_prob: 1.0
+    break_prob: 0.0
+    cooldown_sec: 0
+  rules:
+    reply_gate: "mentioned || replied_to_bot || in_thread || (cooldown_ok && hit_nickname)"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfgMgr, err := config.NewManager(cfgPath, policy.ValidateConfig)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	st, err := store.Open(dir, 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	pol, _ := policy.NewEngine(cfgMgr.Get().Policy)
+	mgr := NewManager(Dependencies{
+		Config: cfgMgr,
+		Store:  st,
+		Policy: pol,
+		Frames: frame.NewBuilder(st, cfgMgr.Get().Frame),
+	})
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "77777")
+	r := newRoom(mgr, ch)
+
+	// 1. Unsolicited proactive/nickname/link outcomes MUST NOT open threadUserID.
+	for _, kind := range []string{"proactive", "nickname", "link", "recall_gossip", "plus_one_break"} {
+		r.threadUserID = ""
+		r.applyTurnOutcome(turnOutcome{
+			committed: true,
+			trig: triggerState{
+				kind: kind,
+				msg:  model.Message{SenderID: "u1", SenderName: "Alice"},
+			},
+		})
+		if r.threadUserID != "" {
+			t.Fatalf("expected unsolicited kind=%q not to open threadUserID, got %q", kind, r.threadUserID)
+		}
+	}
+	// Explicit mention DOES open threadUserID.
+	r.applyTurnOutcome(turnOutcome{
+		committed: true,
+		trig: triggerState{
+			kind: "mention",
+			msg:  model.Message{SenderID: "u1", SenderName: "Alice"},
+		},
+	})
+	if r.threadUserID != "u1" || r.threadTurns != 1 {
+		t.Fatalf("expected explicit mention to open threadUserID=u1 turns=1, got %q %d", r.threadUserID, r.threadTurns)
+	}
+
+	// 2. Complaint with nickname ("这个大肥鱼好烦啊") suppresses nickname trigger, clears thread, and engages backoff.
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u2",
+		SenderName: "Bob",
+		Parts:      []model.Part{{Kind: model.PartText, Text: "这个大肥鱼好烦啊"}},
+		CreatedAt:  time.Now(),
+	}); arm || r.threadUserID != "" || r.proactiveBackoffUntil.IsZero() {
+		t.Fatalf("expected complaint with nickname to silence bot and set backoff, arm=%v thread=%q backoff=%v", arm, r.threadUserID, r.proactiveBackoffUntil)
+	}
+	// Even a benign nickname call right after must stay suppressed by proactiveBackoffUntil.
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:  ch,
+		SenderID:   "u3",
+		SenderName: "Carol",
+		Parts:      []model.Part{{Kind: model.PartText, Text: "大肥鱼在吗"}},
+		CreatedAt:  time.Now(),
+	}); arm {
+		t.Fatal("expected nickname trigger to remain suppressed during annoyance backoff window")
+	}
+
+	// 3. Direct prefixed dismissal ("猪鼻闭嘴") suppresses reply even when MentionedBot=true.
+	r.proactiveBackoffUntil = time.Time{}
+	if _, arm := r.onMessage(&model.Message{
+		ChannelID:    ch,
+		SenderID:     "u1",
+		SenderName:   "Alice",
+		MentionedBot: true,
+		Parts:        []model.Part{{Kind: model.PartText, Text: "猪鼻闭嘴"}},
+		CreatedAt:    time.Now(),
+	}); arm {
+		t.Fatal("expected prefixed dismissal with MentionedBot=true to suppress reply")
+	}
+
+	// 4. +1 repeater avoids single-rune phrases, command prefixes, and observed ignored_bot triggers.
+	r.proactiveBackoffUntil = time.Time{}
+	// Simulate u1 saying "老师" followed immediately by ignored_bot responding -> learns "老师" as bot command.
+	r.onMessage(&model.Message{
+		ChannelID: ch, SenderID: "u1", SenderName: "Alice",
+		Parts: []model.Part{{Kind: model.PartText, Text: "老师"}}, CreatedAt: time.Now(),
+	})
+	r.onMessage(&model.Message{
+		ChannelID: ch, SenderID: "9990001", SenderName: "QuoteBot",
+		Parts: []model.Part{{Kind: model.PartText, Text: "BTC $60,000"}}, CreatedAt: time.Now(),
+	})
+	if !r.isObservedBotCommand("老师", time.Now()) {
+		t.Fatal("expected '老师' to be learned as an observed ignored_bot command phrase")
+	}
+	if act := r.tryPlusOne(context.Background(), &model.Message{
+		ChannelID: ch, SenderID: "u2", SenderName: "Bob",
+		Parts: []model.Part{{Kind: model.PartText, Text: "老师"}}, CreatedAt: time.Now(),
+	}, cfgMgr.Get()); act != plusOneNone {
+		t.Fatalf("expected observed bot command to skip +1 echo, got %v", act)
+	}
+	if !isLikelyBotCommandPhrase("bnNVDA") || !isLikelyBotCommandPhrase("/help") || isLikelyBotCommandPhrase("哈哈哈哈") {
+		t.Fatal("unexpected isLikelyBotCommandPhrase classification")
+	}
+
+	// 5. Concurrent explicit mentions from two different users preserve both triggers in pendingTrigger.
+	r.pendingTrigger = nil
+	r.onMessage(&model.Message{
+		ChannelID: ch, PlatformMsgID: "m_a", SenderID: "u1", SenderName: "Alice", MentionedBot: true,
+		Parts: []model.Part{{Kind: model.PartText, Text: "韩股为什么跌"}}, CreatedAt: time.Now(),
+	})
+	r.onMessage(&model.Message{
+		ChannelID: ch, PlatformMsgID: "m_b", SenderID: "u2", SenderName: "Bob", MentionedBot: true,
+		Parts: []model.Part{{Kind: model.PartText, Text: "向量库怎么用"}}, CreatedAt: time.Now(),
+	})
+	if r.pendingTrigger == nil || r.pendingTrigger.msg.PlatformMsgID != "m_b" || len(r.pendingTrigger.extraTriggers) != 1 || r.pendingTrigger.extraTriggers[0].PlatformMsgID != "m_a" {
+		t.Fatalf("expected concurrent explicit mentions to preserve both m_a and m_b, got %+v", r.pendingTrigger)
+	}
+
+	// 6. stripRuntimeHintLines drops third-party [其他Bot] lines so segment summaries don't misattribute them.
+	cleaned := stripRuntimeHintLines("[16:44] [其他Bot] QuoteBot(9990001): BTC 60000\n[16:45] Alice(u1): 晚上吃啥\n[提示: 跳过]")
+	if strings.Contains(cleaned, "QuoteBot") || strings.Contains(cleaned, "提示:") || !strings.Contains(cleaned, "晚上吃啥") {
+		t.Fatalf("unexpected stripRuntimeHintLines result: %q", cleaned)
+	}
+}
+
 func tinyPNGBytes() []byte {
 	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
 	img.Set(0, 0, color.RGBA{R: 120, G: 180, B: 240, A: 255})

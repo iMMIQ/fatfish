@@ -184,3 +184,38 @@ func defaultFrameCfgForTest() config.FrameConfig {
 		InputTokenBudget: 32768,
 	}
 }
+
+func TestFormatUserTurnWithTriggersAndOtherBotCompaction(t *testing.T) {
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "55555")
+	now := time.Unix(1760003600, 0)
+	longBotTable := strings.Repeat("BTC $60,000 (-1.2%) ", 20)
+	p := FormatUserTurnWithTriggers([]model.Message{
+		{
+			ChannelID: ch, PlatformMsgID: "bot_quote", SenderID: "999", SenderName: "QuoteBot", SenderRole: "ignored_bot",
+			Parts: []model.Part{{Kind: model.PartText, Text: longBotTable}}, CreatedAt: now.Add(-10 * time.Second),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "m_a", SenderID: "u1", SenderName: "Alice", MentionedBot: true,
+			Parts: []model.Part{{Kind: model.PartText, Text: "第一问"}}, CreatedAt: now.Add(-2 * time.Second),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "m_bg", SenderID: "u3", SenderName: "Carol",
+			Parts: []model.Part{{Kind: model.PartText, Text: "路过"}}, CreatedAt: now.Add(-1 * time.Second),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "m_b", SenderID: "u2", SenderName: "Bob", MentionedBot: true,
+			Parts: []model.Part{{Kind: model.PartText, Text: "第二问"}}, CreatedAt: now,
+		},
+	}, time.UTC, nil, []string{"m_a", "m_b"}, 1, 6)
+
+	if strings.Contains(p.Text, "[早期@你]") {
+		t.Fatalf("expected both concurrent mentions m_a and m_b to stay [@你], got:\n%s", p.Text)
+	}
+	parts := strings.Split(p.Text, "[当前触发消息]")
+	if len(parts) != 2 || !strings.Contains(parts[1], "第一问") || !strings.Contains(parts[1], "第二问") {
+		t.Fatalf("expected both 第一问 and 第二问 inside [当前触发消息], got:\n%s", p.Text)
+	}
+	if len([]rune(parts[0])) > 220 {
+		t.Fatalf("expected [其他Bot] broadcast in background to be compacted, got len=%d:\n%s", len([]rune(parts[0])), parts[0])
+	}
+}
