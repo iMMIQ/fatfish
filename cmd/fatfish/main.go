@@ -21,15 +21,13 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
-	sub := os.Args[1]
-	args := os.Args[2:]
-
+	sub, args := os.Args[1], os.Args[2:]
 	var err error
 	switch sub {
 	case "serve":
-		err = cmdServe(args)
+		err = withApp("serve", args, true, nil, (*app.App).Serve)
 	case "check":
-		err = cmdCheck(args)
+		err = withApp("check", args, false, nil, (*app.App).Check)
 	case "ingest":
 		err = cmdIngest(args)
 	case "distill":
@@ -44,7 +42,6 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
-
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -62,183 +59,142 @@ Usage:
   fatfish reindex -c fatfish.yaml [--eval queries.yaml] [--enrich] [--tag]`)
 }
 
-func cmdServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+func withApp(name string, args []string, live bool, bindFlags func(*flag.FlagSet), fn func(*app.App, context.Context) error) error {
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	cfgPath := fs.String("c", "configs/fatfish.example.yaml", "path to YAML config")
+	if bindFlags != nil {
+		bindFlags(fs)
+	}
 	_ = fs.Parse(args)
-
-	// Default soft memory limit for 512 MiB container deployments unless overridden via GOMEMLIMIT.
-	if os.Getenv("GOMEMLIMIT") == "" {
+	if live && os.Getenv("GOMEMLIMIT") == "" {
+		// Default soft memory limit for 512 MiB container deployments unless overridden via GOMEMLIMIT.
 		debug.SetMemoryLimit(360 << 20)
 	}
-
-	application, err := app.New(*cfgPath, true)
+	a, err := app.New(*cfgPath, live)
 	if err != nil {
 		return err
 	}
-	return application.Serve(context.Background())
-}
-
-func cmdCheck(args []string) error {
-	fs := flag.NewFlagSet("check", flag.ExitOnError)
-	cfgPath := fs.String("c", "configs/fatfish.example.yaml", "path to YAML config")
-	_ = fs.Parse(args)
-
-	application, err := app.New(*cfgPath, false)
-	if err != nil {
-		return err
+	if !live {
+		defer a.Close()
 	}
-	defer application.Close()
-	return application.Check(context.Background())
+	return fn(a, context.Background())
 }
 
 func cmdIngest(args []string) error {
-	fs := flag.NewFlagSet("ingest", flag.ExitOnError)
-	cfgPath := fs.String("c", "configs/fatfish.example.yaml", "path to YAML config")
-	msgFile := fs.String("messages", "", "path to generic messages .jsonl")
-	stkDir := fs.String("stickers", "", "path to generic sticker pack directory")
-	packID := fs.String("pack", "default", "sticker pack ID")
-	_ = fs.Parse(args)
-
-	if *msgFile == "" && *stkDir == "" {
-		return fmt.Errorf("specify --messages and/or --stickers")
-	}
-
-	application, err := app.New(*cfgPath, false)
-	if err != nil {
-		return err
-	}
-	defer application.Close()
-
-	ctx := context.Background()
-	if *msgFile != "" {
-		rep, err := ingest.MessagesJSONL(ctx, application.Store, *msgFile)
-		if err != nil {
-			return err
+	var msgFile, stkDir, packID string
+	return withApp("ingest", args, false, func(fs *flag.FlagSet) {
+		fs.StringVar(&msgFile, "messages", "", "path to generic messages .jsonl")
+		fs.StringVar(&stkDir, "stickers", "", "path to generic sticker pack directory")
+		fs.StringVar(&packID, "pack", "default", "sticker pack ID")
+	}, func(a *app.App, ctx context.Context) error {
+		if msgFile == "" && stkDir == "" {
+			return fmt.Errorf("specify --messages and/or --stickers")
 		}
-		fmt.Printf("Messages ingested: total=%d inserted=%d skipped=%d\n", rep.Total, rep.Inserted, rep.Skipped)
-	}
-	if *stkDir != "" {
-		rep, err := ingest.StickerDir(ctx, application.Store, *stkDir, application.Config.Get().Sticker.PackDir, *packID)
-		if err != nil {
-			return err
+		if msgFile != "" {
+			rep, err := ingest.MessagesJSONL(ctx, a.Store, msgFile)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Messages ingested: total=%d inserted=%d skipped=%d\n", rep.Total, rep.Inserted, rep.Skipped)
 		}
-		fmt.Printf("Stickers ingested: total=%d inserted=%d skipped=%d\n", rep.Total, rep.Inserted, rep.Skipped)
-	}
-	return nil
+		if stkDir != "" {
+			rep, err := ingest.StickerDir(ctx, a.Store, stkDir, a.Config.Get().Sticker.PackDir, packID)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Stickers ingested: total=%d inserted=%d skipped=%d\n", rep.Total, rep.Inserted, rep.Skipped)
+		}
+		return nil
+	})
 }
 
 func cmdDistill(args []string) error {
-	fs := flag.NewFlagSet("distill", flag.ExitOnError)
-	cfgPath := fs.String("c", "configs/fatfish.example.yaml", "path to YAML config")
-	channel := fs.String("channel", "", "optional canonical channel_id (defaults to all allowed channels)")
-	limit := fs.Int("limit", 0, "max episodes per channel (0 = unlimited)")
-	concurrency := fs.Int("concurrency", 2, "worker concurrency")
-	sinceDays := fs.Int("since-days", 0, "only distill messages from the last N days (0 = all)")
-	role := fs.String("role", "distill", "model role (distill|fast|primary)")
-	_ = fs.Parse(args)
-
-	application, err := app.New(*cfgPath, false)
-	if err != nil {
-		return err
-	}
-	defer application.Close()
-
-	ctx := context.Background()
-	var targets []model.ChannelID
-	if *channel != "" {
-		targets = []model.ChannelID{model.ChannelID(*channel)}
-	} else {
-		chs, err := application.Store.ListChannels(ctx)
-		if err != nil {
-			return err
+	var channel string
+	var opts memory.DistillOptions
+	return withApp("distill", args, false, func(fs *flag.FlagSet) {
+		fs.StringVar(&channel, "channel", "", "optional canonical channel_id (defaults to all allowed channels)")
+		fs.IntVar(&opts.MaxEpisodes, "limit", 0, "max episodes per channel (0 = unlimited)")
+		fs.IntVar(&opts.Concurrency, "concurrency", 2, "worker concurrency")
+		fs.IntVar(&opts.SinceDays, "since-days", 0, "only distill messages from the last N days (0 = all)")
+		fs.StringVar(&opts.Role, "role", "distill", "model role (distill|fast|primary)")
+	}, func(a *app.App, ctx context.Context) error {
+		var targets []model.ChannelID
+		if channel != "" {
+			targets = []model.ChannelID{model.ChannelID(channel)}
+		} else {
+			chs, err := a.Store.ListChannels(ctx)
+			if err != nil {
+				return err
+			}
+			for _, c := range chs {
+				if a.Policy.ChannelAllowed(c.ChannelID) {
+					targets = append(targets, c.ChannelID)
+				}
+			}
 		}
-		for _, c := range chs {
-			if !application.Policy.ChannelAllowed(c.ChannelID) {
+		total := 0
+		for _, ch := range targets {
+			opts.ChannelID = ch
+			n, err := a.Memory.DistillChannel(ctx, opts)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "channel %s distill error: %v\n", ch, err)
 				continue
 			}
-			targets = append(targets, c.ChannelID)
+			if n > 0 {
+				fmt.Printf("Distilled channel %s: +%d episode(s)\n", ch, n)
+			}
+			total += n
 		}
-	}
-
-	total := 0
-	for _, ch := range targets {
-		n, err := application.Memory.DistillChannel(ctx, memory.DistillOptions{
-			ChannelID:   ch,
-			MaxEpisodes: *limit,
-			Concurrency: *concurrency,
-			Role:        *role,
-			SinceDays:   *sinceDays,
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "channel %s distill error: %v\n", ch, err)
-			continue
-		}
-		if n > 0 {
-			fmt.Printf("Distilled channel %s: +%d episode(s)\n", ch, n)
-		}
-		total += n
-	}
-	fmt.Printf("Total distilled episodes: %d\n", total)
-	return nil
+		fmt.Printf("Total distilled episodes: %d\n", total)
+		return nil
+	})
 }
 
 func cmdReindex(args []string) error {
-	fs := flag.NewFlagSet("reindex", flag.ExitOnError)
-	cfgPath := fs.String("c", "configs/fatfish.example.yaml", "path to YAML config")
-	evalFile := fs.String("eval", "", "optional YAML file of sticker eval queries to tune alpha")
-	enrich := fs.Bool("enrich", false, "enrich missing sticker intent_text via LLM")
-	tag := fs.Bool("tag", false, "vision-tag untagged needs_review stickers via primary multimodal model")
-	_ = fs.Parse(args)
-
-	application, err := app.New(*cfgPath, false)
-	if err != nil {
-		return err
-	}
-	defer application.Close()
-
-	ctx := context.Background()
-	if *enrich || *tag {
-		enr, tgd, err := application.Stickers.EnrichAndTag(ctx, *tag)
-		if err != nil {
-			fmt.Printf("[WARN] sticker enrich/tag skipped: %v\n", err)
-		} else {
-			fmt.Printf("[OK] Sticker enrichment complete (enriched=%d, vision_tagged=%d)\n", enr, tgd)
+	var evalFile string
+	var enrich, tag bool
+	return withApp("reindex", args, false, func(fs *flag.FlagSet) {
+		fs.StringVar(&evalFile, "eval", "", "optional YAML file of sticker eval queries to tune alpha")
+		fs.BoolVar(&enrich, "enrich", false, "enrich missing sticker intent_text via LLM")
+		fs.BoolVar(&tag, "tag", false, "vision-tag untagged needs_review stickers via primary multimodal model")
+	}, func(a *app.App, ctx context.Context) error {
+		logStep := func(warn, okFmt string, err error, args ...any) {
+			if err != nil {
+				fmt.Printf("[WARN] %s skipped: %v\n", warn, err)
+				return
+			}
+			fmt.Printf("[OK] "+okFmt+"\n", args...)
 		}
-	}
-	if err := application.Store.RebuildFTS(ctx); err != nil {
-		return fmt.Errorf("rebuild FTS5: %w", err)
-	}
-	fmt.Println("[OK] Rebuilt SQLite FTS5 tables")
-
-	if n, err := application.Memory.ReindexEmbeddings(ctx); err != nil {
-		fmt.Printf("[WARN] episode embedding reindex skipped: %v\n", err)
-	} else {
-		fmt.Printf("[OK] Episode vector index rebuilt (%d vectors)\n", n)
-	}
-
-	alpha := application.Config.Get().Sticker.DocCenteringAlpha
-	if *evalFile != "" {
-		raw, err := os.ReadFile(*evalFile)
-		if err != nil {
-			return err
+		if enrich || tag {
+			enr, tgd, err := a.Stickers.EnrichAndTag(ctx, tag)
+			logStep("sticker enrich/tag", "Sticker enrichment complete (enriched=%d, vision_tagged=%d)", err, enr, tgd)
 		}
-		var queries []sticker.EvalQuery
-		if err := yaml.Unmarshal(raw, &queries); err != nil {
-			return err
+		if err := a.Store.RebuildFTS(ctx); err != nil {
+			return fmt.Errorf("rebuild FTS5: %w", err)
 		}
-		for _, a := range []float64{0.0, 0.5, 0.7, 1.0} {
-			if _, err := application.Stickers.Reindex(ctx, a); err != nil {
+		fmt.Println("[OK] Rebuilt SQLite FTS5 tables")
+		n, err := a.Memory.ReindexEmbeddings(ctx)
+		logStep("episode embedding reindex", "Episode vector index rebuilt (%d vectors)", err, n)
+		if evalFile != "" {
+			raw, err := os.ReadFile(evalFile)
+			if err != nil {
 				return err
 			}
-			rep := application.Stickers.EvaluateBenchmark(ctx, a, queries)
-			fmt.Printf("alpha=%.1f  Recall@5=%.3f  UniqueTop1=%d/%d\n", rep.Alpha, rep.RecallAt5, rep.UniqueTop1, rep.Total)
+			var queries []sticker.EvalQuery
+			if err := yaml.Unmarshal(raw, &queries); err != nil {
+				return err
+			}
+			for _, alpha := range []float64{0.0, 0.5, 0.7, 1.0} {
+				if _, err := a.Stickers.Reindex(ctx, alpha); err != nil {
+					return err
+				}
+				rep := a.Stickers.EvaluateBenchmark(ctx, alpha, queries)
+				fmt.Printf("alpha=%.1f  Recall@5=%.3f  UniqueTop1=%d/%d\n", rep.Alpha, rep.RecallAt5, rep.UniqueTop1, rep.Total)
+			}
 		}
-	}
-	if n, err := application.Stickers.Reindex(ctx, alpha); err != nil {
-		fmt.Printf("[WARN] sticker vector reindex skipped: %v\n", err)
-	} else {
-		fmt.Printf("[OK] Sticker dual-vector index rebuilt (%d stickers, alpha=%.2f)\n", n, alpha)
-	}
-	return nil
+		alpha := a.Config.Get().Sticker.DocCenteringAlpha
+		sn, serr := a.Stickers.Reindex(ctx, alpha)
+		logStep("sticker vector reindex", "Sticker dual-vector index rebuilt (%d stickers, alpha=%.2f)", serr, sn, alpha)
+		return nil
+	})
 }

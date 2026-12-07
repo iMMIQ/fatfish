@@ -2,12 +2,12 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
@@ -56,285 +56,174 @@ type App struct {
 
 // New initializes all subsystems from configPath without starting background loops yet.
 func New(configPath string, enableTransport bool) (*App, error) {
-	logBuf := console.NewLogBroadcaster(os.Stdout, slog.LevelInfo, 300)
-	logger := slog.New(logBuf)
+	a := &App{Logs: console.NewLogBroadcaster(os.Stdout, slog.LevelInfo, 300)}
+	a.Logger = slog.New(a.Logs)
+	ok := false
+	defer func() {
+		if !ok {
+			a.Close()
+		}
+	}()
 
-	cfgMgr, err := config.NewManager(configPath, policy.ValidateConfig)
-	if err != nil {
+	var err error
+	if a.Config, err = config.NewManager(configPath, policy.ValidateConfig); err != nil {
 		return nil, err
 	}
-	cfg := cfgMgr.Get()
-
+	cfg := a.Config.Get()
 	tok, generated, err := config.EnsureConsoleToken(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("app: console token: %w", err)
 	}
 	if generated {
-		logger.Info("generated console token", "path", cfg.DataDir+"/.console_token")
+		a.Logger.Info("generated console token", "path", cfg.DataDir+"/.console_token")
 	}
-
-	st, err := store.Open(cfg.DataDir, cfg.Frame.ImageMaxDim, cfg.Frame.MaxImageMiB)
-	if err != nil {
+	if a.Store, err = store.Open(cfg.DataDir, cfg.Frame.ImageMaxDim, cfg.Frame.MaxImageMiB); err != nil {
+		return nil, err
+	}
+	if a.Policy, err = policy.NewEngine(cfg.Policy); err != nil {
 		return nil, err
 	}
 
-	pol, err := policy.NewEngine(cfg.Policy)
-	if err != nil {
-		_ = st.Close()
-		return nil, err
-	}
-
-	hub := infer.NewHub(cfg.Models)
-	fb := frame.NewBuilder(st, cfg.Frame)
-	memSvc := memory.NewService(st, hub, cfg.Models.Embed.Dim, logger)
-	memSvc.SetIgnoredBots(cfg.Policy.IgnoredBots)
-	stkEng := sticker.NewEngine(st, hub, cfg.Sticker, cfg.Models.Embed.Dim, logger)
-	travelSvc := travel.NewService(st, hub, cfg.Travel, cfg.Location(), cfg.PersonaText, cfg.Tools.ChartFontPath, cfg.Tools.SSRFAllowHosts, logger)
-	var kbSvc *kb.Service
+	a.Hub = infer.NewHub(cfg.Models)
+	a.Frames = frame.NewBuilder(a.Store, cfg.Frame)
+	a.Memory = memory.NewService(a.Store, a.Hub, cfg.Models.Embed.Dim, a.Logger)
+	a.Memory.SetIgnoredBots(cfg.Policy.IgnoredBots)
+	a.Stickers = sticker.NewEngine(a.Store, a.Hub, cfg.Sticker, cfg.Models.Embed.Dim, a.Logger)
+	a.Travel = travel.NewService(a.Store, a.Hub, cfg.Travel, cfg.Location(), cfg.PersonaText, cfg.Tools.ChartFontPath, cfg.Tools.SSRFAllowHosts, a.Logger)
 	if cfg.KB.Enabled && cfg.KB.Path != "" {
-		kbSvc = kb.NewService(cfg.KB.Path, hub, logger)
-		if kbSvc.Enabled() {
-			if meta, merr := kbSvc.Meta(context.Background()); merr == nil {
-				logger.Info("mounted read-only reference kb", "path", cfg.KB.Path, "books", meta["total_books"], "chunks", meta["total_chunks"])
-			}
-		} else {
-			logger.Warn("kb enabled but file not found yet (will auto-mount on arrival)", "path", cfg.KB.Path)
+		a.KB = kb.NewService(cfg.KB.Path, a.Hub, a.Logger)
+		if !a.KB.Enabled() {
+			a.Logger.Warn("kb enabled but file not found yet (will auto-mount on arrival)", "path", cfg.KB.Path)
+		} else if meta, merr := a.KB.Meta(context.Background()); merr == nil {
+			a.Logger.Info("mounted read-only reference kb", "path", cfg.KB.Path, "books", meta["total_books"], "chunks", meta["total_chunks"])
 		}
 	}
-
-	var tr transport.Transport
 	if enableTransport && (cfg.Transport.OneBot.WSListen != "" || cfg.Transport.OneBot.WSURL != "") {
-		tr = onebot.New(cfg.Transport.OneBot, logger)
+		a.Trans = onebot.New(cfg.Transport.OneBot, a.Logger)
 	}
 
-	reg := tool.NewRegistry(time.Duration(cfg.Tools.DefaultTimeoutSec) * time.Second)
-	computeTool := tool.NewComputeTool(cfg.Tools.ChartFontPath, cfg.Tools.StarlarkMaxSteps, cfg.Tools.StarlarkTimeoutSec)
+	a.Registry = tool.NewRegistry(time.Duration(cfg.Tools.DefaultTimeoutSec) * time.Second)
+	a.Compute = tool.NewComputeTool(cfg.Tools.ChartFontPath, cfg.Tools.StarlarkMaxSteps, cfg.Tools.StarlarkTimeoutSec)
+	a.Sched = cron.NewScheduler(a.Store, a.Hub, dispatcherFunc(func(ev model.SystemTriggerEvent) {
+		if a.Rooms != nil {
+			a.Rooms.DispatchSystem(ev)
+		}
+	}), cfg.Location(), cfg.Tools.MaxSchedulesPerChannel, cfg.Tools.MinCronIntervalMinutes, cfg.Models.Embed.Dim, a.Logger)
+	a.Sched.SetMediaQuotas(cfg.Frame.RoomMediaMiB, cfg.Frame.TotalMediaMiB)
 
-	// Single Scheduler instance wired to RoomManager via late-bound dispatcher closure
-	// so ScheduleTool and App.Sched always share the exact same live Scheduler.
-	var roomDisp *room.Manager
-	sched := cron.NewScheduler(
-		st, hub,
-		dispatcherFunc(func(ev model.SystemTriggerEvent) {
-			if roomDisp != nil {
-				roomDisp.DispatchSystem(ev)
-			}
-		}),
-		cfg.Location(),
-		cfg.Tools.MaxSchedulesPerChannel,
-		cfg.Tools.MinCronIntervalMinutes,
-		cfg.Models.Embed.Dim,
-		logger,
-	)
-	sched.SetMediaQuotas(cfg.Frame.RoomMediaMiB, cfg.Frame.TotalMediaMiB)
-
-	// Register all 10 high-leverage built-in tools (SPEC 10.2).
-	linkParser := parser.NewService(buildParserOptions(cfg, logger))
+	linkParser := parser.NewService(buildParserOptions(cfg, a.Logger))
 	webSearchTool := tool.NewWebSearchTool(cfg.Tools.SSRFAllowHosts)
-	readSourceTool := tool.NewReadSourceTool(hub, cfg.Tools.SSRFAllowHosts)
+	readSourceTool := tool.NewReadSourceTool(a.Hub, cfg.Tools.SSRFAllowHosts)
 	readSourceTool.SetParser(linkParser)
-	quoteTool := tool.NewQuoteTool(cfg.Tools.SSRFAllowHosts, computeTool.Renderer())
-	sched.SetPriceFetcher(quoteTool)
+	quoteTool := tool.NewQuoteTool(cfg.Tools.SSRFAllowHosts, a.Compute.Renderer())
+	a.Sched.SetPriceFetcher(quoteTool)
 	weatherTool := tool.NewWeatherTool(cfg.Tools.SSRFAllowHosts)
-	interactTool := tool.NewInteractTool(tr, cfg.Tools.AllowRelayChannels)
-	if err := registerBuiltins(reg, st, memSvc, stkEng, sched, computeTool, webSearchTool, readSourceTool, quoteTool, weatherTool, interactTool, travelSvc, cfg.Travel.Enabled, kbSvc, cfg.KB); err != nil {
-		_ = st.Close()
+	interactTool := tool.NewInteractTool(a.Trans, cfg.Tools.AllowRelayChannels)
+
+	// Register built-in tools (SPEC 10.2) + optional travel / KB tools.
+	regErrs := []error{
+		tool.Register[tool.RecallArgs](a.Registry, tool.NewRecallTool(a.Memory)),
+		tool.Register[tool.NoteArgs](a.Registry, tool.NewNoteTool(a.Store)),
+		tool.Register[tool.WebSearchArgs](a.Registry, webSearchTool),
+		tool.Register[tool.ReadSourceArgs](a.Registry, readSourceTool),
+		tool.Register[tool.ComputeArgs](a.Registry, a.Compute),
+		tool.Register[tool.QuoteArgs](a.Registry, quoteTool),
+		tool.Register[tool.WeatherArgs](a.Registry, weatherTool),
+		tool.Register[tool.ScheduleArgs](a.Registry, tool.NewScheduleTool(a.Sched, a.Store)),
+		tool.Register[tool.SendStickerArgs](a.Registry, tool.NewSendStickerTool(a.Stickers, a.Store)),
+		tool.Register[tool.SendMediaArgs](a.Registry, tool.NewSendMediaTool(a.Store)),
+		tool.Register[tool.InteractArgs](a.Registry, interactTool),
+	}
+	if cfg.Travel.Enabled {
+		regErrs = append(regErrs, tool.Register[tool.TravelArgs](a.Registry, tool.NewTravelTool(a.Travel)))
+	}
+	if cfg.KB.Enabled && a.KB != nil {
+		regErrs = append(regErrs, tool.Register[tool.KBSearchArgs](a.Registry, tool.NewKBSearchTool(a.KB, cfg.KB.MaxResults)))
+	}
+	if err := errors.Join(regErrs...); err != nil {
 		return nil, err
 	}
 
 	// Connect MCP servers only for live runtime (serve), skipping network calls during offline CLI commands.
-	mcpBridge := tool.NewMCPBridge(st, logger)
-	mcpBridge.SetHub(hub)
+	a.MCP = tool.NewMCPBridge(a.Store, a.Logger)
+	a.MCP.SetHub(a.Hub)
 	if enableTransport && len(cfg.MCP.Servers) > 0 {
 		initCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		mcpBridge.InitAndRegister(initCtx, cfg.MCP.Servers, reg)
+		a.MCP.InitAndRegister(initCtx, cfg.MCP.Servers, a.Registry)
 		cancel()
 	}
-
-	// When a dedicated general web search MCP server (e.g. web_search_prime) is registered,
-	// narrow built-in web_search to specialized github/hf_mirror/arxiv sources BEFORE freezing
-	// so the tool schema stays 100% static for KV cache while preventing redundant dual-engine searches.
-	if reg.HasToolContaining("web_search_prime") {
-		if err := tool.Register[tool.SpecializedWebSearchArgs](reg, tool.NewSpecializedWebSearchTool(webSearchTool)); err != nil {
-			_ = st.Close()
+	// Narrow built-in web_search to github/hf_mirror/arxiv when web_search_prime MCP is registered.
+	if a.Registry.HasToolContaining("web_search_prime") {
+		if err := tool.Register[tool.SpecializedWebSearchArgs](a.Registry, tool.NewSpecializedWebSearchTool(webSearchTool)); err != nil {
 			return nil, err
 		}
 	}
+	a.Registry.Freeze() // Freeze sorted OpenAI tool declarations for 100% KV Prefix Cache stability.
 
-	// Freeze sorted OpenAI tool declarations for 100% KV Prefix Cache stability.
-	reg.Freeze()
-
-	runner := agent.NewRunner(hub, st, fb, reg, logger)
+	a.Runner = agent.NewRunner(a.Hub, a.Store, a.Frames, a.Registry, a.Logger)
 	if enableTransport {
-		runner.EnableAsyncTelemetry()
+		a.Runner.EnableAsyncTelemetry()
 	}
-	roomDisp = room.NewManager(room.Dependencies{
-		Config:    cfgMgr,
-		Store:     st,
-		Policy:    pol,
-		Hub:       hub,
-		Frames:    fb,
-		Runner:    runner,
-		Memory:    memSvc,
-		Stickers:  stkEng,
-		Travel:    travelSvc,
-		Registry:  reg,
-		Parser:    linkParser,
-		Transport: tr,
-		Logger:    logger,
+	a.Rooms = room.NewManager(room.Dependencies{
+		Config: a.Config, Store: a.Store, Policy: a.Policy, Hub: a.Hub, Frames: a.Frames,
+		Runner: a.Runner, Memory: a.Memory, Stickers: a.Stickers, Travel: a.Travel,
+		Registry: a.Registry, Parser: linkParser, Transport: a.Trans, Logger: a.Logger,
 	})
-	sched.SetMemoryHooks(memSvc, pol)
-	travelSvc.SetHooks(roomDisp, pol)
-	sched.SetTravelHooks(travelSvc)
-	sched.SetSegmentHooks(roomDisp)
+	a.Sched.SetMemoryHooks(a.Memory, a.Policy)
+	a.Travel.SetHooks(a.Rooms, a.Policy)
+	a.Sched.SetTravelHooks(a.Travel)
+	a.Sched.SetSegmentHooks(a.Rooms)
 
-	var conSrv *console.Server
 	if cfg.Console.Enabled {
-		conSrv, err = console.NewServer(console.Dependencies{
-			Listen:   cfg.Console.Listen,
-			Token:    tok,
-			Config:   cfgMgr,
-			Store:    st,
-			Hub:      hub,
-			Rooms:    roomDisp,
-			Registry: reg,
-			Stickers: stkEng,
-			Travel:   travelSvc,
-			Logs:     logBuf,
-		})
-		if err != nil {
-			_ = st.Close()
+		if a.Console, err = console.NewServer(console.Dependencies{
+			Listen: cfg.Console.Listen, Token: tok, Config: a.Config, Store: a.Store,
+			Hub: a.Hub, Rooms: a.Rooms, Registry: a.Registry, Stickers: a.Stickers,
+			Travel: a.Travel, Logs: a.Logs,
+		}); err != nil {
 			return nil, err
 		}
 	}
 
-	// Wire comprehensive atomic config hot-reload callbacks across all subsystems.
-	cfgMgr.OnReload(func(newCfg *config.Config) {
-		if err := pol.Update(newCfg.Policy); err != nil {
-			logger.Error("policy reload failed", "err", err)
+	// Wire atomic config hot-reload callbacks across all subsystems.
+	allowHostUpdaters := []interface{ UpdateAllowHosts([]string) }{webSearchTool, readSourceTool, quoteTool, weatherTool}
+	a.Config.OnReload(func(newCfg *config.Config) {
+		if err := a.Policy.Update(newCfg.Policy); err != nil {
+			a.Logger.Error("policy reload failed", "err", err)
 			return
 		}
-		hub.UpdateConfig(newCfg.Models)
-		fb.UpdateConfig(newCfg.Frame)
-		memSvc.SetIgnoredBots(newCfg.Policy.IgnoredBots)
-		stkEng.UpdateConfig(newCfg.Sticker)
-		travelSvc.UpdateConfig(newCfg.Travel, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath, newCfg.Tools.SSRFAllowHosts)
-		if kbSvc != nil {
-			kbSvc.UpdatePath(newCfg.KB.Path)
+		a.Hub.UpdateConfig(newCfg.Models)
+		a.Frames.UpdateConfig(newCfg.Frame)
+		a.Memory.SetIgnoredBots(newCfg.Policy.IgnoredBots)
+		a.Stickers.UpdateConfig(newCfg.Sticker)
+		a.Travel.UpdateConfig(newCfg.Travel, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath, newCfg.Tools.SSRFAllowHosts)
+		if a.KB != nil {
+			a.KB.UpdatePath(newCfg.KB.Path)
 		}
-		sched.SetMediaQuotas(newCfg.Frame.RoomMediaMiB, newCfg.Frame.TotalMediaMiB)
-		sched.UpdateConfig(newCfg.Location(), newCfg.Tools.MaxSchedulesPerChannel, newCfg.Tools.MinCronIntervalMinutes)
-		reg.UpdateDefaultTimeout(time.Duration(newCfg.Tools.DefaultTimeoutSec) * time.Second)
-		roomDisp.UpdateHTTPClient(newCfg.Tools.SSRFAllowHosts)
-		linkParser.UpdateOptions(buildParserOptions(newCfg, logger))
-		webSearchTool.UpdateAllowHosts(newCfg.Tools.SSRFAllowHosts)
-		readSourceTool.UpdateAllowHosts(newCfg.Tools.SSRFAllowHosts)
-		quoteTool.UpdateAllowHosts(newCfg.Tools.SSRFAllowHosts)
-		weatherTool.UpdateAllowHosts(newCfg.Tools.SSRFAllowHosts)
+		a.Sched.SetMediaQuotas(newCfg.Frame.RoomMediaMiB, newCfg.Frame.TotalMediaMiB)
+		a.Sched.UpdateConfig(newCfg.Location(), newCfg.Tools.MaxSchedulesPerChannel, newCfg.Tools.MinCronIntervalMinutes)
+		a.Registry.UpdateDefaultTimeout(time.Duration(newCfg.Tools.DefaultTimeoutSec) * time.Second)
+		a.Rooms.UpdateHTTPClient(newCfg.Tools.SSRFAllowHosts)
+		linkParser.UpdateOptions(buildParserOptions(newCfg, a.Logger))
+		for _, u := range allowHostUpdaters {
+			u.UpdateAllowHosts(newCfg.Tools.SSRFAllowHosts)
+		}
 		interactTool.UpdateAllowRelayChannels(newCfg.Tools.AllowRelayChannels)
-		logger.Info("configuration hot-reloaded")
+		a.Logger.Info("configuration hot-reloaded")
 	})
 
-	return &App{
-		Config:   cfgMgr,
-		Store:    st,
-		Policy:   pol,
-		Hub:      hub,
-		Frames:   fb,
-		Memory:   memSvc,
-		Stickers: stkEng,
-		Travel:   travelSvc,
-		KB:       kbSvc,
-		Registry: reg,
-		MCP:      mcpBridge,
-		Runner:   runner,
-		Sched:    sched,
-		Rooms:    roomDisp,
-		Trans:    tr,
-		Console:  conSrv,
-		Logs:     logBuf,
-		Logger:   logger,
-		Compute:  computeTool,
-	}, nil
+	ok = true
+	return a, nil
 }
 
 func buildParserOptions(cfg *config.Config, logger *slog.Logger) parser.Options {
 	return parser.Options{
-		AllowHosts:        cfg.Tools.SSRFAllowHosts,
-		Timeout:           time.Duration(cfg.LinkParser.TimeoutSec) * time.Second,
-		CacheTTL:          time.Duration(cfg.LinkParser.CacheTTLSec) * time.Second,
-		TwitterAPIBase:    cfg.LinkParser.TwitterAPIBase,
-		ProxyURL:          cfg.LinkParser.ProxyURL,
-		GitHubToken:       cfg.LinkParser.GitHubToken,
-		BilibiliCookie:    cfg.LinkParser.BilibiliCookie,
-		PlatformCookies:   cfg.LinkParser.PlatformCookies,
-		DisabledPlatforms: cfg.LinkParser.DisabledPlatforms,
-		IgnoreDomains:     cfg.LinkParser.IgnoreDomains,
-		Logger:            logger,
+		AllowHosts: cfg.Tools.SSRFAllowHosts, Timeout: time.Duration(cfg.LinkParser.TimeoutSec) * time.Second,
+		CacheTTL: time.Duration(cfg.LinkParser.CacheTTLSec) * time.Second, TwitterAPIBase: cfg.LinkParser.TwitterAPIBase,
+		ProxyURL: cfg.LinkParser.ProxyURL, GitHubToken: cfg.LinkParser.GitHubToken,
+		BilibiliCookie: cfg.LinkParser.BilibiliCookie, PlatformCookies: cfg.LinkParser.PlatformCookies,
+		DisabledPlatforms: cfg.LinkParser.DisabledPlatforms, IgnoreDomains: cfg.LinkParser.IgnoreDomains,
+		Logger: logger,
 	}
-}
-
-func registerBuiltins(
-	reg *tool.Registry,
-	st *store.Store,
-	mem *memory.Service,
-	stk *sticker.Engine,
-	sched *cron.Scheduler,
-	comp *tool.ComputeTool,
-	webSearch *tool.WebSearchTool,
-	readSource *tool.ReadSourceTool,
-	quote *tool.QuoteTool,
-	weather *tool.WeatherTool,
-	interact *tool.InteractTool,
-	travelSvc *travel.Service,
-	travelEnabled bool,
-	kbSvc *kb.Service,
-	kbCfg config.KBConfig,
-) error {
-	if err := tool.Register[tool.RecallArgs](reg, tool.NewRecallTool(mem)); err != nil {
-		return err
-	}
-	if err := tool.Register[tool.NoteArgs](reg, tool.NewNoteTool(st)); err != nil {
-		return err
-	}
-	if err := tool.Register[tool.WebSearchArgs](reg, webSearch); err != nil {
-		return err
-	}
-	if err := tool.Register[tool.ReadSourceArgs](reg, readSource); err != nil {
-		return err
-	}
-	if err := tool.Register[tool.ComputeArgs](reg, comp); err != nil {
-		return err
-	}
-	if err := tool.Register[tool.QuoteArgs](reg, quote); err != nil {
-		return err
-	}
-	if err := tool.Register[tool.WeatherArgs](reg, weather); err != nil {
-		return err
-	}
-	if err := tool.Register[tool.ScheduleArgs](reg, tool.NewScheduleTool(sched, st)); err != nil {
-		return err
-	}
-	if err := tool.Register[tool.SendStickerArgs](reg, tool.NewSendStickerTool(stk, st)); err != nil {
-		return err
-	}
-	if err := tool.Register[tool.SendMediaArgs](reg, tool.NewSendMediaTool(st)); err != nil {
-		return err
-	}
-	if err := tool.Register[tool.InteractArgs](reg, interact); err != nil {
-		return err
-	}
-	if travelEnabled && travelSvc != nil {
-		if err := tool.Register[tool.TravelArgs](reg, tool.NewTravelTool(travelSvc)); err != nil {
-			return err
-		}
-	}
-	if kbCfg.Enabled && kbSvc != nil {
-		if err := tool.Register[tool.KBSearchArgs](reg, tool.NewKBSearchTool(kbSvc, kbCfg.MaxResults)); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // Serve runs transport, rooms, scheduler, config watcher, and console until SIGTERM/SIGINT,
@@ -343,30 +232,19 @@ func (a *App) Serve(ctx context.Context) error {
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Load float16 vector indices into RAM.
 	if n, err := a.Memory.LoadIndex(ctx); err == nil {
 		a.Logger.Info("loaded episode vectors", "count", n)
 	}
 	if n, err := a.Stickers.LoadIndex(ctx); err == nil {
 		a.Logger.Info("loaded sticker vectors", "count", n)
 	}
-
-	// Start config hot-reload watcher.
-	if err := a.Config.Watch(ctx, func(err error) {
-		a.Logger.Warn("config hot-reload rejected", "err", err)
-	}); err != nil {
+	if err := a.Config.Watch(ctx, func(err error) { a.Logger.Warn("config hot-reload rejected", "err", err) }); err != nil {
 		a.Logger.Warn("config fsnotify watch disabled", "err", err)
 	}
 
-	// Start scheduler and track exit so Store.Close() never races active maintenance/distill queries.
-	var schedWG sync.WaitGroup
-	schedWG.Add(1)
-	go func() {
-		defer schedWG.Done()
-		a.Sched.Start(ctx)
-	}()
+	schedDone := make(chan struct{})
+	go func() { defer close(schedDone); a.Sched.Start(ctx) }()
 
-	// Start embedded HTMX console.
 	if a.Console != nil {
 		go func() {
 			a.Logger.Info("admin console listening", "addr", a.Config.Get().Console.Listen)
@@ -375,8 +253,6 @@ func (a *App) Serve(ctx context.Context) error {
 			}
 		}()
 	}
-
-	// Start OneBot transport.
 	if a.Trans != nil {
 		if err := a.Trans.Start(ctx, a.Rooms.Dispatch); err != nil {
 			return err
@@ -384,41 +260,26 @@ func (a *App) Serve(ctx context.Context) error {
 	}
 
 	a.Logger.Info("fatfish started", "tools", len(a.Registry.Definitions()))
-
 	<-ctx.Done()
 	a.Logger.Info("shutdown signal received, draining up to 15s...")
 
-	// Graceful Shutdown sequence (SPEC 11.3):
-	// 1. Stop accepting new inbound transport events while keeping outbound WS open for in-flight deliveries.
+	// Graceful Shutdown (SPEC 11.3): stop inbound, drain rooms/runner/stickers, wait for scheduler, close stores.
 	if a.Trans != nil {
 		_ = a.Trans.StopInbound()
 	}
-	// 2. Drain Rooms first (up to 12s), then drain any post-ACK async stickers and telemetry writes
-	//    within the remaining 15s total drain budget.
 	drainDeadline := time.Now().Add(15 * time.Second)
 	a.Rooms.Drain(12 * time.Second)
 	if a.Runner != nil {
 		a.Runner.Drain(2 * time.Second)
 	}
 	if a.Stickers != nil {
-		rem := time.Until(drainDeadline)
-		if rem < 2*time.Second {
-			rem = 2 * time.Second
-		}
-		a.Stickers.Drain(rem)
+		a.Stickers.Drain(max(time.Until(drainDeadline), 2*time.Second))
 	}
-	// 3. Wait for Scheduler goroutines (cancelled via ctx) to exit before closing SQLite pools.
-	schedDone := make(chan struct{})
-	go func() {
-		schedWG.Wait()
-		close(schedDone)
-	}()
 	select {
 	case <-schedDone:
 	case <-time.After(3 * time.Second):
 		a.Logger.Warn("scheduler shutdown wait timed out")
 	}
-	// 4. Close transport socket, shutdown console, close MCP, flush WAL PASSIVE & close SQLite pools.
 	if a.Trans != nil {
 		_ = a.Trans.Stop()
 	}
@@ -427,75 +288,55 @@ func (a *App) Serve(ctx context.Context) error {
 		_ = a.Console.Shutdown(sdCtx)
 		cancel()
 	}
-	if a.MCP != nil {
-		a.MCP.Close()
-	}
-	if a.KB != nil {
-		_ = a.KB.Close()
-	}
-	if err := a.Store.Close(); err != nil {
+	if err := a.closeErr(); err != nil {
 		return err
 	}
 	a.Logger.Info("fatfish shutdown complete")
 	return nil
 }
 
-// Check runs all pre-flight diagnostics for `fatfish check` (SPEC §11.1):
-// YAML + expr rules, bundled .ttf font, pdftotext, frozen tools, transport, inference endpoints, and MCP servers.
+func reportCheck(label, okMsg string, err error) {
+	if err != nil {
+		fmt.Printf("[WARN] %s: %v\n", label, err)
+		return
+	}
+	fmt.Printf("[OK] %s %s\n", label, okMsg)
+}
+
+// Check runs all pre-flight diagnostics for `fatfish check` (SPEC §11.1).
 func (a *App) Check(ctx context.Context) error {
 	cfg := a.Config.Get()
 	fmt.Printf("[OK] YAML config parsed & %d policy expr rules compiled\n", 3+len(cfg.Policy.Overrides))
-
 	if err := a.Compute.Renderer().VerifyFont(); err != nil {
 		return fmt.Errorf("[FAIL] chart font (%s): %w", cfg.Tools.ChartFontPath, err)
 	}
 	fmt.Printf("[OK] TrueType CJK font loaded: %s\n", cfg.Tools.ChartFontPath)
-
 	if p, err := exec.LookPath("pdftotext"); err != nil {
-		fmt.Printf("[WARN] pdftotext not found in PATH (PDF extraction disabled)\n")
+		fmt.Println("[WARN] pdftotext not found in PATH (PDF extraction disabled)")
 	} else {
 		fmt.Printf("[OK] pdftotext available: %s\n", p)
 	}
-
 	fmt.Printf("[OK] Frozen tool registry ready (%d tools, hash=%s)\n", len(a.Registry.Definitions()), a.Registry.Hash()[:12])
 
-	// Probe OneBot transport connectivity/config.
 	if cfg.Transport.OneBot.WSListen != "" || cfg.Transport.OneBot.WSURL != "" {
-		tr := onebot.New(cfg.Transport.OneBot, a.Logger)
-		if err := tr.Probe(ctx); err != nil {
-			fmt.Printf("[WARN] transport onebot          : %v\n", err)
-		} else {
-			fmt.Printf("[OK] transport onebot ready\n")
-		}
+		reportCheck("transport onebot", "ready", onebot.New(cfg.Transport.OneBot, a.Logger).Probe(ctx))
 	}
-
 	roles := []string{"primary", "fast", "distill", "embed", "rerank", "asr"}
 	if cfg.Models.Translate.IsEnabled() {
 		roles = append(roles, "translate")
 	}
 	for _, role := range roles {
-		if err := a.Hub.ProbeEndpoint(ctx, role); err != nil {
-			fmt.Printf("[WARN] inference endpoint %-9s: %v\n", role, err)
-		} else {
-			fmt.Printf("[OK] inference endpoint %-9s reachable\n", role)
-		}
+		reportCheck(fmt.Sprintf("inference endpoint %-9s", role), "reachable", a.Hub.ProbeEndpoint(ctx, role))
 	}
-
-	// Probe configured MCP servers.
 	if len(cfg.MCP.Servers) > 0 && a.MCP != nil {
 		for name, err := range a.MCP.Probe(ctx, cfg.MCP.Servers) {
-			if err != nil {
-				fmt.Printf("[WARN] mcp server %-14s: %v\n", name, err)
-			} else {
-				fmt.Printf("[OK] mcp server %-14s reachable\n", name)
-			}
+			reportCheck(fmt.Sprintf("mcp server %-14s", name), "reachable", err)
 		}
 	}
 	return nil
 }
 
-// Close releases Store and MCP resources for CLI subcommands.
-func (a *App) Close() {
+func (a *App) closeErr() error {
 	if a.MCP != nil {
 		a.MCP.Close()
 	}
@@ -503,9 +344,13 @@ func (a *App) Close() {
 		_ = a.KB.Close()
 	}
 	if a.Store != nil {
-		_ = a.Store.Close()
+		return a.Store.Close()
 	}
+	return nil
 }
+
+// Close releases Store, KB, and MCP resources for CLI subcommands.
+func (a *App) Close() { _ = a.closeErr() }
 
 type dispatcherFunc func(model.SystemTriggerEvent)
 

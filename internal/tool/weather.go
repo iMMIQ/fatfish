@@ -1,18 +1,18 @@
 package tool
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
-	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/iMMIQ/fatfish/internal/netutil"
 	"github.com/iMMIQ/fatfish/internal/travel"
@@ -24,191 +24,93 @@ type WeatherArgs struct {
 	Days int    `json:"days,omitempty" jsonschema:"description=Number of daily forecast days including today (default 5, max 10)"`
 }
 
-// WeatherTool queries real-time weather, 1-10 day daily forecasts, precipitation probability,
-// UV index, and sunrise/sunset times via Open-Meteo (zero API key, SSRF-safe, read-only).
+// WeatherTool queries real-time weather and 1-10 day forecasts via Open-Meteo (SSRF-safe, read-only).
 type WeatherTool struct {
-	mu               sync.RWMutex
-	client           *http.Client
-	geoBaseURL       string
-	nominatimBaseURL string
-	forecastBaseURL  string
+	client                                        *netutil.ClientBox
+	geoBaseURL, nominatimBaseURL, forecastBaseURL string
 }
 
 func NewWeatherTool(allowHosts []string) *WeatherTool {
 	return &WeatherTool{
-		client: netutil.NewSafeHTTPClient(netutil.SafeClientOptions{
-			Timeout:    12 * time.Second,
-			AllowHosts: allowHosts,
-		}),
+		client:           netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 12 * time.Second, AllowHosts: allowHosts}),
 		geoBaseURL:       "https://geocoding-api.open-meteo.com/v1/search",
 		nominatimBaseURL: "https://nominatim.openstreetmap.org/search",
 		forecastBaseURL:  "https://api.open-meteo.com/v1/forecast",
 	}
 }
 
-func (t *WeatherTool) UpdateAllowHosts(allowHosts []string) {
-	cli := netutil.NewSafeHTTPClient(netutil.SafeClientOptions{
-		Timeout:    12 * time.Second,
-		AllowHosts: allowHosts,
-	})
-	t.mu.Lock()
-	t.client = cli
-	t.mu.Unlock()
-}
-
-func (t *WeatherTool) httpClient() *http.Client {
-	t.mu.RLock()
-	c := t.client
-	t.mu.RUnlock()
-	return c
-}
-
-func (t *WeatherTool) Name() string   { return "weather" }
-func (t *WeatherTool) ReadOnly() bool { return true }
+func (t *WeatherTool) UpdateAllowHosts(allowHosts []string) { t.client.UpdateAllowHosts(allowHosts) }
+func (t *WeatherTool) Name() string                         { return "weather" }
+func (t *WeatherTool) ReadOnly() bool                       { return true }
 func (t *WeatherTool) Description() string {
 	return "Check real-time weather, local time, 1-10 day forecast (high/low temp, rain probability, UV index, sunrise/sunset) for any global travel destination or city."
 }
 
 type geoPlace struct {
-	Name     string
-	Region   string
-	Lat      float64
-	Lon      float64
-	Timezone string
+	Name, Region, Timezone string
+	Lat, Lon               float64
 }
 
-// extraGeoCities supplements travel.AllCities() with popular CN/Asia/global travel destinations
-// whose Simplified Chinese names are sometimes missing or ambiguous in GeoNames.
-var extraGeoCities = []struct {
-	Names    []string
-	Display  string
-	Region   string
-	Lat      float64
-	Lon      float64
-	Timezone string
-}{
-	{[]string{"广州", "guangzhou", "canton"}, "广州", "中国·广东", 23.1291, 113.2644, "Asia/Shanghai"},
-	{[]string{"深圳", "shenzhen"}, "深圳", "中国·广东", 22.5431, 114.0579, "Asia/Shanghai"},
-	{[]string{"佛山", "foshan"}, "佛山", "中国·广东", 23.0215, 113.1214, "Asia/Shanghai"},
-	{[]string{"珠海", "zhuhai"}, "珠海", "中国·广东", 22.2710, 113.5767, "Asia/Shanghai"},
-	{[]string{"东莞", "dongguan"}, "东莞", "中国·广东", 23.0207, 113.7518, "Asia/Shanghai"},
-	{[]string{"惠州", "huizhou", "南昆山"}, "惠州", "中国·广东", 23.1118, 114.4162, "Asia/Shanghai"},
-	{[]string{"从化", "conghua"}, "从化", "中国·广东", 23.5489, 113.5866, "Asia/Shanghai"},
-	{[]string{"清远", "qingyuan"}, "清远", "中国·广东", 23.6820, 113.0560, "Asia/Shanghai"},
-	{[]string{"韶关", "shaoguan"}, "韶关", "中国·广东", 24.8104, 113.5972, "Asia/Shanghai"},
-	{[]string{"新丰", "xinfeng"}, "新丰", "中国·广东", 24.0593, 114.2054, "Asia/Shanghai"},
-	{[]string{"潮汕", "汕头", "shantou", "chaoshan"}, "汕头(潮汕)", "中国·广东", 23.3541, 116.6819, "Asia/Shanghai"},
-	{[]string{"潮州", "chaozhou"}, "潮州", "中国·广东", 23.6569, 116.6226, "Asia/Shanghai"},
-	{[]string{"南京", "nanjing"}, "南京", "中国·江苏", 32.0603, 118.7969, "Asia/Shanghai"},
-	{[]string{"苏州", "suzhou"}, "苏州", "中国·江苏", 31.2989, 120.5853, "Asia/Shanghai"},
-	{[]string{"无锡", "wuxi"}, "无锡", "中国·江苏", 31.4912, 120.3119, "Asia/Shanghai"},
-	{[]string{"扬州", "yangzhou"}, "扬州", "中国·江苏", 32.3942, 119.4129, "Asia/Shanghai"},
-	{[]string{"南通", "nantong"}, "南通", "中国·江苏", 31.9802, 120.8943, "Asia/Shanghai"},
-	{[]string{"宁波", "ningbo"}, "宁波", "中国·浙江", 29.8683, 121.5440, "Asia/Shanghai"},
-	{[]string{"舟山", "zhoushan"}, "舟山", "中国·浙江", 29.9855, 122.2072, "Asia/Shanghai"},
-	{[]string{"湖州", "安吉", "huzhou", "anji"}, "湖州/安吉", "中国·浙江", 30.8943, 120.0868, "Asia/Shanghai"},
-	{[]string{"温州", "wenzhou"}, "温州", "中国·浙江", 27.9938, 120.6994, "Asia/Shanghai"},
-	{[]string{"黄山", "huangshan"}, "黄山", "中国·安徽", 29.7147, 118.3375, "Asia/Shanghai"},
-	{[]string{"合肥", "hefei"}, "合肥", "中国·安徽", 31.8206, 117.2272, "Asia/Shanghai"},
-	{[]string{"福州", "fuzhou"}, "福州", "中国·福建", 26.0745, 119.2965, "Asia/Shanghai"},
-	{[]string{"泉州", "quanzhou"}, "泉州", "中国·福建", 24.8741, 118.6757, "Asia/Shanghai"},
-	{[]string{"武汉", "wuhan"}, "武汉", "中国·湖北", 30.5928, 114.3055, "Asia/Shanghai"},
-	{[]string{"长沙", "changsha"}, "长沙", "中国·湖南", 28.2282, 112.9388, "Asia/Shanghai"},
-	{[]string{"张家界", "zhangjiajie"}, "张家界", "中国·湖南", 29.1171, 110.4792, "Asia/Shanghai"},
-	{[]string{"景德镇", "jingdezhen"}, "景德镇", "中国·江西", 29.2688, 117.1784, "Asia/Shanghai"},
-	{[]string{"南昌", "nanchang"}, "南昌", "中国·江西", 28.6820, 115.8579, "Asia/Shanghai"},
-	{[]string{"青岛", "qingdao"}, "青岛", "中国·山东", 36.0671, 120.3826, "Asia/Shanghai"},
-	{[]string{"济南", "jinan"}, "济南", "中国·山东", 36.6512, 117.1201, "Asia/Shanghai"},
-	{[]string{"威海", "weihai"}, "威海", "中国·山东", 37.5131, 122.1204, "Asia/Shanghai"},
-	{[]string{"郑州", "zhengzhou"}, "郑州", "中国·河南", 34.7466, 113.6253, "Asia/Shanghai"},
-	{[]string{"洛阳", "luoyang"}, "洛阳", "中国·河南", 34.6197, 112.4540, "Asia/Shanghai"},
-	{[]string{"太原", "taiyuan"}, "太原", "中国·山西", 37.8706, 112.5489, "Asia/Shanghai"},
-	{[]string{"大同", "datong"}, "大同", "中国·山西", 40.0768, 113.3001, "Asia/Shanghai"},
-	{[]string{"天津", "tianjin"}, "天津", "中国·天津", 39.3434, 117.3616, "Asia/Shanghai"},
-	{[]string{"石家庄", "shijiazhuang"}, "石家庄", "中国·河北", 38.0428, 114.5149, "Asia/Shanghai"},
-	{[]string{"呼和浩特", "hohhot"}, "呼和浩特", "中国·内蒙古", 40.8426, 111.7492, "Asia/Shanghai"},
-	{[]string{"沈阳", "shenyang"}, "沈阳", "中国·辽宁", 41.8057, 123.4315, "Asia/Shanghai"},
-	{[]string{"大连", "dalian"}, "大连", "中国·辽宁", 38.9140, 121.6147, "Asia/Shanghai"},
-	{[]string{"辽阳", "liaoyang"}, "辽阳", "中国·辽宁", 41.2673, 123.2370, "Asia/Shanghai"},
-	{[]string{"本溪", "benxi"}, "本溪", "中国·辽宁", 41.2942, 123.7665, "Asia/Shanghai"},
-	{[]string{"长春", "changchun"}, "长春", "中国·吉林", 43.8171, 125.3235, "Asia/Shanghai"},
-	{[]string{"延吉", "延边", "yanji", "yanbian"}, "延吉(延边)", "中国·吉林", 42.8913, 129.5089, "Asia/Shanghai"},
-	{[]string{"珲春", "hunchun"}, "珲春", "中国·吉林", 42.8626, 130.3659, "Asia/Shanghai"},
-	{[]string{"黑河", "heihe"}, "黑河", "中国·黑龙江", 50.2452, 127.5285, "Asia/Shanghai"},
-	{[]string{"漠河", "mohe"}, "漠河", "中国·黑龙江", 52.9720, 122.5362, "Asia/Shanghai"},
-	{[]string{"三亚", "sanya"}, "三亚", "中国·海南", 18.2528, 109.5120, "Asia/Shanghai"},
-	{[]string{"海口", "haikou"}, "海口", "中国·海南", 20.0440, 110.1999, "Asia/Shanghai"},
-	{[]string{"桂林", "guilin"}, "桂林", "中国·广西", 25.2740, 110.2991, "Asia/Shanghai"},
-	{[]string{"南宁", "nanning"}, "南宁", "中国·广西", 22.8170, 108.3665, "Asia/Shanghai"},
-	{[]string{"大理", "dali"}, "大理", "中国·云南", 25.6065, 100.2676, "Asia/Shanghai"},
-	{[]string{"丽江", "lijiang"}, "丽江", "中国·云南", 26.8550, 100.2278, "Asia/Shanghai"},
-	{[]string{"西双版纳", "景洪", "xishuangbanna"}, "西双版纳", "中国·云南", 22.0089, 100.7974, "Asia/Shanghai"},
-	{[]string{"香格里拉", "shangri-la"}, "香格里拉", "中国·云南", 27.8252, 99.7060, "Asia/Shanghai"},
-	{[]string{"贵阳", "guiyang"}, "贵阳", "中国·贵州", 26.6470, 106.6302, "Asia/Shanghai"},
-	{[]string{"川西", "康定", "kangding"}, "康定(川西)", "中国·四川", 30.0507, 101.9624, "Asia/Shanghai"},
-	{[]string{"九寨沟", "jiuzhaigou"}, "九寨沟", "中国·四川", 33.2600, 103.9186, "Asia/Shanghai"},
-	{[]string{"乐山", "leshan"}, "乐山", "中国·四川", 29.5521, 103.7656, "Asia/Shanghai"},
-	{[]string{"拉萨", "lhasa"}, "拉萨", "中国·西藏", 29.6500, 91.1000, "Asia/Shanghai"},
-	{[]string{"乌鲁木齐", "urumqi"}, "乌鲁木齐", "中国·新疆", 43.8256, 87.6168, "Asia/Shanghai"},
-	{[]string{"阿勒泰", "喀纳斯", "altay"}, "阿勒泰", "中国·新疆", 47.8449, 88.1413, "Asia/Shanghai"},
-	{[]string{"喀什", "kashgar"}, "喀什", "中国·新疆", 39.4677, 75.9898, "Asia/Shanghai"},
-	{[]string{"兰州", "lanzhou"}, "兰州", "中国·甘肃", 36.0611, 103.8343, "Asia/Shanghai"},
-	{[]string{"敦煌", "dunhuang"}, "敦煌", "中国·甘肃", 40.1421, 94.6620, "Asia/Shanghai"},
-	{[]string{"西宁", "xining"}, "西宁", "中国·青海", 36.6171, 101.7782, "Asia/Shanghai"},
-	{[]string{"银川", "yinchuan"}, "银川", "中国·宁夏", 38.4872, 106.2309, "Asia/Shanghai"},
-	{[]string{"澳门", "macau", "macao"}, "澳门", "中国·澳门", 22.1987, 113.5439, "Asia/Macau"},
-	{[]string{"名古屋", "nagoya"}, "名古屋", "日本", 35.1815, 136.9066, "Asia/Tokyo"},
-	{[]string{"仙台", "sendai"}, "仙台", "日本", 38.2682, 140.8694, "Asia/Tokyo"},
-	{[]string{"广岛", "hiroshima"}, "广岛", "日本", 34.3853, 132.4553, "Asia/Tokyo"},
-	{[]string{"神户", "kobe"}, "神户", "日本", 34.6901, 135.1955, "Asia/Tokyo"},
-	{[]string{"奈良", "nara"}, "奈良", "日本", 34.6851, 135.8048, "Asia/Tokyo"},
-	{[]string{"甲府", "kofu"}, "甲府", "日本", 35.6621, 138.5683, "Asia/Tokyo"},
-	{[]string{"盛冈", "morioka"}, "盛冈", "日本", 39.7020, 141.1545, "Asia/Tokyo"},
-	{[]string{"岘港", "da nang", "danang"}, "岘港", "越南", 16.0544, 108.2022, "Asia/Ho_Chi_Minh"},
-	{[]string{"芽庄", "nha trang"}, "芽庄", "越南", 12.2388, 109.1967, "Asia/Ho_Chi_Minh"},
-	{[]string{"海参崴", "符拉迪沃斯托克", "vladivostok"}, "海参崴(符拉迪沃斯托克)", "俄罗斯", 43.1155, 131.8855, "Asia/Vladivostok"},
-	{[]string{"夏威夷", "檀香山", "honolulu", "hawaii"}, "檀香山(夏威夷)", "美国", 21.3069, -157.8583, "Pacific/Honolulu"},
-	{[]string{"皇后镇", "queenstown"}, "皇后镇", "新西兰", -45.0312, 168.6626, "Pacific/Auckland"},
+// extraGeoSpec supplements travel.AllCities() with popular CN/Asia travel destinations.
+// Each ';' record is "aliases[=display]|region|lat,lon[|tz]" (defaults: "中国·" prefix + "Asia/Shanghai").
+const extraGeoSpec = `广州,guangzhou,canton|广东|23.1291,113.2644; 深圳,shenzhen|广东|22.5431,114.0579; 佛山,foshan|广东|23.0215,113.1214; 珠海,zhuhai|广东|22.2710,113.5767; 东莞,dongguan|广东|23.0207,113.7518;
+惠州,huizhou,南昆山|广东|23.1118,114.4162; 从化,conghua|广东|23.5489,113.5866; 清远,qingyuan|广东|23.6820,113.0560; 韶关,shaoguan|广东|24.8104,113.5972; 新丰,xinfeng|广东|24.0593,114.2054;
+潮汕,汕头,shantou,chaoshan=汕头(潮汕)|广东|23.3541,116.6819; 潮州,chaozhou|广东|23.6569,116.6226; 南京,nanjing|江苏|32.0603,118.7969; 苏州,suzhou|江苏|31.2989,120.5853; 无锡,wuxi|江苏|31.4912,120.3119;
+扬州,yangzhou|江苏|32.3942,119.4129; 南通,nantong|江苏|31.9802,120.8943; 宁波,ningbo|浙江|29.8683,121.5440; 舟山,zhoushan|浙江|29.9855,122.2072; 湖州,安吉,huzhou,anji=湖州/安吉|浙江|30.8943,120.0868;
+温州,wenzhou|浙江|27.9938,120.6994; 黄山,huangshan|安徽|29.7147,118.3375; 合肥,hefei|安徽|31.8206,117.2272; 福州,fuzhou|福建|26.0745,119.2965; 泉州,quanzhou|福建|24.8741,118.6757;
+武汉,wuhan|湖北|30.5928,114.3055; 长沙,changsha|湖南|28.2282,112.9388; 张家界,zhangjiajie|湖南|29.1171,110.4792; 景德镇,jingdezhen|江西|29.2688,117.1784; 南昌,nanchang|江西|28.6820,115.8579;
+青岛,qingdao|山东|36.0671,120.3826; 济南,jinan|山东|36.6512,117.1201; 威海,weihai|山东|37.5131,122.1204; 郑州,zhengzhou|河南|34.7466,113.6253; 洛阳,luoyang|河南|34.6197,112.4540;
+太原,taiyuan|山西|37.8706,112.5489; 大同,datong|山西|40.0768,113.3001; 天津,tianjin|天津|39.3434,117.3616; 石家庄,shijiazhuang|河北|38.0428,114.5149; 呼和浩特,hohhot|内蒙古|40.8426,111.7492;
+沈阳,shenyang|辽宁|41.8057,123.4315; 大连,dalian|辽宁|38.9140,121.6147; 辽阳,liaoyang|辽宁|41.2673,123.2370; 本溪,benxi|辽宁|41.2942,123.7665; 长春,changchun|吉林|43.8171,125.3235;
+延吉,延边,yanji,yanbian=延吉(延边)|吉林|42.8913,129.5089; 珲春,hunchun|吉林|42.8626,130.3659; 黑河,heihe|黑龙江|50.2452,127.5285; 漠河,mohe|黑龙江|52.9720,122.5362; 三亚,sanya|海南|18.2528,109.5120;
+海口,haikou|海南|20.0440,110.1999; 桂林,guilin|广西|25.2740,110.2991; 南宁,nanning|广西|22.8170,108.3665; 大理,dali|云南|25.6065,100.2676; 丽江,lijiang|云南|26.8550,100.2278;
+西双版纳,景洪,xishuangbanna|云南|22.0089,100.7974; 香格里拉,shangri-la|云南|27.8252,99.7060; 贵阳,guiyang|贵州|26.6470,106.6302; 川西,康定,kangding=康定(川西)|四川|30.0507,101.9624; 九寨沟,jiuzhaigou|四川|33.2600,103.9186;
+乐山,leshan|四川|29.5521,103.7656; 拉萨,lhasa|西藏|29.6500,91.1000; 乌鲁木齐,urumqi|新疆|43.8256,87.6168; 阿勒泰,喀纳斯,altay|新疆|47.8449,88.1413; 喀什,kashgar|新疆|39.4677,75.9898;
+兰州,lanzhou|甘肃|36.0611,103.8343; 敦煌,dunhuang|甘肃|40.1421,94.6620; 西宁,xining|青海|36.6171,101.7782; 银川,yinchuan|宁夏|38.4872,106.2309; 澳门,macau,macao|中国·澳门|22.1987,113.5439|Asia/Macau;
+名古屋,nagoya|日本|35.1815,136.9066|Asia/Tokyo; 仙台,sendai|日本|38.2682,140.8694|Asia/Tokyo; 广岛,hiroshima|日本|34.3853,132.4553|Asia/Tokyo; 神户,kobe|日本|34.6901,135.1955|Asia/Tokyo;
+奈良,nara|日本|34.6851,135.8048|Asia/Tokyo; 甲府,kofu|日本|35.6621,138.5683|Asia/Tokyo; 盛冈,morioka|日本|39.7020,141.1545|Asia/Tokyo; 岘港,da nang,danang|越南|16.0544,108.2022|Asia/Ho_Chi_Minh;
+芽庄,nha trang|越南|12.2388,109.1967|Asia/Ho_Chi_Minh; 海参崴,符拉迪沃斯托克,vladivostok=海参崴(符拉迪沃斯托克)|俄罗斯|43.1155,131.8855|Asia/Vladivostok`
+
+var (
+	extraGeoIndex  = make(map[string]geoPlace, 192)
+	geoFeatureRank = map[string]int{"PPLC": 5, "PPLA": 4, "PPLA2": 3, "PPLA3": 2, "PPL": 1}
+)
+
+func init() {
+	for rec := range strings.SplitSeq(extraGeoSpec, ";") {
+		parts := strings.Split(strings.TrimSpace(rec), "|")
+		if len(parts) < 3 {
+			continue
+		}
+		aliasPart, display, _ := strings.Cut(parts[0], "=")
+		aliases := strings.Split(aliasPart, ",")
+		region, tz := "中国·"+parts[1], "Asia/Shanghai"
+		if len(parts) >= 4 {
+			region, tz = parts[1], parts[3]
+		}
+		latS, lonS, _ := strings.Cut(parts[2], ",")
+		lat, _ := strconv.ParseFloat(latS, 64)
+		lon, _ := strconv.ParseFloat(lonS, 64)
+		p := geoPlace{Name: cmp.Or(display, aliases[0]), Region: region, Lat: lat, Lon: lon, Timezone: tz}
+		for _, a := range aliases {
+			extraGeoIndex[strings.ToLower(strings.TrimSpace(a))] = p
+		}
+	}
 }
 
 func lookupBuiltinGeoExact(q string) (geoPlace, bool) {
-	q = strings.TrimSpace(q)
-	if q == "" {
+	if q = strings.TrimSpace(q); q == "" {
 		return geoPlace{}, false
 	}
-	qStripped := strings.TrimRight(q, "市县区镇")
-	if qStripped == "" {
-		qStripped = q
-	}
-	low := strings.ToLower(q)
-	lowStripped := strings.ToLower(qStripped)
-
-	// 1. Check travel package's curated ~110-city atlas first.
-	for _, cand := range []string{q, qStripped} {
-		if c, ok := travel.FindCity(cand); ok {
-			return geoPlace{
-				Name:     c.NameZH,
-				Region:   c.CountryZH,
-				Lat:      c.Lat,
-				Lon:      c.Lon,
-				Timezone: c.Timezone,
-			}, true
+	cands := []string{q, cmp.Or(strings.TrimRight(q, "市县区镇"), q)}
+	for _, c := range cands {
+		if city, ok := travel.FindCity(c); ok {
+			return geoPlace{Name: city.NameZH, Region: city.CountryZH, Lat: city.Lat, Lon: city.Lon, Timezone: city.Timezone}, true
 		}
 	}
-
-	// 2. Check extra CN/Asia/global travel destinations table.
-	for _, item := range extraGeoCities {
-		for _, alias := range item.Names {
-			al := strings.ToLower(alias)
-			if al == low || al == lowStripped {
-				return geoPlace{
-					Name:     item.Display,
-					Region:   item.Region,
-					Lat:      item.Lat,
-					Lon:      item.Lon,
-					Timezone: item.Timezone,
-				}, true
-			}
+	for _, c := range cands {
+		if p, ok := extraGeoIndex[strings.ToLower(c)]; ok {
+			return p, true
 		}
 	}
 	return geoPlace{}, false
@@ -216,66 +118,46 @@ func lookupBuiltinGeoExact(q string) (geoPlace, bool) {
 
 // compoundSubQueries generates narrower suffix (district/county) and parent-city fallback candidates
 // for Chinese compound queries like "广州从化", "广东韶关新丰", or "杭州·桐庐".
-func compoundSubQueries(query string) (suffixes []string, prefixes []string) {
+func compoundSubQueries(query string) (suffixes, prefixes []string) {
 	cleaned := strings.TrimSpace(query)
-	for _, sep := range []string{"·", "/", "-", ",", "，", " "} {
-		if parts := strings.Split(cleaned, sep); len(parts) >= 2 {
-			var nonEmpty []string
-			for _, part := range parts {
-				if p := strings.TrimSpace(part); p != "" {
-					nonEmpty = append(nonEmpty, p)
-				}
-			}
-			if len(nonEmpty) >= 2 {
-				// Most specific part is usually last (e.g. "广东 韶关 新丰" -> "新丰", then "韶关").
-				for i := len(nonEmpty) - 1; i >= 1; i-- {
-					suffixes = append(suffixes, nonEmpty[i])
-				}
-				prefixes = append(prefixes, nonEmpty[0])
-				return suffixes, prefixes
-			}
-		}
+	if parts := strings.FieldsFunc(cleaned, func(r rune) bool { return strings.ContainsRune("·/-,， ", r) }); len(parts) >= 2 {
+		suffixes = slices.Clone(parts[1:])
+		slices.Reverse(suffixes)
+		return suffixes, parts[:1]
 	}
-	// Strip optional leading province/municipality marker before splitting contiguous CJK strings.
-	q := strings.TrimRight(cleaned, "市县区镇")
-	runes := []rune(q)
-	if len(runes) < 4 {
+	runes := []rune(strings.TrimRight(cleaned, "市县区镇"))
+	if len(runes) < 4 || slices.ContainsFunc(runes, func(r rune) bool { return r < 0x4E00 || r > 0x9FFF }) {
 		return nil, nil
 	}
-	allCJK := true
-	for _, r := range runes {
-		if r < 0x4E00 || r > 0x9FFF {
-			allCJK = false
-			break
-		}
-	}
-	if !allCJK {
-		return nil, nil
-	}
-	// Prefer suffix (district/county, 2-3 runes) before parent city prefix (2 runes).
 	if len(runes) >= 5 {
-		suffixes = append(suffixes, string(runes[len(runes)-3:]))
+		return []string{string(runes[len(runes)-3:]), string(runes[len(runes)-2:])}, []string{string(runes[:2]), string(runes[:3])}
 	}
-	suffixes = append(suffixes, string(runes[len(runes)-2:]))
-	prefixes = append(prefixes, string(runes[:2]))
-	if len(runes) >= 5 {
-		prefixes = append(prefixes, string(runes[:3]))
-	}
-	return suffixes, prefixes
+	return []string{string(runes[len(runes)-2:])}, []string{string(runes[:2])}
 }
 
 func lookupBuiltinGeo(query string) (geoPlace, bool) {
-	if p, ok := lookupBuiltinGeoExact(query); ok {
-		return p, true
-	}
-	// Try more specific suffix (e.g. "广州从化" -> "从化") before broader prefix ("广州").
 	suffixes, _ := compoundSubQueries(query)
-	for _, s := range suffixes {
-		if p, ok := lookupBuiltinGeoExact(s); ok {
+	for _, q := range append([]string{query}, suffixes...) {
+		if p, ok := lookupBuiltinGeoExact(q); ok {
 			return p, true
 		}
 	}
 	return geoPlace{}, false
+}
+
+func (t *WeatherTool) fetchGJSON(ctx context.Context, rawURL, ua string) (gjson.Result, error) {
+	var hdr map[string]string
+	if ua != "" {
+		hdr = map[string]string{"User-Agent": ua}
+	}
+	raw, _, code, err := netutil.FetchLimited(ctx, t.client.Get(), rawURL, 256<<10, hdr)
+	if err != nil || code >= 400 || !gjson.ValidBytes(raw) {
+		if err == nil && code >= 400 {
+			err = fmt.Errorf("HTTP %d", code)
+		}
+		return gjson.Result{}, cmp.Or(err, errors.New("invalid json"))
+	}
+	return gjson.ParseBytes(raw), nil
 }
 
 func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace, error) {
@@ -288,8 +170,6 @@ func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace,
 	if p, ok := t.geocodeNominatim(ctx, query); ok {
 		return p, nil
 	}
-	// Fallback for compound Chinese names (e.g. "广州从化", "韶关新丰"): try suffix sub-district first,
-	// then parent city prefix via builtin atlas and Open-Meteo geocoding.
 	suffixes, prefixes := compoundSubQueries(query)
 	for _, sub := range suffixes {
 		if p, ok := t.geocodeOpenMeteo(ctx, sub); ok {
@@ -308,102 +188,42 @@ func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace,
 }
 
 func (t *WeatherTool) geocodeOpenMeteo(ctx context.Context, query string) (geoPlace, bool) {
-	u := t.geoBaseURL + "?name=" + url.QueryEscape(query) + "&count=10&language=zh&format=json"
-	body, _, code, err := netutil.FetchLimited(ctx, t.httpClient(), u, 256<<10, nil)
-	if err != nil || code >= 400 {
-		return geoPlace{}, false
-	}
-	var parsed struct {
-		Results []struct {
-			Name        string  `json:"name"`
-			Country     string  `json:"country"`
-			Admin1      string  `json:"admin1"`
-			Latitude    float64 `json:"latitude"`
-			Longitude   float64 `json:"longitude"`
-			Timezone    string  `json:"timezone"`
-			Population  int     `json:"population"`
-			FeatureCode string  `json:"feature_code"`
-		} `json:"results"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil || len(parsed.Results) == 0 {
+	root, err := t.fetchGJSON(ctx, t.geoBaseURL+"?name="+url.QueryEscape(query)+"&count=10&language=zh&format=json", "")
+	results := root.Get("results").Array()
+	if err != nil || len(results) == 0 {
 		return geoPlace{}, false
 	}
 	// Rank capital / provincial / major cities ahead of tiny homonymous villages.
-	featureRank := func(fc string) int {
-		switch fc {
-		case "PPLC":
-			return 5
-		case "PPLA":
-			return 4
-		case "PPLA2":
-			return 3
-		case "PPLA3":
-			return 2
-		case "PPL":
-			return 1
-		default:
-			return 0
+	best := slices.MaxFunc(results, func(a, b gjson.Result) int {
+		if c := cmp.Compare(a.Get("population").Int(), b.Get("population").Int()); c != 0 {
+			return c
 		}
-	}
-	sort.SliceStable(parsed.Results, func(i, j int) bool {
-		ri, rj := parsed.Results[i], parsed.Results[j]
-		if ri.Population != rj.Population {
-			return ri.Population > rj.Population
-		}
-		return featureRank(ri.FeatureCode) > featureRank(rj.FeatureCode)
+		return cmp.Compare(geoFeatureRank[a.Get("feature_code").String()], geoFeatureRank[b.Get("feature_code").String()])
 	})
-	best := parsed.Results[0]
-	region := best.Country
-	if best.Admin1 != "" && best.Admin1 != best.Name {
-		if region != "" {
-			region += "·" + best.Admin1
-		} else {
-			region = best.Admin1
-		}
+	name, region, admin1 := best.Get("name").String(), best.Get("country").String(), best.Get("admin1").String()
+	if admin1 != "" && admin1 != name {
+		region = strings.TrimPrefix(region+"·"+admin1, "·")
 	}
 	return geoPlace{
-		Name:     best.Name,
-		Region:   region,
-		Lat:      best.Latitude,
-		Lon:      best.Longitude,
-		Timezone: best.Timezone,
+		Name: name, Region: region, Timezone: best.Get("timezone").String(),
+		Lat: best.Get("latitude").Float(), Lon: best.Get("longitude").Float(),
 	}, true
 }
 
 func (t *WeatherTool) geocodeNominatim(ctx context.Context, query string) (geoPlace, bool) {
-	u := t.nominatimBaseURL + "?format=json&limit=3&accept-language=zh-CN,en&q=" + url.QueryEscape(query)
-	body, _, code, err := netutil.FetchLimited(ctx, t.httpClient(), u, 256<<10, map[string]string{
-		"User-Agent": "fatfish-weather/1.0 (https://github.com/iMMIQ/fatfish)",
-	})
-	if err != nil || code >= 400 {
+	root, err := t.fetchGJSON(ctx, t.nominatimBaseURL+"?format=json&limit=3&accept-language=zh-CN,en&q="+url.QueryEscape(query),
+		"fatfish-weather/1.0 (https://github.com/iMMIQ/fatfish)")
+	item := root.Get("0")
+	lat, err1 := strconv.ParseFloat(item.Get("lat").String(), 64)
+	lon, err2 := strconv.ParseFloat(item.Get("lon").String(), 64)
+	if err != nil || !item.Exists() || err1 != nil || err2 != nil {
 		return geoPlace{}, false
 	}
-	var items []struct {
-		DisplayName string `json:"display_name"`
-		Lat         string `json:"lat"`
-		Lon         string `json:"lon"`
-	}
-	if err := json.Unmarshal(body, &items); err != nil || len(items) == 0 {
-		return geoPlace{}, false
-	}
-	lat, err1 := strconv.ParseFloat(items[0].Lat, 64)
-	lon, err2 := strconv.ParseFloat(items[0].Lon, 64)
-	if err1 != nil || err2 != nil {
-		return geoPlace{}, false
-	}
-	disp := strings.TrimSpace(items[0].DisplayName)
-	parts := strings.Split(disp, ",")
-	name := strings.TrimSpace(query)
 	region := ""
-	if len(parts) >= 2 {
-		region = strings.TrimSpace(parts[len(parts)-1])
+	if disp := strings.TrimSpace(item.Get("display_name").String()); strings.Contains(disp, ",") {
+		region = strings.TrimSpace(disp[strings.LastIndexByte(disp, ',')+1:])
 	}
-	return geoPlace{
-		Name:   name,
-		Region: region,
-		Lat:    lat,
-		Lon:    lon,
-	}, true
+	return geoPlace{Name: strings.TrimSpace(query), Region: region, Lat: lat, Lon: lon}, true
 }
 
 func (t *WeatherTool) Execute(ctx context.Context, _ ToolContext, args WeatherArgs) (ToolResult, error) {
@@ -411,60 +231,21 @@ func (t *WeatherTool) Execute(ctx context.Context, _ ToolContext, args WeatherAr
 	if city == "" {
 		return ToolResult{}, errors.New("weather: city is required")
 	}
-	days := args.Days
-	if days <= 0 {
+	days := min(cmp.Or(args.Days, 5), 10)
+	if days < 1 {
 		days = 5
 	}
-	if days > 10 {
-		days = 10
-	}
-
 	place, err := t.resolvePlace(ctx, city)
 	if err != nil {
 		return ToolResult{}, err
 	}
-
 	u := fmt.Sprintf("%s?latitude=%.4f&longitude=%.4f&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset,uv_index_max&timezone=auto&forecast_days=%d",
 		t.forecastBaseURL, place.Lat, place.Lon, days)
-	raw, _, code, err := netutil.FetchLimited(ctx, t.httpClient(), u, 256<<10, map[string]string{
-		"User-Agent": "fatfish-weather/1.0",
-	})
+	root, err := t.fetchGJSON(ctx, u, "fatfish-weather/1.0")
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("weather: fetch failed: %w", err)
 	}
-	if code >= 400 {
-		return ToolResult{}, fmt.Errorf("weather: forecast HTTP %d", code)
-	}
-
-	var resp struct {
-		Timezone string `json:"timezone"`
-		Current  struct {
-			Time                string  `json:"time"`
-			Temperature2m       float64 `json:"temperature_2m"`
-			ApparentTemperature float64 `json:"apparent_temperature"`
-			RelativeHumidity2m  float64 `json:"relative_humidity_2m"`
-			WeatherCode         int     `json:"weather_code"`
-			WindSpeed10m        float64 `json:"wind_speed_10m"`
-		} `json:"current"`
-		Daily struct {
-			Time                     []string  `json:"time"`
-			WeatherCode              []int     `json:"weather_code"`
-			TempMax                  []float64 `json:"temperature_2m_max"`
-			TempMin                  []float64 `json:"temperature_2m_min"`
-			PrecipitationProbMax     []float64 `json:"precipitation_probability_max"`
-			Sunrise                  []string  `json:"sunrise"`
-			Sunset                   []string  `json:"sunset"`
-			UVIndexMax               []float64 `json:"uv_index_max"`
-		} `json:"daily"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return ToolResult{}, fmt.Errorf("weather: parse failed: %w", err)
-	}
-
-	tz := resp.Timezone
-	if tz == "" {
-		tz = place.Timezone
-	}
+	cur, daily, tz := root.Get("current"), root.Get("daily"), cmp.Or(root.Get("timezone").String(), place.Timezone)
 	var b strings.Builder
 	locLabel := place.Name
 	if place.Region != "" {
@@ -478,59 +259,42 @@ func (t *WeatherTool) Execute(ctx context.Context, _ ToolContext, args WeatherAr
 			fmt.Fprintf(&b, " | 时区: %s", tz)
 		}
 	}
-	b.WriteByte('\n')
-
-	fmt.Fprintf(&b, "当前实况: %s %.0f°C (体感%.0f°C) | 湿度 %.0f%% | 风速 %.0fkm/h\n",
-		travel.WeatherCodeZH(resp.Current.WeatherCode),
-		math.Round(resp.Current.Temperature2m),
-		math.Round(resp.Current.ApparentTemperature),
-		math.Round(resp.Current.RelativeHumidity2m),
-		math.Round(resp.Current.WindSpeed10m),
-	)
-
-	if len(resp.Daily.Time) > 0 {
-		b.WriteString("\n未来每日预报:\n")
+	fmt.Fprintf(&b, "\n当前实况: %s %.0f°C (体感%.0f°C) | 湿度 %.0f%% | 风速 %.0fkm/h\n",
+		travel.WeatherCodeZH(int(cur.Get("weather_code").Int())),
+		math.Round(cur.Get("temperature_2m").Float()), math.Round(cur.Get("apparent_temperature").Float()),
+		math.Round(cur.Get("relative_humidity_2m").Float()), math.Round(cur.Get("wind_speed_10m").Float()))
+	if times := daily.Get("time").Array(); len(times) > 0 {
 		weekdays := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
-		for i, dayStr := range resp.Daily.Time {
-			wd := ""
+		b.WriteString("\n未来每日预报:\n")
+		for i, d := range times {
+			at := func(key string) gjson.Result { return daily.Get(key + "." + strconv.Itoa(i)) }
+			dayStr, wd := d.String(), ""
 			if dt, perr := time.Parse("2006-01-02", dayStr); perr == nil {
 				wd = "(" + weekdays[dt.Weekday()] + ")"
 			}
 			cond := "多云"
-			if i < len(resp.Daily.WeatherCode) {
-				cond = travel.WeatherCodeZH(resp.Daily.WeatherCode[i])
+			if c := at("weather_code"); c.Exists() {
+				cond = travel.WeatherCodeZH(int(c.Int()))
 			}
-			tMin, tMax := 0.0, 0.0
-			if i < len(resp.Daily.TempMin) {
-				tMin = resp.Daily.TempMin[i]
+			fmt.Fprintf(&b, "- %s%s: %s %.0f~%.0f°C", dayStr, wd, cond, math.Round(at("temperature_2m_min").Float()), math.Round(at("temperature_2m_max").Float()))
+			if p := at("precipitation_probability_max"); p.Exists() {
+				fmt.Fprintf(&b, " | 降水概率 %.0f%%", math.Round(p.Float()))
 			}
-			if i < len(resp.Daily.TempMax) {
-				tMax = resp.Daily.TempMax[i]
+			if sr, ss := shortClockTime(at("sunrise").String()), shortClockTime(at("sunset").String()); sr != "" && ss != "" {
+				fmt.Fprintf(&b, " | 日出 %s / 日落 %s", sr, ss)
 			}
-			line := fmt.Sprintf("- %s%s: %s %.0f~%.0f°C", dayStr, wd, cond, math.Round(tMin), math.Round(tMax))
-			if i < len(resp.Daily.PrecipitationProbMax) {
-				line += fmt.Sprintf(" | 降水概率 %.0f%%", math.Round(resp.Daily.PrecipitationProbMax[i]))
+			if uv := at("uv_index_max").Float(); uv > 0 {
+				fmt.Fprintf(&b, " | UV %.0f", math.Round(uv))
 			}
-			if i < len(resp.Daily.Sunrise) && i < len(resp.Daily.Sunset) {
-				sr := shortClockTime(resp.Daily.Sunrise[i])
-				ss := shortClockTime(resp.Daily.Sunset[i])
-				if sr != "" && ss != "" {
-					line += fmt.Sprintf(" | 日出 %s / 日落 %s", sr, ss)
-				}
-			}
-			if i < len(resp.Daily.UVIndexMax) && resp.Daily.UVIndexMax[i] > 0 {
-				line += fmt.Sprintf(" | UV %.0f", math.Round(resp.Daily.UVIndexMax[i]))
-			}
-			b.WriteString(line + "\n")
+			b.WriteByte('\n')
 		}
 	}
-
 	return ToolResult{TextForLLM: netutil.WrapExternalData("weather:"+place.Name, strings.TrimSpace(b.String()))}, nil
 }
 
 func shortClockTime(iso string) string {
-	if idx := strings.IndexByte(iso, 'T'); idx >= 0 && len(iso) >= idx+6 {
-		return iso[idx+1 : idx+6]
+	if _, after, ok := strings.Cut(iso, "T"); ok && len(after) >= 5 {
+		return after[:5]
 	}
 	return ""
 }

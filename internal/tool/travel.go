@@ -19,49 +19,31 @@ type TravelArgs struct {
 	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max visited cities to list for action=history (default 15, max 30)"`
 }
 
-// TravelTool exposes the bot's global continuous world-travel state, footprint history,
-// channel-scoped destination suggestions, and pure-Go map/boarding-pass PNG rendering.
-type TravelTool struct {
-	svc *travel.Service
-}
+// TravelTool exposes the bot's continuous world-travel state, history, suggestions, and map/ticket visuals.
+type TravelTool struct{ svc *travel.Service }
 
 func NewTravelTool(svc *travel.Service) *TravelTool { return &TravelTool{svc: svc} }
-
-func (t *TravelTool) Name() string { return "travel" }
-func (t *TravelTool) ReadOnly() bool {
-	return false
-}
-func (t *TravelTool) ReadOnlyArgs(args TravelArgs) bool {
-	switch strings.ToLower(strings.TrimSpace(args.Action)) {
-	case "", "status", "history", "map", "ticket":
-		return true
-	default:
-		return false
-	}
-}
+func (t *TravelTool) Name() string                  { return "travel" }
+func (t *TravelTool) ReadOnly() bool                { return false }
 func (t *TravelTool) Description() string {
 	return "Check your ongoing world-travel location/weather/diary, view visited city history, record a member's suggestion for the next destination, or send a world footprint map / boarding pass image."
+}
+func (t *TravelTool) ReadOnlyArgs(args TravelArgs) bool {
+	a := strings.ToLower(strings.TrimSpace(args.Action))
+	return a == "" || a == "status" || a == "history" || a == "map" || a == "ticket"
 }
 
 func (t *TravelTool) Execute(ctx context.Context, tc ToolContext, args TravelArgs) (ToolResult, error) {
 	if t.svc == nil || !t.svc.Enabled() {
 		return ToolResult{TextForLLM: "World travel mode is currently disabled."}, nil
 	}
-	switch strings.ToLower(strings.TrimSpace(args.Action)) {
+	switch action := strings.ToLower(strings.TrimSpace(args.Action)); action {
 	case "status", "":
 		txt, err := t.svc.DetailedStatus(ctx, tc.ChannelID, time.Now())
-		if err != nil {
-			return ToolResult{}, err
-		}
-		return ToolResult{TextForLLM: txt}, nil
-
+		return ToolResult{TextForLLM: txt}, err
 	case "history":
 		txt, err := t.svc.HistorySummary(ctx, args.Limit)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		return ToolResult{TextForLLM: txt}, nil
-
+		return ToolResult{TextForLLM: txt}, err
 	case "suggest_next":
 		cityQuery := strings.TrimSpace(args.City)
 		if cityQuery == "" {
@@ -71,43 +53,24 @@ func (t *TravelTool) Execute(ctx context.Context, tc ToolContext, args TravelArg
 		if err != nil {
 			return ToolResult{TextForLLM: err.Error()}, nil
 		}
-		return ToolResult{
-			TextForLLM: fmt.Sprintf("已记下本群成员 %s 的下一站提名：%s·%s (%s)，编号 #%d（下次换城市时会优先考虑）。",
-				sg.MemberName, city.CountryZH, city.NameZH, city.AirportCode, sg.ID),
-		}, nil
-
-	case "map":
-		pngBytes, err := t.svc.RenderMapPNG(ctx)
+		return ToolResult{TextForLLM: fmt.Sprintf("已记下本群成员 %s 的下一站提名：%s·%s (%s)，编号 #%d（下次换城市时会优先考虑）。",
+			sg.MemberName, city.CountryZH, city.NameZH, city.AirportCode, sg.ID)}, nil
+	case "map", "ticket":
+		render, sum := t.svc.RenderBoardingPassPNG, func() (string, error) { return t.svc.DetailedStatus(ctx, tc.ChannelID, time.Now()) }
+		prefix, filename, caption := "已生成并附带发送当前行程纪念票/登机牌。", "travel_ticket.png", "环球旅行登机牌"
+		if action == "map" {
+			render, sum = t.svc.RenderMapPNG, func() (string, error) { return t.svc.HistorySummary(ctx, 5) }
+			prefix, filename, caption = "已生成并附带发送环球旅行足迹图。", "travel_map.png", "环球旅行足迹图"
+		}
+		png, err := render(ctx)
 		if err != nil {
 			return ToolResult{}, err
 		}
-		summary, _ := t.svc.HistorySummary(ctx, 5)
+		summary, _ := sum()
 		return ToolResult{
-			TextForLLM: "已生成并附带发送环球旅行足迹图。\n" + summary,
-			DirectMedia: []model.DirectMedia{{
-				Data:     pngBytes,
-				MimeType: "image/png",
-				Filename: "travel_map.png",
-				Caption:  "环球旅行足迹图",
-			}},
+			TextForLLM:  prefix + "\n" + summary,
+			DirectMedia: []model.DirectMedia{{Data: png, MimeType: "image/png", Filename: filename, Caption: caption}},
 		}, nil
-
-	case "ticket":
-		pngBytes, err := t.svc.RenderBoardingPassPNG(ctx)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		summary, _ := t.svc.DetailedStatus(ctx, tc.ChannelID, time.Now())
-		return ToolResult{
-			TextForLLM: "已生成并附带发送当前行程纪念票/登机牌。\n" + summary,
-			DirectMedia: []model.DirectMedia{{
-				Data:     pngBytes,
-				MimeType: "image/png",
-				Filename: "travel_ticket.png",
-				Caption:  "环球旅行登机牌",
-			}},
-		}, nil
-
 	default:
 		return ToolResult{}, fmt.Errorf("unsupported travel action %q", args.Action)
 	}

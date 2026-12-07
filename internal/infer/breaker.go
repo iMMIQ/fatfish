@@ -1,6 +1,7 @@
 package infer
 
 import (
+	"cmp"
 	"errors"
 	"sync"
 	"time"
@@ -32,31 +33,17 @@ type BreakerSnapshot struct {
 // CircuitBreaker implements 3 consecutive failures -> Open (30s) -> Half-Open single probe.
 type CircuitBreaker struct {
 	mu               sync.Mutex
-	name             string
 	failureThreshold int
 	openDuration     time.Duration
-
-	state         BreakerState
-	failures      int
-	openUntil     time.Time
-	probeInFlight bool
-	lastError     string
-	totalCalls    int64
-	totalErrors   int64
+	probeInFlight    bool
+	snap             BreakerSnapshot
 }
 
 func NewCircuitBreaker(name string, failureThreshold int, openDuration time.Duration) *CircuitBreaker {
-	if failureThreshold <= 0 {
-		failureThreshold = 3
-	}
-	if openDuration <= 0 {
-		openDuration = 30 * time.Second
-	}
 	return &CircuitBreaker{
-		name:             name,
-		failureThreshold: failureThreshold,
-		openDuration:     openDuration,
-		state:            StateClosed,
+		failureThreshold: cmp.Or(max(failureThreshold, 0), 3),
+		openDuration:     cmp.Or(max(openDuration, 0), 30*time.Second),
+		snap:             BreakerSnapshot{Name: name, State: StateClosed},
 	}
 }
 
@@ -65,32 +52,23 @@ func (cb *CircuitBreaker) Allow() error {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
-	now := time.Now()
-	switch cb.state {
-	case StateClosed:
-		cb.totalCalls++
-		return nil
-	case StateOpen:
-		if now.Before(cb.openUntil) {
+	if cb.snap.State == StateOpen {
+		if time.Now().Before(cb.snap.OpenUntil) {
 			return ErrCircuitOpen
 		}
-		cb.state = StateHalfOpen
-		cb.probeInFlight = true
-		cb.totalCalls++
-		return nil
-	case StateHalfOpen:
+		cb.snap.State = StateHalfOpen
+	}
+	if cb.snap.State == StateHalfOpen {
 		if cb.probeInFlight {
 			return ErrCircuitOpen
 		}
 		cb.probeInFlight = true
-		cb.totalCalls++
-		return nil
 	}
+	cb.snap.TotalCalls++
 	return nil
 }
 
 // AbortProbe releases a half-open probe slot without altering breaker state or failure counts.
-// Use when a call fails/cancels before contacting upstream.
 func (cb *CircuitBreaker) AbortProbe() {
 	cb.mu.Lock()
 	cb.probeInFlight = false
@@ -101,77 +79,53 @@ func (cb *CircuitBreaker) AbortProbe() {
 func (cb *CircuitBreaker) Record(err error) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-
 	if err == nil {
-		cb.state = StateClosed
-		cb.failures = 0
-		cb.probeInFlight = false
-		cb.lastError = ""
+		cb.snap.State, cb.snap.Failures, cb.snap.LastError, cb.probeInFlight = StateClosed, 0, "", false
 		return
 	}
-
-	cb.totalErrors++
-	cb.lastError = err.Error()
-	cb.failures++
-	cb.probeInFlight = false
-	if cb.state == StateHalfOpen || cb.failures >= cb.failureThreshold {
-		cb.state = StateOpen
-		cb.openUntil = time.Now().Add(cb.openDuration)
-	}
+	cb.recordFailureLocked(err, false, cb.openDuration)
 }
 
-// Trip immediately opens the breaker for at least cooldown (e.g. on HTTP 503 unified-memory
-// exhaustion), avoiding repeated heavy retries against an already-saturated local GPU.
+// Trip immediately opens the breaker for at least cooldown (e.g. on HTTP 503 unified-memory exhaustion).
 func (cb *CircuitBreaker) Trip(err error, cooldown time.Duration) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
+	cb.recordFailureLocked(err, true, cooldown)
+}
 
-	cb.totalErrors++
+func (cb *CircuitBreaker) recordFailureLocked(err error, forceOpen bool, cooldown time.Duration) {
+	cb.snap.TotalErrors++
 	if err != nil {
-		cb.lastError = err.Error()
+		cb.snap.LastError = err.Error()
 	}
-	cb.failures++
+	cb.snap.Failures++
 	cb.probeInFlight = false
-	cb.state = StateOpen
-	if cooldown < cb.openDuration {
-		cooldown = cb.openDuration
-	}
-	until := time.Now().Add(cooldown)
-	if until.After(cb.openUntil) {
-		cb.openUntil = until
+	if forceOpen || cb.snap.State == StateHalfOpen || cb.snap.Failures >= cb.failureThreshold {
+		cb.snap.State = StateOpen
+		until := time.Now().Add(max(cooldown, cb.openDuration))
+		if !forceOpen || until.After(cb.snap.OpenUntil) {
+			cb.snap.OpenUntil = until
+		}
 	}
 }
 
-// RemainingCooldown returns how long the breaker remains open before half-open probing,
-// or 0 if closed, half-open, or already past its cooldown window.
+// RemainingCooldown returns how long the breaker remains open before half-open probing.
 func (cb *CircuitBreaker) RemainingCooldown() time.Duration {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	if cb.state != StateOpen {
+	if cb.snap.State != StateOpen {
 		return 0
 	}
-	rem := time.Until(cb.openUntil)
-	if rem < 0 {
-		return 0
-	}
-	return rem
+	return max(0, time.Until(cb.snap.OpenUntil))
 }
 
 // Snapshot returns the current diagnostic snapshot.
 func (cb *CircuitBreaker) Snapshot() BreakerSnapshot {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	st := cb.state
-	if st == StateOpen && time.Now().After(cb.openUntil) {
-		st = StateHalfOpen
+	s := cb.snap
+	if s.State == StateOpen && time.Now().After(s.OpenUntil) {
+		s.State = StateHalfOpen
 	}
-	return BreakerSnapshot{
-		Name:        cb.name,
-		State:       st,
-		Failures:    cb.failures,
-		LastError:   cb.lastError,
-		OpenUntil:   cb.openUntil,
-		TotalCalls:  cb.totalCalls,
-		TotalErrors: cb.totalErrors,
-	}
+	return s
 }

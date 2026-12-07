@@ -1,7 +1,9 @@
 package travel
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -138,83 +140,43 @@ var builtinCities = []model.TravelCity{
 	{ID: "nadi", Name: "Fiji", NameZH: "斐济", Country: "Fiji", CountryZH: "斐济", Region: "oceania", Lat: -17.7765, Lon: 177.4356, Timezone: "Pacific/Fiji", Currency: "FJD", AirportCode: "NAN", Tags: []string{"南太平洋", "Fiji Time", "珊瑚海"}, Vibe: "全岛执行Fiji Time主打一个慢慢来、泡在南太平洋海水里摆烂"},
 }
 
-// countryDefaultCity maps country names (ZH/EN) to an iconic default city when users suggest a country.
-var countryDefaultCity = map[string]string{
-	"日本": "tokyo", "japan": "tokyo",
-	"韩国": "seoul", "korea": "seoul", "south korea": "seoul",
-	"泰国": "bangkok", "thailand": "bangkok",
-	"越南": "hanoi", "vietnam": "hanoi",
-	"马来西亚": "kuala_lumpur", "大马": "kuala_lumpur", "malaysia": "kuala_lumpur",
-	"印尼": "bali", "印度尼西亚": "bali", "indonesia": "bali",
-	"冰岛": "reykjavik", "iceland": "reykjavik",
-	"挪威": "tromso", "norway": "oslo",
-	"芬兰": "rovaniemi", "finland": "helsinki",
-	"瑞典": "stockholm", "sweden": "stockholm",
-	"丹麦": "copenhagen", "denmark": "copenhagen",
-	"英国": "london", "uk": "london",
-	"法国": "paris", "france": "paris",
-	"德国": "berlin", "germany": "berlin",
-	"意大利": "rome", "italy": "rome",
-	"瑞士": "interlaken", "switzerland": "interlaken",
-	"西班牙": "barcelona", "spain": "barcelona",
-	"葡萄牙": "lisbon", "portugal": "lisbon",
-	"荷兰": "amsterdam", "netherlands": "amsterdam",
-	"奥地利": "vienna", "austria": "vienna",
-	"捷克": "prague", "czech": "prague",
-	"匈牙利": "budapest", "hungary": "budapest",
-	"希腊": "santorini", "greece": "athens",
-	"土耳其": "istanbul", "turkey": "istanbul",
-	"埃及": "cairo", "egypt": "cairo",
-	"摩洛哥": "marrakech", "morocco": "marrakech",
-	"南非": "cape_town", "south africa": "cape_town",
-	"肯尼亚": "nairobi", "kenya": "nairobi",
-	"美国": "new_york", "usa": "new_york", "us": "new_york",
-	"夏威夷": "honolulu", "hawaii": "honolulu",
-	"阿拉斯加": "anchorage", "alaska": "anchorage",
-	"加拿大": "vancouver", "canada": "vancouver",
-	"墨西哥": "mexico_city", "mexico": "mexico_city",
-	"巴西": "rio", "brazil": "rio",
-	"阿根廷": "buenos_aires", "argentina": "buenos_aires",
-	"南极": "ushuaia", "世界尽头": "ushuaia",
-	"智利": "santiago", "chile": "santiago",
-	"秘鲁": "cusco", "peru": "lima",
-	"哥伦比亚": "medellin", "colombia": "medellin",
-	"澳大利亚": "sydney", "澳洲": "sydney", "australia": "sydney",
-	"新西兰": "queenstown", "new zealand": "queenstown",
-	"尼泊尔": "kathmandu", "nepal": "kathmandu",
-	"印度": "jaipur", "india": "jaipur",
-	"格鲁吉亚": "tbilisi", "georgia": "tbilisi",
-	"乌兹别克斯坦": "samarkand", "uzbekistan": "samarkand",
-	"哈萨克斯坦": "almaty", "kazakhstan": "almaty",
-	"蒙古": "ulaanbaatar", "mongolia": "ulaanbaatar",
-	"爱尔兰": "dublin", "ireland": "dublin",
-	"波兰": "krakow", "poland": "krakow",
-	"克罗地亚": "dubrovnik", "croatia": "dubrovnik",
-	"爱沙尼亚": "tallinn", "estonia": "tallinn",
-	"斯里兰卡": "colombo", "sri lanka": "colombo",
-	"柬埔寨": "siem_reap", "cambodia": "siem_reap",
-	"菲律宾": "manila", "philippines": "manila",
-	"约旦": "amman", "jordan": "amman",
-	"阿联酋": "dubai", "uae": "dubai",
-	"卡塔尔": "doha", "qatar": "doha",
+// countryDefaultCity maps country/region names (ZH/EN) to default cities; remaining countries
+// are auto-derived from the first matching entry in builtinCities during init().
+var (
+	cityByID           = make(map[string]model.TravelCity, len(builtinCities))
+	countryDefaultCity = map[string]string{
+		"korea": "seoul", "大马": "kuala_lumpur", "印度尼西亚": "bali", "挪威": "tromso", "芬兰": "rovaniemi",
+		"瑞士": "interlaken", "switzerland": "interlaken", "西班牙": "barcelona", "spain": "barcelona",
+		"czech": "prague", "希腊": "santorini", "us": "new_york", "澳洲": "sydney", "秘鲁": "cusco",
+		"夏威夷": "honolulu", "hawaii": "honolulu", "檀香山": "honolulu", "阿拉斯加": "anchorage", "alaska": "anchorage",
+		"南极": "ushuaia", "世界尽头": "ushuaia", "新西兰": "queenstown", "new zealand": "queenstown",
+	}
+	islandCityIDs = map[string]bool{
+		"taipei": true, "naha": true, "jeju": true, "bali": true, "phuket": true, "male": true, "colombo": true, "manila": true,
+		"reykjavik": true, "dublin": true, "santorini": true, "honolulu": true, "zanzibar": true, "auckland": true, "queenstown": true, "nadi": true,
+	}
+	transportModeNames = map[string]string{"train": "高铁/火车", "ferry": "渡轮"}
+	cityLocationCache  sync.Map // map[string]*time.Location
+)
+
+func init() {
+	for _, c := range builtinCities {
+		cityByID[c.ID] = c
+		for _, k := range []string{c.CountryZH, strings.ToLower(c.Country)} {
+			if _, exists := countryDefaultCity[k]; !exists {
+				countryDefaultCity[k] = c.ID
+			}
+		}
+	}
 }
 
 // AllCities returns a copy of the built-in global city atlas.
-func AllCities() []model.TravelCity {
-	out := make([]model.TravelCity, len(builtinCities))
-	copy(out, builtinCities)
-	return out
-}
+func AllCities() []model.TravelCity { return slices.Clone(builtinCities) }
 
 // CityByID looks up a city by exact canonical ID.
 func CityByID(id string) (model.TravelCity, bool) {
-	id = strings.ToLower(strings.TrimSpace(id))
-	for _, c := range builtinCities {
-		if c.ID == id {
-			return c, true
-		}
-	}
-	return model.TravelCity{}, false
+	c, ok := cityByID[strings.ToLower(strings.TrimSpace(id))]
+	return c, ok
 }
 
 // FindCity resolves a city from ID, IATA airport code, Chinese/English city name, or country alias.
@@ -224,28 +186,20 @@ func FindCity(raw string) (model.TravelCity, bool) {
 		return model.TravelCity{}, false
 	}
 	ql := strings.ToLower(q)
-
-	// 1. Exact ID / IATA / Name / NameZH
 	for _, c := range builtinCities {
-		if c.ID == ql || strings.ToLower(c.AirportCode) == ql || strings.ToLower(c.Name) == ql || c.NameZH == q {
+		if c.ID == ql || strings.EqualFold(c.AirportCode, ql) || strings.EqualFold(c.Name, ql) || c.NameZH == q {
 			return c, true
 		}
 	}
-	// 2. Country alias exact match
-	if cid, ok := countryDefaultCity[q]; ok {
+	if cid := cmp.Or(countryDefaultCity[q], countryDefaultCity[ql]); cid != "" {
 		return CityByID(cid)
 	}
-	if cid, ok := countryDefaultCity[ql]; ok {
-		return CityByID(cid)
-	}
-	// 3. Substring match on city name or Chinese name
 	for _, c := range builtinCities {
-		if strings.Contains(q, c.NameZH) || strings.Contains(c.NameZH, q) ||
-			strings.Contains(ql, strings.ToLower(c.Name)) || strings.Contains(strings.ToLower(c.Name), ql) {
+		if nl := strings.ToLower(c.Name); strings.Contains(q, c.NameZH) || strings.Contains(c.NameZH, q) ||
+			strings.Contains(ql, nl) || strings.Contains(nl, ql) {
 			return c, true
 		}
 	}
-	// 4. Substring match on country name
 	for _, c := range builtinCities {
 		if strings.Contains(q, c.CountryZH) || strings.Contains(ql, strings.ToLower(c.Country)) {
 			return c, true
@@ -256,22 +210,11 @@ func FindCity(raw string) (model.TravelCity, bool) {
 
 // HaversineKm returns the great-circle distance in kilometers between two coordinates.
 func HaversineKm(lat1, lon1, lat2, lon2 float64) float64 {
-	const earthR = 6371.0
-	dLat := (lat2 - lat1) * math.Pi / 180.0
-	dLon := (lon2 - lon1) * math.Pi / 180.0
-	rLat1 := lat1 * math.Pi / 180.0
-	rLat2 := lat2 * math.Pi / 180.0
+	const earthR, degToRad = 6371.0, math.Pi / 180.0
+	dLat, dLon := (lat2-lat1)*degToRad, (lon2-lon1)*degToRad
 	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
-		math.Cos(rLat1)*math.Cos(rLat2)*math.Sin(dLon/2)*math.Sin(dLon/2)
-	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
-	return earthR * c
-}
-
-var islandCityIDs = map[string]bool{
-	"taipei": true, "naha": true, "jeju": true, "bali": true, "phuket": true,
-	"male": true, "colombo": true, "manila": true, "reykjavik": true, "dublin": true,
-	"santorini": true, "honolulu": true, "zanzibar": true, "auckland": true,
-	"queenstown": true, "nadi": true,
+		math.Cos(lat1*degToRad)*math.Cos(lat2*degToRad)*math.Sin(dLon/2)*math.Sin(dLon/2)
+	return earthR * 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
 }
 
 // EstimateTransit calculates a realistic transport mode ("train" | "ferry" | "flight"),
@@ -281,54 +224,28 @@ func EstimateTransit(from, to model.TravelCity) (mode string, dur time.Duration,
 	if distKm < 1 {
 		return "train", 45 * time.Minute, 0
 	}
-
-	// Short sea crossing or rail-friendly corridor
 	sameMainlandRail := from.Region == to.Region &&
 		!islandCityIDs[from.ID] && !islandCityIDs[to.ID] &&
 		(from.Region == "east_asia" || from.Region == "europe") &&
 		(from.Country == to.Country || from.Region == "europe")
 
+	var hours float64
 	switch {
 	case sameMainlandRail && distKm <= 950:
-		mode = "train"
-		hours := distKm/190.0 + 0.75
-		if hours < 1.2 {
-			hours = 1.2
-		}
-		dur = time.Duration(math.Round(hours*60)) * time.Minute
+		mode, hours = "train", max(distKm/190.0+0.75, 1.2)
 	case distKm <= 280 && (islandCityIDs[from.ID] || islandCityIDs[to.ID]) && from.Country == to.Country:
-		mode = "ferry"
-		hours := distKm/55.0 + 0.8
-		dur = time.Duration(math.Round(hours*60)) * time.Minute
+		mode, hours = "ferry", distKm/55.0+0.8
 	default:
-		mode = "flight"
-		hours := distKm/810.0 + 1.8 // includes boarding/taxi/buffer
+		mode, hours = "flight", distKm/810.0+1.8
 		if distKm > 8500 {
 			hours += 1.5 // layover buffer on ultra-long-haul
 		}
-		if hours < 1.8 {
-			hours = 1.8
-		}
-		if hours > 17.5 {
-			hours = 17.5
-		}
-		dur = time.Duration(math.Round(hours*60)) * time.Minute
+		hours = min(max(hours, 1.8), 17.5)
 	}
-	return mode, dur, math.Round(distKm)
+	return mode, time.Duration(math.Round(hours*60)) * time.Minute, math.Round(distKm)
 }
 
-func transportModeZH(mode string) string {
-	switch mode {
-	case "train":
-		return "高铁/火车"
-	case "ferry":
-		return "渡轮"
-	default:
-		return "航班"
-	}
-}
-
-var cityLocationCache sync.Map // map[string]*time.Location
+func transportModeZH(mode string) string { return cmp.Or(transportModeNames[mode], "航班") }
 
 func loadCityLocation(tz string) *time.Location {
 	if tz == "" || tz == "UTC" {
