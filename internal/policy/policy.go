@@ -44,21 +44,14 @@ type PolicyEnv struct {
 }
 
 // CompiledRules holds precompiled expr programs for one policy scope.
-type CompiledRules struct {
-	ReplyGate          *vm.Program
-	DropStale          *vm.Program
-	AutoCollectSticker *vm.Program
-}
+type CompiledRules struct{ ReplyGate, DropStale, AutoCollectSticker *vm.Program }
 
 type policySnapshot struct {
-	cfg            config.PolicyConfig
-	base           *CompiledRules
-	overrides      map[string]*CompiledRules
-	enabledSet     map[string]struct{}
-	disabledSet    map[string]struct{}
-	mentionOnlySet map[string]struct{}
-	ignoredBotSet  map[string]struct{}
-	lowerNicks     []string
+	cfg                                                config.PolicyConfig
+	base                                               *CompiledRules
+	overrides                                          map[string]*CompiledRules
+	enabledSet, disabledSet, mentionOnlySet, ignoredBy map[string]struct{}
+	lowerNicks                                         []string
 }
 
 // Engine holds compiled base rules and per-channel overrides with lock-free atomic swapping.
@@ -91,22 +84,15 @@ func (e *Engine) Update(cfg config.PolicyConfig) error {
 		}
 	}
 	e.snap.Store(&policySnapshot{
-		cfg:            cfg,
-		base:           base,
-		overrides:      ov,
-		enabledSet:     toSet(cfg.EnabledChannels),
-		disabledSet:    toSet(cfg.DisabledChannels),
-		mentionOnlySet: toSet(cfg.MentionOnlyChannels),
-		ignoredBotSet:  toSet(cfg.IgnoredBots),
-		lowerNicks:     lowerNicks,
+		cfg: cfg, base: base, overrides: ov,
+		enabledSet: toSet(cfg.EnabledChannels), disabledSet: toSet(cfg.DisabledChannels),
+		mentionOnlySet: toSet(cfg.MentionOnlyChannels), ignoredBy: toSet(cfg.IgnoredBots),
+		lowerNicks: lowerNicks,
 	})
 	return nil
 }
 
 func toSet(items []string) map[string]struct{} {
-	if len(items) == 0 {
-		return nil
-	}
 	out := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		if s := strings.TrimSpace(item); s != "" {
@@ -123,64 +109,45 @@ func compileAll(cfg config.PolicyConfig) (*CompiledRules, map[string]*CompiledRu
 	}
 	overrides := make(map[string]*CompiledRules, len(cfg.Overrides))
 	for chKey, block := range cfg.Overrides {
-		cr, err := compileRuleSet("override["+chKey+"]", block.Rules, base)
-		if err != nil {
+		if overrides[chKey], err = compileRuleSet("override["+chKey+"]", block.Rules, base); err != nil {
 			return nil, nil, err
 		}
-		overrides[chKey] = cr
 	}
 	return base, overrides, nil
 }
 
 func compileRuleSet(scope string, rules config.PolicyRulesConfig, fb *CompiledRules) (*CompiledRules, error) {
+	if fb == nil {
+		fb = &CompiledRules{}
+	}
 	var out CompiledRules
-	var fbRG, fbDS, fbAC *vm.Program
-	if fb != nil {
-		fbRG, fbDS, fbAC = fb.ReplyGate, fb.DropStale, fb.AutoCollectSticker
-	}
-	for _, sp := range []struct {
-		name, src, def string
-		fb             *vm.Program
-		dst            **vm.Program
-	}{
-		{"reply_gate", rules.ReplyGate, "mentioned || replied_to_bot || poked", fbRG, &out.ReplyGate},
-		{"drop_stale", rules.DropStale, "proactive && (new_msgs >= 4 || wait_sec >= 20)", fbDS, &out.DropStale},
-		{"auto_collect_sticker", rules.AutoCollectSticker, "false", fbAC, &out.AutoCollectSticker},
-	} {
-		prog, err := compileOne(scope+"."+sp.name, sp.src, sp.fb, sp.def)
+	var err error
+	compile := func(name, src string, fallback *vm.Program, def string, dst **vm.Program) {
 		if err != nil {
-			return nil, err
+			return
 		}
-		*sp.dst = prog
+		if s := strings.TrimSpace(src); s == "" && fallback != nil {
+			*dst = fallback
+			return
+		}
+		exprSrc := cmp.Or(strings.TrimSpace(src), def)
+		if *dst, err = expr.Compile(exprSrc, expr.Env(PolicyEnv{}), expr.AsBool()); err != nil {
+			err = fmt.Errorf("policy: compile %s.%s (%q): %w", scope, name, exprSrc, err)
+		}
 	}
-	return &out, nil
+	compile("reply_gate", rules.ReplyGate, fb.ReplyGate, "mentioned || replied_to_bot || poked", &out.ReplyGate)
+	compile("drop_stale", rules.DropStale, fb.DropStale, "proactive && (new_msgs >= 4 || wait_sec >= 20)", &out.DropStale)
+	compile("auto_collect_sticker", rules.AutoCollectSticker, fb.AutoCollectSticker, "false", &out.AutoCollectSticker)
+	return &out, err
 }
 
-func compileOne(name, src string, fb *vm.Program, def string) (*vm.Program, error) {
-	s := strings.TrimSpace(src)
-	if s == "" {
-		if fb != nil {
-			return fb, nil
+func lookupChannel[V any](m map[string]V, ch model.ChannelID) (v V, ok bool) {
+	if v, ok = m[string(ch)]; !ok {
+		if sk := ch.ShortKey(); sk != "" {
+			v, ok = m[sk]
 		}
-		s = def
 	}
-	prog, err := expr.Compile(s, expr.Env(PolicyEnv{}), expr.AsBool())
-	if err != nil {
-		return nil, fmt.Errorf("policy: compile %s (%q): %w", name, s, err)
-	}
-	return prog, nil
-}
-
-func lookupChannel[V any](m map[string]V, ch model.ChannelID) (V, bool) {
-	if v, ok := m[string(ch)]; ok {
-		return v, true
-	}
-	if sk := ch.ShortKey(); sk != "" {
-		v, ok := m[sk]
-		return v, ok
-	}
-	var zero V
-	return zero, false
+	return v, ok
 }
 
 // ProactiveCooldownSec returns the effective proactive cooldown for ch (honoring per-channel overrides).
@@ -225,10 +192,7 @@ func (e *Engine) IsMentionOnly(ch model.ChannelID) bool {
 }
 
 // IsIgnoredBot returns true if senderID is listed in policy.ignored_bots in O(1).
-func (e *Engine) IsIgnoredBot(senderID string) bool {
-	_, ok := e.snap.Load().ignoredBotSet[senderID]
-	return ok
-}
+func (e *Engine) IsIgnoredBot(id string) bool { _, ok := e.snap.Load().ignoredBy[id]; return ok }
 
 // HitNickname returns true if text contains any configured bot nickname (case-insensitive).
 func (e *Engine) HitNickname(text string) bool {

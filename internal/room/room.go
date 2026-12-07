@@ -101,8 +101,6 @@ func NewManager(deps Dependencies) *Manager {
 	}
 }
 
-func (m *Manager) goTrack(fn func()) { m.wg.Go(fn) }
-
 // UpdateHTTPClient hot-reloads the SSRF-safe HTTP client when ssrf_allow_hosts changes.
 func (m *Manager) UpdateHTTPClient(allowHosts []string) { m.httpBox.UpdateAllowHosts(allowHosts) }
 
@@ -194,8 +192,7 @@ func (m *Manager) PrecloseIdleSegmentsDetailed(ctx context.Context, now time.Tim
 		}
 		seg.SummaryText = summary
 		closedChs = append(closedChs, seg.ChannelID)
-		cseg := seg
-		m.goTrack(func() { m.summarizeClosedSegment(cseg) })
+		m.wg.Go(func() { m.summarizeClosedSegment(seg) })
 	}
 	return closedChs
 }
@@ -209,13 +206,12 @@ func (m *Manager) Drain(timeout time.Duration) {
 	for _, r := range rooms {
 		r.stop()
 	}
-	if !util.WaitGroupTimeout(&m.wg, timeout) {
-		m.Logger.Warn("room drain timed out, cancelling remaining workers", "timeout", timeout)
-		m.shutdownCancel()
-		util.WaitGroupTimeout(&m.wg, 500*time.Millisecond)
-		return
-	}
+	timedOut := !util.WaitGroupTimeout(&m.wg, timeout)
 	m.shutdownCancel()
+	if timedOut {
+		m.Logger.Warn("room drain timed out, cancelling remaining workers", "timeout", timeout)
+		util.WaitGroupTimeout(&m.wg, 500*time.Millisecond)
+	}
 }
 
 func (m *Manager) getOrCreate(ch model.ChannelID) *Room {
@@ -232,7 +228,7 @@ func (m *Manager) getOrCreate(ch model.ChannelID) *Room {
 	}
 	r = newRoom(m, ch)
 	m.rooms[ch] = r
-	m.goTrack(r.run)
+	m.wg.Go(r.run)
 	return r
 }
 
@@ -255,40 +251,27 @@ func (t *ttlSet) set(key string, now time.Time, maxSize int, pruneTTL time.Durat
 
 func (t ttlSet) prune(now time.Time, ttl time.Duration) {
 	cutoff := now.Add(-ttl)
-	for k, ts := range t {
-		if ts.Before(cutoff) {
-			delete(t, k)
-		}
-	}
+	maps.DeleteFunc(t, func(_ string, ts time.Time) bool { return ts.Before(cutoff) })
 }
 
-func (t ttlSet) has(key string, now time.Time, ttl time.Duration, evict bool) bool {
+func (t ttlSet) has(key string, now time.Time, ttl time.Duration) bool {
 	ts, ok := t[key]
 	if !ok {
 		return false
 	}
 	if now.Sub(ts) > ttl {
-		if evict {
-			delete(t, key)
-		}
+		delete(t, key)
 		return false
 	}
 	return true
 }
 
 func pruneWindow[T any](items []T, cutoff time.Time, at func(T) time.Time) []T {
-	kept := items[:0]
-	for _, it := range items {
-		if !at(it).Before(cutoff) {
-			kept = append(kept, it)
-		}
-	}
-	return kept
+	return slices.DeleteFunc(items, func(it T) bool { return at(it).Before(cutoff) })
 }
 
-func appendCapped[T any](s []T, v T, maxLen int) []T {
-	s = append(s, v)
-	if len(s) > maxLen {
+func appendCapped[T any](s []T, maxLen int, vals ...T) []T {
+	if s = append(s, vals...); len(s) > maxLen {
 		return s[len(s)-maxLen:]
 	}
 	return s
@@ -302,6 +285,19 @@ func sleepOrCtx(ctx context.Context, d time.Duration) bool {
 		return true
 	case <-ctx.Done():
 		return false
+	}
+}
+
+func secDur(sec float64) time.Duration                    { return time.Duration(sec * float64(time.Second)) }
+func intSec(sec int) time.Duration                        { return time.Duration(sec) * time.Second }
+func sinceRecent(ts, now time.Time, d time.Duration) bool { return !ts.IsZero() && now.Sub(ts) < d }
+func isHumanID(id string) bool                            { return id != "" && id != "system" }
+
+func sendOrStop[T any](ch chan<- T, v T, stopCh, done <-chan struct{}) {
+	select {
+	case ch <- v:
+	case <-stopCh:
+	case <-done:
 	}
 }
 
@@ -455,7 +451,6 @@ func newRoom(mgr *Manager, ch model.ChannelID) *Room {
 		mgr: mgr, ch: ch,
 		mailbox: make(chan model.InboundEvent, 256), percPatchCh: make(chan perceptionPatch, 64),
 		linkDoneCh: make(chan linkPreviewOutcome, 16), turnDoneCh: make(chan turnOutcome, 1), stopCh: make(chan struct{}),
-		recentLinks: make(ttlSet), botCommandPhrases: make(ttlSet), lastReactByUser: make(ttlSet), recentBotPhrases: make(ttlSet),
 		seenInSegment: make(map[string]bool), memberCache: make(map[string]memberCacheItem),
 		inflightPerc: make(map[int64]*inflightPerception), plusOneUsers: make(map[string]struct{}),
 	}
@@ -464,10 +459,7 @@ func newRoom(mgr *Manager, ch model.ChannelID) *Room {
 }
 
 func (r *Room) pushPending(msgs ...model.Message) {
-	r.pendingMsgs = append(r.pendingMsgs, msgs...)
-	if len(r.pendingMsgs) > maxPendingMsgs {
-		r.pendingMsgs = r.pendingMsgs[len(r.pendingMsgs)-maxPendingMsgs:]
-	}
+	r.pendingMsgs = appendCapped(r.pendingMsgs, maxPendingMsgs, msgs...)
 }
 
 func (r *Room) pushSystemNote(text string, now time.Time) {
@@ -481,12 +473,19 @@ func (r *Room) resetThread() {
 	r.threadUserID, r.threadTurns, r.threadAdvisory, r.threadAdvisoryDomain = "", 0, false, AdvisoryDomainNone
 }
 
+func (r *Room) isMentionOnly() bool { return r.mgr.Policy != nil && r.mgr.Policy.IsMentionOnly(r.ch) }
+
+func (r *Room) closeActiveSegment(ctx context.Context, segID int64) {
+	if r.mgr.Store != nil {
+		_ = r.mgr.Store.CloseSegment(ctx, segID, "")
+		_ = r.mgr.Store.SetChannelActiveSegment(ctx, r.ch, 0)
+	}
+}
+
 // --- Outbound Rate Limit, Risk/Mute Backoff & Unified Senders ---
 
-func (r *Room) isMuted(now time.Time) bool {
-	until := r.muteUntilNano.Load()
-	return until > 0 && now.UnixNano() < until
-}
+func (r *Room) stillValid(expEpoch int64) bool { return r.epoch.Load() == expEpoch && !r.isMuted(time.Now()) }
+func (r *Room) isMuted(now time.Time) bool     { u := r.muteUntilNano.Load(); return u > 0 && now.UnixNano() < u }
 
 func (r *Room) pruneOutboundLocked(now time.Time) {
 	r.outSent = pruneWindow(r.outSent, now.Add(-60*time.Second), func(t time.Time) time.Time { return t })
@@ -528,22 +527,17 @@ func (r *Room) waitForOutboundSlot(ctx context.Context, maxPerMin int, maxWait t
 		}
 		wait := r.outSent[0].Add(61 * time.Second).Sub(now)
 		r.outMu.Unlock()
-		if wait <= 0 {
-			continue
-		}
-		if wait > maxWait || !sleepOrCtx(ctx, wait) {
+		if wait > 0 && (wait > maxWait || !sleepOrCtx(ctx, wait)) {
 			return false
 		}
 	}
 }
 
-func (r *Room) ensureOutboundSlot(ctx context.Context, cfg *config.Config, maxWait time.Duration) bool {
-	return r.waitForOutboundSlot(ctx, cfg.Policy.MaxMsgsPerMin, maxWait)
+func (r *Room) ensureSlot(ctx context.Context, cfg *config.Config) bool {
+	return r.waitForOutboundSlot(ctx, cfg.Policy.MaxMsgsPerMin, 15*time.Second)
 }
 
-func (r *Room) engageMute(ctx context.Context, cfg *config.Config) {
-	r.engageMuteWithErr(ctx, cfg, nil)
-}
+func (r *Room) engageMute(ctx context.Context, cfg *config.Config) { r.engageMuteWithErr(ctx, cfg, nil) }
 
 func (r *Room) engageMuteWithErr(ctx context.Context, cfg *config.Config, cause error) {
 	now := time.Now()
@@ -571,10 +565,10 @@ func (r *Room) engageMuteWithErr(ctx context.Context, cfg *config.Config, cause 
 		reason, sec = "risk_probe", min(max(120, rlSec), fullSec)
 	}
 
-	until := now.Add(time.Duration(sec) * time.Second)
+	until := now.Add(intSec(sec))
 	r.muteUntilNano.Store(until.UnixNano())
 	_ = r.mgr.Store.SetChannelMuteUntil(ctx, r.ch, until)
-	causeMsg := ""
+	var causeMsg string
 	if cause != nil {
 		causeMsg = cause.Error()
 	}
@@ -589,10 +583,8 @@ func isTransientSendRiskErr(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	if strings.Contains(msg, "禁言") || util.ContainsAny(strings.ToLower(msg), "shut_up", "shutup") {
-		return false
-	}
-	return strings.Contains(msg, "sendMsg") && strings.Contains(msg, "120")
+	return strings.Contains(msg, "sendMsg") && strings.Contains(msg, "120") &&
+		!strings.Contains(msg, "禁言") && !util.ContainsAny(strings.ToLower(msg), "shut_up", "shutup")
 }
 
 func (r *Room) sendOutbound(ctx context.Context, cfg *config.Config, timeout time.Duration, fn func(context.Context) (string, error)) (string, error) {
@@ -642,8 +634,17 @@ func (r *Room) sendStickerImage(ctx context.Context, cfg *config.Config, st mode
 	if err != nil {
 		return "", err
 	}
-	stkSHA, stkMime := r.cacheStickerBlob(st, raw, mime)
-	r.recordBotMessage(ctx, pid, botName, model.Part{Kind: model.PartImage, SHA256: stkSHA, MimeType: stkMime, Text: formatStickerL0Text(st, intent)})
+	stkSHA, stkMime := st.SHA256, mime
+	if r.mgr.Store != nil && r.mgr.Store.Blobs() != nil && len(raw) > 0 {
+		if blob, berr := r.mgr.Store.Blobs().PutImage(raw); berr == nil && blob.SHA256 != "" {
+			stkSHA, stkMime = blob.SHA256, blob.MimeType
+		}
+	}
+	text := "[sticker:" + st.StickerID + "]"
+	if desc := cmp.Or(strings.TrimSpace(st.IntentText), strings.TrimSpace(intent), strings.TrimSpace(st.ContentText)); desc != "" {
+		text = fmt.Sprintf("[表情包: %s | sticker:%s]", util.ClipSingleLine(desc, 24), st.StickerID)
+	}
+	r.recordBotMessage(ctx, pid, botName, model.Part{Kind: model.PartImage, SHA256: stkSHA, MimeType: stkMime, Text: text})
 	return pid, nil
 }
 
@@ -668,7 +669,7 @@ func (r *Room) schedulePoke(target string, delay time.Duration, expEpoch int64) 
 	if r.mgr.Transport == nil || target == "" {
 		return
 	}
-	r.mgr.goTrack(func() {
+	r.mgr.wg.Go(func() {
 		if !sleepOrCtx(r.mgr.shutdownCtx, delay) || r.epoch.Load() != expEpoch {
 			return
 		}
@@ -679,7 +680,7 @@ func (r *Room) schedulePoke(target string, delay time.Duration, expEpoch int64) 
 }
 
 func (r *Room) translateAsync(text string, onDone func(out string, err error)) {
-	r.mgr.goTrack(func() {
+	r.mgr.wg.Go(func() {
 		tctx, cancel := context.WithTimeout(r.mgr.shutdownCtx, 30*time.Second)
 		defer cancel()
 		out, err := r.mgr.Hub.Translate(tctx, text, "Simplified Chinese")
@@ -701,25 +702,21 @@ func (r *Room) run() {
 		}
 	}
 
-	var debounceTimer *time.Timer
+	debounceTimer := time.NewTimer(time.Hour)
+	debounceTimer.Stop()
+	defer debounceTimer.Stop()
 	var debounceCh <-chan time.Time
 
 	armDebounce := func(d time.Duration) {
 		d = max(d, 10*time.Millisecond)
 		r.debounceArmed, r.debounceAt = true, time.Now().Add(d)
-		if debounceTimer == nil {
-			debounceTimer = time.NewTimer(d)
-		} else {
-			debounceTimer.Reset(d)
-		}
+		debounceTimer.Reset(d)
 		debounceCh = debounceTimer.C
 	}
 	stopDebounce := func() {
 		r.debounceArmed, r.debounceAt = false, time.Time{}
-		if debounceTimer != nil {
-			debounceTimer.Stop()
-			debounceTimer, debounceCh = nil, nil
-		}
+		debounceTimer.Stop()
+		debounceCh = nil
 	}
 	launchPendingTurn := func() {
 		if r.turnActive || r.pendingTrigger == nil {
@@ -735,6 +732,12 @@ func (r *Room) run() {
 		r.startTurn(trig)
 	}
 
+	maybeArm := func(wait time.Duration, arm bool) {
+		if arm && r.pendingTrigger != nil {
+			armDebounce(wait)
+		}
+	}
+
 	for {
 		select {
 		case <-r.stopCh:
@@ -743,9 +746,7 @@ func (r *Room) run() {
 		case ev := <-r.mailbox:
 			switch {
 			case ev.Message != nil:
-				if wait, arm := r.onMessage(ev.Message); arm && r.pendingTrigger != nil {
-					armDebounce(wait)
-				}
+				maybeArm(r.onMessage(ev.Message))
 			case ev.System != nil:
 				if r.onSystemTrigger(*ev.System) && !r.turnActive {
 					launchPendingTurn()
@@ -763,9 +764,7 @@ func (r *Room) run() {
 				launchPendingTurn()
 			}
 		case lp := <-r.linkDoneCh:
-			if wait, arm := r.onLinkPreviewDone(lp); arm && r.pendingTrigger != nil {
-				armDebounce(wait)
-			}
+			maybeArm(r.onLinkPreviewDone(lp))
 		case out := <-r.turnDoneCh:
 			r.turnActive = false
 			r.turnBusy.Store(false)
@@ -778,7 +777,7 @@ func (r *Room) run() {
 				armDebounce(10 * time.Millisecond)
 			}
 		case <-debounceCh:
-			debounceCh, debounceTimer = nil, nil
+			debounceCh = nil
 			r.debounceArmed, r.debounceAt = false, time.Time{}
 			launchPendingTurn()
 		}
@@ -793,9 +792,7 @@ func (r *Room) nextBlockingPerceptionWait(now time.Time) time.Duration {
 			if !ip.linkProactiveCandidate {
 				delete(r.inflightPerc, k)
 			}
-			continue
-		}
-		if ip.blockingTurn {
+		} else if ip.blockingTurn {
 			if rem := ip.deadline.Sub(now); earliest == 0 || rem < earliest {
 				earliest = rem
 			}
@@ -806,11 +803,6 @@ func (r *Room) nextBlockingPerceptionWait(now time.Time) time.Duration {
 
 // --- Perception Patch & Proactive Link Preview / Media Delivery ---
 
-func matchesPatchMsg(m model.Message, patch perceptionPatch, ip *inflightPerception) bool {
-	return (patch.seq > 0 && m.Seq == patch.seq) ||
-		(ip != nil && ip.msg.PlatformMsgID != "" && m.PlatformMsgID == ip.msg.PlatformMsgID)
-}
-
 func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 	ip := r.inflightPerc[patch.key]
 	delete(r.inflightPerc, patch.key)
@@ -818,13 +810,16 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 		return 0, false
 	}
 	if patch.changed {
+		match := func(m model.Message) bool {
+			return (patch.seq > 0 && m.Seq == patch.seq) || (ip != nil && ip.msg.PlatformMsgID != "" && m.PlatformMsgID == ip.msg.PlatformMsgID)
+		}
 		for i := range r.pendingMsgs {
-			if matchesPatchMsg(r.pendingMsgs[i], patch, ip) {
+			if match(r.pendingMsgs[i]) {
 				r.pendingMsgs[i].Parts = patch.parts
 				break
 			}
 		}
-		if r.pendingTrigger != nil && matchesPatchMsg(r.pendingTrigger.msg, patch, ip) {
+		if r.pendingTrigger != nil && match(r.pendingTrigger.msg) {
 			r.pendingTrigger.msg.Parts = patch.parts
 		}
 		if ip != nil {
@@ -835,9 +830,8 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 		return 0, false
 	}
 	cfg, now := r.mgr.Config.Get(), time.Now()
-	fresh := r.collectFreshLinks(patch.parsedLinks, now, time.Duration(cfg.LinkParser.DedupTTLSec)*time.Second)
-	if !ip.linkProactiveCandidate || len(fresh) == 0 || r.isMuted(now) ||
-		(r.mgr.Policy != nil && r.mgr.Policy.IsMentionOnly(r.ch)) ||
+	fresh := r.collectFreshLinks(patch.parsedLinks, now, intSec(cfg.LinkParser.DedupTTLSec))
+	if !ip.linkProactiveCandidate || len(fresh) == 0 || r.isMuted(now) || r.isMentionOnly() ||
 		(r.pendingTrigger != nil && !r.pendingTrigger.proactive) {
 		return 0, false
 	}
@@ -854,7 +848,7 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLinkItem, ip *inflightPerceptio
 			}
 		}
 	}
-	if len(previews) == 0 || (!r.lastLinkProactive.IsZero() && now.Sub(r.lastLinkProactive) < time.Duration(cfg.LinkParser.CooldownSec)*time.Second) {
+	if len(previews) == 0 || sinceRecent(r.lastLinkProactive, now, intSec(cfg.LinkParser.CooldownSec)) {
 		return 0, false
 	}
 	r.lastLinkProactive = now
@@ -872,7 +866,7 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLinkItem, ip *inflightPerceptio
 
 	if mid, emojiID := trigMsg.PlatformMsgID, strings.TrimSpace(cfg.LinkParser.ReactionEmojiID); mid != "" && emojiID != "" {
 		r.pushSystemNote(fmt.Sprintf("[系统注记: 你刚刚给 %s 的链接消息贴了一个「%s」QQ表情反应]", cmp.Or(strings.TrimSpace(trigMsg.SenderName), "群友"), qqEmojiDisplayName(emojiID)), now)
-		r.mgr.goTrack(func() {
+		r.mgr.wg.Go(func() {
 			rctx, cancel := context.WithTimeout(r.mgr.shutdownCtx, 2*time.Second)
 			defer cancel()
 			_ = r.mgr.Transport.SendReaction(rctx, r.ch, mid, emojiID)
@@ -884,11 +878,10 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLinkItem, ip *inflightPerceptio
 		maxDur := cmp.Or(max(cfg.LinkParser.MaxVideoDurationSec, 0), 300)
 		for i := range fresh {
 			res := fresh[i].result
-			if videoTarget == nil && cfg.LinkParser.IsSendVideoEnabled() {
-				hasVid := (res.Platform == "bilibili" && res.VideoBvid != "" && res.VideoCid > 0) || (res.Video != nil && strings.TrimSpace(res.Video.URL) != "")
-				if hasVid && (res.DurationSec <= 0 || res.DurationSec <= maxDur) {
-					videoTarget = &fresh[i]
-				}
+			if videoTarget == nil && cfg.LinkParser.IsSendVideoEnabled() &&
+				((res.Platform == "bilibili" && res.VideoBvid != "" && res.VideoCid > 0) || (res.Video != nil && strings.TrimSpace(res.Video.URL) != "")) &&
+				(res.DurationSec <= 0 || res.DurationSec <= maxDur) {
+				videoTarget = &fresh[i]
 			}
 			if galleryTarget == nil && cfg.LinkParser.IsSendImagesEnabled() && len(res.Images) > 0 {
 				galleryTarget = &fresh[i]
@@ -902,9 +895,9 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLinkItem, ip *inflightPerceptio
 		cardTarget, prefetchedCover = fresh[0].result, fresh[0].coverBytes
 	}
 
-	r.mgr.goTrack(func() {
+	r.mgr.wg.Go(func() {
 		defer close(textSentCh)
-		if r.epoch.Load() != expEpoch || r.isMuted(time.Now()) {
+		if !r.stillValid(expEpoch) {
 			return
 		}
 		var sendOpts transport.SendOptions
@@ -927,25 +920,19 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLinkItem, ip *inflightPerceptio
 			}
 			bm := r.recordBotMessage(r.mgr.shutdownCtx, pid, botName, model.Part{Kind: model.PartText, Text: l0Preview})
 			botMsg = &bm
-			r.mgr.Logger.Info("link preview sent",
-				"channel", r.ch, "count", len(previews), "platforms", strings.Join(previewPlatforms, ","),
-				"card", deliveredAsCard, "elapsed_ms", time.Since(now).Milliseconds(),
-			)
+			r.mgr.Logger.Info("link preview sent", "channel", r.ch, "count", len(previews), "platforms", strings.Join(previewPlatforms, ","), "card", deliveredAsCard, "elapsed_ms", time.Since(now).Milliseconds())
 		} else {
 			r.mgr.Logger.Warn("link preview send failed", "channel", r.ch, "err", serr)
 		}
-		select {
-		case r.linkDoneCh <- linkPreviewOutcome{epoch: expEpoch, trigMsg: trigMsg, botMsg: botMsg, triggerCommentary: triggerCommentary}:
-		case <-r.stopCh:
-		}
+		sendOrStop(r.linkDoneCh, linkPreviewOutcome{epoch: expEpoch, trigMsg: trigMsg, botMsg: botMsg, triggerCommentary: triggerCommentary}, r.stopCh, nil)
 	})
 
 	if videoTarget != nil {
-		vt := *videoTarget
-		r.mgr.goTrack(func() { r.downloadAndSendLinkVideo(vt, expEpoch, cfg, botName, textSentCh, &textSentOK) })
+		r.mgr.wg.Go(func() { r.downloadAndSendLinkVideo(*videoTarget, expEpoch, cfg, botName, textSentCh, &textSentOK) })
 	} else if galleryTarget != nil {
-		gt := *galleryTarget
-		r.mgr.goTrack(func() { r.downloadAndSendLinkGallery(gt, expEpoch, cfg, botName, textSentCh, &textSentOK, &cardSent) })
+		r.mgr.wg.Go(func() {
+			r.downloadAndSendLinkGallery(*galleryTarget, expEpoch, cfg, botName, textSentCh, &textSentOK, &cardSent)
+		})
 	}
 	return 0, false
 }
@@ -1006,29 +993,24 @@ type linkMediaSpec struct {
 
 func (r *Room) deliverLinkMediaAsync(expEpoch int64, cfg *config.Config, botName string, textSentCh <-chan struct{}, textSentOK *atomic.Bool, spec linkMediaSpec) {
 	if r.mgr.videoSem != nil {
-		t := time.NewTimer(spec.semWait)
+		semCtx, cancel := context.WithTimeout(r.mgr.shutdownCtx, spec.semWait)
 		select {
 		case r.mgr.videoSem <- struct{}{}:
-			t.Stop()
+			cancel()
 			defer func() { <-r.mgr.videoSem }()
 		case <-r.stopCh:
-			t.Stop()
+			cancel()
 			return
-		case <-r.mgr.shutdownCtx.Done():
-			t.Stop()
-			return
-		case <-t.C:
-			if spec.kind == "video" {
+		case <-semCtx.Done():
+			cancel()
+			if r.mgr.shutdownCtx.Err() == nil && spec.kind == "video" {
 				r.mgr.Logger.Info("skipped link video send: downloader busy", "channel", r.ch, "platform", spec.platform)
 			}
 			return
 		}
 	}
-	if r.epoch.Load() != expEpoch || r.isMuted(time.Now()) {
-		return
-	}
 	started := time.Now()
-	if !spec.fetch() {
+	if !r.stillValid(expEpoch) || !spec.fetch() {
 		return
 	}
 	select {
@@ -1038,35 +1020,35 @@ func (r *Room) deliverLinkMediaAsync(expEpoch int64, cfg *config.Config, botName
 	case <-r.mgr.shutdownCtx.Done():
 		return
 	}
-	if !textSentOK.Load() || r.epoch.Load() != expEpoch || r.isMuted(time.Now()) ||
-		(spec.shouldSend != nil && !spec.shouldSend()) ||
-		!r.ensureOutboundSlot(r.mgr.shutdownCtx, cfg, 15*time.Second) || r.epoch.Load() != expEpoch || r.isMuted(time.Now()) {
+	if !textSentOK.Load() || !r.stillValid(expEpoch) || (spec.shouldSend != nil && !spec.shouldSend()) ||
+		!r.ensureSlot(r.mgr.shutdownCtx, cfg) || !r.stillValid(expEpoch) {
 		return
 	}
+	logArgs := append([]any{"channel", r.ch, "platform", spec.platform}, spec.logFields()...)
 	pid, serr := r.sendOutbound(r.mgr.shutdownCtx, cfg, spec.sendTimeout, spec.send)
 	if serr != nil {
 		if !errors.Is(serr, transport.ErrRiskMuted) {
-			args := append([]any{"channel", r.ch, "platform", spec.platform}, spec.logFields()...)
-			r.mgr.Logger.Warn("link "+spec.kind+" send failed", append(args, "err", serr)...)
+			r.mgr.Logger.Warn("link "+spec.kind+" send failed", append(logArgs, "err", serr)...)
 		}
 		return
 	}
 	botMsg := r.recordBotMessage(r.mgr.shutdownCtx, pid, botName, spec.recordPart())
-	select {
-	case r.linkDoneCh <- linkPreviewOutcome{epoch: expEpoch, botMsg: &botMsg}:
-	case <-r.stopCh:
-	case <-r.mgr.shutdownCtx.Done():
+	sendOrStop(r.linkDoneCh, linkPreviewOutcome{epoch: expEpoch, botMsg: &botMsg}, r.stopCh, r.mgr.shutdownCtx.Done())
+	r.mgr.Logger.Info("link "+spec.kind+" sent", append(logArgs, "elapsed_ms", time.Since(started).Milliseconds())...)
+}
+
+func formatLinkMediaNote(kind, title, extra string) string {
+	if strings.TrimSpace(title) != "" {
+		return fmt.Sprintf("[已发送链接%s: %s%s]", kind, util.ClipSingleLine(title, 48), extra)
 	}
-	args := append([]any{"channel", r.ch, "platform", spec.platform}, spec.logFields()...)
-	r.mgr.Logger.Info("link "+spec.kind+" sent", append(args, "elapsed_ms", time.Since(started).Milliseconds())...)
+	return fmt.Sprintf("[已发送链接%s%s]", kind, extra)
 }
 
 func (r *Room) downloadAndSendLinkVideo(it parsedLinkItem, expEpoch int64, cfg *config.Config, botName string, textSentCh <-chan struct{}, textSentOK *atomic.Bool) {
 	if r.mgr.Parser == nil || r.mgr.Transport == nil || it.result == nil {
 		return
 	}
-	res := it.result
-	maxMiB := min(cmp.Or(max(cfg.LinkParser.MaxVideoMiB, 0), 20), 50)
+	res, maxMiB := it.result, min(cmp.Or(max(cfg.LinkParser.MaxVideoMiB, 0), 20), 50)
 	var videoBytes []byte
 
 	r.deliverLinkMediaAsync(expEpoch, cfg, botName, textSentCh, textSentOK, linkMediaSpec{
@@ -1079,18 +1061,19 @@ func (r *Room) downloadAndSendLinkVideo(it parsedLinkItem, expEpoch int64, cfg *
 			}
 			dlCtx, cancel := context.WithTimeout(r.mgr.shutdownCtx, dlTimeout)
 			defer cancel()
+			maxBytes := int64(maxMiB) << 20
 			var err error
 			if res.Platform == "bilibili" && res.VideoBvid != "" && res.VideoCid > 0 {
-				videoBytes, err = r.mgr.Parser.FetchBilibiliVideoMP4(dlCtx, res.VideoBvid, res.VideoCid, int64(maxMiB)<<20)
+				videoBytes, err = r.mgr.Parser.FetchBilibiliVideoMP4(dlCtx, res.VideoBvid, res.VideoCid, maxBytes)
 			} else if res.Video != nil {
-				videoBytes, err = r.mgr.Parser.FetchMedia(dlCtx, *res.Video, int64(maxMiB)<<20)
+				videoBytes, err = r.mgr.Parser.FetchMedia(dlCtx, *res.Video, maxBytes)
+			}
+			if errors.Is(err, parser.ErrVideoTooLarge) {
+				r.mgr.Logger.Info("skipped link video send: exceeds max_video_mib", "channel", r.ch, "platform", res.Platform, "max_mib", maxMiB)
+				return false
 			}
 			if err != nil {
-				if errors.Is(err, parser.ErrVideoTooLarge) {
-					r.mgr.Logger.Info("skipped link video send: exceeds max_video_mib", "channel", r.ch, "platform", res.Platform, "max_mib", maxMiB)
-				} else {
-					r.mgr.Logger.Warn("link video download failed", "channel", r.ch, "platform", res.Platform, "err", err)
-				}
+				r.mgr.Logger.Warn("link video download failed", "channel", r.ch, "platform", res.Platform, "err", err)
 				return false
 			}
 			return len(videoBytes) > 0
@@ -1099,11 +1082,7 @@ func (r *Room) downloadAndSendLinkVideo(it parsedLinkItem, expEpoch int64, cfg *
 			return r.mgr.Transport.SendVideo(sctx, r.ch, videoBytes, transport.SendOptions{})
 		},
 		recordPart: func() model.Part {
-			label := "[已发送链接视频]"
-			if strings.TrimSpace(res.Title) != "" {
-				label = fmt.Sprintf("[已发送链接视频: %s]", util.ClipSingleLine(res.Title, 48))
-			}
-			return model.Part{Kind: model.PartVideo, Text: label}
+			return model.Part{Kind: model.PartVideo, Text: formatLinkMediaNote("视频", res.Title, "")}
 		},
 		logFields: func() []any { return []any{"size_kb", len(videoBytes) / 1024} },
 	})
@@ -1133,11 +1112,10 @@ func (r *Room) downloadAndSendLinkGallery(it parsedLinkItem, expEpoch int64, cfg
 					rawList[0] = it.coverBytes
 					continue
 				}
-				idx, a := i, asset
 				g.Go(func() error {
 					if totalBytes.Load() < totalCap {
-						if data, err := r.mgr.Parser.FetchMedia(gctx, a, perImgCap); err == nil && len(data) > 0 && totalBytes.Add(int64(len(data))) <= totalCap {
-							rawList[idx] = data
+						if data, err := r.mgr.Parser.FetchMedia(gctx, asset, perImgCap); err == nil && len(data) > 0 && totalBytes.Add(int64(len(data))) <= totalCap {
+							rawList[i] = data
 						}
 					}
 					return nil
@@ -1154,11 +1132,11 @@ func (r *Room) downloadAndSendLinkGallery(it parsedLinkItem, expEpoch int64, cfg
 			if res.Video != nil || res.DurationSec > 0 {
 				return false
 			}
-			if cardSent.Load() {
-				cfgImg, _, derr := image.DecodeConfig(bytes.NewReader(imgs[0]))
-				return derr == nil && cfgImg.Width > 0 && cfgImg.Height > 0 && float64(cfgImg.Height)/float64(cfgImg.Width) > 0.75
+			if !cardSent.Load() {
+				return true
 			}
-			return true
+			cfgImg, _, err := image.DecodeConfig(bytes.NewReader(imgs[0]))
+			return err == nil && cfgImg.Width > 0 && cfgImg.Height > 0 && float64(cfgImg.Height)/float64(cfgImg.Width) > 0.75
 		},
 		send: func(sctx context.Context) (string, error) {
 			if len(imgs) == 1 {
@@ -1175,11 +1153,7 @@ func (r *Room) downloadAndSendLinkGallery(it parsedLinkItem, expEpoch int64, cfg
 			return r.mgr.Transport.SendForward(sctx, r.ch, nodes, cmp.Or(res.Title, fmt.Sprintf("图集 (%d张)", len(imgs))))
 		},
 		recordPart: func() model.Part {
-			label := fmt.Sprintf("[已发送链接图集 (%d张)]", len(imgs))
-			if strings.TrimSpace(res.Title) != "" {
-				label = fmt.Sprintf("[已发送链接图集: %s (%d张)]", util.ClipSingleLine(res.Title, 48), len(imgs))
-			}
-			return model.Part{Kind: model.PartText, Text: label}
+			return model.Part{Kind: model.PartText, Text: formatLinkMediaNote("图集", res.Title, fmt.Sprintf(" (%d张)", len(imgs)))}
 		},
 		logFields: func() []any { return []any{"count", len(imgs)} },
 	})
@@ -1192,23 +1166,25 @@ func (r *Room) onLinkPreviewDone(lp linkPreviewOutcome) (time.Duration, bool) {
 	if lp.botMsg != nil {
 		r.pushPending(*lp.botMsg)
 	}
-	if !lp.triggerCommentary || r.isMuted(time.Now()) || (r.mgr.Policy != nil && r.mgr.Policy.IsMentionOnly(r.ch)) ||
-		(r.pendingTrigger != nil && !r.pendingTrigger.proactive) {
+	if !lp.triggerCommentary || r.isMuted(time.Now()) || r.isMentionOnly() || (r.pendingTrigger != nil && !r.pendingTrigger.proactive) {
 		return 0, false
 	}
 	return r.armProactiveLinkTrigger(lp.trigMsg, r.mgr.Config.Get())
 }
 
 func (r *Room) armProactiveLinkTrigger(trigMsg model.Message, cfg *config.Config) (time.Duration, bool) {
-	r.pendingTrigger = &triggerState{
-		msg: cloneMessage(trigMsg), kind: "link", proactive: true, enqueuedAt: time.Now(), enqMsgCnt: r.msgCount.Load(),
-	}
-	return time.Duration(cfg.Policy.InputDebounceSec * float64(time.Second)), true
+	r.pendingTrigger = &triggerState{msg: cloneMessage(trigMsg), kind: "link", proactive: true, enqueuedAt: time.Now(), enqMsgCnt: r.msgCount.Load()}
+	return secDur(cfg.Policy.InputDebounceSec), true
 }
 
 // --- Commands & Inbound Message Handling ---
 
 func (r *Room) onAdminCommand(cmd model.AdminCommand) {
+	reply := func(s string) {
+		if cmd.Reply != nil {
+			cmd.Reply <- s
+		}
+	}
 	switch cmd.Name {
 	case "reset":
 		if newEp, err := r.mgr.Store.BumpChannelEpoch(r.mgr.shutdownCtx, r.ch); err == nil {
@@ -1219,32 +1195,26 @@ func (r *Room) onAdminCommand(cmd model.AdminCommand) {
 		if r.turnCancel != nil {
 			r.turnCancel()
 		}
-		r.pendingMsgs, r.pendingTrigger = nil, nil
-		r.inflightPerc, r.recentLinks, r.seenInSegment = make(map[int64]*inflightPerception), make(ttlSet), make(map[string]bool)
+		r.pendingMsgs, r.pendingTrigger, r.recentLinks = nil, nil, nil
+		r.inflightPerc, r.seenInSegment = make(map[int64]*inflightPerception), make(map[string]bool)
 		r.resetThread()
-		if cmd.Reply != nil {
-			cmd.Reply <- fmt.Sprintf("已重置当前频道上下文 (epoch=%d)", r.epoch.Load())
-		}
+		reply(fmt.Sprintf("已重置当前频道上下文 (epoch=%d)", r.epoch.Load()))
 	case "status":
-		if cmd.Reply != nil {
-			cmd.Reply <- fmt.Sprintf("channel=%s epoch=%d active_turn=%v pending=%d muted=%v",
-				r.ch, r.epoch.Load(), r.turnActive, len(r.pendingMsgs), r.isMuted(time.Now()))
-		}
+		reply(fmt.Sprintf("channel=%s epoch=%d active_turn=%v pending=%d muted=%v", r.ch, r.epoch.Load(), r.turnActive, len(r.pendingMsgs), r.isMuted(time.Now())))
 	case "tr":
 		if cmd.Reply == nil {
 			return
 		}
 		if r.mgr.Hub == nil {
-			cmd.Reply <- "翻译失败: inference hub unavailable"
+			reply("翻译失败: inference hub unavailable")
 			return
 		}
-		replyCh := cmd.Reply
 		r.translateAsync(cmd.Args, func(out string, err error) {
 			if err != nil {
-				replyCh <- "翻译失败: " + err.Error()
-			} else {
-				replyCh <- out
+				reply("翻译失败: " + err.Error())
+				return
 			}
+			reply(out)
 		})
 	}
 }
@@ -1255,7 +1225,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	if msg.FromBot {
 		return 0, false
 	}
-	mentionOnly := r.ch.IsGroup() && r.mgr.Policy != nil && r.mgr.Policy.IsMentionOnly(r.ch)
+	mentionOnly := r.isMentionOnly()
 	r.enrichInboundEvent(ctx, msg)
 	if msg.SilentNotice {
 		return r.onSilentNotice(msg, cfg, mentionOnly)
@@ -1275,7 +1245,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 
 	if r.mgr.Policy.IsIgnoredBot(msg.SenderID) {
 		if r.ch.IsGroup() {
-			if r.lastHumanShortPhrase != "" && now.Sub(r.lastHumanShortAt) <= 4*time.Second {
+			if r.lastHumanShortPhrase != "" && sinceRecent(r.lastHumanShortAt, now, 4*time.Second) {
 				r.botCommandPhrases.set(r.lastHumanShortPhrase, now, 128, 6*time.Hour)
 			}
 			if summary := util.ClipSingleLine(msg.TextOnly(), 100); summary != "" {
@@ -1297,31 +1267,22 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		return 0, false
 	}
 
-	hasMedia := slices.ContainsFunc(msg.Parts, func(p model.Part) bool { return p.Kind == model.PartImage || p.Kind == model.PartForward })
-	hasAudio := slices.ContainsFunc(msg.Parts, func(p model.Part) bool { return p.Kind == model.PartAudio })
 	hasLinkCandidate := r.linkParserEnabled(cfg) && len(r.mgr.Parser.ExtractMessageLinks(msg, cfg.LinkParser.MaxURLsPerMsg)) > 0
-	needsPerception := hasMedia || hasAudio || hasLinkCandidate
-
 	if r.isMuted(now) {
 		r.pushPending(cloneMessage(*msg))
-		if needsPerception {
-			r.launchPerception(msg, cfg, hasAudio, hasLinkCandidate, false, false, r.msgCount.Load())
-		}
+		r.maybeLaunchPerception(msg, cfg, hasLinkCandidate, false, false, r.msgCount.Load())
 		return 0, false
 	}
 
 	isPokeOnly := len(msg.Parts) == 1 && msg.Parts[0].Kind == model.PartPoke
 	pokedForPolicy, pokeBystander := r.handlePokePolicy(msg, cfg, isPokeOnly, mentionOnly, now)
-
 	if r.ch.IsGroup() && plain != "" && len([]rune(plain)) <= 16 && !strings.Contains(plain, "\n") {
 		r.lastHumanShortPhrase, r.lastHumanShortAt = strings.ToLower(plain), now
 	}
 
 	mentionedOther, repliedToOther := msg.MentionedOther(), msg.RepliedToOther()
-	hitNickname := !r.mentionsIgnoredBot(msg) && r.mgr.Policy.HitNickname(msg.TextOnly())
-	textOnly := strings.TrimSpace(msg.TextOnly())
-	recentlyEngaged := (!r.lastBotReplyAt.IsZero() && now.Sub(r.lastBotReplyAt) <= 90*time.Second) ||
-		(!r.lastProactiveReact.IsZero() && now.Sub(r.lastProactiveReact) <= 3*time.Minute) ||
+	hitNickname, textOnly := !r.mentionsIgnoredBot(msg) && r.mgr.Policy.HitNickname(msg.TextOnly()), strings.TrimSpace(msg.TextOnly())
+	recentlyEngaged := sinceRecent(r.lastBotReplyAt, now, 90*time.Second) || sinceRecent(r.lastProactiveReact, now, 3*time.Minute) ||
 		r.threadUserID == msg.SenderID || msg.RepliedToBot
 	dismissedBot := r.ch.IsGroup() &&
 		((isDismissalPhrase(textOnly) && (r.threadUserID == msg.SenderID || msg.RepliedToBot || msg.MentionedBot || hitNickname)) ||
@@ -1338,9 +1299,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	if r.ch.IsGroup() && !mentionOnly && !dismissedBot && !backoffActive && cfg.Policy.PlusOne.Enabled && !msg.MentionedBot && !msg.RepliedToBot && !pokedForPolicy {
 		switch r.tryPlusOne(ctx, msg, cfg) {
 		case plusOneEcho:
-			if needsPerception {
-				r.launchPerception(msg, cfg, hasAudio, hasLinkCandidate, false, false, r.msgCount.Load())
-			}
+			r.maybeLaunchPerception(msg, cfg, hasLinkCandidate, false, false, r.msgCount.Load())
 			return 0, false
 		case plusOneBreak:
 			plusOneBreakTriggered = true
@@ -1357,15 +1316,12 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	}
 	threadMax, threadWindowSec := r.mgr.Policy.ThreadMaxTurns(r.ch), cfg.Policy.ThreadContinuationSec
 	if r.threadAdvisory && cfg.Policy.Advisory.IsEnabled() {
-		threadMax = max(threadMax, cfg.Policy.Advisory.ThreadMaxTurns)
-		threadWindowSec = max(threadWindowSec, cfg.Policy.Advisory.ThreadContinuationSec)
+		threadMax, threadWindowSec = max(threadMax, cfg.Policy.Advisory.ThreadMaxTurns), max(threadWindowSec, cfg.Policy.Advisory.ThreadContinuationSec)
 	}
-	inThread := !mentionOnly && !dismissedBot && !isPokeOnly &&
-		r.threadUserID == msg.SenderID && !mentionedOther && !repliedToOther && r.threadTurns < threadMax &&
-		time.Since(r.threadLastAt) <= time.Duration(threadWindowSec)*time.Second &&
-		time.Since(r.threadLastAt) >= time.Duration(cfg.Policy.ThreadMinIntervalSec*float64(time.Second))
-	cooldownOK := time.Since(r.lastProactive) >= time.Duration(r.mgr.Policy.ProactiveCooldownSec(r.ch))*time.Second &&
-		(r.proactiveBackoffUntil.IsZero() || !now.Before(r.proactiveBackoffUntil))
+	sameActiveThread := r.threadUserID == msg.SenderID && !mentionedOther && !repliedToOther && sinceRecent(r.threadLastAt, now, intSec(threadWindowSec))
+	inThread := !mentionOnly && !dismissedBot && !isPokeOnly && sameActiveThread && r.threadTurns < threadMax &&
+		!sinceRecent(r.threadLastAt, now, secDur(cfg.Policy.ThreadMinIntervalSec))
+	cooldownOK := !backoffActive && !sinceRecent(r.lastProactive, now, intSec(r.mgr.Policy.ProactiveCooldownSec(r.ch)))
 
 	env := policy.PolicyEnv{
 		IsGroup: r.ch.IsGroup(), FromBot: msg.FromBot, IsAdmin: cfg.IsAdmin(msg.SenderID),
@@ -1376,68 +1332,55 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	}
 
 	shouldReply, pokeBystanderTriggered := !r.ch.IsGroup() || plusOneBreakTriggered, false
-	if dismissedBot {
+	switch {
+	case dismissedBot:
 		shouldReply = false
-	} else if r.ch.IsGroup() && !plusOneBreakTriggered {
-		if mentionOnly {
-			shouldReply = msg.MentionedBot
-		} else if pokeBystander {
-			prob := cfg.Policy.Poke.OtherPokeReplyProb
-			if prob <= 0 {
-				prob = 0.15
-			}
-			if cooldownOK && !isNight && rand.Float64() < prob {
-				shouldReply, pokeBystanderTriggered = true, true
-			}
-		} else if ok, err := r.mgr.Policy.EvalReplyGate(r.ch, env); err == nil {
-			shouldReply = ok
+	case !r.ch.IsGroup() || plusOneBreakTriggered:
+	case mentionOnly:
+		shouldReply = msg.MentionedBot
+	case pokeBystander:
+		if cooldownOK && !isNight && rand.Float64() < cmp.Or(max(cfg.Policy.Poke.OtherPokeReplyProb, 0), 0.15) {
+			shouldReply, pokeBystanderTriggered = true, true
 		}
+	default:
+		shouldReply, _ = r.mgr.Policy.EvalReplyGate(r.ch, env)
 	}
 
 	msgCntAtIngress := r.msgCount.Load()
-	linkCooldownOK := r.lastLinkProactive.IsZero() || time.Since(r.lastLinkProactive) >= time.Duration(cfg.LinkParser.CooldownSec)*time.Second
 	linkProactiveCandidate := r.ch.IsGroup() && !mentionOnly && !channelInList(cfg.LinkParser.QuietChannels, r.ch) &&
-		hasLinkCandidate && !shouldReply && linkCooldownOK && (!isNight || cfg.LinkParser.NightProactive) &&
-		!(r.pendingTrigger != nil && !r.pendingTrigger.proactive)
+		hasLinkCandidate && !shouldReply && !sinceRecent(r.lastLinkProactive, now, intSec(cfg.LinkParser.CooldownSec)) &&
+		(!isNight || cfg.LinkParser.NightProactive) && !(r.pendingTrigger != nil && !r.pendingTrigger.proactive)
 
 	r.pushPending(cloneMessage(*msg))
-	if needsPerception {
-		r.launchPerception(msg, cfg, hasAudio, hasLinkCandidate, shouldReply || r.pendingTrigger != nil, linkProactiveCandidate, msgCntAtIngress)
-	}
+	r.maybeLaunchPerception(msg, cfg, hasLinkCandidate, shouldReply || r.pendingTrigger != nil, linkProactiveCandidate, msgCntAtIngress)
 	if !shouldReply {
 		if r.pendingTrigger != nil && r.pendingTrigger.msg.SenderID == msg.SenderID {
-			return time.Duration(cfg.Policy.InputDebounceSec * float64(time.Second)), true
+			return secDur(cfg.Policy.InputDebounceSec), true
 		}
 		return 0, false
 	}
 
 	trigKind, proactive := classifyTrigger(r.ch.IsGroup(), msg, plusOneBreakTriggered, pokedForPolicy, pokeBystanderTriggered, inThread, env.HitNickname)
-	if (proactive || trigKind == "nickname") && trigKind != "link" && !cooldownOK {
-		return 0, false
-	}
-	if (proactive || trigKind == "nickname") && r.pendingTrigger != nil && !r.pendingTrigger.proactive && r.pendingTrigger.kind != "nickname" {
+	if (proactive || trigKind == "nickname") && ((trigKind != "link" && !cooldownOK) || (r.pendingTrigger != nil && !r.pendingTrigger.proactive && r.pendingTrigger.kind != "nickname")) {
 		return 0, false
 	}
 
-	inAdvisoryActive := r.threadAdvisory && r.threadUserID == msg.SenderID && !mentionedOther && !repliedToOther &&
-		time.Since(r.threadLastAt) <= time.Duration(threadWindowSec)*time.Second
+	inAdvisoryActive := r.threadAdvisory && sameActiveThread
 	soloMonologue := false
-	if r.ch.IsGroup() && !inAdvisoryActive && trigKind != "dm" && trigKind != "plus_one_break" {
-		if !(cfg.Policy.Advisory.IsEnabled() && DetectAdvisoryDomainWithPrev(msg.TextOnly(), trigKind, inAdvisoryActive, r.threadAdvisoryDomain) != AdvisoryDomainNone) {
-			soloCount := r.countRecentSoloTurns(msg.SenderID, now)
-			if soloCount >= 4 && (trigKind == "thread" || trigKind == "poke" || trigKind == "nickname" || proactive) {
-				return 0, false
-			}
-			soloMonologue = soloCount >= 3
+	if r.ch.IsGroup() && !inAdvisoryActive && trigKind != "dm" && trigKind != "plus_one_break" &&
+		!(cfg.Policy.Advisory.IsEnabled() && DetectAdvisoryDomainWithPrev(msg.TextOnly(), trigKind, inAdvisoryActive, r.threadAdvisoryDomain) != AdvisoryDomainNone) {
+		soloCount := r.countRecentSoloTurns(msg.SenderID, now)
+		if soloCount >= 4 && (trigKind == "thread" || trigKind == "poke" || trigKind == "nickname" || proactive) {
+			return 0, false
 		}
+		soloMonologue = soloCount >= 3
 	}
 
 	var extraTriggers []model.Message
 	if r.pendingTrigger != nil && isExplicitTriggerKind(r.pendingTrigger.kind) && isExplicitTriggerKind(trigKind) &&
 		(r.pendingTrigger.msg.SenderID != msg.SenderID || (r.pendingTrigger.msg.PlatformMsgID != "" && r.pendingTrigger.msg.PlatformMsgID != msg.PlatformMsgID)) {
-		extraTriggers = appendCapped(slices.Clone(r.pendingTrigger.extraTriggers), r.pendingTrigger.msg, 3)
+		extraTriggers = appendCapped(slices.Clone(r.pendingTrigger.extraTriggers), 3, r.pendingTrigger.msg)
 	}
-
 	r.pendingTrigger = &triggerState{
 		msg: cloneMessage(*msg), extraTriggers: extraTriggers, kind: trigKind, proactive: proactive,
 		soloMonologue: soloMonologue, inAdvisoryThread: inAdvisoryActive, advisoryDomain: r.threadAdvisoryDomain,
@@ -1447,17 +1390,19 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	return triggerDebounce(msg, plain, cfg, plusOneBreakTriggered, pokedForPolicy), true
 }
 
-func (r *Room) launchPerception(msg *model.Message, cfg *config.Config, hasAudio, hasLink, blockingTurn, linkCandidate bool, msgCntAtIngress uint64) {
-	waitDur := time.Duration(cfg.Policy.MediaWaitSec * float64(time.Second))
+func (r *Room) maybeLaunchPerception(msg *model.Message, cfg *config.Config, hasLink, blockingTurn, linkCandidate bool, msgCntAtIngress uint64) {
+	hasAudio := slices.ContainsFunc(msg.Parts, func(p model.Part) bool { return p.Kind == model.PartAudio })
+	if !hasLink && !hasAudio && !slices.ContainsFunc(msg.Parts, func(p model.Part) bool { return p.Kind == model.PartImage || p.Kind == model.PartForward }) {
+		return
+	}
+	waitDur := secDur(cfg.Policy.MediaWaitSec)
 	if hasAudio {
-		waitDur = max(waitDur, time.Duration(cfg.Policy.ASRWaitSec*float64(time.Second)))
+		waitDur = max(waitDur, secDur(cfg.Policy.ASRWaitSec))
 	}
 	if hasLink {
-		waitDur = max(waitDur, time.Duration(cfg.LinkParser.WaitSec*float64(time.Second)))
+		waitDur = max(waitDur, secDur(cfg.LinkParser.WaitSec))
 	}
-	if waitDur <= 0 {
-		waitDur = 3 * time.Second
-	}
+	waitDur = cmp.Or(max(waitDur, 0), 3*time.Second)
 	r.percLocalSeq++
 	pKey, startEpoch, msgCopy := r.percLocalSeq, r.epoch.Load(), cloneMessage(*msg)
 	if blockingTurn || linkCandidate {
@@ -1467,7 +1412,7 @@ func (r *Room) launchPerception(msg *model.Message, cfg *config.Config, hasAudio
 			linkProactiveCandidate: linkCandidate, msgCntAtIngress: msgCntAtIngress,
 		}
 	}
-	r.mgr.goTrack(func() {
+	r.mgr.wg.Go(func() {
 		select {
 		case r.mgr.percSem <- struct{}{}:
 			defer func() { <-r.mgr.percSem }()
@@ -1476,11 +1421,7 @@ func (r *Room) launchPerception(msg *model.Message, cfg *config.Config, hasAudio
 		}
 		patch := r.runPerception(&msgCopy, cfg)
 		patch.key, patch.seq, patch.epoch = pKey, msgCopy.Seq, startEpoch
-		select {
-		case r.percPatchCh <- patch:
-		case <-r.stopCh:
-		case <-r.mgr.shutdownCtx.Done():
-		}
+		sendOrStop(r.percPatchCh, patch, r.stopCh, r.mgr.shutdownCtx.Done())
 	})
 }
 
@@ -1491,8 +1432,8 @@ func (r *Room) onSilentNotice(msg *model.Message, cfg *config.Config, mentionOnl
 		return 0, false
 	}
 	hour := now.In(cfg.Location()).Hour()
-	cd := time.Duration(cmp.Or(max(cfg.Policy.RecallGossipCooldownSec, 0), 300)) * time.Second
-	if hour >= 7 && hour < 23 && (r.lastRecallGossip.IsZero() || now.Sub(r.lastRecallGossip) >= cd) &&
+	cd := intSec(cmp.Or(max(cfg.Policy.RecallGossipCooldownSec, 0), 300))
+	if hour >= 7 && hour < 23 && !sinceRecent(r.lastRecallGossip, now, cd) &&
 		(r.pendingTrigger == nil || r.pendingTrigger.proactive) && hasSubstantiveRecall(msg) && rand.Float64() < cfg.Policy.RecallGossipProb {
 		r.lastRecallGossip = now
 		r.pendingTrigger = &triggerState{msg: cloneMessage(*msg), kind: "recall_gossip", proactive: true, enqueuedAt: now, enqMsgCnt: r.msgCount.Load()}
@@ -1507,7 +1448,7 @@ func (r *Room) handleSlashCommand(plain string, msg *model.Message, cfg *config.
 		r.onAdminCommand(model.AdminCommand{ChannelID: r.ch, SenderID: msg.SenderID, Name: "reset", Reply: replyCh})
 		if r.mgr.Transport != nil {
 			ackText := <-replyCh
-			r.mgr.goTrack(func() { _, _ = r.sendText(r.mgr.shutdownCtx, cfg, 5*time.Second, ackText, transport.SendOptions{}) })
+			r.mgr.wg.Go(func() { _, _ = r.sendText(r.mgr.shutdownCtx, cfg, 5*time.Second, ackText, transport.SendOptions{}) })
 		}
 		return true
 	}
@@ -1539,11 +1480,11 @@ func (r *Room) handlePokePolicy(msg *model.Message, cfg *config.Config, isPokeOn
 			pokedForPolicy, pokeBystander = false, true
 		}
 	}
-	if msg.PokedBot && pokedForPolicy && r.ch.IsGroup() {
-		if cfg.Policy.Poke.CooldownSec > 0 && !r.lastPokeReply.IsZero() && now.Sub(r.lastPokeReply) < time.Duration(cfg.Policy.Poke.CooldownSec)*time.Second {
+	if pokedForPolicy && r.ch.IsGroup() {
+		if cfg.Policy.Poke.CooldownSec > 0 && sinceRecent(r.lastPokeReply, now, intSec(cfg.Policy.Poke.CooldownSec)) {
 			pokedForPolicy = false
 		} else {
-			if r.pokeWindowAt.IsZero() || now.Sub(r.pokeWindowAt) > 10*time.Minute {
+			if !sinceRecent(r.pokeWindowAt, now, 10*time.Minute) {
 				r.pokeStreak = 0
 			}
 			r.pokeStreak++
@@ -1551,41 +1492,33 @@ func (r *Room) handlePokePolicy(msg *model.Message, cfg *config.Config, isPokeOn
 			if r.pokeStreak >= 3 && rand.Float64() < 0.80 {
 				pokedForPolicy = false
 			} else if r.pokeStreak == 2 && rand.Float64() < 0.55 {
-				pokedForPolicy = false
-				r.lastPokeReply = now
+				pokedForPolicy, r.lastPokeReply = false, now
 				r.dispatchLightPokeResponse(msg, cfg)
 			}
 		}
 	}
-	if msg.PokedBot && pokedForPolicy && (r.lastReversePoke.IsZero() || now.Sub(r.lastReversePoke) >= 10*time.Second) &&
-		cfg.Policy.Poke.ReverseProb > 0 && rand.Float64() < cfg.Policy.Poke.ReverseProb {
+	if pokedForPolicy && !sinceRecent(r.lastReversePoke, now, 10*time.Second) && cfg.Policy.Poke.ReverseProb > 0 && rand.Float64() < cfg.Policy.Poke.ReverseProb {
 		r.lastReversePoke = now
-		r.schedulePoke(msg.SenderID, time.Duration((1.0+rand.Float64()*1.5)*float64(time.Second)), r.epoch.Load())
+		r.schedulePoke(msg.SenderID, secDur(1.0+rand.Float64()*1.5), r.epoch.Load())
 	}
 	return pokedForPolicy, pokeBystander
 }
 
 func classifyTrigger(isGroup bool, msg *model.Message, plusOneBreak, poked, pokeBystander, inThread, hitNickname bool) (string, bool) {
-	switch {
-	case !isGroup:
-		return "dm", false
-	case plusOneBreak:
-		return "plus_one_break", false
-	case msg.MentionedBot:
-		return "mention", false
-	case msg.RepliedToBot:
-		return "reply", false
-	case poked:
-		return "poke", false
-	case pokeBystander:
-		return "poke_bystander", true
-	case inThread:
-		return "thread", false
-	case hitNickname:
-		return "nickname", false
-	default:
-		return "proactive", true
+	for _, c := range []struct {
+		ok   bool
+		kind string
+		pro  bool
+	}{
+		{!isGroup, "dm", false}, {plusOneBreak, "plus_one_break", false}, {msg.MentionedBot, "mention", false},
+		{msg.RepliedToBot, "reply", false}, {poked, "poke", false}, {pokeBystander, "poke_bystander", true},
+		{inThread, "thread", false}, {hitNickname, "nickname", false},
+	} {
+		if c.ok {
+			return c.kind, c.pro
+		}
 	}
+	return "proactive", true
 }
 
 func isExplicitTriggerKind(k string) bool { return k == "mention" || k == "reply" || k == "dm" }
@@ -1593,19 +1526,15 @@ func isExplicitTriggerKind(k string) bool { return k == "mention" || k == "reply
 func triggerDebounce(msg *model.Message, plain string, cfg *config.Config, plusOneBreak, poked bool) time.Duration {
 	switch {
 	case msg.MentionedBot && plain == "":
-		return time.Duration(cfg.Policy.MentionWaitSec * float64(time.Second))
+		return secDur(cfg.Policy.MentionWaitSec)
 	case msg.MentionedBot || msg.RepliedToBot:
-		return time.Duration(max(cfg.Policy.ExplicitDebounceSec, 0) * float64(time.Second))
+		return secDur(max(cfg.Policy.ExplicitDebounceSec, 0))
 	case plusOneBreak:
 		return 0
 	case poked:
-		d := cfg.Policy.ExplicitDebounceSec
-		if d <= 0 {
-			d = 0.8
-		}
-		return time.Duration(d * float64(time.Second))
+		return secDur(cmp.Or(max(cfg.Policy.ExplicitDebounceSec, 0), 0.8))
 	default:
-		return time.Duration(cfg.Policy.InputDebounceSec * float64(time.Second))
+		return secDur(cfg.Policy.InputDebounceSec)
 	}
 }
 
@@ -1652,21 +1581,18 @@ func (r *Room) resolveQuoteChain(ctx context.Context, msg *model.Message, maxDep
 
 func (r *Room) attachQuotedParts(msg, prev *model.Message, curID, prevSender string) {
 	for _, pp := range prev.Parts {
-		if pp.Kind != model.PartImage || pp.SHA256 == "" || pp.MimeType == "" ||
-			slices.ContainsFunc(msg.Parts, func(ep model.Part) bool { return ep.Kind == model.PartImage && ep.SHA256 == pp.SHA256 }) {
-			continue
+		if pp.Kind == model.PartImage && pp.SHA256 != "" && pp.MimeType != "" &&
+			!slices.ContainsFunc(msg.Parts, func(ep model.Part) bool { return ep.Kind == model.PartImage && ep.SHA256 == pp.SHA256 }) {
+			if _, err := os.Stat(r.mgr.Store.Blobs().PathFor(pp.SHA256, pp.MimeType)); err == nil {
+				qImg := pp
+				qImg.RefMsgID, qImg.Text = cmp.Or(prev.PlatformMsgID, curID), "原发送者: "+prevSender
+				if t := strings.TrimSpace(pp.Text); t != "" && !strings.HasPrefix(t, "[sticker:") {
+					qImg.Text = t + ", " + qImg.Text
+				}
+				msg.Parts = append(msg.Parts, qImg)
+				break
+			}
 		}
-		if _, err := os.Stat(r.mgr.Store.Blobs().PathFor(pp.SHA256, pp.MimeType)); err != nil {
-			continue
-		}
-		qImg := pp
-		qImg.RefMsgID = cmp.Or(prev.PlatformMsgID, curID)
-		qImg.Text = "原发送者: " + prevSender
-		if t := strings.TrimSpace(pp.Text); t != "" && !strings.HasPrefix(t, "[sticker:") {
-			qImg.Text = t + ", " + qImg.Text
-		}
-		msg.Parts = append(msg.Parts, qImg)
-		break
 	}
 	for _, pp := range prev.Parts {
 		if pp.Kind == model.PartLink && pp.Text != "" &&
@@ -1695,18 +1621,14 @@ func (r *Room) linkParserEnabled(cfg *config.Config) bool {
 }
 
 func (r *Room) storeImageAsset(ctx context.Context, senderID string, raw []byte, retention time.Duration) (model.MediaAsset, string, bool) {
-	if r.mgr.Store == nil || len(raw) == 0 {
-		return model.MediaAsset{}, "", false
+	if r.mgr.Store != nil && len(raw) > 0 {
+		if blob, err := r.mgr.Store.Blobs().PutImage(raw); err == nil {
+			if asset, err := r.mgr.Store.RegisterMediaAsset(ctx, r.ch, senderID, blob, retention); err == nil {
+				return asset, blob.Ext, true
+			}
+		}
 	}
-	blob, err := r.mgr.Store.Blobs().PutImage(raw)
-	if err != nil {
-		return model.MediaAsset{}, "", false
-	}
-	asset, err := r.mgr.Store.RegisterMediaAsset(ctx, r.ch, senderID, blob, retention)
-	if err != nil {
-		return model.MediaAsset{}, "", false
-	}
-	return asset, blob.Ext, true
+	return model.MediaAsset{}, "", false
 }
 
 func (r *Room) decodeAndAnnotateQR(p *model.Part, raw []byte, cfg *config.Config, record func([]string)) bool {
@@ -1748,14 +1670,13 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionP
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(4)
 	for i := range msg.Parts {
-		idx := i
-		switch msg.Parts[idx].Kind {
+		switch msg.Parts[i].Kind {
 		case model.PartImage:
-			if msg.Parts[idx].SHA256 != "" {
+			if msg.Parts[i].SHA256 != "" {
 				continue
 			}
 			g.Go(func() error {
-				p := &msg.Parts[idx]
+				p := &msg.Parts[i]
 				raw := r.fetchInboundImage(gctx, p, int64(cfg.Frame.MaxImageMiB)<<20)
 				asset, ext, ok := r.storeImageAsset(gctx, msg.SenderID, raw, retention)
 				if !ok {
@@ -1778,28 +1699,26 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionP
 				return nil
 			})
 		case model.PartAudio:
-			if msg.Parts[idx].Transcript != "" || msg.Parts[idx].FileID == "" || r.mgr.Transport == nil {
+			if msg.Parts[i].Transcript != "" || msg.Parts[i].FileID == "" || r.mgr.Transport == nil {
 				continue
 			}
 			g.Go(func() error {
-				p := &msg.Parts[idx]
+				p := &msg.Parts[i]
+				p.ASRStatus = "failed"
 				if audioBytes, fname, err := r.mgr.Transport.FetchAudio(gctx, p.FileID, "wav"); err == nil {
 					if text, terr := r.mgr.Hub.Transcribe(gctx, fname, audioBytes); terr == nil {
 						p.Transcript, p.ASRStatus = text, "ok"
-						changedFlag.Store(true)
-						return nil
 					}
 				}
-				p.ASRStatus = "failed"
 				changedFlag.Store(true)
 				return nil
 			})
 		case model.PartForward:
-			if len(msg.Parts[idx].Nodes) > 0 || msg.Parts[idx].FileID == "" || r.mgr.Transport == nil {
+			if len(msg.Parts[i].Nodes) > 0 || msg.Parts[i].FileID == "" || r.mgr.Transport == nil {
 				continue
 			}
 			g.Go(func() error {
-				p := &msg.Parts[idx]
+				p := &msg.Parts[i]
 				if nodes, ferr := r.mgr.Transport.GetForward(gctx, p.FileID, 20); ferr == nil && len(nodes) > 0 {
 					for ni := range nodes {
 						if nodes[ni].Kind == model.PartImage && nodes[ni].URL != "" && nodes[ni].SHA256 == "" {
@@ -1817,11 +1736,9 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionP
 		}
 	}
 
-	hasLinkPart := func() bool {
-		return slices.ContainsFunc(msg.Parts, func(p model.Part) bool { return p.Kind == model.PartLink })
-	}
-	linkTimeout := time.Duration(cmp.Or(max(cfg.LinkParser.TimeoutSec, 0), 12)) * time.Second
-	if linksOn && !hasLinkPart() {
+	hasLinkPart := slices.ContainsFunc(msg.Parts, func(p model.Part) bool { return p.Kind == model.PartLink })
+	linkTimeout := intSec(cmp.Or(max(cfg.LinkParser.TimeoutSec, 0), 12))
+	if linksOn && !hasLinkPart {
 		msgForLinks := cloneMessage(*msg)
 		g.Go(func() error {
 			lCtx, lCancel := context.WithTimeout(gctx, linkTimeout)
@@ -1833,10 +1750,9 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionP
 	_ = g.Wait()
 
 	// Decode QR URLs from a pre-cached quoted image if no link was parsed yet.
-	if linksOn && len(linkResults) == 0 && len(qrURLs) == 0 && r.mgr.Store != nil && r.mgr.Store.Blobs() != nil && !hasLinkPart() {
+	if linksOn && len(linkResults) == 0 && len(qrURLs) == 0 && r.mgr.Store != nil && r.mgr.Store.Blobs() != nil && !hasLinkPart {
 		for i := range msg.Parts {
-			p := &msg.Parts[i]
-			if p.Kind == model.PartImage && p.SHA256 != "" && p.MimeType != "" {
+			if p := &msg.Parts[i]; p.Kind == model.PartImage && p.SHA256 != "" && p.MimeType != "" {
 				if raw, err := os.ReadFile(r.mgr.Store.Blobs().PathFor(p.SHA256, p.MimeType)); err == nil && len(raw) > 0 && r.decodeAndAnnotateQR(p, raw, cfg, recordQRURLs) {
 					changedFlag.Store(true)
 					break
@@ -1869,37 +1785,30 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionP
 }
 
 func (r *Room) fetchInboundImage(ctx context.Context, p *model.Part, maxBytes int64) []byte {
-	var raw []byte
 	if strings.HasPrefix(p.URL, "http://") || strings.HasPrefix(p.URL, "https://") {
 		var code int
 		var err error
 		for attempt := range 2 {
-			raw, _, code, err = netutil.FetchLimited(ctx, r.mgr.httpBox.Get(), p.URL, maxBytes, nil)
-			if err == nil && code < 400 && len(raw) > 0 {
-				break
+			var raw []byte
+			if raw, _, code, err = netutil.FetchLimited(ctx, r.mgr.httpBox.Get(), p.URL, maxBytes, nil); err == nil && code < 400 && len(raw) > 0 {
+				return raw
 			}
-			raw = nil
-			if errors.Is(err, netutil.ErrResponseTooLarge) || (code >= 400 && code < 500) {
+			if errors.Is(err, netutil.ErrResponseTooLarge) || (code >= 400 && code < 500) || attempt == 1 || !sleepOrCtx(ctx, 300*time.Millisecond) {
 				break
-			}
-			if attempt == 0 {
-				_ = sleepOrCtx(ctx, 300*time.Millisecond)
 			}
 		}
-		if len(raw) == 0 {
-			if errors.Is(err, netutil.ErrResponseTooLarge) {
-				r.mgr.Logger.Debug("image perception skipped: oversized", "channel", r.ch, "err", err)
-			} else {
-				r.mgr.Logger.Warn("image perception fetch failed", "channel", r.ch, "status", code, "err", err)
-			}
+		if errors.Is(err, netutil.ErrResponseTooLarge) {
+			r.mgr.Logger.Debug("image perception skipped: oversized", "channel", r.ch, "err", err)
+		} else {
+			r.mgr.Logger.Warn("image perception fetch failed", "channel", r.ch, "status", code, "err", err)
 		}
 	}
-	if len(raw) == 0 && p.FileID != "" && filepath.IsAbs(p.FileID) {
+	if p.FileID != "" && filepath.IsAbs(p.FileID) {
 		if data, err := os.ReadFile(p.FileID); err == nil && int64(len(data)) <= maxBytes {
-			raw = data
+			return data
 		}
 	}
-	return raw
+	return nil
 }
 
 func (r *Room) attachParsedLinks(ctx context.Context, msg *model.Message, linkResults []*parser.Result, cfg *config.Config, retention time.Duration) ([]parsedLinkItem, bool) {
@@ -1917,10 +1826,12 @@ func (r *Room) attachParsedLinks(ctx context.Context, msg *model.Message, linkRe
 	visionBudget, userNoURL := max(cfg.LinkParser.VisionImages, 0), stripURLsForDedup(msg.TextOnly())
 
 	type visionTask struct {
-		linkIdx int
-		isCover bool
-		url     string
-		headers map[string]string
+		linkIdx     int
+		isCover, ok bool
+		url         string
+		headers     map[string]string
+		part        model.Part
+		raw         []byte
 	}
 	var parsedLinks []parsedLinkItem
 	var vTasks []visionTask
@@ -1935,11 +1846,12 @@ func (r *Room) attachParsedLinks(ctx context.Context, msg *model.Message, linkRe
 		if compact == "" {
 			continue
 		}
-		resSum := strings.TrimSpace(res.Summary)
-		isRedundantCard := hasRichCard && ((resSum == "" && strings.TrimSpace(res.Author) == "" && strings.TrimSpace(res.Stats) == "") || cardCoversGenericSummary(cardSummaryText, resSum))
-		isRedundantPlain := userNoURL != "" && ((resSum != "" && cardCoversGenericSummary(userNoURL, resSum)) || (res.Title != "" && cardCoversGenericSummary(userNoURL, res.Title)))
-		if res.Platform == "generic" && (isRedundantCard || isRedundantPlain) {
-			continue
+		if res.Platform == "generic" {
+			resSum := strings.TrimSpace(res.Summary)
+			if (hasRichCard && ((resSum == "" && strings.TrimSpace(res.Author) == "" && strings.TrimSpace(res.Stats) == "") || cardCoversGenericSummary(cardSummaryText, resSum))) ||
+				(userNoURL != "" && ((resSum != "" && cardCoversGenericSummary(userNoURL, resSum)) || (res.Title != "" && cardCoversGenericSummary(userNoURL, res.Title)))) {
+				continue
+			}
 		}
 		msg.Parts = append(msg.Parts, model.Part{Kind: model.PartLink, URL: res.CanonicalURL, Title: res.Title, Summary: res.Summary, Text: compact})
 		linkIdx := len(parsedLinks)
@@ -1963,36 +1875,28 @@ func (r *Room) attachParsedLinks(ctx context.Context, msg *model.Message, linkRe
 
 	if len(vTasks) > 0 {
 		vCtx, vCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
-		type vFetch struct {
-			part model.Part
-			raw  []byte
-			ok   bool
-		}
-		results := make([]vFetch, len(vTasks))
 		var vg errgroup.Group
 		vg.SetLimit(3)
-		for i, tk := range vTasks {
-			idx, task := i, tk
+		for i := range vTasks {
 			vg.Go(func() error {
-				if part, raw, ok := r.fetchLinkImagePartWithRaw(vCtx, msg.SenderID, task.url, task.headers, cfg, retention); ok {
-					res := vFetch{part: part, ok: true}
-					if task.isCover && len(raw) <= 8<<20 {
-						res.raw = raw
+				tk := &vTasks[i]
+				if part, raw, ok := r.fetchLinkImagePartWithRaw(vCtx, msg.SenderID, tk.url, tk.headers, cfg, retention); ok {
+					tk.part, tk.ok = part, true
+					if tk.isCover && len(raw) <= 8<<20 {
+						tk.raw = raw
 					}
-					results[idx] = res
 				}
 				return nil
 			})
 		}
 		_ = vg.Wait()
 		vCancel()
-		for i, tk := range vTasks {
-			if !results[i].ok {
-				continue
-			}
-			msg.Parts = append(msg.Parts, results[i].part)
-			if len(results[i].raw) > 0 && len(parsedLinks[tk.linkIdx].coverBytes) == 0 {
-				parsedLinks[tk.linkIdx].coverBytes = results[i].raw
+		for _, tk := range vTasks {
+			if tk.ok {
+				msg.Parts = append(msg.Parts, tk.part)
+				if len(tk.raw) > 0 && len(parsedLinks[tk.linkIdx].coverBytes) == 0 {
+					parsedLinks[tk.linkIdx].coverBytes = tk.raw
+				}
 			}
 		}
 	}
@@ -2013,12 +1917,8 @@ func (r *Room) fetchLinkImagePartWithRaw(ctx context.Context, senderID, imgURL s
 	var err error
 	if r.mgr.Parser != nil {
 		raw, err = r.mgr.Parser.FetchMedia(cctx, parser.MediaAsset{Kind: parser.MediaImage, URL: imgURL, Headers: headers}, maxBytes)
-	} else {
-		var code int
-		raw, _, code, err = netutil.FetchLimited(cctx, r.mgr.httpBox.Get(), imgURL, maxBytes, headers)
-		if code >= 400 {
-			err = fmt.Errorf("HTTP %d", code)
-		}
+	} else if data, _, code, ferr := netutil.FetchLimited(cctx, r.mgr.httpBox.Get(), imgURL, maxBytes, headers); ferr == nil && code < 400 {
+		raw = data
 	}
 	if err != nil || len(raw) == 0 {
 		return model.Part{}, nil, false
@@ -2034,42 +1934,33 @@ func (r *Room) fetchLinkImagePartWithRaw(ctx context.Context, senderID, imgURL s
 }
 
 func (r *Room) collectFreshLinks(items []parsedLinkItem, now time.Time, ttl time.Duration) []parsedLinkItem {
-	if ttl <= 0 {
-		ttl = 30 * time.Minute
-	}
+	ttl = cmp.Or(max(ttl, 0), 30*time.Minute)
 	r.recentLinks.prune(now, ttl)
 	var fresh []parsedLinkItem
 	for _, it := range items {
-		if u := it.result.CanonicalURL; u != "" {
-			if ts, ok := r.recentLinks[u]; !ok || now.Sub(ts) >= ttl {
-				fresh = append(fresh, it)
-				r.recentLinks[u] = now
-			}
+		if u := it.result.CanonicalURL; u != "" && !sinceRecent(r.recentLinks[u], now, ttl) {
+			fresh = append(fresh, it)
+			r.recentLinks.set(u, now, 0, 0)
 		}
 	}
 	return fresh
 }
 
 func channelInList(list []string, ch model.ChannelID) bool {
-	if len(list) == 0 {
-		return false
-	}
 	id, nat, sk := string(ch), ch.NativeID(), ch.ShortKey()
 	return slices.ContainsFunc(list, func(s string) bool { return s == id || s == nat || (sk != "" && s == sk) })
 }
 
 func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw []byte, fallbackExt string) {
 	sum := sha256.Sum256(raw)
-	hash := hex.EncodeToString(sum[:])
-	pack, ext := cmp.Or(cfg.Sticker.DefaultPack, "default"), cmp.Or(fallbackExt, ".png")
+	hash, pack, ext := hex.EncodeToString(sum[:]), cmp.Or(cfg.Sticker.DefaultPack, "default"), cmp.Or(fallbackExt, ".png")
 	if len(raw) >= 4 && string(raw[:4]) == "GIF8" {
 		ext = ".gif"
 	}
-	targetDir := filepath.Join(cfg.Sticker.PackDir, pack)
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+	targetDir, name := filepath.Join(cfg.Sticker.PackDir, pack), hash[:16]+ext
+	if os.MkdirAll(targetDir, 0o755) != nil {
 		return
 	}
-	name := hash[:16] + ext
 	dst := filepath.Join(targetDir, name)
 	if _, err := os.Stat(dst); os.IsNotExist(err) {
 		_ = os.WriteFile(dst, raw, 0o644)
@@ -2083,20 +1974,18 @@ func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw [
 // --- +1 Repeater & System Triggers ---
 
 func (r *Room) isObservedBotCommand(txt string, now time.Time) bool {
-	return r.botCommandPhrases.has(strings.ToLower(strings.TrimSpace(txt)), now, 6*time.Hour, false)
+	return r.botCommandPhrases.has(strings.ToLower(strings.TrimSpace(txt)), now, 6*time.Hour)
 }
+
+var (
+	likelyBotCmdExact    = strings.Fields("fx poly help ping status")
+	likelyBotCmdPrefixes = []string{"/", "!", ".", "！", "。", "bn", "poly ", "fx "}
+)
 
 func isLikelyBotCommandPhrase(txt string) bool {
 	low := strings.ToLower(strings.TrimSpace(txt))
-	if low == "" || low == "fx" || low == "poly" || low == "help" || low == "ping" || low == "status" {
-		return true
-	}
-	for _, pref := range []string{"/", "!", ".", "！", "。", "bn", "poly ", "fx "} {
-		if strings.HasPrefix(low, pref) {
-			return true
-		}
-	}
-	return false
+	return low == "" || slices.Contains(likelyBotCmdExact, low) ||
+		slices.ContainsFunc(likelyBotCmdPrefixes, func(p string) bool { return strings.HasPrefix(low, p) })
 }
 
 func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.Config) plusOneAction {
@@ -2111,7 +2000,7 @@ func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.C
 		return plusOneNone
 	}
 	r.plusOneUsers[msg.SenderID] = struct{}{}
-	if len(r.plusOneUsers) < cfg.Policy.PlusOne.MinUsers || time.Since(r.lastPlusOne) < time.Duration(cfg.Policy.PlusOne.CooldownSec)*time.Second {
+	if len(r.plusOneUsers) < cfg.Policy.PlusOne.MinUsers || sinceRecent(r.lastPlusOne, now, intSec(cfg.Policy.PlusOne.CooldownSec)) {
 		return plusOneNone
 	}
 	roll := rand.Float64()
@@ -2125,12 +2014,11 @@ func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.C
 				ChannelID: r.ch, SenderID: r.mgr.Transport.SelfID(), SenderName: botName,
 				FromBot: true, Parts: []model.Part{{Kind: model.PartText, Text: echoText}}, CreatedAt: now,
 			})
-			r.mgr.goTrack(func() {
-				if r.epoch.Load() != expEpoch || r.isMuted(time.Now()) {
-					return
-				}
-				if pid, err := r.sendText(r.mgr.shutdownCtx, cfg, 5*time.Second, echoText, transport.SendOptions{}); err == nil {
-					r.recordBotMessage(r.mgr.shutdownCtx, pid, botName, model.Part{Kind: model.PartText, Text: echoText})
+			r.mgr.wg.Go(func() {
+				if r.stillValid(expEpoch) {
+					if pid, err := r.sendText(r.mgr.shutdownCtx, cfg, 5*time.Second, echoText, transport.SendOptions{}); err == nil {
+						r.recordBotMessage(r.mgr.shutdownCtx, pid, botName, model.Part{Kind: model.PartText, Text: echoText})
+					}
 				}
 			})
 		}
@@ -2148,7 +2036,7 @@ func (r *Room) onSystemTrigger(ev model.SystemTriggerEvent) bool {
 		r.mgr.Logger.Info("skipping scheduled trigger while muted", "channel", r.ch, "schedule_id", ev.ScheduleID)
 		return false
 	}
-	if ev.Kind == "travel" && r.mgr.Policy != nil && r.mgr.Policy.IsMentionOnly(r.ch) {
+	if ev.Kind == "travel" && r.isMentionOnly() {
 		r.mgr.Logger.Info("skipping proactive travel trigger in mention-only channel", "channel", r.ch)
 		return false
 	}
@@ -2171,7 +2059,7 @@ func (r *Room) onSystemTrigger(ev model.SystemTriggerEvent) bool {
 // --- Turn Execution & Delivery ---
 
 func (r *Room) startTurn(trig triggerState) {
-	cfg, startEpoch := r.mgr.Config.Get(), r.epoch.Load()
+	cfg, startEpoch, now := r.mgr.Config.Get(), r.epoch.Load(), time.Now()
 	batch := slices.Clone(r.pendingMsgs)
 	if len(batch) == 0 {
 		batch = []model.Message{trig.msg}
@@ -2179,14 +2067,9 @@ func (r *Room) startTurn(trig triggerState) {
 	r.pendingMsgs = nil
 	seenCopy, tailEmojisCopy, lastSegID := maps.Clone(r.seenInSegment), slices.Clone(r.recentTailEmojis), r.lastSegID
 
-	trig.reactAllowed = !(trig.kind == "link" && strings.TrimSpace(cfg.LinkParser.ReactionEmojiID) != "")
-	if trig.reactAllowed && cfg.Policy.ProactiveCooldownSec > 0 && !r.lastProactiveReact.IsZero() &&
-		time.Since(r.lastProactiveReact) < time.Duration(max(cfg.Policy.ProactiveCooldownSec*15, 1200))*time.Second {
-		trig.reactAllowed = false
-	}
-	if trig.reactAllowed && trig.msg.SenderID != "" && r.lastReactByUser.has(trig.msg.SenderID, time.Now(), 45*time.Minute, false) {
-		trig.reactAllowed = false
-	}
+	trig.reactAllowed = !(trig.kind == "link" && strings.TrimSpace(cfg.LinkParser.ReactionEmojiID) != "") &&
+		!(cfg.Policy.ProactiveCooldownSec > 0 && sinceRecent(r.lastProactiveReact, now, intSec(max(cfg.Policy.ProactiveCooldownSec*15, 1200)))) &&
+		!(trig.msg.SenderID != "" && r.lastReactByUser.has(trig.msg.SenderID, now, 45*time.Minute))
 	trig.recentReactEmojis = slices.Clone(r.recentReactEmojis)
 
 	turnCtx, cancel := context.WithCancel(r.mgr.shutdownCtx)
@@ -2195,15 +2078,12 @@ func (r *Room) startTurn(trig triggerState) {
 	r.turnPhase.Store(turnPhaseGenerating)
 	r.turnCancel, r.turnTriggerKind, r.turnTriggerSender, r.turnEnqueuedAt = cancel, trig.kind, trig.msg.SenderID, trig.enqueuedAt
 	if trig.kind == "poke" {
-		r.lastPokeReply = time.Now()
+		r.lastPokeReply = now
 	}
-	r.mgr.goTrack(func() {
+	r.mgr.wg.Go(func() {
 		defer cancel()
 		out := r.runTurnWorker(turnCtx, trig, batch, startEpoch, lastSegID, seenCopy, tailEmojisCopy, cfg)
-		select {
-		case r.turnDoneCh <- out:
-		case <-r.stopCh:
-		}
+		sendOrStop(r.turnDoneCh, out, r.stopCh, nil)
 	})
 }
 
@@ -2218,7 +2098,7 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 		if out.proactiveReactEmoji != "" {
 			r.lastProactiveReact = now
 			r.lastReactByUser.set(out.proactiveReactID, now, 64, 2*time.Hour)
-			r.recentReactEmojis = appendCapped(r.recentReactEmojis, out.proactiveReactEmoji, 3)
+			r.recentReactEmojis = appendCapped(r.recentReactEmojis, 3, out.proactiveReactEmoji)
 			r.pushSystemNote(fmt.Sprintf("[系统注记: 你刚刚给 %s 的消息贴了一个「%s」QQ表情反应]", cmp.Or(strings.TrimSpace(out.proactiveReactTarget), "群友"), qqEmojiDisplayName(out.proactiveReactEmoji)), now)
 		}
 	}
@@ -2239,7 +2119,7 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 			r.recordRecentBotPhrase(phrase, now)
 		}
 		if out.tailEmoji != "" {
-			r.recentTailEmojis = appendCapped(r.recentTailEmojis, out.tailEmoji, 3)
+			r.recentTailEmojis = appendCapped(r.recentTailEmojis, 3, out.tailEmoji)
 		} else {
 			r.recentTailEmojis = nil
 		}
@@ -2251,26 +2131,23 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 		case out.trig.proactive || out.trig.kind == "nickname":
 			r.lastProactive = now
 		}
-		if r.ch.IsGroup() && out.trig.msg.SenderID != "" && out.trig.msg.SenderID != "system" {
-			r.recordRecentBotTurn(out.trig.msg.SenderID, out.advisory, now)
-		}
-		if out.trig.msg.SenderID != "" && out.trig.msg.SenderID != "system" &&
-			(isExplicitTriggerKind(out.trig.kind) || out.trig.kind == "thread") {
-			if r.threadUserID == out.trig.msg.SenderID && out.trig.kind == "thread" {
-				r.threadTurns++
-			} else {
-				r.threadUserID, r.threadTurns = out.trig.msg.SenderID, 1
+		if isHumanID(out.trig.msg.SenderID) {
+			if r.ch.IsGroup() {
+				r.recordRecentBotTurn(out.trig.msg.SenderID, out.advisory, now)
 			}
-			r.threadAdvisory, r.threadAdvisoryDomain, r.threadLastAt = out.advisory, out.advisoryDomain, now
+			if isExplicitTriggerKind(out.trig.kind) || out.trig.kind == "thread" {
+				if r.threadUserID == out.trig.msg.SenderID && out.trig.kind == "thread" {
+					r.threadTurns++
+				} else {
+					r.threadUserID, r.threadTurns = out.trig.msg.SenderID, 1
+				}
+				r.threadAdvisory, r.threadAdvisoryDomain, r.threadLastAt = out.advisory, out.advisoryDomain, now
+			}
 		}
 		return
 	}
 	if len(out.uncommittedBatch) > 0 && r.epoch.Load() == out.epoch {
-		merged := append(slices.Clone(out.uncommittedBatch), r.pendingMsgs...)
-		if len(merged) > maxPendingMsgs {
-			merged = merged[len(merged)-maxPendingMsgs:]
-		}
-		r.pendingMsgs = merged
+		r.pendingMsgs = appendCapped(slices.Clone(out.uncommittedBatch), maxPendingMsgs, r.pendingMsgs...)
 	}
 }
 
@@ -2344,7 +2221,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		return outcome
 	}
 	if closedSeg != nil {
-		r.mgr.goTrack(func() { r.mgr.summarizeClosedSegment(closedSeg) })
+		r.mgr.wg.Go(func() { r.mgr.summarizeClosedSegment(closedSeg) })
 	}
 	outcome.segID = seg.ID
 	if seg.ID != lastSegID {
@@ -2356,13 +2233,12 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 
 	var newMemberDelta []string
 	for _, m := range batch {
-		if m.FromBot || m.SenderID == "system" || m.SenderRole == "ignored_bot" || seenInSegment[m.SenderID] {
-			continue
-		}
-		seenInSegment[m.SenderID] = true
-		if r.mgr.Memory != nil {
-			if delta := r.mgr.Memory.MemberCardDelta(ctx, r.ch, m.SenderID, m.SenderName); delta != "" {
-				newMemberDelta = append(newMemberDelta, delta)
+		if !m.FromBot && isHumanID(m.SenderID) && m.SenderRole != "ignored_bot" && !seenInSegment[m.SenderID] {
+			seenInSegment[m.SenderID] = true
+			if r.mgr.Memory != nil {
+				if delta := r.mgr.Memory.MemberCardDelta(ctx, r.ch, m.SenderID, m.SenderName); delta != "" {
+					newMemberDelta = append(newMemberDelta, delta)
+				}
 			}
 		}
 	}
@@ -2376,14 +2252,13 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 	userPayload := frame.FormatUserTurnWithTriggers(batch, cfg.Location(), newMemberDelta, trigIDs, cfg.Frame.MaxBackgroundImages, cfg.Frame.MaxImagesPerRequest)
 
-	advisoryDomain := AdvisoryDomainNone
+	var advisoryDomain AdvisoryDomain
 	if cfg.Policy.Advisory.IsEnabled() {
 		advisoryDomain = DetectAdvisoryDomainWithPrev(trig.msg.TextOnly(), trig.kind, trig.inAdvisoryThread, trig.advisoryDomain)
 		for _, em := range trig.extraTriggers {
-			if advisoryDomain != AdvisoryDomainNone {
-				break
+			if advisoryDomain == AdvisoryDomainNone {
+				advisoryDomain = DetectAdvisoryDomainWithPrev(em.TextOnly(), trig.kind, false, AdvisoryDomainNone)
 			}
-			advisoryDomain = DetectAdvisoryDomainWithPrev(em.TextOnly(), trig.kind, false, AdvisoryDomainNone)
 		}
 	}
 	advisoryMode := advisoryDomain != AdvisoryDomainNone
@@ -2402,9 +2277,8 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 	out, err := r.mgr.Runner.Run(ctx, turnIn)
 	if err != nil {
-		if infer.IsContentFiltered(err) && r.mgr.Store != nil {
-			_ = r.mgr.Store.CloseSegment(ctx, seg.ID, "")
-			_ = r.mgr.Store.SetChannelActiveSegment(ctx, r.ch, 0)
+		if infer.IsContentFiltered(err) {
+			r.closeActiveSegment(ctx, seg.ID)
 			r.mgr.Logger.Warn("closed content-filtered segment to prevent sticky failure", "channel", r.ch, "segment", seg.ID)
 		}
 		if ctx.Err() == nil {
@@ -2473,9 +2347,8 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 
 	replyTo, mentionUser := SmartReplyDecoration(trig, int(r.msgCount.Load()-trig.enqMsgCnt), cfg.Policy)
-	pokeAfter := !trig.soloMonologue && !(r.mgr.Policy != nil && r.mgr.Policy.IsMentionOnly(r.ch)) &&
-		cfg.Policy.Poke.Mode != "ignore" && cfg.Policy.Poke.AfterReplyProb > 0 &&
-		trig.msg.SenderID != "" && trig.msg.SenderID != "system" && cleanRuneLen > 0 &&
+	pokeAfter := !trig.soloMonologue && !r.isMentionOnly() && cfg.Policy.Poke.Mode != "ignore" &&
+		cfg.Policy.Poke.AfterReplyProb > 0 && isHumanID(trig.msg.SenderID) && cleanRuneLen > 0 &&
 		(cfg.Policy.Poke.AfterReplyMaxChars <= 0 || cleanRuneLen <= cfg.Policy.Poke.AfterReplyMaxChars) &&
 		rand.Float64() < cfg.Policy.Poke.AfterReplyProb
 
@@ -2501,6 +2374,9 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 	var deliveryErr error
 	status, stickerDispatched := model.DeliverySent, false
 
+	addSent := func(kind, pid, text, mediaID string) {
+		sent = append(sent, model.SentItem{Kind: kind, PlatformMsgID: pid, Text: text, MediaID: mediaID, SentAt: time.Now().UnixMilli()})
+	}
 	classifyErr := func(err error) model.DeliveryStatus {
 		if errors.Is(err, transport.ErrRiskMuted) {
 			return model.DeliveryAbortedRisk
@@ -2510,10 +2386,26 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 		}
 		return model.DeliveryFailed
 	}
+	waitReady := func(delay time.Duration) bool {
+		if delay > 0 && !sleepOrCtx(ctx, delay) {
+			status = model.DeliveryPartial
+			if r.epoch.Load() != plan.Epoch {
+				status = model.DeliveryAbortedEpoch
+			}
+			return false
+		}
+		if r.epoch.Load() != plan.Epoch {
+			status = model.DeliveryAbortedEpoch
+			return false
+		}
+		_ = r.ensureSlot(ctx, cfg)
+		return true
+	}
 
 	if r.mgr.Transport != nil {
 		_ = r.mgr.Store.UpdateDelivery(ctx, delID, model.DeliverySending, nil)
 		botName, selfID, maxPerMin := r.botDisplayName(cfg), r.mgr.Transport.SelfID(), cfg.Policy.MaxMsgsPerMin
+		firstOpts := transport.SendOptions{ReplyToMsgID: plan.ReplyToMsgID, MentionUserID: plan.MentionUserID}
 
 		if r.ch.IsGroup() && maxPerMin > 0 {
 			rem, needed := r.outboundRemaining(time.Now(), maxPerMin), len(plan.Bubbles)+len(plan.DirectMedia)
@@ -2522,14 +2414,14 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 				r.mgr.Logger.Info("collapsed bubbles for rate-limit headroom", "channel", r.ch, "remaining", rem, "needed", needed)
 			}
 			if rem <= 0 {
-				_ = r.waitForOutboundSlot(ctx, maxPerMin, 15*time.Second)
+				_ = r.ensureSlot(ctx, cfg)
 			}
 		}
 
 		// 1. Send merged-forward guide card or plain text bubbles.
 		forwardDelivered := false
 		if len(plan.ForwardNodes) >= 2 && r.epoch.Load() == plan.Epoch {
-			_ = r.ensureOutboundSlot(ctx, cfg, 15*time.Second)
+			_ = r.ensureSlot(ctx, cfg)
 			fnodes := make([]transport.ForwardNode, len(plan.ForwardNodes))
 			for i, txt := range plan.ForwardNodes {
 				fnodes[i] = transport.ForwardNode{SenderID: selfID, SenderName: botName, Text: txt}
@@ -2537,50 +2429,40 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 			fpid, ferr := r.sendOutbound(ctx, cfg, 0, func(sctx context.Context) (string, error) {
 				return r.mgr.Transport.SendForward(sctx, r.ch, fnodes, ExtractGuideTitle(plan.RawText, botName))
 			})
-			if ferr == nil {
+			switch {
+			case ferr == nil:
 				forwardDelivered = true
-				sent = append(sent, model.SentItem{Kind: "forward", PlatformMsgID: fpid, Text: plan.RawText, SentAt: time.Now().UnixMilli()})
+				addSent("forward", fpid, plan.RawText, "")
 				if strings.TrimSpace(plan.ForwardLead) != "" && r.epoch.Load() == plan.Epoch {
-					opts := transport.SendOptions{ReplyToMsgID: plan.ReplyToMsgID, MentionUserID: plan.MentionUserID}
-					if lpid, lerr := r.sendText(ctx, cfg, 0, plan.ForwardLead, opts); lerr == nil {
-						sent = append(sent, model.SentItem{Kind: "text", PlatformMsgID: lpid, Text: plan.ForwardLead, SentAt: time.Now().UnixMilli()})
+					if lpid, lerr := r.sendText(ctx, cfg, 0, plan.ForwardLead, firstOpts); lerr == nil {
+						addSent("text", lpid, plan.ForwardLead, "")
 					} else if errors.Is(lerr, transport.ErrRiskMuted) {
 						deliveryErr, status = lerr, model.DeliveryAbortedRisk
 					}
 				}
 				r.recordBotMessage(ctx, fpid, botName, model.Part{Kind: model.PartText, Text: plan.RawText})
-			} else if errors.Is(ferr, transport.ErrRiskMuted) {
+			case errors.Is(ferr, transport.ErrRiskMuted):
 				deliveryErr, status, forwardDelivered = ferr, model.DeliveryAbortedRisk, true
-			} else {
+			default:
 				r.mgr.Logger.Warn("forward guide delivery failed, falling back to plain bubbles", "channel", r.ch, "err", ferr)
 			}
 		}
 
 		if !forwardDelivered {
 			for i, b := range plan.Bubbles {
-				if i > 0 && !sleepOrCtx(ctx, bubbleDelay(b, cfg.Policy.BubbleTypingDelayMax)) {
-					if r.epoch.Load() != plan.Epoch {
-						status = model.DeliveryAbortedEpoch
-					} else {
-						status = model.DeliveryPartial
-					}
-					break
+				delay, opts := time.Duration(0), firstOpts
+				if i > 0 {
+					delay, opts = bubbleDelay(b, cfg.Policy.BubbleTypingDelayMax), transport.SendOptions{}
 				}
-				if r.epoch.Load() != plan.Epoch {
-					status = model.DeliveryAbortedEpoch
+				if !waitReady(delay) {
 					break
-				}
-				_ = r.ensureOutboundSlot(ctx, cfg, 15*time.Second)
-				var opts transport.SendOptions
-				if i == 0 {
-					opts = transport.SendOptions{ReplyToMsgID: plan.ReplyToMsgID, MentionUserID: plan.MentionUserID}
 				}
 				pid, err := r.sendText(ctx, cfg, 0, b, opts)
 				if err != nil {
 					deliveryErr, status = err, classifyErr(err)
 					break
 				}
-				sent = append(sent, model.SentItem{Kind: "text", PlatformMsgID: pid, Text: b, SentAt: time.Now().UnixMilli()})
+				addSent("text", pid, b, "")
 				r.recordBotMessage(ctx, pid, botName, model.Part{Kind: model.PartText, Text: b})
 			}
 		}
@@ -2589,15 +2471,13 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 		if status == model.DeliverySent {
 			retention := time.Duration(cfg.Frame.MediaRetentionHours) * time.Hour
 			for di, dm := range plan.DirectMedia {
-				if (len(sent) > 0 || di > 0) && !sleepOrCtx(ctx, 400*time.Millisecond) {
-					status = model.DeliveryPartial
+				var delay time.Duration
+				if len(sent) > 0 || di > 0 {
+					delay = 400 * time.Millisecond
+				}
+				if !waitReady(delay) {
 					break
 				}
-				if r.epoch.Load() != plan.Epoch {
-					status = model.DeliveryAbortedEpoch
-					break
-				}
-				_ = r.ensureOutboundSlot(ctx, cfg, 15*time.Second)
 				pid, err := r.sendImage(ctx, cfg, 0, dm.Data, dm.MimeType, transport.SendOptions{})
 				if err != nil {
 					deliveryErr, status = err, classifyErr(err)
@@ -2609,7 +2489,7 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 						mediaID, sha, mime = asset.MediaID, asset.SHA256, asset.MimeType
 					}
 				}
-				sent = append(sent, model.SentItem{Kind: "image", PlatformMsgID: pid, MediaID: mediaID, SentAt: time.Now().UnixMilli()})
+				addSent("image", pid, "", mediaID)
 				r.recordBotMessage(ctx, pid, botName, model.Part{Kind: model.PartImage, MediaID: mediaID, SHA256: sha, MimeType: mime, Text: dm.Caption})
 			}
 		}
@@ -2623,19 +2503,21 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 				sCtx, sCancel := context.WithTimeout(ctx, 6*time.Second)
 				hit, serr := r.mgr.Stickers.PickOne(sCtx, sticker.SearchOptions{ChannelID: r.ch, Query: plan.StickerIntent, ContextQuery: ctxQ})
 				sCancel()
-				if serr != nil || hit == nil {
+				switch {
+				case serr != nil || hit == nil:
 					deliveryErr, status = cmp.Or(serr, errors.New("sticker: no matching sticker found")), model.DeliveryFailed
-				} else if r.epoch.Load() != plan.Epoch {
-					status = model.DeliveryAbortedEpoch
-				} else if raw, rerr := r.mgr.Stickers.ReadStickerFile(hit.Sticker); rerr != nil {
-					deliveryErr, status = rerr, model.DeliveryFailed
-				} else {
-					_ = r.ensureOutboundSlot(ctx, cfg, 15*time.Second)
-					if pid, ierr := r.sendStickerImage(ctx, cfg, hit.Sticker, raw, plan.StickerIntent, botName, 12*time.Second); ierr != nil {
-						deliveryErr, status = ierr, classifyErr(ierr)
-					} else {
-						_ = r.mgr.Store.RecordStickerUse(ctx, r.ch, hit.Sticker.StickerID)
-						sent = append(sent, model.SentItem{Kind: "sticker", PlatformMsgID: pid, Text: "[sticker:" + hit.Sticker.StickerID + "]", SentAt: time.Now().UnixMilli()})
+				case !waitReady(0):
+				default:
+					raw, err := r.mgr.Stickers.ReadStickerFile(hit.Sticker)
+					if err == nil {
+						var pid string
+						if pid, err = r.sendStickerImage(ctx, cfg, hit.Sticker, raw, plan.StickerIntent, botName, 12*time.Second); err == nil {
+							_ = r.mgr.Store.RecordStickerUse(ctx, r.ch, hit.Sticker.StickerID)
+							addSent("sticker", pid, "[sticker:"+hit.Sticker.StickerID+"]", "")
+						}
+					}
+					if err != nil {
+						deliveryErr, status = err, classifyErr(err)
 					}
 				}
 			} else {
@@ -2645,7 +2527,7 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 					if !hasPrecedingText {
 						return true, nil
 					}
-					if !sleepOrCtx(sctx, time.Duration((0.35+rand.Float64()*0.65)*float64(time.Second))) {
+					if !sleepOrCtx(sctx, secDur(0.35+rand.Float64()*0.65)) {
 						return false, sctx.Err()
 					}
 					if r.epoch.Load() != plan.Epoch {
@@ -2658,45 +2540,36 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 
 		// 4. Optional playful poke after concise reply.
 		if status == model.DeliverySent && plan.PokeAfterReply && plan.TriggerUserID != "" {
-			delay := time.Duration(cfg.Policy.Poke.AfterReplyDelaySec * float64(time.Second))
-			if delay <= 0 {
-				delay = 500 * time.Millisecond
-			}
-			r.schedulePoke(plan.TriggerUserID, delay, plan.Epoch)
+			r.schedulePoke(plan.TriggerUserID, cmp.Or(secDur(max(cfg.Policy.Poke.AfterReplyDelaySec, 0)), 500*time.Millisecond), plan.Epoch)
 		}
 	}
 
 	_ = r.mgr.Store.UpdateDelivery(ctx, delID, status, sent)
-	if status == model.DeliverySent && r.consecRiskHits.Load() > 0 {
-		if last := r.lastRiskAtNano.Load(); last > 0 && time.Since(time.Unix(0, last)) > 5*time.Minute {
-			r.consecRiskHits.Store(0)
-		}
+	if status == model.DeliverySent && r.consecRiskHits.Load() > 0 && r.lastRiskAtNano.Load() > 0 && time.Since(time.Unix(0, r.lastRiskAtNano.Load())) > 5*time.Minute {
+		r.consecRiskHits.Store(0)
 	}
 	r.logTurnDelivered(seg.ID, trig.kind, plan, status, stats, len(sent), deliveryErr)
 
 	// Invariant (SPEC §3): ONLY delivered turns enter the FrozenFrame timeline and commit deferred trims.
-	if len(sent) > 0 || stickerDispatched || r.mgr.Transport == nil {
-		if contentFilterRecovered {
-			if r.mgr.Store != nil {
-				_ = r.mgr.Store.CloseSegment(ctx, seg.ID, "")
-				_ = r.mgr.Store.SetChannelActiveSegment(ctx, r.ch, 0)
-			}
-			r.mgr.Logger.Warn("rotated poisoned segment after content-filter recovery", "channel", r.ch, "segment", seg.ID)
-			return true
-		}
-		if status != model.DeliverySent && len(newFrames) > 0 && newFrames[len(newFrames)-1].Role == "assistant" {
-			var parts []string
-			for _, s := range sent {
-				if s.Text != "" {
-					parts = append(parts, s.Text)
-				}
-			}
-			newFrames[len(newFrames)-1].Text = strings.Join(parts, "\n")
-		}
-		_ = r.mgr.Frames.AppendFrozenFramesWithTrim(ctx, seg, trimUpToIdx, newFrames...)
+	if len(sent) == 0 && !stickerDispatched && r.mgr.Transport != nil {
+		return false
+	}
+	if contentFilterRecovered {
+		r.closeActiveSegment(ctx, seg.ID)
+		r.mgr.Logger.Warn("rotated poisoned segment after content-filter recovery", "channel", r.ch, "segment", seg.ID)
 		return true
 	}
-	return false
+	if status != model.DeliverySent && len(newFrames) > 0 && newFrames[len(newFrames)-1].Role == "assistant" {
+		var parts []string
+		for _, s := range sent {
+			if s.Text != "" {
+				parts = append(parts, s.Text)
+			}
+		}
+		newFrames[len(newFrames)-1].Text = strings.Join(parts, "\n")
+	}
+	_ = r.mgr.Frames.AppendFrozenFramesWithTrim(ctx, seg, trimUpToIdx, newFrames...)
+	return true
 }
 
 func (r *Room) logTurnDelivered(segID int64, trigKind string, plan model.TurnPlan, status model.DeliveryStatus, stats agent.TurnStats, sentCount int, deliveryErr error) {
@@ -2752,11 +2625,7 @@ func buildEphemeralHint(trig triggerState, advisoryDomain AdvisoryDomain) string
 		hint = "[提示: 这是续聊且对方回复很简短，若已自然收尾可直接输出 [[skip]] 闭嘴，或只输出 [[sticker: 情绪]] 纯发表情包，不必硬接文字。]"
 	}
 	if len(trig.extraTriggers) > 0 {
-		multiNote := "[提示: 本轮有两位及以上群友同时找你（均列在 [当前触发消息] 中），请顺手分别简短回应各自的问题，别漏掉前一位。]"
-		if hint != "" {
-			return hint + "\n" + multiNote
-		}
-		return multiNote
+		return strings.TrimPrefix(hint+"\n[提示: 本轮有两位及以上群友同时找你（均列在 [当前触发消息] 中），请顺手分别简短回应各自的问题，别漏掉前一位。]", "\n")
 	}
 	return hint
 }
@@ -2912,7 +2781,7 @@ func (m *Manager) summarizeClosedSegment(seg *store.SegmentRecord) {
 	}
 	role, distillTimeout := "fast", 60*time.Second
 	if cfg := m.Config.Get(); cfg != nil && cfg.Models.Distill.IsEnabled() && (m.Hub == nil || !m.Hub.IsCircuitOpen("distill")) {
-		role, distillTimeout = "distill", time.Duration(cmp.Or(max(cfg.Models.Distill.TimeoutSec, 0), 180))*time.Second
+		role, distillTimeout = "distill", intSec(cmp.Or(max(cfg.Models.Distill.TimeoutSec, 0), 180))
 	}
 	endTS := seg.LastActiveAt
 	if endTS.Before(seg.CreatedAt) {
@@ -2930,16 +2799,15 @@ func (m *Manager) summarizeClosedSegment(seg *store.SegmentRecord) {
 		_, err := m.Memory.DistillWindow(dCtx, seg.ChannelID, segMsgs, r)
 		return err
 	}
-	derr := runDistill(role, distillTimeout)
-	if derr != nil && role == "distill" && m.shutdownCtx.Err() == nil {
-		if fbErr := runDistill("fast", 60*time.Second); fbErr == nil {
-			m.Logger.Info("online segment distill fell back to fast", "channel", seg.ChannelID, "segment", seg.ID, "distill_err", derr)
-			return
-		} else {
-			derr = fmt.Errorf("distill: %w; fast fallback: %v", derr, fbErr)
+	if derr := runDistill(role, distillTimeout); derr != nil {
+		if role == "distill" && m.shutdownCtx.Err() == nil {
+			if fbErr := runDistill("fast", 60*time.Second); fbErr == nil {
+				m.Logger.Info("online segment distill fell back to fast", "channel", seg.ChannelID, "segment", seg.ID, "distill_err", derr)
+				return
+			} else {
+				derr = fmt.Errorf("distill: %w; fast fallback: %v", derr, fbErr)
+			}
 		}
-	}
-	if derr != nil {
 		m.Logger.Warn("online segment distill failed", "channel", seg.ChannelID, "segment", seg.ID, "role", role, "err", derr)
 	}
 }
@@ -3018,7 +2886,7 @@ func (r *Room) enrichInboundEvent(ctx context.Context, msg *model.Message) {
 }
 
 func (r *Room) countRecentSoloTurns(userID string, now time.Time) int {
-	if userID == "" || userID == "system" {
+	if !isHumanID(userID) {
 		return 0
 	}
 	r.recentBotTurns = pruneWindow(r.recentBotTurns, now.Add(-3*time.Minute), func(s botTurnStamp) time.Time { return s.at })
@@ -3033,10 +2901,9 @@ func (r *Room) countRecentSoloTurns(userID string, now time.Time) int {
 }
 
 func (r *Room) recordRecentBotTurn(userID string, advisory bool, now time.Time) {
-	if userID == "" || userID == "system" {
-		return
+	if isHumanID(userID) {
+		r.recentBotTurns = appendCapped(pruneWindow(r.recentBotTurns, now.Add(-3*time.Minute), func(s botTurnStamp) time.Time { return s.at }), 16, botTurnStamp{userID: userID, at: now, advisory: advisory})
 	}
-	r.recentBotTurns = appendCapped(pruneWindow(r.recentBotTurns, now.Add(-3*time.Minute), func(s botTurnStamp) time.Time { return s.at }), botTurnStamp{userID: userID, at: now, advisory: advisory}, 16)
 }
 
 func (r *Room) recordRecentBotPhrase(phrase string, now time.Time) {
@@ -3044,7 +2911,7 @@ func (r *Room) recordRecentBotPhrase(phrase string, now time.Time) {
 }
 
 func (r *Room) isRecentBotPhrase(phrase string, now time.Time) bool {
-	return r.recentBotPhrases.has(strings.ToLower(strings.TrimSpace(phrase)), now, 2*time.Minute, true)
+	return r.recentBotPhrases.has(strings.ToLower(strings.TrimSpace(phrase)), now, 2*time.Minute)
 }
 
 func (r *Room) maybeSupersedeInFlightTurn(senderID, newTrigKind string, now time.Time) {
@@ -3054,7 +2921,7 @@ func (r *Room) maybeSupersedeInFlightTurn(senderID, newTrigKind string, now time
 	}
 	supersedeImplicit := r.turnTriggerKind == "thread" || r.turnTriggerKind == "proactive"
 	supersedeRapidExplicit := (r.turnTriggerKind == "mention" || r.turnTriggerKind == "reply") &&
-		!r.turnEnqueuedAt.IsZero() && now.Sub(r.turnEnqueuedAt) <= 10*time.Second && r.turnSuperseded < 1
+		sinceRecent(r.turnEnqueuedAt, now, 10*time.Second) && r.turnSuperseded < 1
 	if (supersedeImplicit || supersedeRapidExplicit) && r.turnPhase.CompareAndSwap(turnPhaseGenerating, turnPhaseCancelling) {
 		if supersedeRapidExplicit {
 			r.turnSuperseded++
@@ -3067,15 +2934,15 @@ func (r *Room) dispatchLightPokeResponse(msg *model.Message, cfg *config.Config)
 	if r.mgr.Transport == nil || msg == nil {
 		return
 	}
-	expEpoch := r.epoch.Load()
-	if r.mgr.Stickers != nil && cfg.Sticker.Enabled && r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin) >= 2 && rand.Float64() < 0.65 {
+	expEpoch, now := r.epoch.Load(), time.Now()
+	if r.mgr.Stickers != nil && cfg.Sticker.Enabled && r.outboundRemaining(now, cfg.Policy.MaxMsgsPerMin) >= 2 && rand.Float64() < 0.65 {
 		intents := []string{"无语叹气 别戳了", "气鼓鼓 哈气", "摊手摆烂 懒得理你", "暗中观察 嫌弃"}
 		r.dispatchStickerAsync(expEpoch, intents[rand.Intn(len(intents))], "[戳了你]", cfg, nil)
 		return
 	}
-	if r.lastReversePoke.IsZero() || time.Since(r.lastReversePoke) >= 10*time.Second {
-		r.lastReversePoke = time.Now()
-		r.schedulePoke(msg.SenderID, time.Duration((0.8+rand.Float64()*1.2)*float64(time.Second)), expEpoch)
+	if !sinceRecent(r.lastReversePoke, now, 10*time.Second) {
+		r.lastReversePoke = now
+		r.schedulePoke(msg.SenderID, secDur(0.8+rand.Float64()*1.2), expEpoch)
 	}
 }
 
@@ -3146,85 +3013,57 @@ func softenCasualPunctuationLine(s string) string {
 }
 
 // SmartReplyDecoration omits quote/@ when directly below target, quotes when displaced, never quotes pokes.
-func SmartReplyDecoration(trig triggerState, msgsSinceTrigger int, pol config.PolicyConfig) (replyToMsgID, mentionUserID string) {
-	if !pol.SmartReplyDecoration {
-		return trig.msg.PlatformMsgID, ""
-	}
-	if trig.kind == "poke" || trig.kind == "poke_bystander" || trig.kind == "cron" || trig.kind == "dm" || msgsSinceTrigger <= 0 {
+func SmartReplyDecoration(trig triggerState, msgsSinceTrigger int, pol config.PolicyConfig) (string, string) {
+	if pol.SmartReplyDecoration && (msgsSinceTrigger <= 0 || trig.kind == "poke" || trig.kind == "poke_bystander" || trig.kind == "cron" || trig.kind == "dm") {
 		return "", ""
 	}
 	return trig.msg.PlatformMsgID, ""
 }
 
 func bubbleDelay(bubble string, maxSec float64) time.Duration {
-	if maxSec <= 0 {
-		maxSec = 1.4
-	}
 	sec := (0.35 + float64(len([]rune(bubble)))*0.035) * (0.7 + rand.Float64()*0.6)
-	return time.Duration(min(max(sec, 0.25), maxSec) * float64(time.Second))
+	return secDur(min(max(sec, 0.25), cmp.Or(max(maxSec, 0), 1.4)))
 }
 
 func containsMarkdownTable(s string) bool { return util.ContainsAny(s, "|---", "| ---", "|:---") }
 
 func uniqueSenders(msgs []model.Message) []string {
-	seen := make(map[string]struct{})
 	var out []string
 	for _, m := range msgs {
-		if m.FromBot || m.SenderID == "" || m.SenderID == "system" || m.SenderRole == "ignored_bot" {
-			continue
-		}
-		if _, ok := seen[m.SenderID]; !ok {
-			seen[m.SenderID] = struct{}{}
+		if !m.FromBot && isHumanID(m.SenderID) && m.SenderRole != "ignored_bot" && !slices.Contains(out, m.SenderID) {
 			out = append(out, m.SenderID)
 		}
 	}
 	return out
 }
 
-func (r *Room) cacheStickerBlob(st model.Sticker, raw []byte, fallbackMime string) (string, string) {
-	if r.mgr.Store != nil && r.mgr.Store.Blobs() != nil && len(raw) > 0 {
-		if blob, err := r.mgr.Store.Blobs().PutImage(raw); err == nil && blob.SHA256 != "" {
-			return blob.SHA256, blob.MimeType
-		}
-	}
-	return st.SHA256, fallbackMime
-}
-
-func formatStickerL0Text(st model.Sticker, intent string) string {
-	if desc := cmp.Or(strings.TrimSpace(st.IntentText), strings.TrimSpace(intent), strings.TrimSpace(st.ContentText)); desc != "" {
-		return fmt.Sprintf("[表情包: %s | sticker:%s]", util.ClipSingleLine(desc, 24), st.StickerID)
-	}
-	return "[sticker:" + st.StickerID + "]"
+var nonTextKindLabels = map[model.PartKind]string{
+	model.PartForward: "[合并转发]", model.PartAudio: "[语音]", model.PartVideo: "[视频]",
 }
 
 func summarizeNonTextParts(parts []model.Part) string {
 	var items []string
 	for _, p := range parts {
+		s := nonTextKindLabels[p.Kind]
 		switch p.Kind {
 		case model.PartImage:
-			if t := strings.TrimSpace(p.Text); t != "" {
-				items = append(items, t)
-			} else if p.MediaID != "" {
-				items = append(items, fmt.Sprintf("[图片 media_id=%s]", p.MediaID))
-			} else {
-				items = append(items, "[图片]")
-			}
-		case model.PartForward:
-			items = append(items, "[合并转发]")
-		case model.PartAudio:
-			items = append(items, "[语音]")
-		case model.PartVideo:
-			items = append(items, "[视频]")
-		case model.PartFile:
-			items = append(items, cmp.Or(func() string {
-				if p.Title != "" {
-					return "[文件: " + p.Title + "]"
+			if s = strings.TrimSpace(p.Text); s == "" {
+				if p.MediaID != "" {
+					s = fmt.Sprintf("[图片 media_id=%s]", p.MediaID)
+				} else {
+					s = "[图片]"
 				}
-				return ""
-			}(), "[文件]"))
+			}
+		case model.PartFile:
+			s = "[文件]"
+			if p.Title != "" {
+				s = "[文件: " + p.Title + "]"
+			}
 		}
-		if len(items) >= 2 {
-			break
+		if s != "" {
+			if items = append(items, s); len(items) >= 2 {
+				break
+			}
 		}
 	}
 	return strings.Join(items, " ")
@@ -3262,10 +3101,7 @@ func qqEmojiDisplayName(id string) string {
 
 func normalizeQQEmojiID(raw string) string {
 	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) == -1 {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) == -1 {
 		return s
 	}
 	return qqEmojiAliases[strings.ToLower(s)]
@@ -3277,12 +3113,9 @@ func isDismissalPhrase(s string) bool {
 		return false
 	}
 	clean := strings.TrimRight(trimmed, "。！!？?~～，, ")
-	if slices.Contains(dismissalExact, clean) {
-		return true
-	}
-	return len([]rune(clean)) <= 10 &&
+	return slices.Contains(dismissalExact, clean) || (len([]rune(clean)) <= 10 &&
 		(slices.ContainsFunc(dismissalPrefixes, func(p string) bool { return strings.HasPrefix(clean, p) }) ||
-			slices.ContainsFunc(dismissalSuffixes, func(sf string) bool { return strings.HasSuffix(clean, sf) }))
+			slices.ContainsFunc(dismissalSuffixes, func(sf string) bool { return strings.HasSuffix(clean, sf) })))
 }
 
 func isBotComplaintPhrase(s string, hitNickname, recentlyEngaged bool) bool {
@@ -3297,11 +3130,10 @@ func isBotComplaintPhrase(s string, hitNickname, recentlyEngaged bool) bool {
 }
 
 func stripURLsForDedup(s string) string {
-	kept := slices.DeleteFunc(strings.Fields(s), func(f string) bool {
+	return strings.Join(slices.DeleteFunc(strings.Fields(s), func(f string) bool {
 		low := strings.ToLower(f)
 		return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
-	})
-	return strings.Join(kept, " ")
+	}), " ")
 }
 
 func cardCoversGenericSummary(cardText, resSummary string) bool {
@@ -3337,10 +3169,7 @@ func hasSubstantiveRecall(msg *model.Message) bool {
 
 func hasRichMediaPart(msg model.Message) bool {
 	return slices.ContainsFunc(msg.Parts, func(p model.Part) bool {
-		switch p.Kind {
-		case model.PartImage, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink:
-			return true
-		}
-		return false
+		return p.Kind == model.PartImage || p.Kind == model.PartAudio || p.Kind == model.PartCard ||
+			p.Kind == model.PartFile || p.Kind == model.PartForward || p.Kind == model.PartLink
 	})
 }

@@ -65,22 +65,23 @@ func DetectAdvisoryDomainWithPrev(text, trigKind string, inAdvisoryThread bool, 
 		return AdvisoryDomainNone
 	}
 	runeLen, low := len([]rune(clean)), strings.ToLower(clean)
-	if inAdvisoryThread && trigKind != "dm" {
-		if dom := detectFreshAdvisoryDomain(clean, low, runeLen); dom != AdvisoryDomainNone {
-			if dom == AdvisoryDomainGeneral && prevDomain == AdvisoryDomainTravel && !util.ContainsAny(low, nonTravelDomainKeywords...) {
-				return AdvisoryDomainTravel
-			}
-			return dom
-		}
-		if runeLen >= 4 && (util.ContainsAny(low, advisoryFollowupHints...) || (runeLen >= 6 && strings.ContainsAny(clean, "?？"))) {
-			if prevDomain == AdvisoryDomainTravel || util.ContainsAny(low, travelTopicKeywords...) {
-				return AdvisoryDomainTravel
-			}
-			return AdvisoryDomainGeneral
-		}
-		return AdvisoryDomainNone
+	dom := detectFreshAdvisoryDomain(clean, low, runeLen)
+	if !inAdvisoryThread || trigKind == "dm" {
+		return dom
 	}
-	return detectFreshAdvisoryDomain(clean, low, runeLen)
+	if dom == AdvisoryDomainGeneral && prevDomain == AdvisoryDomainTravel && !util.ContainsAny(low, nonTravelDomainKeywords...) {
+		return AdvisoryDomainTravel
+	}
+	if dom != AdvisoryDomainNone {
+		return dom
+	}
+	if runeLen >= 4 && (util.ContainsAny(low, advisoryFollowupHints...) || (runeLen >= 6 && strings.ContainsAny(clean, "?？"))) {
+		if prevDomain == AdvisoryDomainTravel || util.ContainsAny(low, travelTopicKeywords...) {
+			return AdvisoryDomainTravel
+		}
+		return AdvisoryDomainGeneral
+	}
+	return AdvisoryDomainNone
 }
 
 func detectFreshAdvisoryDomain(clean, low string, runeLen int) AdvisoryDomain {
@@ -93,17 +94,15 @@ func detectFreshAdvisoryDomain(clean, low string, runeLen int) AdvisoryDomain {
 		(hasTravelTopic && (util.ContainsAny(low, travelAskCues...) || advisoryChoiceRe.MatchString(clean)))) {
 		return AdvisoryDomainTravel
 	}
-	matched := util.ContainsAny(low, advisoryStrongKeywords...) ||
-		advisoryChoiceRe.MatchString(clean) ||
+	if util.ContainsAny(low, advisoryStrongKeywords...) || advisoryChoiceRe.MatchString(clean) ||
 		(util.ContainsAny(low, factVerifyTopicKeywords...) && util.ContainsAny(low, factVerifyAskCues...)) ||
-		(runeLen >= 22 && strings.ContainsAny(clean, "?？") && util.ContainsAny(low, longAskCues...))
-	if !matched {
-		return AdvisoryDomainNone
+		(runeLen >= 22 && strings.ContainsAny(clean, "?？") && util.ContainsAny(low, longAskCues...)) {
+		if hasTravelTopic {
+			return AdvisoryDomainTravel
+		}
+		return AdvisoryDomainGeneral
 	}
-	if hasTravelTopic {
-		return AdvisoryDomainTravel
-	}
-	return AdvisoryDomainGeneral
+	return AdvisoryDomainNone
 }
 
 // SanitizeReplyMarkdown strips raw Markdown syntax, unescapes stray literal `\n` sequences,
@@ -116,22 +115,27 @@ func SanitizeReplyMarkdown(text string) string {
 	outLines := make([]string, 0, len(lines))
 	inCode := false
 	for _, rawLine := range lines {
-		if strings.HasPrefix(strings.TrimSpace(rawLine), "```") {
-			inCode = !inCode
-			outLines = append(outLines, rawLine)
-			continue
-		}
-		if inCode {
+		if isFence := strings.HasPrefix(strings.TrimSpace(rawLine), "```"); isFence || inCode {
+			if isFence {
+				inCode = !inCode
+			}
 			outLines = append(outLines, rawLine)
 			continue
 		}
 		for _, ln := range strings.Split(unescapeLiteralNewlines(rawLine), "\n") {
-			var keep bool
-			if ln, keep = stripLeakedTranscript(ln); !keep {
-				continue
+			rest, stripped := "", false
+			if m := leakedTranscriptLineRe.FindStringSubmatch(ln); len(m) == 2 {
+				rest, stripped = strings.TrimSpace(m[1]), true
+			} else if m := leakedShortTranscriptLineRe.FindStringSubmatch(ln); len(m) == 3 && !slices.Contains(scheduleLabels, strings.TrimSpace(m[1])) {
+				rest, stripped = strings.TrimSpace(m[2]), true
 			}
-			ln = leakedBracketMentionRe.ReplaceAllString(ln, "")
-			if leakedMetaSkipLineRe.MatchString(strings.TrimSpace(ln)) {
+			if stripped {
+				if rest == "" || leakedSyntheticEventRe.MatchString(rest) {
+					continue
+				}
+				ln = rest
+			}
+			if ln = leakedBracketMentionRe.ReplaceAllString(ln, ""); leakedMetaSkipLineRe.MatchString(strings.TrimSpace(ln)) {
 				continue
 			}
 			if m := mdHeadingLineRe.FindStringSubmatch(ln); len(m) == 2 {
@@ -143,30 +147,13 @@ func SanitizeReplyMarkdown(text string) string {
 					continue
 				}
 			}
-			clean := mdBoldRe.ReplaceAllString(mdQuoteLineRe.ReplaceAllString(ln, ""), "$1")
-			outLines = append(outLines, mdUnderscoreRe.ReplaceAllString(clean, "$1"))
+			outLines = append(outLines, mdUnderscoreRe.ReplaceAllString(mdBoldRe.ReplaceAllString(mdQuoteLineRe.ReplaceAllString(ln, ""), "$1"), "$1"))
 		}
 	}
-	res := strings.TrimSpace(strings.Join(outLines, "\n"))
-	if res == "" || emptyBracketOnlyRe.MatchString(res) {
-		return ""
+	if res := strings.TrimSpace(strings.Join(outLines, "\n")); res != "" && !emptyBracketOnlyRe.MatchString(res) {
+		return res
 	}
-	return res
-}
-
-func stripLeakedTranscript(ln string) (string, bool) {
-	var rest string
-	if m := leakedTranscriptLineRe.FindStringSubmatch(ln); len(m) == 2 {
-		rest = strings.TrimSpace(m[1])
-	} else if m := leakedShortTranscriptLineRe.FindStringSubmatch(ln); len(m) == 3 && !slices.Contains(scheduleLabels, strings.TrimSpace(m[1])) {
-		rest = strings.TrimSpace(m[2])
-	} else {
-		return ln, true
-	}
-	if rest == "" || leakedSyntheticEventRe.MatchString(rest) {
-		return "", false
-	}
-	return rest, true
+	return ""
 }
 
 func unescapeLiteralNewlines(line string) string {
@@ -177,20 +164,18 @@ func unescapeLiteralNewlines(line string) string {
 	b.Grow(len(line))
 	inBacktick := false
 	for i := 0; i < len(line); i++ {
-		ch := line[i]
-		if ch == '`' {
+		if ch := line[i]; ch == '`' {
 			inBacktick = !inBacktick
-		} else if !inBacktick && ch == '\\' && i+1 < len(line) && line[i+1] == 'n' {
-			isEscaped := i > 0 && line[i-1] == '\\'
-			isDrivePath := i >= 2 && line[i-1] == ':' && ((line[i-2] >= 'A' && line[i-2] <= 'Z') || (line[i-2] >= 'a' && line[i-2] <= 'z'))
-			isWinSeg := i+2 < len(line) && line[i+2] >= 'a' && line[i+2] <= 'z' && strings.ContainsRune(line[i+2:], '\\')
-			if !isEscaped && !isDrivePath && !isWinSeg {
-				b.WriteByte('\n')
-				i++
-				continue
-			}
+			b.WriteByte(ch)
+		} else if !inBacktick && ch == '\\' && i+1 < len(line) && line[i+1] == 'n' &&
+			!(i > 0 && line[i-1] == '\\') &&
+			!(i >= 2 && line[i-1] == ':' && ((line[i-2] >= 'A' && line[i-2] <= 'Z') || (line[i-2] >= 'a' && line[i-2] <= 'z'))) &&
+			!(i+2 < len(line) && line[i+2] >= 'a' && line[i+2] <= 'z' && strings.ContainsRune(line[i+2:], '\\')) {
+			b.WriteByte('\n')
+			i++
+		} else {
+			b.WriteByte(ch)
 		}
-		b.WriteByte(ch)
 	}
 	return b.String()
 }
@@ -202,8 +187,7 @@ func ExtractGuideTitle(text, botName string) string {
 	for _, ln := range lines {
 		if rest, ok := strings.CutPrefix(ln, "【"); ok {
 			if cand, _, ok := strings.Cut(rest, "】"); ok {
-				cand = strings.TrimSpace(cand)
-				if n := len([]rune(cand)); n >= 4 && n <= 18 && !strings.HasPrefix(cand, "避坑") && !strings.HasPrefix(cand, "注意") {
+				if cand = strings.TrimSpace(cand); len([]rune(cand)) >= 4 && len([]rune(cand)) <= 18 && !strings.HasPrefix(cand, "避坑") && !strings.HasPrefix(cand, "注意") {
 					return botName + " · " + cand
 				}
 			}
@@ -230,9 +214,6 @@ func IsStructuredReply(text string) bool {
 		return true
 	}
 	lines := nonEmptyLines(text)
-	if len(lines) < 2 {
-		return false
-	}
 	hits := 0
 	for _, line := range lines {
 		if structuredLineRe.MatchString(line) {
@@ -247,16 +228,9 @@ func BuildForwardGuide(text, botName, botID string) (leadIn string, nodes []tran
 	if text = SanitizeReplyMarkdown(text); text == "" {
 		return "", nil
 	}
-	botName = cmp.Or(strings.TrimSpace(botName), "fatfish")
-	sections := splitGuideSections(text)
-	if len(sections) == 0 {
-		return "", nil
-	}
-	if first := nonEmptyLines(sections[0]); len(first) > 0 {
-		leadIn = util.ClipRunes(first[0], 85) + "\n（详细攻略整理在上面转发卡片里了，点开看）"
-	} else {
-		leadIn = "详细攻略整理在上面转发卡片里了，点开看"
-	}
+	botName, sections := cmp.Or(strings.TrimSpace(botName), "fatfish"), splitGuideSections(text)
+	firstLine, _, _ := strings.Cut(sections[0], "\n")
+	leadIn = util.ClipRunes(strings.TrimSpace(firstLine), 85) + "\n（详细攻略整理在上面转发卡片里了，点开看）"
 	if len(sections) > 10 {
 		sections = append(sections[:9], strings.Join(sections[9:], "\n\n"))
 	}
@@ -280,8 +254,7 @@ func splitGuideSections(text string) []string {
 		isHeading := strings.HasPrefix(ln, "【") || strings.HasPrefix(ln, "避坑") ||
 			strings.HasPrefix(ln, "总结") || strings.HasPrefix(ln, "注意") || structuredLineRe.MatchString(ln)
 		if i > 0 && isHeading && len(cur) > 0 && len([]rune(strings.Join(cur, "\n"))) >= 45 {
-			groups = append(groups, strings.Join(cur, "\n"))
-			cur = nil
+			groups, cur = append(groups, strings.Join(cur, "\n")), nil
 		}
 		cur = append(cur, ln)
 	}

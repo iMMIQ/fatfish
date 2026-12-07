@@ -1,16 +1,11 @@
 package tool
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"image"
-	"image/color"
-	"image/draw"
-	"image/png"
 	"strings"
 
-	"golang.org/x/image/font"
+	"github.com/iMMIQ/fatfish/internal/svgrender"
 )
 
 // CardSection defines one headed block inside a rendered guide/itinerary card.
@@ -22,14 +17,18 @@ type CardSection struct {
 // RenderStats summarizes what was actually rendered into a table/card PNG so the
 // calling LLM gets accurate feedback (and knows immediately if content was truncated).
 type RenderStats struct {
-	Sections  int
-	Items     int
-	Rows      int
-	Cols      int
-	Truncated bool
+	Sections, Items, Rows, Cols int
+	Truncated                   bool
 }
 
-// RenderTableWithStats renders a comparison table PNG and returns rendering statistics.
+func firstLine(s string, maxPx float64, fs int) string {
+	if ls, _ := svgrender.WrapText(s, maxPx, fs, 1); len(ls) > 0 {
+		return ls[0]
+	}
+	return ""
+}
+
+// RenderTableWithStats renders a comparison table PNG via SVG and returns rendering statistics.
 func (c *ChartRenderer) RenderTableWithStats(title, subtitle string, headers []string, rows [][]string, highlightCol int) ([]byte, RenderStats, error) {
 	var stats RenderStats
 	if len(headers) == 0 {
@@ -39,432 +38,203 @@ func (c *ChartRenderer) RenderTableWithStats(title, subtitle string, headers []s
 		return nil, stats, errors.New("chart.table: rows must be non-empty")
 	}
 	if len(headers) > 7 {
-		headers = headers[:7]
-		stats.Truncated = true
+		headers, stats.Truncated = headers[:7], true
 	}
 	if len(rows) > 25 {
-		rows = rows[:25]
-		stats.Truncated = true
+		rows, stats.Truncated = rows[:25], true
 	}
 
-	title = c.sanitizeText(title)
-	subtitle = c.sanitizeText(subtitle)
-
-	titleFace, err := c.newFace(23)
-	if err != nil {
-		return nil, stats, err
-	}
-	defer titleFace.Close()
-	subFace, err := c.newFace(13.5)
-	if err != nil {
-		return nil, stats, err
-	}
-	defer subFace.Close()
-	headFace, err := c.newFace(14.5)
-	if err != nil {
-		return nil, stats, err
-	}
-	defer headFace.Close()
-	bodyFace, err := c.newFace(13.5)
-	if err != nil {
-		return nil, stats, err
-	}
-	defer bodyFace.Close()
-
-	const (
-		outerPad = 28
-		cellPadX = 14
-		cellPadY = 10
-		lineH    = 21
-		headH    = 42
-	)
+	title, subtitle = c.sanitizeText(title), c.sanitizeText(subtitle)
+	const outerPad, cellPadX, cellPadY, lineH = 28, 14, 10, 21
 	nCols := len(headers)
 	stats.Cols = nCols
-	tableW := 880
-	if nCols >= 5 {
-		tableW = 980
-	}
+	tableW := pick(nCols >= 5, 980, 880)
 	W := tableW + outerPad*2
 
-	// Allocate column widths: first label column slightly narrower when >= 3 columns.
 	colW := make([]int, nCols)
-	if nCols == 1 {
+	switch nCols {
+	case 1:
 		colW[0] = tableW
-	} else if nCols == 2 {
-		colW[0] = tableW / 3
-		colW[1] = tableW - colW[0]
-	} else {
-		firstW := int(float64(tableW) * 0.22)
-		if firstW < 130 {
-			firstW = 130
-		}
-		if firstW > 200 {
-			firstW = 200
-		}
-		colW[0] = firstW
-		rem := tableW - firstW
-		each := rem / (nCols - 1)
+	case 2:
+		colW[0], colW[1] = tableW/3, tableW-tableW/3
+	default:
+		colW[0] = max(130, min(200, int(float64(tableW)*0.22)))
+		rem := tableW - colW[0]
 		for i := 1; i < nCols; i++ {
-			colW[i] = each
+			colW[i] = rem / (nCols - 1)
 		}
-		colW[nCols-1] += rem - each*(nCols-1)
+		colW[nCols-1] += rem % (nCols - 1)
 	}
 
-	// Pre-wrap header & body cells to calculate exact dynamic image height.
-	wrappedHeaders := make([][]string, nCols)
-	maxHeadLines := 1
+	wHead, maxHead := make([][]string, nCols), 1
 	for ci, h := range headers {
-		lines, trunc := wrapTextToWidthTracked(headFace, c.sanitizeText(h), colW[ci]-cellPadX*2, 2)
-		if trunc {
-			stats.Truncated = true
-		}
-		wrappedHeaders[ci] = lines
-		if len(wrappedHeaders[ci]) > maxHeadLines {
-			maxHeadLines = len(wrappedHeaders[ci])
-		}
+		lines, trunc := svgrender.WrapText(c.sanitizeText(h), float64(colW[ci]-cellPadX*2), 14, 2)
+		stats.Truncated = stats.Truncated || trunc
+		wHead[ci], maxHead = lines, max(maxHead, len(lines))
 	}
-	headerRowH := maxIntChart(headH, maxHeadLines*lineH+cellPadY*2)
+	headH := max(42, maxHead*lineH+cellPadY*2)
 
-	wrappedRows := make([][][]string, len(rows))
-	rowHeights := make([]int, len(rows))
-	totalRowsH := 0
+	wRows, rowH, totalRowsH := make([][][]string, len(rows)), make([]int, len(rows)), 0
 	for ri, r := range rows {
-		wrappedRows[ri] = make([][]string, nCols)
-		maxLines := 1
-		for ci := 0; ci < nCols; ci++ {
+		wRows[ri] = make([][]string, nCols)
+		maxL := 1
+		for ci := range nCols {
 			cell := ""
 			if ci < len(r) {
 				cell = c.sanitizeText(r[ci])
 			}
-			lines, trunc := wrapTextToWidthTracked(bodyFace, cell, colW[ci]-cellPadX*2, 6)
-			if trunc {
-				stats.Truncated = true
-			}
+			lines, trunc := svgrender.WrapText(cell, float64(colW[ci]-cellPadX*2), 13, 6)
+			stats.Truncated = stats.Truncated || trunc
 			if len(lines) == 0 {
 				lines = []string{""}
 			}
-			wrappedRows[ri][ci] = lines
-			if len(lines) > maxLines {
-				maxLines = len(lines)
-			}
+			wRows[ri][ci], maxL = lines, max(maxL, len(lines))
 		}
-		rh := maxLines*lineH + cellPadY*2
-		if rh < 38 {
-			rh = 38
-		}
-		rowHeights[ri] = rh
-		totalRowsH += rh
+		rowH[ri] = max(38, maxL*lineH+cellPadY*2)
+		totalRowsH += rowH[ri]
 	}
 
-	bannerH := 66
-	if subtitle != "" {
-		bannerH = 88
-	}
-	H := outerPad + bannerH + 14 + headerRowH + totalRowsH + outerPad
+	hdrH := pick(subtitle != "", 84, 64)
+	H := hdrH + 24 + headH + totalRowsH + outerPad
 	if H > 3000 {
-		H = 3000
-		stats.Truncated = true
+		H, stats.Truncated = 3000, true
 	}
 
-	bgCol := color.RGBA{248, 250, 252, 255}
-	cardCol := color.RGBA{255, 255, 255, 255}
-	accentCol := color.RGBA{37, 99, 235, 255}
-	headBg := color.RGBA{30, 41, 59, 255}
-	headHiBg := color.RGBA{29, 78, 216, 255}
-	zebraBg := color.RGBA{248, 250, 252, 255}
-	hiBg := color.RGBA{239, 246, 255, 255}
-	hiZebraBg := color.RGBA{219, 234, 254, 255}
-	borderCol := color.RGBA{226, 232, 240, 255}
-	textDark := color.RGBA{15, 23, 42, 255}
-	textMuted := color.RGBA{100, 116, 139, 255}
-	textWhite := color.RGBA{255, 255, 255, 255}
+	b := c.newSVG(W, H, "#F8FAFC")
+	hdrH = b.Header("#0F172A", firstLine(title, float64(W-48), 22), firstLine(subtitle, float64(W-48), 13))
+	b.Rect(0, float64(hdrH-4), float64(W), 4, "#2563EB", "", 0, 0)
 
-	img := image.NewRGBA(image.Rect(0, 0, W, H))
-	draw.Draw(img, img.Bounds(), &image.Uniform{bgCol}, image.Point{}, draw.Src)
-
-	// Outer card container.
-	fillRect(img, outerPad-8, outerPad-8, W-outerPad+8, H-outerPad+8, cardCol)
-	drawRectBorder(img, outerPad-8, outerPad-8, W-outerPad+8, H-outerPad+8, borderCol)
-	// Left accent strip on header banner.
-	fillRect(img, outerPad, outerPad+6, outerPad+5, outerPad+bannerH-8, accentCol)
-
-	titleLines := wrapTextToWidth(titleFace, title, tableW-24, 1)
-	if len(titleLines) > 0 {
-		drawTextSemiBold(img, titleFace, titleLines[0], outerPad+18, outerPad+34, textDark)
-	}
-	if subtitle != "" {
-		subLines := wrapTextToWidth(subFace, subtitle, tableW-24, 1)
-		if len(subLines) > 0 {
-			drawText(img, subFace, subLines[0], outerPad+18, outerPad+61, textMuted)
-		}
-	}
-
-	// Draw table header row.
-	curY := outerPad + bannerH + 10
-	curX := outerPad
-	for ci := 0; ci < nCols; ci++ {
-		bg := headBg
-		if ci == highlightCol {
-			bg = headHiBg
-		}
-		fillRect(img, curX, curY, curX+colW[ci]-1, curY+headerRowH-1, bg)
-		for li, ln := range wrappedHeaders[ci] {
-			drawTextSemiBold(img, headFace, ln, curX+cellPadX, curY+cellPadY+16+li*lineH, textWhite)
+	tableTop := hdrH + 20
+	curY, curX := tableTop, outerPad
+	for ci := range nCols {
+		b.Rect(float64(curX), float64(curY), float64(colW[ci]), float64(headH), pick(ci == highlightCol, "#1D4ED8", "#1E293B"), "", 0, 0)
+		for li, ln := range wHead[ci] {
+			b.Text(float64(curX+cellPadX), float64(curY+cellPadY+15+li*lineH), 14, "#FFFFFF", "", "700", ln)
 		}
 		curX += colW[ci]
 	}
-	curY += headerRowH
+	curY += headH
 
-	// Draw body rows.
-	renderedRows := 0
-	for ri := range rows {
-		rh := rowHeights[ri]
+	for ri, rh := range rowH {
 		if curY+rh > H-outerPad+4 {
 			stats.Truncated = true
 			break
 		}
-		renderedRows++
+		stats.Rows++
 		curX = outerPad
-		for ci := 0; ci < nCols; ci++ {
-			bg := cardCol
-			if ci == highlightCol {
-				if ri%2 == 1 {
-					bg = hiZebraBg
-				} else {
-					bg = hiBg
-				}
-			} else if ri%2 == 1 {
-				bg = zebraBg
+		for ci := range nCols {
+			bg := pick(ci == highlightCol, pick(ri%2 == 1, "#DBEAFE", "#EFF6FF"), pick(ri%2 == 1, "#F8FAFC", "#FFFFFF"))
+			b.Rect(float64(curX), float64(curY), float64(colW[ci]), float64(rh), bg, "", 0, 0)
+			for li, ln := range wRows[ri][ci] {
+				b.Text(float64(curX+cellPadX), float64(curY+cellPadY+15+li*lineH), 13, pick(ci == 0, "#1E293B", "#0F172A"), "", pick(ci == 0, "700", ""), ln)
 			}
-			fillRect(img, curX, curY, curX+colW[ci]-1, curY+rh-1, bg)
-			txtCol := textDark
-			if ci == 0 {
-				txtCol = color.RGBA{30, 41, 59, 255}
-			}
-			for li, ln := range wrappedRows[ri][ci] {
-				if ci == 0 {
-					drawTextSemiBold(img, bodyFace, ln, curX+cellPadX, curY+cellPadY+15+li*lineH, txtCol)
-				} else {
-					drawText(img, bodyFace, ln, curX+cellPadX, curY+cellPadY+15+li*lineH, txtCol)
-				}
-			}
-			// Vertical column divider.
 			if ci > 0 {
-				drawLine(img, curX, curY, curX, curY+rh-1, borderCol)
+				b.Line(float64(curX), float64(curY), float64(curX), float64(curY+rh), "#E2E8F0", 1, "")
 			}
 			curX += colW[ci]
 		}
-		// Horizontal row divider.
-		drawLine(img, outerPad, curY+rh-1, outerPad+tableW-1, curY+rh-1, borderCol)
+		b.Line(float64(outerPad), float64(curY+rh), float64(outerPad+tableW), float64(curY+rh), "#E2E8F0", 1, "")
 		curY += rh
 	}
-	stats.Rows = renderedRows
-	drawRectBorder(img, outerPad, outerPad+bannerH+10, outerPad+tableW-1, curY-1, borderCol)
-
-	var out bytes.Buffer
-	if err := png.Encode(&out, img); err != nil {
-		return nil, stats, err
-	}
-	return out.Bytes(), stats, nil
+	b.Rect(float64(outerPad), float64(tableTop), float64(tableW), float64(curY-tableTop), "", "#CBD5E1", 1.2, 0)
+	pngBytes, err := c.renderSVG(b)
+	return pngBytes, stats, err
 }
 
-// RenderCard renders a structured multi-section guide / itinerary / checklist PNG card
-// with CJK wrapping, section badges, and an optional tips/pitfalls footer.
+// RenderCard renders a structured multi-section guide / itinerary / checklist PNG card.
 func (c *ChartRenderer) RenderCard(title, subtitle string, sections []CardSection, footer string) ([]byte, error) {
 	b, _, err := c.RenderCardWithStats(title, subtitle, sections, footer)
 	return b, err
 }
 
-// RenderCardWithStats renders a multi-section guide card PNG and returns rendering statistics.
+// RenderCardWithStats renders a multi-section guide card PNG via SVG and returns rendering statistics.
 func (c *ChartRenderer) RenderCardWithStats(title, subtitle string, sections []CardSection, footer string) ([]byte, RenderStats, error) {
 	var stats RenderStats
 	if len(sections) == 0 {
 		return nil, stats, errors.New("chart.card: sections must be non-empty")
 	}
 	if len(sections) > 12 {
-		sections = sections[:12]
-		stats.Truncated = true
+		sections, stats.Truncated = sections[:12], true
 	}
 
-	title = c.sanitizeText(title)
-	subtitle = c.sanitizeText(subtitle)
-	footer = c.sanitizeText(footer)
+	title, subtitle, footer = c.sanitizeText(title), c.sanitizeText(subtitle), c.sanitizeText(footer)
+	const W, outerPad, innerPad, lineH = 900, 28, 22, 23
+	contentW := float64(W - outerPad*2 - innerPad*2)
 
-	titleFace, err := c.newFace(24)
-	if err != nil {
-		return nil, stats, err
-	}
-	defer titleFace.Close()
-	subFace, err := c.newFace(13.5)
-	if err != nil {
-		return nil, stats, err
-	}
-	defer subFace.Close()
-	secFace, err := c.newFace(16)
-	if err != nil {
-		return nil, stats, err
-	}
-	defer secFace.Close()
-	bodyFace, err := c.newFace(14.5)
-	if err != nil {
-		return nil, stats, err
-	}
-	defer bodyFace.Close()
-
-	const (
-		W        = 900
-		outerPad = 28
-		innerPad = 22
-		lineH    = 23
-	)
-	contentW := W - outerPad*2 - innerPad*2
-
-	type layoutSection struct {
+	type laidSec struct {
 		heading string
 		items   [][]string
-		height  int
+		h       int
 	}
-	laid := make([]layoutSection, 0, len(sections))
-	totalSecH := 0
+	laid, totalSecH := make([]laidSec, 0, len(sections)), 0
 	for _, s := range sections {
-		ls := layoutSection{heading: c.sanitizeText(s.Heading)}
-		h := 16 // top padding
-		if ls.heading != "" {
-			h += 30
-		}
+		ls := laidSec{heading: c.sanitizeText(s.Heading)}
+		h := 28 + pick(ls.heading != "", 30, 0)
 		for _, it := range s.Items {
-			it = c.sanitizeText(it)
-			if it == "" {
+			if it = c.sanitizeText(it); it == "" {
 				continue
 			}
-			wrapped, trunc := wrapTextToWidthTracked(bodyFace, "• "+it, contentW-12, 8)
-			if trunc {
-				stats.Truncated = true
-			}
+			wrapped, trunc := svgrender.WrapText("• "+it, contentW-12, 14, 8)
+			stats.Truncated = stats.Truncated || trunc
 			ls.items = append(ls.items, wrapped)
 			h += len(wrapped)*lineH + 6
 		}
-		h += 12 // bottom padding
-		ls.height = h
-		laid = append(laid, ls)
-		totalSecH += h + 12
+		ls.h = h
+		laid, totalSecH = append(laid, ls), totalSecH+h+12
 	}
 
-	footerLines, footerTrunc := wrapTextToWidthTracked(subFace, footer, contentW-16, 8)
-	if footerTrunc {
-		stats.Truncated = true
-	}
-	footerH := 0
-	if len(footerLines) > 0 {
-		footerH = len(footerLines)*20 + 24
-	}
+	footerLines, fTrunc := svgrender.WrapText(footer, contentW-16, 13, 8)
+	stats.Truncated = stats.Truncated || fTrunc
+	footerH := pick(len(footerLines) > 0, len(footerLines)*20+24, 0)
 
-	headerH := 80
-	if subtitle != "" {
-		headerH = 104
-	}
-	H := outerPad + headerH + 14 + totalSecH + footerH + outerPad
+	hdrH := pick(subtitle != "", 84, 64)
+	H := hdrH + 20 + totalSecH + footerH + outerPad
 	if H > 3600 {
-		H = 3600
-		stats.Truncated = true
+		H, stats.Truncated = 3600, true
 	}
 
-	bgCol := color.RGBA{241, 245, 249, 255}
-	headerBg := color.RGBA{15, 23, 42, 255}
-	cardBg := color.RGBA{255, 255, 255, 255}
-	borderCol := color.RGBA{226, 232, 240, 255}
-	badgeCol := color.RGBA{37, 99, 235, 255}
-	footerBg := color.RGBA{254, 249, 195, 255}
-	footerBorder := color.RGBA{250, 204, 21, 255}
-	textWhite := color.RGBA{255, 255, 255, 255}
-	textSubWhite := color.RGBA{203, 213, 225, 255}
-	textDark := color.RGBA{15, 23, 42, 255}
-	textBody := color.RGBA{51, 65, 85, 255}
-	textAmber := color.RGBA{133, 77, 14, 255}
+	b := c.newSVG(W, H, "#F1F5F9")
+	hdrH = b.Header("#0F172A", firstLine(title, float64(W-48), 22), firstLine(subtitle, float64(W-48), 13))
+	b.Rect(0, float64(hdrH-4), float64(W), 4, "#2563EB", "", 0, 0)
 
-	img := image.NewRGBA(image.Rect(0, 0, W, H))
-	draw.Draw(img, img.Bounds(), &image.Uniform{bgCol}, image.Point{}, draw.Src)
-
-	// Header banner.
-	fillRect(img, outerPad, outerPad, W-outerPad, outerPad+headerH, headerBg)
-	fillRect(img, outerPad, outerPad+headerH-4, W-outerPad, outerPad+headerH, badgeCol)
-	tLines := wrapTextToWidth(titleFace, title, W-outerPad*2-innerPad*2, 1)
-	if len(tLines) > 0 {
-		drawTextSemiBold(img, titleFace, tLines[0], outerPad+innerPad, outerPad+44, textWhite)
-	}
-	if subtitle != "" {
-		sLines := wrapTextToWidth(subFace, subtitle, W-outerPad*2-innerPad*2, 1)
-		if len(sLines) > 0 {
-			drawText(img, subFace, sLines[0], outerPad+innerPad, outerPad+74, textSubWhite)
-		}
-	}
-
-	curY := outerPad + headerH + 14
+	curY := hdrH + 20
 	for si, ls := range laid {
-		if curY+ls.height > H-outerPad {
+		if curY+ls.h > H-outerPad {
 			stats.Truncated = true
 			break
 		}
 		stats.Sections++
 		stats.Items += len(ls.items)
-		fillRect(img, outerPad, curY, W-outerPad, curY+ls.height, cardBg)
-		drawRectBorder(img, outerPad, curY, W-outerPad, curY+ls.height, borderCol)
-		// Section color accent bar on left edge.
-		secCol := chartPalette[si%len(chartPalette)]
-		fillRect(img, outerPad, curY, outerPad+5, curY+ls.height, secCol)
-
+		b.Rect(float64(outerPad), float64(curY), float64(W-outerPad*2), float64(ls.h), "#FFFFFF", "#E2E8F0", 1.2, 8)
+		b.Rect(float64(outerPad), float64(curY+6), 5, float64(ls.h-12), chartColors[si%len(chartColors)], "", 0, 2)
 		y := curY + 28
 		if ls.heading != "" {
-			tag := ls.heading
-			if !hasLeadingOrdinalOrTag(ls.heading) {
-				tag = fmt.Sprintf("%d. %s", si+1, ls.heading)
-			}
-			hLines := wrapTextToWidth(secFace, tag, contentW, 1)
-			if len(hLines) > 0 {
-				drawTextSemiBold(img, secFace, hLines[0], outerPad+innerPad, y, textDark)
-			}
+			tag := pick(hasLeadingOrdinalOrTag(ls.heading), ls.heading, fmt.Sprintf("%d. %s", si+1, ls.heading))
+			b.Text(float64(outerPad+innerPad), float64(y), 16, "#0F172A", "", "700", firstLine(tag, contentW, 16))
 			y += 28
 		}
 		for _, wrapped := range ls.items {
 			for li, ln := range wrapped {
-				x := outerPad + innerPad + 4
-				if li > 0 {
-					x += 12
-				}
-				drawText(img, bodyFace, ln, x, y, textBody)
+				b.Text(float64(outerPad+innerPad+4+pick(li > 0, 12, 0)), float64(y), 14, "#334155", "", "", ln)
 				y += lineH
 			}
 			y += 6
 		}
-		curY += ls.height + 12
+		curY += ls.h + 12
 	}
 
 	if len(footerLines) > 0 {
 		if curY+footerH <= H-outerPad+8 {
-			fillRect(img, outerPad, curY, W-outerPad, curY+footerH, footerBg)
-			drawRectBorder(img, outerPad, curY, W-outerPad, curY+footerH, footerBorder)
-			fy := curY + 25
-			for _, fl := range footerLines {
-				drawText(img, subFace, fl, outerPad+innerPad, fy, textAmber)
-				fy += 20
+			b.Rect(float64(outerPad), float64(curY), float64(W-outerPad*2), float64(footerH), "#FEF9C3", "#FACC15", 1.2, 8)
+			for i, fl := range footerLines {
+				b.Text(float64(outerPad+innerPad), float64(curY+24+i*20), 13, "#854D0E", "", "", fl)
 			}
 		} else {
 			stats.Truncated = true
 		}
 	}
-
-	var out bytes.Buffer
-	if err := png.Encode(&out, img); err != nil {
-		return nil, stats, err
-	}
-	return out.Bytes(), stats, nil
-}
-
-func drawRectBorder(img *image.RGBA, x0, y0, x1, y1 int, col color.RGBA) {
-	drawLine(img, x0, y0, x1, y0, col)
-	drawLine(img, x0, y1, x1, y1, col)
-	drawLine(img, x0, y0, x0, y1, col)
-	drawLine(img, x1, y0, x1, y1, col)
+	pngBytes, err := c.renderSVG(b)
+	return pngBytes, stats, err
 }
 
 func hasLeadingOrdinalOrTag(heading string) bool {
@@ -473,87 +243,6 @@ func hasLeadingOrdinalOrTag(heading string) bool {
 		return false
 	}
 	low := strings.ToLower(h)
-	if strings.HasPrefix(low, "day") || strings.HasPrefix(h, "【") || strings.HasPrefix(h, "[") || strings.HasPrefix(h, "第") {
-		return true
-	}
-	if len(low) >= 2 && low[0] == 'd' && low[1] >= '0' && low[1] <= '9' {
-		return true
-	}
-	if h[0] >= '0' && h[0] <= '9' {
-		return true
-	}
-	return false
-}
-
-// wrapTextToWidth wraps mixed CJK/ASCII text by rendered pixel width up to maxLines.
-func wrapTextToWidth(face font.Face, text string, maxWidth int, maxLines int) []string {
-	lines, _ := wrapTextToWidthTracked(face, text, maxWidth, maxLines)
-	return lines
-}
-
-// wrapTextToWidthTracked wraps mixed CJK/ASCII text and reports whether text was truncated.
-func wrapTextToWidthTracked(face font.Face, text string, maxWidth int, maxLines int) ([]string, bool) {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return nil, false
-	}
-	if maxWidth < 40 {
-		maxWidth = 40
-	}
-	if maxLines <= 0 {
-		maxLines = 1
-	}
-
-	var lines []string
-	truncated := false
-	paragraphs := strings.Split(text, "\n")
-	for pi, para := range paragraphs {
-		para = strings.TrimSpace(para)
-		if para == "" {
-			continue
-		}
-		runes := []rune(para)
-		start := 0
-		for start < len(runes) {
-			if len(lines) >= maxLines {
-				truncated = true
-				return lines, true
-			}
-			end := start
-			for end < len(runes) {
-				cand := string(runes[start : end+1])
-				if textWidth(face, cand) > maxWidth && end > start {
-					break
-				}
-				end++
-			}
-			if end == start {
-				end = start + 1
-			}
-			line := strings.TrimSpace(string(runes[start:end]))
-			isLastAllowed := len(lines) == maxLines-1
-			hasMoreInPara := end < len(runes)
-			hasMoreParas := false
-			if !hasMoreInPara {
-				for _, rem := range paragraphs[pi+1:] {
-					if strings.TrimSpace(rem) != "" {
-						hasMoreParas = true
-						break
-					}
-				}
-			}
-			if isLastAllowed && (hasMoreInPara || hasMoreParas) {
-				lr := []rune(line)
-				for len(lr) > 1 && textWidth(face, string(lr)+"...") > maxWidth {
-					lr = lr[:len(lr)-1]
-				}
-				line = string(lr) + "..."
-				lines = append(lines, line)
-				return lines, true
-			}
-			lines = append(lines, line)
-			start = end
-		}
-	}
-	return lines, truncated
+	return strings.HasPrefix(low, "day") || strings.HasPrefix(h, "【") || strings.HasPrefix(h, "[") || strings.HasPrefix(h, "第") ||
+		(len(low) >= 2 && low[0] == 'd' && low[1] >= '0' && low[1] <= '9') || (h[0] >= '0' && h[0] <= '9')
 }

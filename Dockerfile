@@ -15,6 +15,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
+      graphviz \
+      librsvg2-bin \
       poppler-utils \
       tzdata \
     && rm -rf /var/lib/apt/lists/*
