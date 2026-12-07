@@ -29,14 +29,6 @@ type RenderStats struct {
 	Truncated bool
 }
 
-// RenderTable renders a clean, CJK-wrapped side-by-side comparison table PNG (ideal for
-// product/plan/spec comparisons in chat without wall-of-text spam).
-// highlightCol >= 0 tints that column (0-based) as the recommended option.
-func (c *ChartRenderer) RenderTable(title, subtitle string, headers []string, rows [][]string, highlightCol int) ([]byte, error) {
-	b, _, err := c.RenderTableWithStats(title, subtitle, headers, rows, highlightCol)
-	return b, err
-}
-
 // RenderTableWithStats renders a comparison table PNG and returns rendering statistics.
 func (c *ChartRenderer) RenderTableWithStats(title, subtitle string, headers []string, rows [][]string, highlightCol int) ([]byte, RenderStats, error) {
 	var stats RenderStats

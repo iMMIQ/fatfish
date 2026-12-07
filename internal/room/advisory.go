@@ -125,11 +125,6 @@ func DetectAdvisoryIntent(text, trigKind string, inAdvisoryThread bool) bool {
 	return DetectAdvisoryDomainWithPrev(text, trigKind, inAdvisoryThread, AdvisoryDomainGeneral) != AdvisoryDomainNone
 }
 
-// DetectAdvisoryDomain identifies whether a turn is a general advisory request or a travel-specific guide request.
-func DetectAdvisoryDomain(text, trigKind string, inAdvisoryThread bool) AdvisoryDomain {
-	return DetectAdvisoryDomainWithPrev(text, trigKind, inAdvisoryThread, AdvisoryDomainGeneral)
-}
-
 // DetectAdvisoryDomainWithPrev preserves the active advisory sub-domain (e.g. travel) across short follow-up
 // constraint refinements (including explicit @mention or reply follow-ups inside an active advisory thread).
 func DetectAdvisoryDomainWithPrev(text, trigKind string, inAdvisoryThread bool, prevDomain AdvisoryDomain) AdvisoryDomain {

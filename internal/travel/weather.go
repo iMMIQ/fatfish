@@ -101,7 +101,7 @@ func FetchWeather(ctx context.Context, cli *http.Client, baseURL string, lat, lo
 	}
 
 	cur := parsed.Current
-	cond := wmoWeatherZH(cur.WeatherCode)
+	cond := WeatherCodeZH(cur.WeatherCode)
 	windDesc := windDescZH(cur.WindSpeed10m)
 	summary := fmt.Sprintf("%s %.0f°C(体感%.0f°C)", cond, math.Round(cur.Temperature2m), math.Round(cur.ApparentTemperature))
 	if windDesc != "" {
@@ -120,51 +120,21 @@ func FetchWeather(ctx context.Context, cli *http.Client, baseURL string, lat, lo
 	}, nil
 }
 
-func wmoWeatherZH(code int) string {
-	switch code {
-	case 0:
-		return "晴"
-	case 1:
-		return "大部晴朗"
-	case 2:
-		return "多云"
-	case 3:
-		return "阴"
-	case 45, 48:
-		return "起雾"
-	case 51, 53, 55:
-		return "毛毛雨"
-	case 56, 57:
-		return "冻毛毛雨"
-	case 61:
-		return "小雨"
-	case 63:
-		return "中雨"
-	case 65:
-		return "大雨"
-	case 66, 67:
-		return "冻雨"
-	case 71:
-		return "小雪"
-	case 73:
-		return "中雪"
-	case 75:
-		return "大雪"
-	case 77:
-		return "雪粒"
-	case 80, 81:
-		return "阵雨"
-	case 82:
-		return "暴雨"
-	case 85, 86:
-		return "阵雪"
-	case 95:
-		return "雷暴"
-	case 96, 99:
-		return "冰雹雷暴"
-	default:
-		return "多云"
+var wmoWeatherTable = map[int]string{
+	0: "晴", 1: "大部晴朗", 2: "多云", 3: "阴",
+	45: "起雾", 48: "起雾", 51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨",
+	56: "冻毛毛雨", 57: "冻毛毛雨", 61: "小雨", 63: "中雨", 65: "大雨",
+	66: "冻雨", 67: "冻雨", 71: "小雪", 73: "中雪", 75: "大雪", 77: "雪粒",
+	80: "阵雨", 81: "阵雨", 82: "暴雨", 85: "阵雪", 86: "阵雪",
+	95: "雷暴", 96: "冰雹雷暴", 99: "冰雹雷暴",
+}
+
+// WeatherCodeZH maps an Open-Meteo WMO weather code to a Chinese label.
+func WeatherCodeZH(code int) string {
+	if s, ok := wmoWeatherTable[code]; ok {
+		return s
 	}
+	return "多云"
 }
 
 func windDescZH(kmh float64) string {
@@ -244,7 +214,7 @@ func fetchWeatherWttr(ctx context.Context, cli *http.Client, lat, lon float64) (
 	wwoCode, _ := strconv.Atoi(strings.TrimSpace(cc.WeatherCode))
 	wmoCode := wwoToWMOCode(wwoCode)
 
-	cond := wmoWeatherZH(wmoCode)
+	cond := WeatherCodeZH(wmoCode)
 	windDesc := windDescZH(windKmh)
 	summary := fmt.Sprintf("%s %.0f°C(体感%.0f°C)", cond, math.Round(tempC), math.Round(appC))
 	if windDesc != "" {

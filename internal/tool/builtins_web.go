@@ -569,7 +569,6 @@ func selectRelevantChunksWithHub(ctx context.Context, hub *infer.Hub, content, q
 		scores[i] = scored{idx: i, score: lexicalOverlapScore(chunks[i], query)}
 	}
 
-	ranked := false
 	if hub != nil {
 		if rres, err := hub.Rerank(ctx, query, chunks); err == nil && len(rres) > 0 {
 			for _, r := range rres {
@@ -577,20 +576,16 @@ func selectRelevantChunksWithHub(ctx context.Context, hub *infer.Hub, content, q
 					scores[r.Index].score = r.Score*0.85 + scores[r.Index].score*0.15
 				}
 			}
-			ranked = true
 		} else if embs, err := hub.Embed(ctx, append([]string{query}, chunks...)); err == nil && len(embs) == len(chunks)+1 {
 			qv := embs[0]
 			vec.NormalizeInPlace(qv)
 			for i := range chunks {
 				cv := embs[i+1]
 				vec.NormalizeInPlace(cv)
-				sim := float64(dotFloat32(qv, cv))
-				scores[i].score = sim*0.80 + scores[i].score*0.20
+				scores[i].score = float64(vec.Dot(qv, cv))*0.80 + scores[i].score*0.20
 			}
-			ranked = true
 		}
 	}
-	_ = ranked
 
 	sort.Slice(scores, func(i, j int) bool { return scores[i].score > scores[j].score })
 	if len(scores) > topK {
@@ -667,22 +662,6 @@ func lexicalOverlapScore(chunk, query string) float64 {
 		}
 	}
 	return float64(hits) / float64(len(terms))
-}
-
-func dotFloat32(a, b []float32) float32 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	var sum float32
-	for i := 0; i < n; i++ {
-		sum += a[i] * b[i]
-	}
-	return sum
-}
-
-func extractPDFText(ctx context.Context, pdfBytes []byte) (string, error) {
-	return extractPDFPages(ctx, pdfBytes, 0, 0)
 }
 
 func extractPDFPages(ctx context.Context, pdfBytes []byte, firstPage, lastPage int) (string, error) {

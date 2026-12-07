@@ -45,6 +45,33 @@ func (c ChannelID) NativeID() string {
 	return nativeID
 }
 
+// ShortKey returns "<kind>:<native_id>" (e.g. "group:123456789") if valid, or "".
+func (c ChannelID) ShortKey() string {
+	_, _, kind, nativeID, ok := ParseChannelID(c)
+	if !ok {
+		return ""
+	}
+	return string(kind) + ":" + nativeID
+}
+
+// MatchesAny reports whether c matches any entry in set by full ID, native ID, or short key.
+func (c ChannelID) MatchesAny(set map[string]struct{}) bool {
+	if len(set) == 0 {
+		return false
+	}
+	if _, ok := set[string(c)]; ok {
+		return true
+	}
+	if _, ok := set[c.NativeID()]; ok {
+		return true
+	}
+	if sk := c.ShortKey(); sk != "" {
+		_, ok := set[sk]
+		return ok
+	}
+	return false
+}
+
 // Member represents a channel-scoped immutable participant identity.
 type Member struct {
 	ChannelID   ChannelID `json:"channel_id"`
@@ -113,91 +140,61 @@ type Message struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
-// PlainText concatenates searchable text across all parts (text, card titles, transcripts, files).
-func (m Message) PlainText() string {
-	var b strings.Builder
-	appendPart := func(p Part) {
-		switch p.Kind {
-		case PartText:
-			if t := strings.TrimSpace(p.Text); t != "" {
-				if b.Len() > 0 {
-					b.WriteByte(' ')
-				}
-				b.WriteString(t)
-			}
-		case PartAudio:
-			if t := strings.TrimSpace(p.Transcript); t != "" {
-				if b.Len() > 0 {
-					b.WriteByte(' ')
-				}
-				b.WriteString(t)
-			}
-		case PartCard:
-			if p.Title != "" || p.Summary != "" {
-				if b.Len() > 0 {
-					b.WriteByte(' ')
-				}
-				b.WriteString(strings.TrimSpace(p.Title + " " + p.Summary))
-			}
-		case PartLink:
-			txt := strings.TrimSpace(p.Text)
-			if txt == "" {
-				txt = strings.TrimSpace(p.Title + " " + p.Summary)
-			}
-			if txt != "" {
-				if b.Len() > 0 {
-					b.WriteByte(' ')
-				}
-				b.WriteString(txt)
-			}
-		case PartFile:
-			if p.Title != "" {
-				if b.Len() > 0 {
-					b.WriteByte(' ')
-				}
-				b.WriteString(p.Title)
-			}
-		case PartPoke, PartMention, PartNotice:
-			if p.Text != "" {
-				if b.Len() > 0 {
-					b.WriteByte(' ')
-				}
-				b.WriteString(p.Text)
-			}
+func partText(p Part, includeMeta bool) string {
+	switch p.Kind {
+	case PartText:
+		return strings.TrimSpace(p.Text)
+	case PartAudio:
+		return strings.TrimSpace(p.Transcript)
+	case PartCard:
+		return strings.TrimSpace(p.Title + " " + p.Summary)
+	case PartLink:
+		if !includeMeta {
+			return ""
+		}
+		if t := strings.TrimSpace(p.Text); t != "" {
+			return t
+		}
+		return strings.TrimSpace(p.Title + " " + p.Summary)
+	case PartFile:
+		if includeMeta {
+			return p.Title
+		}
+	case PartPoke, PartMention, PartNotice:
+		if includeMeta {
+			return p.Text
 		}
 	}
-	for _, p := range m.Parts {
-		appendPart(p)
-		for _, n := range p.Nodes {
-			appendPart(n)
+	return ""
+}
+
+func joinPartsText(parts []Part, includeMeta bool) string {
+	var b strings.Builder
+	add := func(p Part) {
+		if t := partText(p, includeMeta); t != "" {
+			if b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(t)
+		}
+	}
+	for _, p := range parts {
+		add(p)
+		if includeMeta {
+			for _, n := range p.Nodes {
+				add(n)
+			}
 		}
 	}
 	return b.String()
 }
 
+// PlainText concatenates searchable text across all parts (text, card titles, transcripts, files).
+func (m Message) PlainText() string { return joinPartsText(m.Parts, true) }
+
 // TextOnly concatenates user-authored text (text, audio transcript, card title/summary),
 // excluding synthetic mention/poke/notice labels so nickname matching never misfires on @OtherBot(id).
-func (m Message) TextOnly() string {
-	var b strings.Builder
-	for _, p := range m.Parts {
-		var s string
-		switch p.Kind {
-		case PartText:
-			s = strings.TrimSpace(p.Text)
-		case PartAudio:
-			s = strings.TrimSpace(p.Transcript)
-		case PartCard:
-			s = strings.TrimSpace(p.Title + " " + p.Summary)
-		}
-		if s != "" {
-			if b.Len() > 0 {
-				b.WriteByte(' ')
-			}
-			b.WriteString(s)
-		}
-	}
-	return b.String()
-}
+func (m Message) TextOnly() string { return joinPartsText(m.Parts, false) }
 
 // MentionedOther reports whether the message explicitly @-mentions someone other than the bot
 // without also mentioning the bot itself.

@@ -464,12 +464,6 @@ func (c *ChartRenderer) RenderPie(title string, labels []string, values []float6
 	return out.Bytes(), nil
 }
 
-// RenderKline renders a candlestick K-line chart (red up, green down in CN convention)
-// with MA5/MA10/MA20 overlays, optional volume subplot, latest price dashed guide, and high/low markers.
-func (c *ChartRenderer) RenderKline(title string, candles []Candle) ([]byte, error) {
-	return c.RenderKlineWithSubtitle(title, "", candles)
-}
-
 // RenderKlineWithSubtitle renders an enhanced K-line chart with an optional subtitle line.
 func (c *ChartRenderer) RenderKlineWithSubtitle(title, subtitle string, candles []Candle) ([]byte, error) {
 	if len(candles) == 0 {
@@ -1110,16 +1104,6 @@ func fillRect(img *image.RGBA, x0, y0, x1, y1 int, col color.RGBA) {
 	draw.Draw(img, image.Rect(x0, y0, x1+1, y1+1), &image.Uniform{col}, image.Point{}, draw.Src)
 }
 
-func fillCircle(img *image.RGBA, cx, cy, r int, col color.RGBA) {
-	for dy := -r; dy <= r; dy++ {
-		for dx := -r; dx <= r; dx++ {
-			if dx*dx+dy*dy <= r*r {
-				img.SetRGBA(cx+dx, cy+dy, col)
-			}
-		}
-	}
-}
-
 func drawLine(img *image.RGBA, x0, y0, x1, y1 int, col color.RGBA) {
 	b := img.Bounds()
 	maxSteps := (b.Dx()+b.Dy())*2 + 32
@@ -1147,14 +1131,6 @@ func drawLine(img *image.RGBA, x0, y0, x1, y1 int, col color.RGBA) {
 		if e2 <= dx {
 			err += dx
 			y0 += sy
-		}
-	}
-}
-
-func drawThickLine(img *image.RGBA, x0, y0, x1, y1, radius int, col color.RGBA) {
-	for ox := -radius / 2; ox <= radius/2; ox++ {
-		for oy := -radius / 2; oy <= radius/2; oy++ {
-			drawLine(img, x0+ox, y0+oy, x1+ox, y1+oy, col)
 		}
 	}
 }

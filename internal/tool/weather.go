@@ -481,7 +481,7 @@ func (t *WeatherTool) Execute(ctx context.Context, _ ToolContext, args WeatherAr
 	b.WriteByte('\n')
 
 	fmt.Fprintf(&b, "当前实况: %s %.0f°C (体感%.0f°C) | 湿度 %.0f%% | 风速 %.0fkm/h\n",
-		weatherCodeZH(resp.Current.WeatherCode),
+		travel.WeatherCodeZH(resp.Current.WeatherCode),
 		math.Round(resp.Current.Temperature2m),
 		math.Round(resp.Current.ApparentTemperature),
 		math.Round(resp.Current.RelativeHumidity2m),
@@ -498,7 +498,7 @@ func (t *WeatherTool) Execute(ctx context.Context, _ ToolContext, args WeatherAr
 			}
 			cond := "多云"
 			if i < len(resp.Daily.WeatherCode) {
-				cond = weatherCodeZH(resp.Daily.WeatherCode[i])
+				cond = travel.WeatherCodeZH(resp.Daily.WeatherCode[i])
 			}
 			tMin, tMax := 0.0, 0.0
 			if i < len(resp.Daily.TempMin) {
@@ -533,51 +533,4 @@ func shortClockTime(iso string) string {
 		return iso[idx+1 : idx+6]
 	}
 	return ""
-}
-
-func weatherCodeZH(code int) string {
-	switch code {
-	case 0:
-		return "晴"
-	case 1:
-		return "大部晴朗"
-	case 2:
-		return "多云"
-	case 3:
-		return "阴"
-	case 45, 48:
-		return "起雾"
-	case 51, 53, 55:
-		return "毛毛雨"
-	case 56, 57:
-		return "冻毛毛雨"
-	case 61:
-		return "小雨"
-	case 63:
-		return "中雨"
-	case 65:
-		return "大雨"
-	case 66, 67:
-		return "冻雨"
-	case 71:
-		return "小雪"
-	case 73:
-		return "中雪"
-	case 75:
-		return "大雪"
-	case 77:
-		return "雪粒"
-	case 80, 81:
-		return "阵雨"
-	case 82:
-		return "暴雨"
-	case 85, 86:
-		return "阵雪"
-	case 95:
-		return "雷暴"
-	case 96, 99:
-		return "冰雹雷暴"
-	default:
-		return "多云"
-	}
 }

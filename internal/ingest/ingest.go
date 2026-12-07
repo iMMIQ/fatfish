@@ -2,18 +2,19 @@ package ingest
 
 import (
 	"bufio"
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/iMMIQ/fatfish/internal/model"
-	"github.com/iMMIQ/fatfish/internal/sticker"
 	"github.com/iMMIQ/fatfish/internal/store"
 )
 
@@ -44,50 +45,54 @@ type Report struct {
 	Skipped  int
 }
 
-// MessagesJSONL imports generic normalized messages from a .jsonl file in chronological order,
-// deduplicating idempotently via (channel_id, created_at_ms, sender_id, sha256(plain_text)).
-func MessagesJSONL(ctx context.Context, st *store.Store, path string) (Report, error) {
+func readJSONL[T any](path string, strict bool, maxBuf int) ([]T, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return Report{}, err
+		return nil, err
 	}
 	defer f.Close()
-
-	var lines []MessageLine
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 1<<20), 16<<20)
-	lineNo := 0
-	for sc.Scan() {
-		lineNo++
+	sc.Buffer(make([]byte, 0, min(maxBuf, 1<<20)), maxBuf)
+	var out []T
+	for lineNo := 1; sc.Scan(); lineNo++ {
 		raw := strings.TrimSpace(sc.Text())
 		if raw == "" {
 			continue
 		}
-		var item MessageLine
+		var item T
 		if err := json.Unmarshal([]byte(raw), &item); err != nil {
-			return Report{}, fmt.Errorf("ingest: line %d invalid JSON: %w", lineNo, err)
-		}
-		if item.ChannelID == "" || item.SenderID == "" || len(item.Parts) == 0 {
+			if strict {
+				return nil, fmt.Errorf("ingest: line %d invalid JSON: %w", lineNo, err)
+			}
 			continue
 		}
-		lines = append(lines, item)
+		out = append(out, item)
 	}
-	if err := sc.Err(); err != nil {
+	return out, sc.Err()
+}
+
+// MessagesJSONL imports generic normalized messages from a .jsonl file in chronological order,
+// deduplicating idempotently via (channel_id, created_at_ms, sender_id, sha256(plain_text)).
+func MessagesJSONL(ctx context.Context, st *store.Store, path string) (Report, error) {
+	rawLines, err := readJSONL[MessageLine](path, true, 16<<20)
+	if err != nil {
 		return Report{}, err
 	}
-
-	// Sort chronologically per channel so monotonic seq numbers reflect historical order.
-	sort.SliceStable(lines, func(i, j int) bool {
-		if lines[i].ChannelID != lines[j].ChannelID {
-			return lines[i].ChannelID < lines[j].ChannelID
+	lines := make([]MessageLine, 0, len(rawLines))
+	for _, it := range rawLines {
+		if it.ChannelID != "" && it.SenderID != "" && len(it.Parts) > 0 {
+			lines = append(lines, it)
 		}
-		return lines[i].CreatedAtMs < lines[j].CreatedAtMs
+	}
+	slices.SortStableFunc(lines, func(a, b MessageLine) int {
+		if c := cmp.Compare(a.ChannelID, b.ChannelID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.CreatedAtMs, b.CreatedAtMs)
 	})
-
-	rep := Report{Total: len(lines)}
-	msgs := make([]*model.Message, 0, len(lines))
-	for _, it := range lines {
-		msgs = append(msgs, &model.Message{
+	msgs := make([]*model.Message, len(lines))
+	for i, it := range lines {
+		msgs[i] = &model.Message{
 			ChannelID:     model.ChannelID(it.ChannelID),
 			PlatformMsgID: it.PlatformMsgID,
 			SenderID:      it.SenderID,
@@ -95,36 +100,23 @@ func MessagesJSONL(ctx context.Context, st *store.Store, path string) (Report, e
 			FromBot:       it.FromBot,
 			Parts:         it.Parts,
 			CreatedAt:     time.UnixMilli(it.CreatedAtMs),
-		})
+		}
 	}
 	ins, skp, err := st.IngestMessagesBatch(ctx, msgs)
-	rep.Inserted = ins
-	rep.Skipped = skp
-	return rep, err
+	return Report{Total: len(lines), Inserted: ins, Skipped: skp}, err
 }
 
 // StickerDir imports a generic sticker pack directory with optional manifest.jsonl.
 // Copies images into destPackDir/<packID>/ (if different) and deduplicates by SHA-256.
 func StickerDir(ctx context.Context, st *store.Store, srcDir, destPackDir, packID string) (Report, error) {
-	if packID == "" {
-		packID = "default"
-	}
+	packID = cmp.Or(packID, "default")
 	manifest := make(map[string]StickerManifestLine)
-	manifestPath := filepath.Join(srcDir, "manifest.jsonl")
-	if mf, err := os.Open(manifestPath); err == nil {
-		sc := bufio.NewScanner(mf)
-		sc.Buffer(make([]byte, 0, 512<<10), 8<<20)
-		for sc.Scan() {
-			raw := strings.TrimSpace(sc.Text())
-			if raw == "" {
-				continue
-			}
-			var ml StickerManifestLine
-			if json.Unmarshal([]byte(raw), &ml) == nil && ml.File != "" {
+	if items, err := readJSONL[StickerManifestLine](filepath.Join(srcDir, "manifest.jsonl"), false, 8<<20); err == nil {
+		for _, ml := range items {
+			if ml.File != "" {
 				manifest[filepath.Clean(ml.File)] = ml
 			}
 		}
-		mf.Close()
 	}
 
 	var files []string
@@ -132,8 +124,7 @@ func StickerDir(ctx context.Context, st *store.Store, srcDir, destPackDir, packI
 		if err != nil || d.IsDir() {
 			return err
 		}
-		ext := strings.ToLower(filepath.Ext(d.Name()))
-		switch ext {
+		switch strings.ToLower(filepath.Ext(d.Name())) {
 		case ".png", ".jpg", ".jpeg", ".gif", ".webp":
 			files = append(files, path)
 		}
@@ -142,7 +133,7 @@ func StickerDir(ctx context.Context, st *store.Store, srcDir, destPackDir, packI
 	if err != nil {
 		return Report{}, err
 	}
-	sort.Strings(files)
+	slices.Sort(files)
 
 	targetDir := filepath.Join(destPackDir, packID)
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
@@ -151,30 +142,26 @@ func StickerDir(ctx context.Context, st *store.Store, srcDir, destPackDir, packI
 
 	rep := Report{Total: len(files)}
 	for _, fullPath := range files {
-		relSrc, _ := filepath.Rel(srcDir, fullPath)
-		hash, err := sticker.HashFileSHA256(fullPath)
+		raw, err := os.ReadFile(fullPath)
 		if err != nil {
 			rep.Skipped++
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(fullPath))
-		dstName := hash[:16] + ext
+		sum := sha256.Sum256(raw)
+		hash := hex.EncodeToString(sum[:])
+		dstName := hash[:16] + strings.ToLower(filepath.Ext(fullPath))
 		dstFull := filepath.Join(targetDir, dstName)
 		if _, err := os.Stat(dstFull); os.IsNotExist(err) {
-			if err := copyFile(fullPath, dstFull); err != nil {
+			if err := os.WriteFile(dstFull, raw, 0o644); err != nil {
 				return rep, err
 			}
 		}
-		relStored := filepath.Join(packID, dstName)
-
-		ml, hasManifest := manifest[filepath.Clean(relSrc)]
-		if !hasManifest {
-			ml, hasManifest = manifest[filepath.Base(fullPath)]
+		relSrc, _ := filepath.Rel(srcDir, fullPath)
+		ml, ok := manifest[filepath.Clean(relSrc)]
+		if !ok {
+			ml = manifest[filepath.Base(fullPath)]
 		}
-		contentText := strings.TrimSpace(ml.ContentText)
-		if contentText == "" && ml.Caption != "" {
-			contentText = strings.TrimSpace(ml.Caption)
-		}
+		contentText := cmp.Or(strings.TrimSpace(ml.ContentText), strings.TrimSpace(ml.Caption))
 		status := strings.TrimSpace(ml.Status)
 		if status == "" {
 			if contentText != "" || ml.IntentText != "" || ml.OCRText != "" {
@@ -183,12 +170,11 @@ func StickerDir(ctx context.Context, st *store.Store, srcDir, destPackDir, packI
 				status = "needs_review"
 			}
 		}
-
 		stk := model.Sticker{
 			StickerID:   "stk_" + hash[:12],
 			PackID:      packID,
 			SHA256:      hash,
-			RelPath:     relStored,
+			RelPath:     filepath.Join(packID, dstName),
 			Status:      status,
 			OCRText:     strings.TrimSpace(ml.OCRText),
 			IntentText:  strings.TrimSpace(ml.IntentText),
@@ -201,19 +187,4 @@ func StickerDir(ctx context.Context, st *store.Store, srcDir, destPackDir, packI
 		rep.Inserted++
 	}
 	return rep, nil
-}
-
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	_, err = io.Copy(out, in)
-	return err
 }

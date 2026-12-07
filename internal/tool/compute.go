@@ -249,16 +249,6 @@ func estimateSeqMultiplier(e syntax.Expr, seqVars map[string]bool, seqRepeatVars
 	return 1
 }
 
-func exceedsIntLiteral(e syntax.Expr, limit int64) bool {
-	val, ok := evalConstInt(e)
-	return ok && val > limit
-}
-
-func isSmallIntLiteral(e syntax.Expr, limit int64) bool {
-	val, ok := evalConstInt(e)
-	return ok && val <= limit
-}
-
 func evalConstInt(e syntax.Expr) (int64, bool) {
 	switch x := e.(type) {
 	case *syntax.Literal:

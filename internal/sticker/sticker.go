@@ -2,9 +2,7 @@ package sticker
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -916,14 +914,4 @@ func (e *Engine) EvaluateBenchmark(ctx context.Context, alpha float64, queries [
 	rep.RecallAt5 = float64(hits) / float64(len(queries))
 	rep.UniqueTop1 = len(top1Set)
 	return rep
-}
-
-// HashFileSHA256 computes SHA-256 hex digest of a file on disk.
-func HashFileSHA256(path string) (string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
 }
