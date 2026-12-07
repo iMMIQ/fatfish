@@ -83,9 +83,7 @@ func NewManager(deps Dependencies) *Manager {
 		cfg := deps.Config.Get()
 		allowHosts = cfg.Tools.SSRFAllowHosts
 		if deps.Parser == nil {
-			opts := parserOptionsFromConfig(cfg)
-			opts.Logger = deps.Logger
-			deps.Parser = parser.NewService(opts)
+			deps.Parser = parser.NewService(parser.OptionsFromConfig(cfg, deps.Logger))
 		}
 	}
 	sdCtx, sdCancel := context.WithCancel(context.Background())
@@ -103,19 +101,6 @@ func NewManager(deps Dependencies) *Manager {
 
 // UpdateHTTPClient hot-reloads the SSRF-safe HTTP client when ssrf_allow_hosts changes.
 func (m *Manager) UpdateHTTPClient(allowHosts []string) { m.httpBox.UpdateAllowHosts(allowHosts) }
-
-func parserOptionsFromConfig(cfg *config.Config) parser.Options {
-	if cfg == nil {
-		return parser.Options{}
-	}
-	lp := cfg.LinkParser
-	return parser.Options{
-		AllowHosts: cfg.Tools.SSRFAllowHosts, Timeout: time.Duration(lp.TimeoutSec) * time.Second,
-		CacheTTL: time.Duration(lp.CacheTTLSec) * time.Second, TwitterAPIBase: lp.TwitterAPIBase,
-		ProxyURL: lp.ProxyURL, GitHubToken: lp.GitHubToken, BilibiliCookie: lp.BilibiliCookie,
-		PlatformCookies: lp.PlatformCookies, DisabledPlatforms: lp.DisabledPlatforms, IgnoreDomains: lp.IgnoreDomains,
-	}
-}
 
 func (m *Manager) enqueue(ch model.ChannelID, ev model.InboundEvent, checkPolicy bool, dropLabel string) {
 	if m.draining.Load() || (checkPolicy && m.Policy != nil && !m.Policy.ChannelAllowed(ch)) {
@@ -889,10 +874,9 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLinkItem, ip *inflightPerceptio
 		}
 	}
 
-	var cardTarget *parser.Result
-	var prefetchedCover []byte
+	var cardItem *parsedLinkItem
 	if len(fresh) == 1 && shouldRenderLinkCard(cfg.LinkParser.RenderMode, fresh[0].result, cfg.LinkParser.MaxVideoDurationSec) {
-		cardTarget, prefetchedCover = fresh[0].result, fresh[0].coverBytes
+		cardItem = &fresh[0]
 	}
 
 	r.mgr.wg.Go(func() {
@@ -904,10 +888,8 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLinkItem, ip *inflightPerceptio
 		if cfg.Policy.SmartReplyDecoration && int(r.msgCount.Load()-msgCntAtIngress) > 0 {
 			sendOpts.ReplyToMsgID = trigMsg.PlatformMsgID
 		}
-		pid, deliveredAsCard, serr := r.sendLinkPreviewContent(cfg, cardTarget, prefetchedCover, previewBody, sendOpts)
-		if deliveredAsCard {
-			cardSent.Store(true)
-		}
+		pid, deliveredAsCard, serr := r.sendLinkPreviewContent(cfg, cardItem, previewBody, sendOpts)
+		cardSent.Store(deliveredAsCard)
 		if errors.Is(serr, transport.ErrRiskMuted) {
 			return
 		}
@@ -937,16 +919,17 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLinkItem, ip *inflightPerceptio
 	return 0, false
 }
 
-func (r *Room) sendLinkPreviewContent(cfg *config.Config, cardTarget *parser.Result, coverBytes []byte, previewBody string, opts transport.SendOptions) (pid string, isCard bool, err error) {
-	if cardTarget != nil && strings.TrimSpace(cfg.Tools.ChartFontPath) != "" {
-		if len(coverBytes) == 0 && cardTarget.CoverURL != "" && r.mgr.Parser != nil {
+func (r *Room) sendLinkPreviewContent(cfg *config.Config, cardItem *parsedLinkItem, previewBody string, opts transport.SendOptions) (pid string, isCard bool, err error) {
+	if cardItem != nil && cardItem.result != nil && strings.TrimSpace(cfg.Tools.ChartFontPath) != "" {
+		res, coverBytes := cardItem.result, cardItem.coverBytes
+		if len(coverBytes) == 0 && res.CoverURL != "" && r.mgr.Parser != nil {
 			cctx, cancel := context.WithTimeout(r.mgr.shutdownCtx, 4*time.Second)
 			coverBytes, _ = r.mgr.Parser.FetchMedia(cctx, parser.MediaAsset{
-				Kind: parser.MediaImage, URL: cardTarget.CoverURL, Headers: cardTarget.CoverHeaders,
+				Kind: parser.MediaImage, URL: res.CoverURL, Headers: res.CoverHeaders,
 			}, 8<<20)
 			cancel()
 		}
-		if pngBytes, rerr := parser.RenderLinkCard(cardTarget, coverBytes, cfg.Tools.ChartFontPath); rerr == nil && len(pngBytes) > 0 {
+		if pngBytes, rerr := parser.RenderLinkCard(res, coverBytes, cfg.Tools.ChartFontPath); rerr == nil && len(pngBytes) > 0 {
 			if pid, err = r.sendImage(r.mgr.shutdownCtx, cfg, 8*time.Second, pngBytes, "image/png", opts); err == nil {
 				return pid, true, nil
 			}

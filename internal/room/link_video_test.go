@@ -90,35 +90,24 @@ func (o *orderedMediaTransport) SendVideo(_ context.Context, _ model.ChannelID, 
 }
 
 func TestBilibiliLinkPreviewSendsVideoInParallelAfterText(t *testing.T) {
-	var videoDownloadStarted atomicBoolWithTime
+	var videoDownloadStarted atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/x/web-interface/view":
+		case "/extract":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0,
-				"data": map[string]any{
-					"aid":      112233,
-					"cid":      445566,
-					"bvid":     "BV1ParVid001",
-					"title":    "并行视频发送实测",
-					"desc":     "验证文字先发、视频并行下载后发",
-					"duration": 45,
-					"owner":    map[string]any{"mid": 9, "name": "测试UP"},
-					"stat":     map[string]any{"view": 1000, "like": 80, "coin": 20},
-				},
+				"platform":      "bilibili",
+				"canonical_url": "https://www.bilibili.com/video/BV1ParVid001",
+				"title":         "并行视频发送实测",
+				"author":        "测试UP",
+				"summary":       "验证文字先发、视频并行下载后发",
+				"stats":         "1000播放 · 80赞",
+				"duration_sec":  45,
+				"bvid":          "BV1ParVid001",
+				"cid":           445566,
 			})
-		case "/x/player/playurl":
-			videoDownloadStarted.Mark()
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0,
-				"data": map[string]any{
-					"durl": []map[string]any{{
-						"size": 16,
-						"url":  "http://" + r.Host + "/video.mp4",
-					}},
-				},
-			})
-		case "/video.mp4":
+		case "/media":
+			videoDownloadStarted.Store(true)
+			w.Header().Set("Content-Type", "video/mp4")
 			_, _ = w.Write([]byte("MP4_TEST_CONTENT"))
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -141,6 +130,7 @@ link_parser:
   max_video_duration_sec: 300
   cooldown_sec: 0
   night_proactive: true
+  sidecar_url: "` + srv.URL + `"
 tools:
   ssrf_allow_hosts: ["127.0.0.1"]
 `
@@ -156,29 +146,17 @@ tools:
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.Close()
-
 	pol, err := policy.NewEngine(cfgMgr.Get().Policy)
 	if err != nil {
 		t.Fatalf("policy: %v", err)
 	}
-	psvc := parser.NewService(parser.Options{
-		AllowHosts: []string{"127.0.0.1"},
-		Timeout:    5 * time.Second,
-		CacheTTL:   5 * time.Minute,
-	})
-	psvc.SetBilibiliAPIBaseForTest(srv.URL)
+	psvc := parser.NewService(parser.OptionsFromConfig(cfgMgr.Get(), nil))
 
 	tr := &orderedMediaTransport{
 		textDelay: 80 * time.Millisecond, // Delay text send so video download finishes FIRST and must wait for text!
 		doneCh:    make(chan struct{}),
 	}
-	mgr := NewManager(Dependencies{
-		Config:    cfgMgr,
-		Store:     st,
-		Policy:    pol,
-		Parser:    psvc,
-		Transport: tr,
-	})
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st, Policy: pol, Parser: psvc, Transport: tr})
 	defer mgr.Drain(3 * time.Second)
 
 	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "900001")
@@ -202,39 +180,18 @@ tools:
 	gotBytes := string(tr.videoBytes)
 	tr.mu.Unlock()
 
-	if len(events) != 2 {
-		t.Fatalf("expected [text, video] events, got %v", events)
-	}
-	if events[0] == "video" || events[1] != "video" {
+	if len(events) != 2 || events[0] == "video" || events[1] != "video" {
 		t.Fatalf("expected text strictly before video, got order: %v", events)
 	}
 	if gotBytes != "MP4_TEST_CONTENT" {
 		t.Fatalf("unexpected video bytes: %q", gotBytes)
 	}
-	if !videoDownloadStarted.Set() {
+	if !videoDownloadStarted.Load() {
 		t.Fatal("expected video download to be triggered")
 	}
 }
 
-type atomicBoolWithTime struct {
-	mu  sync.Mutex
-	set bool
-}
-
-func (a *atomicBoolWithTime) Mark() {
-	a.mu.Lock()
-	a.set = true
-	a.mu.Unlock()
-}
-
-func (a *atomicBoolWithTime) Set() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.set
-}
-
 func TestWeiboMultiImageGalleryForwardAndReaction(t *testing.T) {
-	// Minimal valid 1x1 PNG so BlobStore.PutImage succeeds for VLM perception too.
 	tinyPNG := []byte{
 		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
 		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
@@ -244,20 +201,17 @@ func TestWeiboMultiImageGalleryForwardAndReaction(t *testing.T) {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/statuses/show":
+		case "/extract":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok": 1,
-				"data": map[string]any{
-					"id":              "5099990001",
-					"bid":             "WbGal001",
-					"text":            "三张测试图集来了",
-					"user":            map[string]any{"screen_name": "图集博主"},
-					"attitudes_count": 88,
-					"pics": []map[string]any{
-						{"url": "http://" + r.Host + "/img/1.png"},
-						{"url": "http://" + r.Host + "/img/2.png"},
-						{"url": "http://" + r.Host + "/img/3.png"},
-					},
+				"platform": "weibo",
+				"title":    "图集博主 的微博",
+				"author":   "图集博主",
+				"summary":  "三张测试图集来了",
+				"stats":    "88赞",
+				"images": []map[string]any{
+					{"url": "http://" + r.Host + "/img/1.png"},
+					{"url": "http://" + r.Host + "/img/2.png"},
+					{"url": "http://" + r.Host + "/img/3.png"},
 				},
 			})
 		case "/img/1.png", "/img/2.png", "/img/3.png":
@@ -285,44 +239,21 @@ link_parser:
   vision_images: 2
   cooldown_sec: 0
   night_proactive: true
+  sidecar_url: "` + srv.URL + `"
 tools:
   ssrf_allow_hosts: ["127.0.0.1"]
 `
 	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	cfgMgr, err := config.NewManager(cfgPath, policy.ValidateConfig)
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-	st, err := store.Open(dir, 512, 5)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
+	cfgMgr, _ := config.NewManager(cfgPath, policy.ValidateConfig)
+	st, _ := store.Open(dir, 512, 5)
 	defer st.Close()
+	pol, _ := policy.NewEngine(cfgMgr.Get().Policy)
+	psvc := parser.NewService(parser.OptionsFromConfig(cfgMgr.Get(), nil))
 
-	pol, err := policy.NewEngine(cfgMgr.Get().Policy)
-	if err != nil {
-		t.Fatalf("policy: %v", err)
-	}
-	psvc := parser.NewService(parser.Options{
-		AllowHosts: []string{"127.0.0.1"},
-		Timeout:    5 * time.Second,
-		CacheTTL:   5 * time.Minute,
-	})
-	psvc.SetWeiboMobileBaseForTest(srv.URL)
-
-	tr := &orderedMediaTransport{
-		textDelay: 40 * time.Millisecond,
-		doneCh:    make(chan struct{}),
-	}
-	mgr := NewManager(Dependencies{
-		Config:    cfgMgr,
-		Store:     st,
-		Policy:    pol,
-		Parser:    psvc,
-		Transport: tr,
-	})
+	tr := &orderedMediaTransport{textDelay: 40 * time.Millisecond, doneCh: make(chan struct{})}
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st, Policy: pol, Parser: psvc, Transport: tr})
 	defer mgr.Drain(3 * time.Second)
 
 	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "900002")
@@ -350,7 +281,6 @@ tools:
 	if len(events) != 2 || events[1] != "forward" {
 		t.Fatalf("expected [text, forward], got %v", events)
 	}
-	// Header node + 3 image nodes = 4 nodes
 	if len(fnodes) != 4 {
 		t.Fatalf("expected 4 forward nodes (1 text + 3 images), got %d", len(fnodes))
 	}
@@ -371,10 +301,16 @@ func TestDouyinVideoParallelSendAndCardRenderMode(t *testing.T) {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/share/video/7345678901234567891/":
-			html := `<html><script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[{"aweme_id":"7345678901234567891","desc":"抖音卡片+无水印视频实测","duration":15000,"author":{"nickname":"抖音UP"},"statistics":{"digg_count":999},"video":{"play_addr":{"url_list":["http://` + r.Host + `/playwm/demo.mp4"]},"cover":{"url_list":[]}}}]}}}};</script></html>`
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write([]byte(html))
+		case "/extract":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"platform":     "douyin",
+				"title":        "抖音卡片+无水印视频实测",
+				"author":       "抖音UP",
+				"summary":      "抖音卡片+无水印视频实测",
+				"stats":        "999赞",
+				"duration_sec": 15,
+				"video":        map[string]any{"url": "http://" + r.Host + "/play/demo.mp4", "duration_sec": 15},
+			})
 		case "/play/demo.mp4":
 			_, _ = w.Write([]byte("DOUYIN_CLEAN_MP4"))
 		default:
@@ -399,6 +335,7 @@ link_parser:
   max_video_duration_sec: 300
   cooldown_sec: 0
   night_proactive: true
+  sidecar_url: "` + srv.URL + `"
 tools:
   chart_font_path: "` + filepath.ToSlash(fontPath) + `"
   ssrf_allow_hosts: ["127.0.0.1"]
@@ -406,27 +343,14 @@ tools:
 	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	cfgMgr, err := config.NewManager(cfgPath, policy.ValidateConfig)
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-	st, err := store.Open(dir, 512, 5)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
+	cfgMgr, _ := config.NewManager(cfgPath, policy.ValidateConfig)
+	st, _ := store.Open(dir, 512, 5)
 	defer st.Close()
 	pol, _ := policy.NewEngine(cfgMgr.Get().Policy)
-	psvc := parser.NewService(parser.Options{AllowHosts: []string{"127.0.0.1"}, Timeout: 5 * time.Second})
-	psvc.SetDouyinShareBaseForTest(srv.URL)
+	psvc := parser.NewService(parser.OptionsFromConfig(cfgMgr.Get(), nil))
 
 	tr := &orderedMediaTransport{doneCh: make(chan struct{})}
-	mgr := NewManager(Dependencies{
-		Config:    cfgMgr,
-		Store:     st,
-		Policy:    pol,
-		Parser:    psvc,
-		Transport: tr,
-	})
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st, Policy: pol, Parser: psvc, Transport: tr})
 	defer mgr.Drain(3 * time.Second)
 
 	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "900003")
@@ -464,11 +388,9 @@ func TestFailedLinkParseSkipsGhostReactionAndPortraitSingleImageSendsFull(t *tes
 	if _, err := os.Stat(fontPath); err != nil {
 		t.Skipf("font asset not found at %s", fontPath)
 	}
-	// Build a real 100x240 portrait PNG (aspect h/w = 2.4 > 0.75) so card rendering crops it
-	// and gallery MUST still deliver the full uncropped image after the card!
 	pImg := image.NewRGBA(image.Rect(0, 0, 100, 240))
-	for y := 0; y < 240; y++ {
-		for x := 0; x < 100; x++ {
+	for y := range 240 {
+		for x := range 100 {
 			pImg.SetRGBA(x, y, color.RGBA{30, 140, 210, 255})
 		}
 	}
@@ -481,17 +403,14 @@ func TestFailedLinkParseSkipsGhostReactionAndPortraitSingleImageSendsFull(t *tes
 		switch r.URL.Path {
 		case "/blocked-page":
 			w.WriteHeader(http.StatusForbidden)
-		case "/statuses/show":
+		case "/extract":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok": 1,
-				"data": map[string]any{
-					"id":              "5088880001",
-					"bid":             "WbTall001",
-					"text":            "一张竖长信息图实测",
-					"user":            map[string]any{"screen_name": "竖图博主"},
-					"attitudes_count": 66,
-					"pics":            []map[string]any{{"url": "http://" + r.Host + "/tall.png"}},
-				},
+				"platform": "weibo",
+				"title":    "竖图博主 的微博",
+				"author":   "竖图博主",
+				"summary":  "一张竖长信息图实测",
+				"stats":    "66赞",
+				"images":   []map[string]any{{"url": "http://" + r.Host + "/tall.png"}},
 			})
 		case "/tall.png":
 			imgHits.Add(1)
@@ -519,6 +438,7 @@ link_parser:
   vision_images: 1
   cooldown_sec: 0
   night_proactive: true
+  sidecar_url: "` + srv.URL + `"
 tools:
   chart_font_path: "` + filepath.ToSlash(fontPath) + `"
   ssrf_allow_hosts: ["127.0.0.1"]
@@ -530,17 +450,10 @@ tools:
 	st, _ := store.Open(dir, 512, 5)
 	defer st.Close()
 	pol, _ := policy.NewEngine(cfgMgr.Get().Policy)
-	psvc := parser.NewService(parser.Options{AllowHosts: []string{"127.0.0.1"}, Timeout: 5 * time.Second})
-	psvc.SetWeiboMobileBaseForTest(srv.URL)
+	psvc := parser.NewService(parser.OptionsFromConfig(cfgMgr.Get(), nil))
 
 	tr := &orderedMediaTransport{}
-	mgr := NewManager(Dependencies{
-		Config:    cfgMgr,
-		Store:     st,
-		Policy:    pol,
-		Parser:    psvc,
-		Transport: tr,
-	})
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st, Policy: pol, Parser: psvc, Transport: tr})
 	defer mgr.Drain(3 * time.Second)
 
 	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "900004")
@@ -563,7 +476,7 @@ tools:
 	}
 
 	// 2. Single portrait image + card mode: sends BOTH card image AND full uncropped portrait image,
-	// AND reuses the single pre-fetched image bytes without redundant HTTP downloads!
+	// reusing the single pre-fetched image bytes without redundant HTTP downloads.
 	mgr.Dispatch(&model.Message{
 		ChannelID:     ch,
 		PlatformMsgID: "m_tall_1",
@@ -576,8 +489,7 @@ tools:
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		tr.mu.Lock()
-		nImgs := len(tr.sentImages)
-		nReacts := len(tr.reactions)
+		nImgs, nReacts := len(tr.sentImages), len(tr.reactions)
 		tr.mu.Unlock()
 		if nImgs >= 2 && nReacts >= 1 {
 			break

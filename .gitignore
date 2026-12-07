@@ -41,3 +41,6 @@ stickers/
 .idea/
 .vscode/
 *.swp
+*.uuid
+__pycache__/
+*.pyc

@@ -234,6 +234,7 @@ type LinkParserConfig struct {
 	TimeoutSec          int               `yaml:"timeout_sec" default:"12" pos:"1"`
 	CacheTTLSec         int               `yaml:"cache_ttl_sec" default:"1200" pos:"1"`
 	NightProactive      bool              `yaml:"night_proactive" default:"true"`
+	SidecarURL          string            `yaml:"sidecar_url"`
 	TwitterAPIBase      string            `yaml:"twitter_api_base" default:"https://api.fxtwitter.com" pos:"1"`
 	ProxyURL            string            `yaml:"proxy_url"`
 	GitHubToken         string            `yaml:"github_token"`

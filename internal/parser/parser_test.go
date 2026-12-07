@@ -68,66 +68,47 @@ func TestTier1ExtractorsAndCache(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		switch {
-		case r.URL.Path == "/x/web-interface/view":
+		case r.URL.Path == "/extract":
+			var req sidecarExtractReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0,
-				"data": map[string]any{
-					"aid":      12345,
-					"cid":      67890,
-					"bvid":     "BV1xx411c7mD",
-					"title":    "纯 Go 写一个超轻群聊助手",
-					"desc":     "从零实现 KV Cache 与链接解析",
-					"duration": 522,
-					"tname":    "科技",
-					"owner":    map[string]any{"name": "大肥鱼UP"},
-					"stat":     map[string]any{"view": 125000, "like": 12300, "coin": 4500},
-				},
-			})
-		case r.URL.Path == "/x/player/v2":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"data": map[string]any{
-					"subtitle": map[string]any{
-						"subtitles": []map[string]any{{"subtitle_url": "http://" + r.Host + "/sub.json"}},
-					},
-				},
-			})
-		case r.URL.Path == "/sub.json":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"body": []map[string]any{{"content": "今天聊聊链接主动解析"}, {"content": "支持B站和GitHub"}},
-			})
-		case r.URL.Path == "/x/v2/reply":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"data": map[string]any{
-					"replies": []map[string]any{{
-						"member":  map[string]any{"uname": "热心群友"},
-						"content": map[string]any{"message": "太实用了三连支持"},
-						"like":    88,
-					}},
-				},
+				"platform":      "bilibili",
+				"canonical_url": "https://www.bilibili.com/video/BV1xx411c7mD",
+				"title":         "纯 Go 写一个超轻群聊助手",
+				"author":        "大肥鱼UP",
+				"stats":         "12.5万播放 · 1.2万赞",
+				"summary":       "从零实现 KV Cache 与链接解析 | 字幕摘录: 今天聊聊链接主动解析",
+				"bvid":          "BV1xx411c7mD",
+				"cid":           67890,
+				"has_subtitles": true,
 			})
 		case r.URL.Path == "/repos/iMMIQ/fatfish":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"full_name":        "iMMIQ/fatfish",
-				"html_url":         "https://github.com/iMMIQ/fatfish",
-				"description":      "Pure Go multimodal group AI assistant",
-				"language":         "Go",
-				"stargazers_count": 2400,
-				"forks_count":      180,
+				"full_name":         "iMMIQ/fatfish",
+				"html_url":          "https://github.com/iMMIQ/fatfish",
+				"description":       "Pure Go multimodal group AI assistant",
+				"language":          "Go",
+				"stargazers_count":  2400,
+				"forks_count":       180,
 				"open_issues_count": 5,
-				"topics":           []string{"go", "ai", "bot"},
-				"pushed_at":        "2026-11-20T00:00:00Z",
-				"license":          map[string]any{"spdx_id": "LGPL-3.0"},
+				"topics":            []string{"go", "ai", "bot"},
+				"pushed_at":         "2026-11-20T00:00:00Z",
+				"license":           map[string]any{"spdx_id": "LGPL-3.0"},
 			})
 		case r.URL.Path == "/repos/iMMIQ/fatfish/readme":
 			_, _ = w.Write([]byte("# fatfish\nA pure Go assistant."))
+		case r.URL.Path == "/repos/iMMIQ/fatfish/issues/42":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"title": "Support sidecar", "state": "open", "comments": 3, "body": "Route social links to sidecar.",
+				"created_at": "2026-12-01T00:00:00Z", "user": map[string]any{"login": "alice"},
+				"labels": []map[string]any{{"name": "enhancement"}},
+			})
 		case r.URL.Path == "/api/query":
 			w.Header().Set("Content-Type", "application/xml")
 			_, _ = w.Write([]byte(`<?xml version="1.0"?><feed><entry><title>KV Cache First Agents</title><summary>We present a prefix-stable runtime.</summary><published>2026-10-01T00:00:00Z</published><author><name>Alice</name></author><category term="cs.AI"/></entry></feed>`))
 		case r.URL.Path == "/api/models/org/demo-llm":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"downloads":    42000,
-				"likes":        350,
-				"pipeline_tag": "text-generation",
+				"downloads": 42000, "likes": 350, "pipeline_tag": "text-generation",
 			})
 		case r.URL.Path == "/org/demo-llm/raw/main/README.md":
 			_, _ = w.Write([]byte("---\nlicense: apache-2.0\n---\nCompact reasoning model for local inference."))
@@ -135,13 +116,9 @@ func TestTier1ExtractorsAndCache(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 200,
 				"tweet": map[string]any{
-					"text":       "Shipping pure Go link parsing today!",
-					"created_at": "2026-11-27",
-					"likes":      1500,
-					"retweets":   220,
-					"replies":    45,
-					"views":      98000,
-					"author":     map[string]any{"name": "Alice", "screen_name": "alice"},
+					"text": "Shipping pure Go link parsing today!", "created_at": "2026-11-27",
+					"likes": 1500, "retweets": 220, "replies": 45, "views": 98000,
+					"author": map[string]any{"name": "Alice", "screen_name": "alice"},
 				},
 			})
 		case r.URL.Path == "/article":
@@ -166,19 +143,16 @@ func TestTier1ExtractorsAndCache(t *testing.T) {
 		AllowHosts:     []string{"127.0.0.1"},
 		Timeout:        5 * time.Second,
 		CacheTTL:       5 * time.Minute,
+		SidecarURL:     srv.URL,
 		TwitterAPIBase: srv.URL,
 	})
-	svc.bilibiliAPIBase = srv.URL
-	svc.githubAPIBase = srv.URL
-	svc.arxivAPIBase = srv.URL
-	svc.arxivPDFBase = srv.URL
-	svc.hfMirrorBase = srv.URL
-	svc.hfOriginBase = srv.URL
-	svc.twitterFallbackBase = ""
+	for _, k := range []string{"github", "arxiv", "arxivPDF", "hfMirror", "hfOrigin"} {
+		svc.SetEndpointForTest(k, srv.URL)
+	}
 
 	ctx := context.Background()
 
-	// 1. Bilibili video (subtitles + comments + stats)
+	// 1. Bilibili video via sidecar + LRU TTL cache hit
 	bRes, err := svc.Parse(ctx, "https://www.bilibili.com/video/BV1xx411c7mD?spm_id_from=333", ParseOptions{})
 	if err != nil {
 		t.Fatalf("parse bilibili: %v", err)
@@ -187,14 +161,13 @@ func TestTier1ExtractorsAndCache(t *testing.T) {
 		t.Fatalf("unexpected bilibili result: %+v", bRes)
 	}
 
-	// Cache hit on same canonical URL should perform zero additional HTTP requests.
 	hitsBefore := hits.Load()
 	bRes2, err := svc.Parse(ctx, "https://www.bilibili.com/video/BV1xx411c7mD?vd_source=other", ParseOptions{})
 	if err != nil || bRes2.Title != bRes.Title || hits.Load() != hitsBefore {
 		t.Fatalf("expected cache hit with zero extra requests, delta=%d err=%v", hits.Load()-hitsBefore, err)
 	}
 
-	// 2. GitHub repo (fast vs deep README upgrade)
+	// 2. GitHub repo (fast vs deep README upgrade) & Issue
 	gRes, err := svc.Parse(ctx, "https://github.com/iMMIQ/fatfish", ParseOptions{Deep: false})
 	if err != nil || gRes.Platform != "github" || !strings.Contains(gRes.Stats, "★2.4k") {
 		t.Fatalf("unexpected github fast result: %+v err=%v", gRes, err)
@@ -202,6 +175,10 @@ func TestTier1ExtractorsAndCache(t *testing.T) {
 	gDeep, err := svc.Parse(ctx, "https://github.com/iMMIQ/fatfish", ParseOptions{Deep: true})
 	if err != nil || !strings.Contains(gDeep.RawText, "README:") {
 		t.Fatalf("expected github deep result with README, got %+v err=%v", gDeep, err)
+	}
+	gIssue, err := svc.Parse(ctx, "https://github.com/iMMIQ/fatfish/issues/42", ParseOptions{})
+	if err != nil || !strings.Contains(gIssue.Stats, "Issue #42") || !strings.Contains(gIssue.Stats, "enhancement") {
+		t.Fatalf("unexpected github issue result: %+v err=%v", gIssue, err)
 	}
 
 	// 3. arXiv
@@ -216,13 +193,14 @@ func TestTier1ExtractorsAndCache(t *testing.T) {
 		t.Fatalf("unexpected hf result: %+v err=%v", hRes, err)
 	}
 
-	// 5. X / Twitter
-	xRes, err := svc.Parse(ctx, "https://x.com/alice/status/999", ParseOptions{})
+	// 5. X / Twitter native fallback (when SidecarURL is unset)
+	svcNoSidecar := NewService(Options{AllowHosts: []string{"127.0.0.1"}, Timeout: 5 * time.Second, TwitterAPIBase: srv.URL})
+	xRes, err := svcNoSidecar.Parse(ctx, "https://x.com/alice/status/999", ParseOptions{})
 	if err != nil || xRes.Platform != "twitter" || !strings.Contains(xRes.Summary, "pure Go link parsing") {
-		t.Fatalf("unexpected twitter result: %+v err=%v", xRes, err)
+		t.Fatalf("unexpected twitter fallback result: %+v err=%v", xRes, err)
 	}
 
-	// 6. Generic HTML + Cloudflare wall rejection
+	// 6. Generic HTML (go-readability/v2) + Cloudflare wall rejection
 	genRes, err := svc.Parse(ctx, srv.URL+"/article", ParseOptions{})
 	if err != nil || genRes.Title != "深度好文" || !strings.Contains(genRes.Summary, "系统架构") {
 		t.Fatalf("unexpected generic html result: %+v err=%v", genRes, err)
@@ -241,24 +219,14 @@ func TestTier1ExtractorsAndCache(t *testing.T) {
 		t.Fatalf("expected ErrBlockedBySite for weixin captcha, got %v", err)
 	}
 
-	// 8. Low-value login-wall / SPA slogan shell pages must be rejected instead of spamming generic titles.
-	if !isLowValueGenericPage("小红书 - 你的生活兴趣社区", "", "") {
-		t.Fatal("expected bare site login-wall title with empty body to be flagged as low-value")
-	}
-	if isLowValueGenericPage("小红书 - 你的生活兴趣社区", "这是一篇完整详细的笔记正文描述内容超过十五字", "") {
-		t.Fatal("expected page with substantive description not to be flagged as low-value")
-	}
-	if !isLowValueGenericPage("爱发电 · 连接创作者与粉丝的会员制平台", "将创作的自由还给创作者！爱发电是让创作者简单地获得稳定收入的粉丝赞助平台。", "") {
-		t.Fatal("expected SPA shell with generic site slogan description and empty body to be flagged as low-value")
-	}
-	if !isLowValueGenericPage("腾讯文档", "腾讯文档-空白页", "腾讯文档-空白页") {
-		t.Fatal("expected blank Tencent Docs shell to be flagged as low-value")
-	}
-	if !isLowValueGenericPage("美团", "", "在 美团App 内打开下载 美团App美团 备案号：京ICP备10211739号-17A 应用权限隐私政策") {
-		t.Fatal("expected app-evoke ICP boilerplate shell to be flagged as low-value")
-	}
-	if !isLowValueGenericPage("小黑盒 - 玩家高能聚集地", "小黑盒 - 玩家高能聚集地", "") {
-		t.Fatal("expected bare Xiaoheihe shell to be flagged as low-value")
+	// 8. Low-value login-wall / SPA slogan shell pages must be rejected.
+	if !isLowValueGenericPage("小红书 - 你的生活兴趣社区", "", "") ||
+		isLowValueGenericPage("小红书 - 你的生活兴趣社区", "这是一篇完整详细的笔记正文描述内容超过十五字", "") ||
+		!isLowValueGenericPage("爱发电 · 连接创作者与粉丝的会员制平台", "将创作的自由还给创作者！爱发电是让创作者简单地获得稳定收入的粉丝赞助平台。", "") ||
+		!isLowValueGenericPage("腾讯文档", "腾讯文档-空白页", "腾讯文档-空白页") ||
+		!isLowValueGenericPage("美团", "", "在 美团App 内打开下载 美团App美团 备案号：京ICP备10211739号-17A 应用权限隐私政策") ||
+		!isLowValueGenericPage("小黑盒 - 玩家高能聚集地", "小黑盒 - 玩家高能聚集地", "") {
+		t.Fatal("low-value generic page classifier mismatch")
 	}
 }
 
@@ -284,20 +252,15 @@ func TestExtractWeixinImagesTwitterArticleAndGenericClean(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 200,
 				"tweet": map[string]any{
-					"text":       "https://x.com/i/article/999888",
-					"created_at": "2026-11-30",
-					"likes":      140,
-					"retweets":   22,
-					"views":      9500,
-					"author":     map[string]any{"name": "DevWriter", "screen_name": "author_x"},
+					"text": "https://x.com/i/article/999888", "created_at": "2026-11-30",
+					"likes": 140, "retweets": 22, "views": 9500,
+					"author": map[string]any{"name": "DevWriter", "screen_name": "author_x"},
 					"article": map[string]any{
 						"title":        "为什么多数多 Agent 分工都是错的",
 						"preview_text": "先看真实协作瓶颈。",
 						"cover_media": map[string]any{
 							"media_info": map[string]any{
-								"original_img_url":    "https://pbs.twimg.com/media/article_cover.jpg",
-								"original_img_width":  1600,
-								"original_img_height": 900,
+								"original_img_url": "https://pbs.twimg.com/media/article_cover.jpg", "original_img_width": 1600, "original_img_height": 900,
 							},
 						},
 						"content": map[string]any{
@@ -329,12 +292,7 @@ func TestExtractWeixinImagesTwitterArticleAndGenericClean(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	svc := NewService(Options{
-		AllowHosts:     []string{"127.0.0.1"},
-		Timeout:        5 * time.Second,
-		TwitterAPIBase: srv.URL,
-	})
-	svc.twitterFallbackBase = ""
+	svc := NewService(Options{AllowHosts: []string{"127.0.0.1"}, Timeout: 5 * time.Second, TwitterAPIBase: srv.URL})
 	ctx := context.Background()
 
 	// 1. WeChat article with nick_name fallback + cover + filtered content images
@@ -350,7 +308,7 @@ func TestExtractWeixinImagesTwitterArticleAndGenericClean(t *testing.T) {
 		t.Fatalf("expected 2 substantive images (skipping gif/divider), got %+v", wxRes.Images)
 	}
 
-	// 2. X Article extraction & group formatting
+	// 2. X Article extraction & group formatting (native FxTwitter fallback)
 	twRes, err := svc.Parse(ctx, "https://x.com/author_x/status/222333", ParseOptions{})
 	if err != nil {
 		t.Fatalf("Parse X Article: %v", err)

@@ -36,37 +36,23 @@ func TestReadSourceBilibiliASRFallbackAndCache(t *testing.T) {
 	var audioHits, asrHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/x/web-interface/view":
+		case "/extract":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0,
-				"data": map[string]any{
-					"aid":      55555,
-					"cid":      66666,
-					"bvid":     "BV1NoSubASR1",
-					"title":    "无字幕口播快讯",
-					"desc":     "听一下这段实拍发言",
-					"duration": 95,
-					"owner":    map[string]any{"mid": 7, "name": "现场UP"},
-					"stat":     map[string]any{"view": 1000, "like": 50, "coin": 10},
-				},
+				"platform":      "bilibili",
+				"canonical_url": "https://www.bilibili.com/video/BV1NoSubASR1",
+				"title":         "无字幕口播快讯",
+				"author":        "现场UP",
+				"summary":       "听一下这段实拍发言",
+				"raw_text":      "Bilibili BV1NoSubASR1\nTitle: 无字幕口播快讯\nAuthor: 现场UP",
+				"duration_sec":  95,
+				"bvid":          "BV1NoSubASR1",
+				"cid":           66666,
+				"has_subtitles": false,
 			})
-		case "/x/player/v2":
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
-		case "/x/v2/reply":
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
-		case "/x/player/playurl":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0,
-				"data": map[string]any{
-					"dash": map[string]any{
-						"audio": []map[string]any{
-							{"id": 30216, "bandwidth": 64000, "baseUrl": "http://" + r.Host + "/a.m4s"},
-						},
-					},
-				},
-			})
-		case "/a.m4s":
+		case "/media":
 			audioHits.Add(1)
+			w.Header().Set("Content-Type", "audio/mp4")
+			w.Header().Set("X-Filename", "BV1NoSubASR1.m4a")
 			_, _ = w.Write([]byte("RAW_AUDIO_BYTES"))
 		case "/v1/audio/transcriptions":
 			asrHits.Add(1)
@@ -79,10 +65,10 @@ func TestReadSourceBilibiliASRFallbackAndCache(t *testing.T) {
 
 	psvc := parser.NewService(parser.Options{
 		AllowHosts: []string{"127.0.0.1"},
+		SidecarURL: srv.URL,
 		Timeout:    5 * time.Second,
 		CacheTTL:   5 * time.Minute,
 	})
-	psvc.SetBilibiliAPIBaseForTest(srv.URL)
 
 	hub := infer.NewHub(config.ModelsConfig{
 		ASR: config.ModelEndpointConfig{

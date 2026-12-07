@@ -174,6 +174,7 @@ link_parser:
   timeout_sec: 12             # HTTP fetch timeout per link
   cache_ttl_sec: 1200         # Shared in-memory cache TTL across proactive parser and read_source
   night_proactive: true       # Allow proactive link parsing during night hours (23:00-07:00)
+  sidecar_url: ""             # Optional Python yt-dlp social sidecar URL (e.g. http://127.0.0.1:6186) for Bilibili/Douyin/XHS/Weibo/Kuaishou/Netease/X
   twitter_api_base: "https://api.fxtwitter.com"
   proxy_url: ""               # Optional HTTP/HTTPS proxy applied only to overseas sites (e.g. X/Twitter)
   github_token: "${GITHUB_TOKEN}"

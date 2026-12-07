@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""Comprehensive unit tests for the social media extractor HTTP sidecar."""
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import sys
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import social_extractor as se  # noqa: E402
+
+
+class _MockServer:
+    def __init__(self, handler_fn: Callable[[http.server.BaseHTTPRequestHandler], None]):
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                handler_fn(self)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _send_json(h: http.server.BaseHTTPRequestHandler, data: Any, status: int = 200) -> None:
+    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    h.send_response(status)
+    h.send_header("Content-Type", "application/json; charset=utf-8")
+    h.send_header("Content-Length", str(len(raw)))
+    h.end_headers()
+    h.wfile.write(raw)
+
+
+def _send_html(h: http.server.BaseHTTPRequestHandler, text: str, status: int = 200) -> None:
+    raw = text.encode("utf-8")
+    h.send_response(status)
+    h.send_header("Content-Type", "text/html; charset=utf-8")
+    h.send_header("Content-Length", str(len(raw)))
+    h.end_headers()
+    h.wfile.write(raw)
+
+
+class SidecarTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.extractor = se.Extractor()
+        self.sidecar = se.SidecarHTTPServer(("127.0.0.1", 0), extractor=self.extractor, quiet=True)
+        self.sidecar_thread = threading.Thread(target=self.sidecar.serve_forever, daemon=True)
+        self.sidecar_thread.start()
+        self.base = f"http://127.0.0.1:{self.sidecar.server_port}"
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._mocks: list[_MockServer] = []
+
+    def tearDown(self) -> None:
+        for m in self._mocks:
+            m.close()
+        self.sidecar.shutdown()
+        self.sidecar.server_close()
+
+    def start_mock(self, fn: Callable[[http.server.BaseHTTPRequestHandler], None]) -> _MockServer:
+        m = _MockServer(fn)
+        self._mocks.append(m)
+        return m
+
+    def http_call(self, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, str], bytes]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        hdrs = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(self.base + path, data=data, headers=hdrs, method=method)
+        try:
+            with self.opener.open(req, timeout=10) as resp:
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+
+    def test_wbi_signing_and_helpers(self) -> None:
+        img_key = "7cd084941338484aae1ad9425b84077c"
+        sub_key = "4932caff0ff746eab6f01bf08b70ac45"
+        mk = se.derive_wbi_mixin_key(img_key, sub_key)
+        self.assertEqual(mk, "ea1db124af3c7062474693fa704f4ff8")
+        self.assertEqual(se.extract_wbi_stem(f"https://i0.hdslb.com/bfs/wbi/{img_key}.png"), img_key)
+
+        signed = se.sign_wbi_params({"foo": "114", "bar": "514", "baz": "hello world!'()*"}, mk, now_ts=1700000000)
+        expected_q = "bar=514&baz=hello%20world&foo=114&wts=1700000000"
+        expected_rid = hashlib.md5((expected_q + mk).encode()).hexdigest()
+        self.assertEqual(signed, f"{expected_q}&w_rid={expected_rid}")
+
+        self.assertEqual(se.merge_bili_cookie("", "buvid3=g3; buvid4=g4"), "buvid3=g3; buvid4=g4")
+        self.assertEqual(se.merge_bili_cookie("SESSDATA=abc", "buvid3=g3"), "SESSDATA=abc; buvid3=g3")
+        self.assertEqual(se.merge_bili_cookie("SESSDATA=abc; buvid3=u3", "buvid3=g3"), "SESSDATA=abc; buvid3=u3")
+
+        js = '{"a":undefined,"msg":"keep undefined and \\"undefined\\"","my_undefined":1}'
+        parsed = json.loads(se.replace_js_undefined(js))
+        self.assertIsNone(parsed["a"])
+        self.assertEqual(parsed["msg"], 'keep undefined and "undefined"')
+        self.assertEqual(parsed["my_undefined"], 1)
+
+        self.assertEqual(
+            se.expand_short_url("https://b23.tv/BV1xx411c7mD?p=3&t=60"),
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=3&t=60",
+        )
+
+    def test_healthz_and_error_codes(self) -> None:
+        code, _, raw = self.http_call("GET", "/healthz")
+        self.assertEqual(code, 200)
+        j = json.loads(raw)
+        self.assertTrue(j["ok"])
+        self.assertEqual(j["yt_dlp"], se.yt_dlp is not None)
+
+        code, _, raw = self.http_call("POST", "/extract", {"url": ""})
+        self.assertEqual(code, 422)
+        self.assertTrue(json.loads(raw).get("unsupported"))
+
+        orig_yt = se.yt_dlp
+        se.yt_dlp = None
+        try:
+            code, _, raw = self.http_call("POST", "/extract", {"url": "https://example.com/unknown"})
+            self.assertEqual(code, 422)
+            self.assertTrue(json.loads(raw).get("unsupported"))
+        finally:
+            se.yt_dlp = orig_yt
+
+        code, _, _ = self.http_call("GET", "/nope")
+        self.assertEqual(code, 404)
+
+    def test_bilibili_video_wbi_subtitles_ai_summary_and_replies(self) -> None:
+        seen_cookies: list[str] = []
+
+        def handle(h: http.server.BaseHTTPRequestHandler) -> None:
+            u = urllib.parse.urlparse(h.path)
+            q = urllib.parse.parse_qs(u.query)
+            if u.path == "/x/web-interface/nav":
+                _send_json(h, {"code": -101, "data": {"wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+                }}})
+            elif u.path == "/x/frontend/finger/spi":
+                _send_json(h, {"code": 0, "data": {"b_3": "guest_b3_tok", "b_4": "guest_b4_tok"}})
+            elif u.path == "/x/web-interface/view":
+                _send_json(h, {"code": 0, "data": {
+                    "aid": 998877, "cid": 1001, "bvid": "BV1xx411c7mD",
+                    "title": "2026 显卡横评实测", "desc": "全网最详细的能耗比横评",
+                    "dynamic": "补测数据见置顶评论", "pic": "//i0.hdslb.com/bfs/archive/cover.jpg",
+                    "duration": 900, "pubdate": 1760000000, "tname": "数码",
+                    "owner": {"mid": 42, "name": "硬件老哥"},
+                    "staff": [{"title": "UP主", "name": "硬件老哥"}, {"title": "测试", "name": "数据小哥"}],
+                    "stat": {"view": 250000, "danmaku": 3200, "like": 18000, "coin": 9500, "favorite": 12000},
+                    "argue_info": {"argue_msg": "测试样本为工程样卡"},
+                    "ugc_season": {"title": "年度硬件横评合集"},
+                    "pages": [
+                        {"cid": 1001, "page": 1, "part": "理论跑分", "duration": 400},
+                        {"cid": 1002, "page": 2, "part": "游戏功耗实测", "duration": 500},
+                    ],
+                }})
+            elif u.path == "/x/web-interface/view/conclusion/get":
+                self.assertIn("w_rid", q)
+                self.assertEqual(q.get("cid"), ["1002"])
+                seen_cookies.append(h.headers.get("Cookie", ""))
+                _send_json(h, {"code": 0, "data": {"code": 0, "model_result": {
+                    "summary": "本期P2实测4K游戏功耗，新卡满载220W比上代低25%。",
+                    "outline": [{"title": "4K游戏功耗对比", "timestamp": 120,
+                                 "part_outline": [{"timestamp": 130, "content": "满载220W"}]}],
+                }}})
+            elif u.path == "/x/player/wbi/v2":
+                self.assertIn("w_rid", q)
+                self.assertEqual(q.get("cid"), ["1002"])
+                _send_json(h, {"code": 0, "data": {
+                    "view_points": [{"from": 0, "to": 120, "content": "测试平台"}, {"from": 120, "to": 300, "content": "功耗实测"}],
+                    "subtitle": {"subtitles": [
+                        {"lan": "en-US", "lan_doc": "English", "subtitle_url": f"http://{h.headers['Host']}/sub_en.json"},
+                        {"lan": "zh-CN", "lan_doc": "中文（简体）", "subtitle_url": f"http://{h.headers['Host']}/sub_zh.json"},
+                    ]},
+                }})
+            elif u.path == "/sub_zh.json":
+                _send_json(h, {"body": [
+                    {"from": 5.0, "to": 10.0, "content": "欢迎回到P2游戏实测环节"},
+                    {"from": 125.0, "to": 135.0, "content": "重点来了，这里测得满载功耗只有220瓦"},
+                    {"from": 460.0, "to": 480.0, "content": "最终总结推荐等降价入手"},
+                ]})
+            elif u.path == "/x/v2/reply/wbi/main":
+                self.assertIn("w_rid", q)
+                _send_json(h, {"code": 0, "data": {
+                    "top": {"upper": {"member": {"uname": "硬件老哥"}, "content": {"message": "勘误：表格第3行应为218W"}, "like": 520}},
+                    "replies": [
+                        {"member": {"uname": "路人"}, "content": {"message": "第一"}, "like": 999},
+                        {"member": {"uname": "课代表"}, "content": {"message": "省流：220W性价比拉满"}, "like": 400},
+                    ],
+                }})
+            else:
+                _send_json(h, {"error": "404"}, 404)
+
+        mock = self.start_mock(handle)
+        self.extractor.bili_api = mock.url
+
+        code, _, raw = self.http_call("POST", "/extract", {
+            "url": "https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=125",
+            "platform": "bilibili",
+            "deep": True,
+        })
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["platform"], "bilibili")
+        self.assertEqual(res["canonical_url"], "https://www.bilibili.com/video/BV1xx411c7mD?p=2")
+        self.assertIn("P2: 游戏功耗实测", res["title"])
+        self.assertEqual(res["author"], "硬件老哥 / 数据小哥")
+        self.assertEqual(res["bvid"], "BV1xx411c7mD")
+        self.assertEqual(res["cid"], 1002)
+        self.assertEqual(res["duration_sec"], 500)
+        self.assertTrue(res["has_subtitles"])
+        self.assertEqual(res["cover_url"], "https://i0.hdslb.com/bfs/archive/cover.jpg")
+        self.assertIn("220W", res["summary"])
+        self.assertIn("空降定位 02:05", res["summary"])
+        self.assertIn("勘误", res["raw_text"])
+        self.assertIn("课代表", res["raw_text"])
+        self.assertNotIn("路人 (♥999): 第一", res["raw_text"])
+        self.assertIn("满载功耗只有220瓦", res["raw_text"])
+        self.assertTrue(any("buvid3=guest_b3_tok" in c for c in seen_cookies))
+
+    def test_bilibili_opus_api_and_ssr_article_bangumi_live(self) -> None:
+        def handle(h: http.server.BaseHTTPRequestHandler) -> None:
+            u = urllib.parse.urlparse(h.path)
+            q = urllib.parse.parse_qs(u.query)
+            if u.path == "/x/web-interface/nav":
+                _send_json(h, {"code": 0, "data": {"wbi_img": {"img_url": "a" * 32 + ".png", "sub_url": "b" * 32 + ".png"}}})
+            elif u.path == "/x/frontend/finger/spi":
+                _send_json(h, {"code": 0, "data": {"b_3": "b3", "b_4": "b4"}})
+            elif u.path == "/x/polymer/web-dynamic/v1/detail":
+                if q.get("id") == ["987654321012345678"]:
+                    _send_json(h, {"code": 0, "data": {"item": {
+                        "modules": {
+                            "module_author": {"name": "动态UP"},
+                            "module_dynamic": {"desc": {"text": "转发抽一台机器"}, "major": {}},
+                            "module_stat": {"like": {"count": 120}, "comment": {"count": 15}, "forward": {"count": 30}},
+                        },
+                        "orig": {"modules": {
+                            "module_author": {"name": "原UP"},
+                            "module_dynamic": {
+                                "desc": {"text": "新品正式发布"},
+                                "major": {"opus": {"pics": [{"url": "//i0.hdslb.com/p1.jpg", "width": 800, "height": 600}]}},
+                            },
+                        }},
+                    }}})
+                else:
+                    _send_json(h, {"code": -352})
+            elif u.path == "/opus/987654321012345999":
+                _send_html(h, (
+                    '<script>window.__INITIAL_STATE__={"unused":undefined,"detail":{"modules":['
+                    '{"module_type":"MODULE_TYPE_AUTHOR","module_author":{"name":"SSR作者"}},'
+                    '{"module_type":"MODULE_TYPE_TITLE","module_title":{"text":"SSR动态标题"}},'
+                    '{"module_type":"MODULE_TYPE_CONTENT","module_content":{"paragraphs":[{"text":{"nodes":[{"word":{"words":"SSR正文内容"}}]},"pic":{"pics":[{"url":"//i0.hdslb.com/ssr1.jpg","width":640,"height":480}]}}]}},'
+                    '{"module_type":"MODULE_TYPE_STAT","module_stat":{"like":{"count":88},"comment":{"count":9},"forward":{"count":3}}}'
+                    ']}};</script>'
+                ))
+            elif u.path == "/x/article/viewinfo":
+                _send_json(h, {"code": 0, "data": {
+                    "title": "深度评测专栏", "author_name": "专栏君", "banner_url": "//i0.hdslb.com/art.jpg",
+                    "stats": {"view": 50000, "like": 1200, "coin": 300, "favorite": 400},
+                }})
+            elif u.path == "/read/cv123456":
+                _send_html(h, '<html><body><div id="article-content"><p>这是非常详细的专栏评测正文内容。</p></div></body></html>')
+            elif u.path == "/pgc/view/web/season":
+                _send_json(h, {"code": 0, "result": {
+                    "title": "某番剧", "evaluate": "热血冒险故事", "cover": "//i0.hdslb.com/bg.jpg",
+                    "rating": {"score": 9.8}, "new_ep": {"desc": "全12话"}, "stat": {"views": 8000000, "favorites": 500000},
+                    "episodes": [{"id": 555666, "title": "3", "long_title": "决战前夜", "cover": "//i0.hdslb.com/ep3.jpg"}],
+                }})
+            elif u.path == "/room/v1/Room/get_info":
+                _send_json(h, {"code": 0, "data": {
+                    "uid": 77, "room_id": 21452505, "title": "深夜敲代码", "description": "<p>欢迎来聊天</p>",
+                    "live_status": 1, "live_time": "2026-01-01 20:00:00", "parent_area_name": "知识", "area_name": "科技",
+                    "online": 15000, "attention": 80000, "keyframe": "//i0.hdslb.com/live.jpg",
+                }})
+            elif u.path == "/live_user/v1/Master/info":
+                _send_json(h, {"code": 0, "data": {"info": {"uname": "程序猿主播"}}})
+            else:
+                _send_json(h, {"code": -404}, 404)
+
+        mock = self.start_mock(handle)
+        self.extractor.bili_api = mock.url
+        self.extractor.bili_web = mock.url
+        self.extractor.bili_live_api = mock.url
+
+        # Opus API + repost
+        code, _, raw = self.http_call("POST", "/extract", {"url": "https://www.bilibili.com/opus/987654321012345678"})
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["repost_author"], "原UP")
+        self.assertIn("新品正式发布", res["repost_text"])
+        self.assertEqual(res["images"][0]["url"], "https://i0.hdslb.com/p1.jpg")
+
+        # Opus SSR fallback
+        code, _, raw = self.http_call("POST", "/extract", {"url": "https://www.bilibili.com/opus/987654321012345999"})
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["author"], "SSR作者")
+        self.assertEqual(res["title"], "SSR动态标题")
+        self.assertIn("SSR正文内容", res["raw_text"])
+
+        # Article
+        code, _, raw = self.http_call("POST", "/extract", {"url": "https://www.bilibili.com/read/cv123456"})
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["title"], "深度评测专栏")
+        self.assertIn("详细的专栏评测正文", res["raw_text"])
+
+        # Bangumi ep
+        code, _, raw = self.http_call("POST", "/extract", {"url": "https://www.bilibili.com/bangumi/play/ep555666"})
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertIn("第3 决战前夜话", res["title"])
+        self.assertEqual(res["cover_url"], "https://i0.hdslb.com/ep3.jpg")
+
+        # Live
+        code, _, raw = self.http_call("POST", "/extract", {"url": "https://live.bilibili.com/21452505"})
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["author"], "程序猿主播")
+        self.assertIn("直播中", res["stats"])
+
+    def test_douyin_router_data_watermark_removal_and_ssr_fallback(self) -> None:
+        def handle(h: http.server.BaseHTTPRequestHandler) -> None:
+            if h.path == "/share/video/7345678901234567890/":
+                _send_html(h, (
+                    '<script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":['
+                    '{"aweme_id":"7345678901234567890","desc":"超绝实测无水印视频 #科技","create_time":1730000000,'
+                    '"duration":42000,"author":{"nickname":"测试达人"},'
+                    '"statistics":{"digg_count":12500,"comment_count":430,"collect_count":890,"share_count":210},'
+                    '"video":{"play_addr":{"url_list":["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=v01"]},'
+                    '"cover":{"url_list":["https://p3.douyinpic.com/cover.jpg"]},"width":1080,"height":1920}}'
+                    ']}}}};</script>'
+                ))
+            elif h.path == "/share/video/7345678901234567899/":
+                if "Googlebot" in h.headers.get("User-Agent", ""):
+                    _send_html(h, (
+                        '<html><head><meta property="og:title" content="SSR兜底视频 - 抖音"/>'
+                        '<meta name="description" content="精华片段 - 博主B于20260501发布在抖音，已经收获了1.8万个喜欢"/>'
+                        '<meta property="og:image" content="https://p3.douyinpic.com/ssr.jpg"/></head></html>'
+                    ))
+                else:
+                    _send_html(h, '<script>window._ROUTER_DATA={"loaderData":{}};</script>')
+            else:
+                _send_html(h, "not found", 404)
+
+        mock = self.start_mock(handle)
+        self.extractor.douyin_share = mock.url
+
+        code, _, raw = self.http_call("POST", "/extract", {"url": "https://www.douyin.com/video/7345678901234567890"})
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["platform"], "douyin")
+        self.assertEqual(res["author"], "测试达人")
+        self.assertEqual(res["duration_sec"], 42)
+        self.assertIn("/play/", res["video"]["url"])
+        self.assertNotIn("playwm", res["video"]["url"])
+        self.assertEqual(res["cover_url"], "https://p3.douyinpic.com/cover.jpg")
+
+        code, _, raw = self.http_call("POST", "/extract", {"url": "https://www.douyin.com/video/7345678901234567899"})
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["title"], "SSR兜底视频")
+        self.assertEqual(res["author"], "博主B")
+        self.assertEqual(res["published_at"], "2026-05-01")
+
+    def test_xiaohongshu_initial_state_with_undefined(self) -> None:
+        def handle(h: http.server.BaseHTTPRequestHandler) -> None:
+            u = urllib.parse.urlparse(h.path)
+            q = urllib.parse.parse_qs(u.query)
+            self.assertEqual(q.get("xsec_token"), ["tok_abc123"])
+            _send_html(h, (
+                '<script>window.__INITIAL_STATE__={"note":{"noteDetailMap":{"66a1b2c3d4e5f60708091011":'
+                '{"note":{"noteId":"66a1b2c3d4e5f60708091011","type":"normal","title":"京都三天暴走攻略",'
+                '"desc":"干货分享[话题]#，记得收藏！","time":1730000000000,"ipLocation":"浙江","unused":undefined,'
+                '"user":{"nickname":"旅行喵"},"interactInfo":{"likedCount":"2345","collectedCount":"1.5万","commentCount":88},'
+                '"tagList":[{"name":"京都"},{"name":"自由行"}],'
+                '"imageList":[{"urlDefault":"http://sns-webpic-qc.xhscdn.com/img1.jpg","width":1080,"height":1440},'
+                '{"urlPre":"https://sns-webpic-qc.xhscdn.com/img2.jpg","width":1080,"height":1440}]}}}}}</script>'
+            ))
+
+        mock = self.start_mock(handle)
+        code, _, raw = self.http_call("POST", "/extract", {
+            "url": f"{mock.url}/explore/66a1b2c3d4e5f60708091011?xsec_token=tok_abc123",
+            "platform": "xiaohongshu",
+        })
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["platform"], "xiaohongshu")
+        self.assertEqual(res["title"], "京都三天暴走攻略")
+        self.assertEqual(res["author"], "旅行喵")
+        self.assertEqual(res["canonical_url"], "https://www.xiaohongshu.com/explore/66a1b2c3d4e5f60708091011")
+        self.assertEqual(len(res["images"]), 2)
+        self.assertEqual(res["images"][0]["url"], "https://sns-webpic-qc.xhscdn.com/img1.jpg")
+        self.assertIn("图文 2张", res["stats"])
+        self.assertIn("1.5万藏", res["stats"])
+        self.assertNotIn("[话题]", res["raw_text"])
+
+    def test_weibo_mobile_api_with_repost(self) -> None:
+        def handle(h: http.server.BaseHTTPRequestHandler) -> None:
+            u = urllib.parse.urlparse(h.path)
+            if u.path == "/statuses/show" and urllib.parse.parse_qs(u.query).get("id") == ["Oabc12345"]:
+                _send_json(h, {"ok": 1, "data": {
+                    "id": "501234567890", "bid": "Oabc12345", "mid": "501234567890",
+                    "created_at": "Sat Nov 28 12:00:00 +0800 2026",
+                    "text": "太强了！<br/>必须转发学习", "region_name": "发布于 上海",
+                    "user": {"screen_name": "科技博主A"},
+                    "attitudes_count": 320, "comments_count": 45, "reposts_count": 67,
+                    "retweeted_status": {
+                        "id": "501234560000", "text": "原帖重磅发布<a href='#'>#AI#</a>",
+                        "user": {"screen_name": "官方号"},
+                        "pics": [
+                            {"url": "http://wx1.sinaimg.cn/orj360/p1.jpg", "large": {"url": "https://wx1.sinaimg.cn/large/p1.jpg"}},
+                            {"url": "https://wx2.sinaimg.cn/large/p2.jpg"},
+                        ],
+                    },
+                }})
+            else:
+                _send_json(h, {"ok": 0}, 404)
+
+        mock = self.start_mock(handle)
+        self.extractor.weibo_mobile = mock.url
+
+        code, _, raw = self.http_call("POST", "/extract", {"url": "https://weibo.com/12345678/Oabc12345"})
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["platform"], "weibo")
+        self.assertEqual(res["author"], "科技博主A")
+        self.assertEqual(res["published_at"], "2026-11-28")
+        self.assertEqual(res["repost_author"], "官方号")
+        self.assertIn("原帖重磅发布", res["repost_text"])
+        self.assertEqual(len(res["images"]), 2)
+        self.assertEqual(res["images"][0]["url"], "https://wx1.sinaimg.cn/large/p1.jpg")
+
+    def test_kuaishou_and_netease(self) -> None:
+        def handle(h: http.server.BaseHTTPRequestHandler) -> None:
+            u = urllib.parse.urlparse(h.path)
+            if u.path == "/short-video/3xtest999":
+                _send_html(h, (
+                    '<script>window.INIT_STATE = {"page":{"photo":{"photoId":"3xtest999","caption":"快手实测视频",'
+                    '"userName":"老铁A","duration":18000,"likeCount":666,"viewCount":12000,'
+                    '"coverUrl":"https://ks.cdn/c.jpg","photoUrl":"https://ks.cdn/v.mp4"}}};</script>'
+                ))
+            elif u.path == "/api/song/detail/":
+                _send_json(h, {"code": 200, "songs": [{
+                    "name": "晴天", "duration": 269000,
+                    "artists": [{"name": "周杰伦"}],
+                    "album": {"name": "叶惠美", "picUrl": "http://p1.music.126.net/cover.jpg"},
+                }]})
+            else:
+                _send_json(h, {}, 404)
+
+        mock = self.start_mock(handle)
+        self.extractor.netease_api = mock.url
+
+        code, _, raw = self.http_call("POST", "/extract", {"url": f"{mock.url}/short-video/3xtest999", "platform": "kuaishou"})
+        self.assertEqual(code, 200)
+        kres = json.loads(raw)
+        self.assertEqual(kres["platform"], "kuaishou")
+        self.assertEqual(kres["video"]["url"], "https://ks.cdn/v.mp4")
+        self.assertEqual(kres["duration_sec"], 18)
+
+        code, _, raw = self.http_call("POST", "/extract", {"url": "https://music.163.com/#/song?id=186016"})
+        self.assertEqual(code, 200)
+        nres = json.loads(raw)
+        self.assertEqual(nres["platform"], "netease")
+        self.assertEqual(nres["title"], "晴天")
+        self.assertEqual(nres["author"], "周杰伦")
+        self.assertEqual(nres["cover_url"], "https://p1.music.126.net/cover.jpg")
+
+    def test_twitter_fxtwitter_quote_and_vxtwitter_fallback(self) -> None:
+        def handle(h: http.server.BaseHTTPRequestHandler) -> None:
+            if h.path == "/dev_x/status/1234567890":
+                _send_json(h, {"code": 200, "tweet": {
+                    "text": "Check out these benchmarks!", "created_at": "2026-11-28",
+                    "likes": 1500, "retweets": 200, "replies": 40, "views": 50000,
+                    "author": {"name": "Dev", "screen_name": "dev_x"},
+                    "media": {"photos": [
+                        {"url": "https://pbs.twimg.com/media/img1.jpg", "width": 1200, "height": 800},
+                    ]},
+                    "quote": {"text": "Original paper", "author": {"name": "Lab", "screen_name": "ai_lab"}},
+                }})
+            elif h.path == "/vx/dev_x/status/999":
+                _send_json(h, {
+                    "text": "Vx fallback tweet", "user_name": "Dev", "user_screen_name": "dev_x",
+                    "date": "2026-11-29", "likes": 10, "retweets": 2, "replies": 1,
+                    "mediaURLs": ["https://pbs.twimg.com/media/vx.jpg"],
+                })
+            else:
+                _send_json(h, {"error": "down"}, 500)
+
+        mock = self.start_mock(handle)
+        self.extractor.twitter_fallback = f"{mock.url}/vx"
+
+        code, _, raw = self.http_call("POST", "/extract", {
+            "url": "https://x.com/dev_x/status/1234567890",
+            "platform": "twitter",
+            "twitter_api_base": mock.url,
+        })
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["platform"], "twitter")
+        self.assertEqual(res["author"], "Dev (@dev_x)")
+        self.assertEqual(res["repost_author"], "Lab(@ai_lab)")
+        self.assertEqual(res["repost_text"], "Original paper")
+        self.assertEqual(len(res["images"]), 1)
+
+        # Fallback to VxTwitter when FxTwitter returns 500
+        code, _, raw = self.http_call("POST", "/extract", {
+            "url": "https://x.com/dev_x/status/999",
+            "platform": "twitter",
+            "twitter_api_base": mock.url,
+        })
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertIn("Vx fallback tweet", res["summary"])
+
+    def test_media_direct_bili_and_413_max_bytes(self) -> None:
+        def handle(h: http.server.BaseHTTPRequestHandler) -> None:
+            u = urllib.parse.urlparse(h.path)
+            q = urllib.parse.parse_qs(u.query)
+            if u.path == "/ok.mp4":
+                self.assertEqual(h.headers.get("X-Test"), "yes")
+                payload = b"MP4DATA12345"
+                h.send_response(200)
+                h.send_header("Content-Type", "video/mp4")
+                h.send_header("Content-Length", str(len(payload)))
+                h.end_headers()
+                h.wfile.write(payload)
+            elif u.path == "/big_cl.mp4":
+                h.send_response(200)
+                h.send_header("Content-Type", "video/mp4")
+                h.send_header("Content-Length", "999999")
+                h.end_headers()
+            elif u.path == "/big_stream.mp4":
+                h.send_response(200)
+                h.send_header("Content-Type", "video/mp4")
+                h.end_headers()
+                try:
+                    h.wfile.write(b"x" * 4096)
+                except BrokenPipeError:
+                    pass
+            elif u.path == "/x/web-interface/nav":
+                _send_json(h, {"code": 0, "data": {"wbi_img": {"img_url": "a" * 32 + ".png", "sub_url": "b" * 32 + ".png"}}})
+            elif u.path == "/x/frontend/finger/spi":
+                _send_json(h, {"code": 0, "data": {"b_3": "b3"}})
+            elif u.path in {"/x/player/wbi/playurl", "/x/player/playurl"}:
+                host = f"http://{h.headers['Host']}"
+                if q.get("fnval") == ["16"]:
+                    _send_json(h, {"code": 0, "data": {"dash": {"audio": [
+                        {"id": 30280, "bandwidth": 192000, "baseUrl": f"{host}/aud_hi.m4s"},
+                        {"id": 30216, "bandwidth": 64000, "baseUrl": f"{host}/aud_lo.m4s"},
+                    ]}}})
+                elif q.get("qn") == ["64"]:
+                    _send_json(h, {"code": 0, "data": {"durl": [{"size": 50000, "url": f"{host}/big_cl.mp4"}]}})
+                else:
+                    _send_json(h, {"code": 0, "data": {"durl": [{"size": 100, "url": f"{host}/bili_small.mp4"}]}})
+            elif u.path == "/aud_lo.m4s":
+                payload = b"AUDIO64K"
+                h.send_response(200)
+                h.send_header("Content-Type", "application/octet-stream")
+                h.send_header("Content-Length", str(len(payload)))
+                h.end_headers()
+                h.wfile.write(payload)
+            elif u.path == "/bili_small.mp4":
+                payload = b"SMALLMP4"
+                h.send_response(200)
+                h.send_header("Content-Type", "video/mp4")
+                h.send_header("Content-Length", str(len(payload)))
+                h.end_headers()
+                h.wfile.write(payload)
+            else:
+                _send_json(h, {}, 404)
+
+        mock = self.start_mock(handle)
+        self.extractor.bili_api = mock.url
+
+        # 1. Direct download success
+        code, hdrs, data = self.http_call("POST", "/media", {
+            "kind": "video", "url": f"{mock.url}/ok.mp4", "max_bytes": 1024, "headers": {"X-Test": "yes"},
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(data, b"MP4DATA12345")
+        self.assertEqual(hdrs.get("content-type"), "video/mp4")
+        self.assertEqual(hdrs.get("x-filename"), "ok.mp4")
+
+        # 2. Content-Length pre-check -> 413
+        code, _, raw = self.http_call("POST", "/media", {"kind": "video", "url": f"{mock.url}/big_cl.mp4", "max_bytes": 1024})
+        self.assertEqual(code, 413)
+        self.assertIn("max_bytes", json.loads(raw)["error"])
+
+        # 3. Streaming body exceeds max_bytes without Content-Length -> 413
+        code, _, raw = self.http_call("POST", "/media", {"kind": "video", "url": f"{mock.url}/big_stream.mp4", "max_bytes": 512})
+        self.assertEqual(code, 413)
+        self.assertIn("max_bytes", json.loads(raw)["error"])
+
+        # 4. Bilibili DASH lowest-bandwidth audio -> 200 audio/mp4
+        code, hdrs, data = self.http_call("POST", "/media", {
+            "kind": "audio", "bvid": "BV1xx411c7mD", "cid": 1001, "max_bytes": 4096,
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(data, b"AUDIO64K")
+        self.assertEqual(hdrs.get("content-type"), "audio/mp4")
+        self.assertEqual(hdrs.get("x-filename"), "BV1xx411c7mD.m4a")
+
+        # 5. Bilibili video downgrades from qn=64 (50000B > 1024B) to qn=32 (100B) -> 200 video/mp4
+        code, hdrs, data = self.http_call("POST", "/media", {
+            "kind": "video", "bvid": "BV1xx411c7mD", "cid": 1001, "max_bytes": 1024,
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(data, b"SMALLMP4")
+        self.assertEqual(hdrs.get("content-type"), "video/mp4")
+        self.assertEqual(hdrs.get("x-filename"), "BV1xx411c7mD.mp4")
+
+        # 6. Bilibili video where ALL tiers exceed max_bytes -> 413
+        code, _, raw = self.http_call("POST", "/media", {
+            "kind": "video", "bvid": "BV1xx411c7mD", "cid": 1001, "max_bytes": 4,
+        })
+        self.assertEqual(code, 413)
+
+    def test_ytdlp_fallback(self) -> None:
+        class _FakeYDL:
+            def __init__(self, opts: dict[str, Any]) -> None:
+                self.opts = opts
+
+            def __enter__(self) -> "_FakeYDL":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                pass
+
+            def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+                return {
+                    "title": "Fallback Video",
+                    "uploader": "Fallback Author",
+                    "description": "Extracted via yt_dlp",
+                    "duration": 95,
+                    "upload_date": "20260601",
+                    "thumbnail": "https://cdn.example/thumb.jpg",
+                    "url": "https://cdn.example/video.mp4",
+                    "webpage_url": url,
+                }
+
+        class _FakeMod:
+            YoutubeDL = _FakeYDL
+
+        orig = se.yt_dlp
+        se.yt_dlp = _FakeMod
+        try:
+            code, _, raw = self.http_call("POST", "/extract", {"url": "https://video.example.org/watch/123"})
+            self.assertEqual(code, 200)
+            res = json.loads(raw)
+            self.assertEqual(res["title"], "Fallback Video")
+            self.assertEqual(res["author"], "Fallback Author")
+            self.assertEqual(res["published_at"], "2026-06-01")
+            self.assertEqual(res["video"]["url"], "https://cdn.example/video.mp4")
+        finally:
+            se.yt_dlp = orig
+
+
+if __name__ == "__main__":
+    unittest.main()

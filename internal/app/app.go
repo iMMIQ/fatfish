@@ -111,7 +111,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	}), cfg.Location(), cfg.Tools.MaxSchedulesPerChannel, cfg.Tools.MinCronIntervalMinutes, cfg.Models.Embed.Dim, a.Logger)
 	a.Sched.SetMediaQuotas(cfg.Frame.RoomMediaMiB, cfg.Frame.TotalMediaMiB)
 
-	linkParser := parser.NewService(buildParserOptions(cfg, a.Logger))
+	linkParser := parser.NewService(parser.OptionsFromConfig(cfg, a.Logger))
 	webSearchTool := tool.NewWebSearchTool(cfg.Tools.SSRFAllowHosts)
 	readSourceTool := tool.NewReadSourceTool(a.Hub, cfg.Tools.SSRFAllowHosts)
 	readSourceTool.SetParser(linkParser)
@@ -203,7 +203,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		a.Sched.UpdateConfig(newCfg.Location(), newCfg.Tools.MaxSchedulesPerChannel, newCfg.Tools.MinCronIntervalMinutes)
 		a.Registry.UpdateDefaultTimeout(time.Duration(newCfg.Tools.DefaultTimeoutSec) * time.Second)
 		a.Rooms.UpdateHTTPClient(newCfg.Tools.SSRFAllowHosts)
-		linkParser.UpdateOptions(buildParserOptions(newCfg, a.Logger))
+		linkParser.UpdateOptions(parser.OptionsFromConfig(newCfg, a.Logger))
 		for _, u := range allowHostUpdaters {
 			u.UpdateAllowHosts(newCfg.Tools.SSRFAllowHosts)
 		}
@@ -213,17 +213,6 @@ func New(configPath string, enableTransport bool) (*App, error) {
 
 	ok = true
 	return a, nil
-}
-
-func buildParserOptions(cfg *config.Config, logger *slog.Logger) parser.Options {
-	return parser.Options{
-		AllowHosts: cfg.Tools.SSRFAllowHosts, Timeout: time.Duration(cfg.LinkParser.TimeoutSec) * time.Second,
-		CacheTTL: time.Duration(cfg.LinkParser.CacheTTLSec) * time.Second, TwitterAPIBase: cfg.LinkParser.TwitterAPIBase,
-		ProxyURL: cfg.LinkParser.ProxyURL, GitHubToken: cfg.LinkParser.GitHubToken,
-		BilibiliCookie: cfg.LinkParser.BilibiliCookie, PlatformCookies: cfg.LinkParser.PlatformCookies,
-		DisabledPlatforms: cfg.LinkParser.DisabledPlatforms, IgnoreDomains: cfg.LinkParser.IgnoreDomains,
-		Logger: logger,
-	}
 }
 
 // Serve runs transport, rooms, scheduler, config watcher, and console until SIGTERM/SIGINT,
