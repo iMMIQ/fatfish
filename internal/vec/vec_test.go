@@ -49,7 +49,8 @@ func TestEncodeDecodeFloat16AndMMR(t *testing.T) {
 		{ID: "a2", Score: 0.94},
 		{ID: "b1", Score: 0.90},
 	}
-	got := MMRRerank(cands, idx.Vector, 0.5, 2)
+	vecs := idx.LookupF16Batch([]string{"a1", "a2", "b1"})
+	got := MMRRerankF16(cands, vecs, 0.5, 2)
 	if len(got) != 2 || got[0].ID != "a1" || got[1].ID != "b1" {
 		t.Fatalf("expected MMR to pick diverse b1 over duplicate a2, got %+v", got)
 	}
@@ -75,5 +76,101 @@ func TestFlatF16IndexShardedSearchExactMatch(t *testing.T) {
 	}
 	if hits[0].ID != "id_0010" || hits[1].ID != "id_1500" || hits[2].ID != "id_2400" {
 		t.Fatalf("unexpected sharded top-3 order: %+v", hits)
+	}
+}
+
+func TestFlatF16IndexCRUDAndEncodeID(t *testing.T) {
+	idx := NewFlatF16Index(4, 0)
+	idx.Reserve(16)
+	idx.Upsert("a", []float32{1, 0, 0, 0})
+	idx.Upsert("b", []float32{0, 1, 0, 0})
+	idx.Upsert("c", []float32{0, 0, 1, 0})
+	// Overwrite existing slot via Upsert.
+	idx.Upsert("b", []float32{0, 0, 0, 1})
+	if idx.Len() != 3 {
+		t.Fatalf("expected len 3 after overwrite, got %d", idx.Len())
+	}
+	// UpsertPreencoded reject wrong length and accept valid length (new + overwrite).
+	if idx.UpsertPreencoded("bad", []byte{1, 2}) {
+		t.Fatalf("expected short blob to be rejected")
+	}
+	blob := EncodeFloat16([]float32{0, 1, 0, 0})
+	if !idx.UpsertPreencoded("d", blob) || !idx.UpsertPreencoded("c", blob) {
+		t.Fatalf("expected valid preencoded upserts to succeed")
+	}
+	if idx.Len() != 4 {
+		t.Fatalf("expected len 4, got %d", idx.Len())
+	}
+
+	// Verify Vector and EncodeID agree bit-for-bit on stored f16 representation.
+	enc, ok := idx.EncodeID("b")
+	if !ok {
+		t.Fatalf("EncodeID(b) missing")
+	}
+	vecB, ok := idx.Vector("b")
+	if !ok {
+		t.Fatalf("Vector(b) missing")
+	}
+	dec := DecodeFloat16(enc)
+	for i := range vecB {
+		if vecB[i] != dec[i] {
+			t.Fatalf("EncodeID/Vector mismatch at %d: %v vs %v", i, vecB[i], dec[i])
+		}
+	}
+
+	// Swap-delete middle element and verify remaining vectors & LookupF16Batch dedup/missing handling.
+	idx.Delete("a")
+	idx.Delete("nonexistent")
+	if idx.Len() != 3 {
+		t.Fatalf("expected len 3 after delete, got %d", idx.Len())
+	}
+	if _, ok := idx.EncodeID("a"); ok {
+		t.Fatalf("deleted id should not exist")
+	}
+	if batch := idx.LookupF16Batch([]string{"missing"}); batch != nil {
+		t.Fatalf("expected nil batch when no ids match, got %v", batch)
+	}
+	batch := idx.LookupF16Batch([]string{"missing", "b", "b", "d"})
+	if len(batch) != 2 || DotF16(batch["b"], batch["d"]) != 0 {
+		t.Fatalf("unexpected batch lookup result: %v", batch)
+	}
+}
+
+func TestWeightedRRFAndMMREquivalence(t *testing.T) {
+	fused := WeightedRRF(
+		[][]Hit{
+			{{ID: "x", Score: 10}, {ID: "y", Score: 5}},
+			{{ID: "y", Score: 9}, {ID: "z", Score: 4}},
+		},
+		[]float32{1.0, 2.0},
+		60,
+		2,
+	)
+	if len(fused) != 2 || fused[0].ID != "y" || fused[1].ID != "z" {
+		t.Fatalf("unexpected RRF result: %+v", fused)
+	}
+	if d := Dot([]float32{1, 2, 3}, []float32{4, 5}); d != 14 {
+		t.Fatalf("expected Dot=14, got %v", d)
+	}
+
+	// Multi-step MMR including negative similarities and missing vector must match exact brute-force.
+	idx := NewFlatF16Index(4, 0)
+	idx.Upsert("c0", []float32{1, 0, 0, 0})
+	idx.Upsert("c1", []float32{0.98, 0.2, 0, 0})
+	idx.Upsert("c2", []float32{-1, 0, 0, 0})
+	idx.Upsert("c3", []float32{0, 1, 0, 0})
+	idx.Upsert("c4", []float32{0, 0.99, 0.14, 0})
+	cands := []Hit{
+		{ID: "c0", Score: 1.0},
+		{ID: "c1", Score: 0.98},
+		{ID: "c2", Score: 0.85},
+		{ID: "c3", Score: 0.80},
+		{ID: "c4", Score: 0.78},
+		{ID: "missing", Score: 0.50},
+	}
+	vecs := idx.LookupF16Batch([]string{"c0", "c1", "c2", "c3", "c4", "missing"})
+	got := MMRRerankF16(cands, vecs, 0.6, 5)
+	if len(got) != 5 || got[0].ID != "c0" || got[1].ID != "c2" || got[2].ID != "c3" {
+		t.Fatalf("unexpected multi-step MMR order: %+v", got)
 	}
 }

@@ -143,3 +143,116 @@ func TestBlobStoreCanonicalAndChannelMediaOwnership(t *testing.T) {
 		t.Fatalf("expected EnforceMediaQuotas to evict assets, evicted=%d err=%v", evicted, err)
 	}
 }
+
+func TestRefactoredStoreInvariants(t *testing.T) {
+	st, err := Open(t.TempDir(), 256, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ch1 := model.MakeChannelID("onebot", "1", model.ChannelGroup, "101")
+	ch2 := model.MakeChannelID("onebot", "1", model.ChannelGroup, "102")
+
+	// 1. BumpChannelEpoch RETURNING + EnsureChannel
+	cs, err := st.EnsureChannel(ctx, ch1)
+	if err != nil || cs.Epoch != 1 {
+		t.Fatalf("EnsureChannel: %+v err=%v", cs, err)
+	}
+	ep2, err := st.BumpChannelEpoch(ctx, ch1)
+	if err != nil || ep2 != 2 {
+		t.Fatalf("BumpChannelEpoch: %d err=%v", ep2, err)
+	}
+	ep3, err := st.BumpChannelEpoch(ctx, ch2)
+	if err != nil || ep3 != 2 {
+		t.Fatalf("BumpChannelEpoch new ch: %d err=%v", ep3, err)
+	}
+
+	// 2. UpsertMember must not overwrite a real display name with a placeholder numeric ID.
+	if err := st.UpsertMember(ctx, model.Member{ChannelID: ch1, MemberID: "12345", DisplayName: "老王", Role: "admin"}); err != nil {
+		t.Fatalf("UpsertMember real: %v", err)
+	}
+	if err := st.UpsertMember(ctx, model.Member{ChannelID: ch1, MemberID: "12345", DisplayName: "12345", Role: "member"}); err != nil {
+		t.Fatalf("UpsertMember placeholder: %v", err)
+	}
+	if got, err := st.GetMemberName(ctx, ch1, "12345"); err != nil || got != "老王" {
+		t.Fatalf("expected display name preserved as 老王, got %q err=%v", got, err)
+	}
+
+	// 3. Multi-row streamRows non-aliasing across JSON slices & []byte blobs + RebuildFTS across all 3 FTS tables.
+	epA := &model.Episode{
+		ChannelID: ch1, StartSeq: 1, EndSeq: 5, StartTS: time.Now().Add(-2 * time.Hour), EndTS: time.Now().Add(-time.Hour),
+		Topic: "芯片讨论", Summary: "聊了GPU", Notable: []string{"显卡", "算力"},
+	}
+	epB := &model.Episode{
+		ChannelID: ch1, StartSeq: 6, EndSeq: 10, StartTS: time.Now().Add(-time.Hour), EndTS: time.Now(),
+		Topic: "旅游计划", Summary: "打算去京都", Notable: nil,
+	}
+	if err := st.SaveEpisode(ctx, epA, []byte{1, 2, 3, 4}); err != nil {
+		t.Fatalf("SaveEpisode A: %v", err)
+	}
+	if err := st.SaveEpisode(ctx, epB, []byte{5, 6, 7, 8}); err != nil {
+		t.Fatalf("SaveEpisode B: %v", err)
+	}
+	eps, blobs, err := st.ListEpisodes(ctx, ch1, 10)
+	if err != nil || len(eps) != 2 || len(blobs) != 2 {
+		t.Fatalf("ListEpisodes: len=%d blobs=%d err=%v", len(eps), len(blobs), err)
+	}
+	if len(eps[0].Notable) != 0 || len(eps[1].Notable) != 2 || bytes.Equal(blobs[0], blobs[1]) {
+		t.Fatalf("unexpected row aliasing in ListEpisodes: eps=%+v blobs=%v", eps, blobs)
+	}
+
+	if err := st.UpsertSticker(ctx, model.Sticker{
+		StickerID: "stk_1", PackID: "p1", SHA256: "aaaa1111", RelPath: "p1/a.png",
+		OCRText: "摸鱼中", IntentText: "偷懒", ContentText: "小猫躺平",
+	}, []byte{1, 2}, []byte{3, 4}); err != nil {
+		t.Fatalf("UpsertSticker: %v", err)
+	}
+	if err := st.UpdateStickerStatus(ctx, "stk_1", "ready", "认真摸鱼", "打工人偷懒", "小猫躺平"); err != nil {
+		t.Fatalf("UpdateStickerStatus: %v", err)
+	}
+	if err := st.RebuildFTS(ctx); err != nil {
+		t.Fatalf("RebuildFTS: %v", err)
+	}
+	if hits, err := st.SearchEpisodesFTS(ctx, ch1, "算力", 5); err != nil || len(hits) != 1 || hits[0].ID != epA.ID {
+		t.Fatalf("SearchEpisodesFTS after RebuildFTS: hits=%+v err=%v", hits, err)
+	}
+	if sids, err := st.SearchStickersFTS(ctx, "打工人", "p1", 5); err != nil || len(sids) != 1 || sids[0] != "stk_1" {
+		t.Fatalf("SearchStickersFTS after RebuildFTS: sids=%+v err=%v", sids, err)
+	}
+
+	// 4. EnforceMediaQuotas: per-channel soft quota + global hard quota with identical timestamps.
+	mkBlob := func(sha string, sz int64) CanonicalBlob {
+		return CanonicalBlob{SHA256: sha, MimeType: "image/jpeg", Ext: ".jpg", Width: 10, Height: 10, ByteSize: sz}
+	}
+	a1, _ := st.RegisterMediaAsset(ctx, ch1, "u1", mkBlob("1111", 60), time.Hour)
+	a2, _ := st.RegisterMediaAsset(ctx, ch1, "u1", mkBlob("2222", 60), time.Hour)
+	b1, _ := st.RegisterMediaAsset(ctx, ch2, "u2", mkBlob("3333", 60), time.Hour)
+	evicted, err := st.EnforceMediaQuotas(ctx, 100, 100)
+	if err != nil || evicted != 2 {
+		t.Fatalf("EnforceMediaQuotas expected 2 evictions (1 room + 1 global), got %d err=%v (a1=%s a2=%s b1=%s)", evicted, err, a1.MediaID, a2.MediaID, b1.MediaID)
+	}
+
+	// 5. BlobStore DataURI cache hit & O(1) Delete invalidation.
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, img)
+	cb, err := st.Blobs().PutImage(pngBuf.Bytes())
+	if err != nil {
+		t.Fatalf("PutImage: %v", err)
+	}
+	uri1, err := st.Blobs().DataURI(cb.SHA256, cb.MimeType)
+	if err != nil || uri1 == "" {
+		t.Fatalf("DataURI 1: %v", err)
+	}
+	uri2, err := st.Blobs().DataURI(cb.SHA256, cb.MimeType)
+	if err != nil || uri1 != uri2 {
+		t.Fatalf("DataURI cache mismatch")
+	}
+	if err := st.Blobs().Delete(cb.SHA256, cb.MimeType); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := st.Blobs().DataURI(cb.SHA256, cb.MimeType); err == nil {
+		t.Fatalf("expected DataURI to fail after Delete invalidated cache")
+	}
+}

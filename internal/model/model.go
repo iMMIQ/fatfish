@@ -136,7 +136,7 @@ type Message struct {
 	PokedBot      bool      `json:"poked_bot,omitempty"`
 	SilentNotice  bool      `json:"silent_notice,omitempty"`
 	ReplyToMsgID  string    `json:"reply_to_msg_id,omitempty"`
-	Parts         []Part    `json:"parts"`
+	Parts         []Part    `json:"parts" db:"parts_json"`
 	CreatedAt     time.Time `json:"created_at"`
 }
 
@@ -325,8 +325,8 @@ type Episode struct {
 	EndTS        time.Time            `json:"end_ts"`
 	Topic        string               `json:"topic"`
 	Summary      string               `json:"summary"`
-	Participants []EpisodeParticipant `json:"participants"`
-	Notable      []string             `json:"notable"`
+	Participants []EpisodeParticipant `json:"participants" db:"participants_json"`
+	Notable      []string             `json:"notable" db:"notable_json"`
 	CreatedAt    time.Time            `json:"created_at"`
 }
 
@@ -356,8 +356,8 @@ type ProfileJoke struct {
 type MemberProfile struct {
 	ChannelID ChannelID     `json:"channel_id"`
 	MemberID  string        `json:"member_id"`
-	Facts     []ProfileFact `json:"facts"`
-	Jokes     []ProfileJoke `json:"jokes"`
+	Facts     []ProfileFact `json:"facts" db:"facts_json"`
+	Jokes     []ProfileJoke `json:"jokes" db:"jokes_json"`
 	StyleNote string        `json:"style_note,omitempty"`
 	UpdatedAt time.Time     `json:"updated_at"`
 }
@@ -418,7 +418,7 @@ type PriceAlert struct {
 	CreatorID       string    `json:"creator_id"`
 	Symbol          string    `json:"symbol"`
 	DisplayName     string    `json:"display_name"`
-	Market          string    `json:"market"` // "cn" | "hk" | "us" | "crypto" | "fx" | "fund"
+	Market          string    `json:"market"`    // "cn" | "hk" | "us" | "crypto" | "fx" | "fund"
 	Condition       string    `json:"condition"` // "above" | "below" | "pct_up" | "pct_down" | "pct_abs"
 	Threshold       float64   `json:"threshold"`
 	CooldownMin     int       `json:"cooldown_min"` // 0 = one-shot auto-disable after firing
