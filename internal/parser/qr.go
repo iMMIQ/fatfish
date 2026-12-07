@@ -7,6 +7,7 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"net/url"
 	"strings"
 
 	"github.com/makiuchi-d/gozxing"
@@ -88,11 +89,37 @@ func DecodeQRURLs(raw []byte, ignoreDomains, allowHosts []string, maxURLs int) [
 	}
 	out := make([]string, 0, len(extracted))
 	for _, lk := range extracted {
-		if lk.URL != "" {
+		if lk.URL != "" && !isNonContentQRURL(lk.URL) {
 			out = append(out, lk.URL)
 		}
 	}
 	return out
+}
+
+// isNonContentQRURL filters payment, login, and friend-card QR codes (e.g. Alipay/WeChat pay codes)
+// that never point to readable articles and would otherwise produce noisy generic homepage previews.
+func isNonContentQRURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
+	for _, blocked := range []string{
+		"qr.alipay.com",
+		"auth.alipay.com",
+		"render.alipay.com",
+		"u.wechat.com",
+		"pay.weixin.qq.com",
+		"wx.tenpay.com",
+		"tenpay.com",
+		"open.weixin.qq.com",
+		"qm.qq.com",
+	} {
+		if host == blocked || strings.HasSuffix(host, "."+blocked) {
+			return true
+		}
+	}
+	return false
 }
 
 func tryDecodeQR(reader gozxing.Reader, img image.Image, hints map[gozxing.DecodeHintType]any) string {

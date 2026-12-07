@@ -944,9 +944,9 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 	sysPrompt := `Extract a concise structured JSON summary of this chat episode STRICTLY in Simplified Chinese (keep English only for proper acronyms/tickers).
 Rules:
 1. Key every participant strictly by their immutable member_id shown in parentheses, NEVER by nickname.
-2. candidate_facts: ONLY enduring personal traits of THAT member expressed as short canonical Chinese tags (<=15 chars, e.g. "常驻杭州", "从事后端开发", "持有希尔顿钻卡", "患有痛风", "喜欢日料/摄影"). STRICTLY FORBIDDEN: third-party news headlines, company/model/product commentary, one-off opinions, stock/crypto prices, single trades, bot commands, or sarcasm/jokes. If a message only comments on external news or tech models, output an empty candidate_facts array.
+2. candidate_facts: ONLY enduring personal traits of THAT member expressed as short canonical Chinese tags (<=15 chars, e.g. "常驻杭州", "从事后端开发", "持有希尔顿钻卡", "患有痛风", "喜欢日料/摄影"). STRICTLY FORBIDDEN: ephemeral single-day or relative-time states ("今日需加班", "明天出门", "今晚吃火锅", "昨晚熬夜"), mistaking future travel/event plans for current location (NEVER write "当前在XX旅行" when someone is only planning a future trip), third-party news headlines, company/model/product commentary, one-off opinions, stock/crypto prices, single trades, bot commands, or sarcasm/jokes. If a message only comments on external news or tech models, output an empty candidate_facts array.
 3. In summary: when members discuss trips, hotels, restaurants, airlines, visas, or tax-refund pitfalls, keep concrete destination names, specific hotel/shop names, approximate prices, and real pros/cons or pitfall warnings so future travel recall can reuse them.
-4. Separate recurring group jokes/memes into candidate_jokes or candidate_lore (STRICTLY concise Simplified Chinese <=16 chars, NEVER English commentary or one-off low-value banter/vulgar jokes); NEVER record sarcasm as candidate_facts.
+4. Separate recurring group jokes/memes into candidate_jokes or candidate_lore (STRICTLY concise Simplified Chinese <=16 chars, NEVER English commentary, raw @mentions, "[Face]" tags, or generic filler exclamations like "好家伙/666/太强了", and NEVER one-off low-value banter/vulgar jokes); NEVER record sarcasm as candidate_facts.
 5. Never extract candidate_facts, candidate_jokes, or member_styles for the bot itself or other bots.
 6. candidate_lore: ONLY genuine group-specific slang, inside jokes, or member nicknames (at most 3 items). NEVER record standalone numbers/prices, ordinary dictionary words, universal internet memes/slang (like "V我50", "赤石", "大的要来了", "沪爷", "补药", "二游", "同担", "Oncall", "复读机", "亏麻了"), third-party bot command keywords (like "老师"), the bot's own nicknames, or generic product/library names.
 7. For member_styles, capture brief interaction vibe with the group/bot in Simplified Chinese when clear (e.g. "爱互怼的熟人", "爱聊技术的老哥", "话少但爱发图"), at most 12 chars.
@@ -1084,8 +1084,16 @@ func isValidProfileFact(fact string) bool {
 	}
 	for _, pref := range []string{
 		"指出", "转发", "分享了", "提到了", "评论了", "讨论了", "询问了", "发了一张", "发送了", "贴了",
+		"今日", "今天", "明天", "明日", "昨晚", "昨天", "今晚", "刚才", "刚刚", "正在加班", "准备睡觉",
 	} {
 		if strings.HasPrefix(s, pref) {
+			return false
+		}
+	}
+	for _, ephemeral := range []string{
+		"今日需", "今天要", "今天吃", "今天买", "明天要", "今晚要", "昨晚没", "刚睡醒", "刚下班",
+	} {
+		if strings.Contains(s, ephemeral) {
 			return false
 		}
 	}
@@ -1345,6 +1353,19 @@ func isLowQualityProfileNoise(s string) bool {
 		return true
 	}
 	if len([]rune(low)) > 48 {
+		return true
+	}
+	if strings.HasPrefix(low, "@") || strings.Contains(low, "[face]") || strings.Contains(low, "[表情") {
+		return true
+	}
+	for _, filler := range []string{
+		"好家伙", "666", "666666", "太强了", "哈哈", "哈哈哈", "笑死", "草", "确实", "收到", "好的",
+	} {
+		if low == filler {
+			return true
+		}
+	}
+	if strings.Contains(low, "好家伙 / 666") || strings.Contains(low, "666666 /") {
 		return true
 	}
 	for _, bad := range []string{

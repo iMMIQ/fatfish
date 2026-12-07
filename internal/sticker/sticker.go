@@ -342,6 +342,8 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 	}
 
 	// 4. Precision Rerank (gracefully skipped when rerank circuit is open).
+	usedSemantic := len(intentHits) > 0 || len(contentHits) > 0
+	usedRerank := false
 	rerankQuery := strings.TrimSpace(opts.ContextQuery)
 	if rerankQuery == "" {
 		rerankQuery = opts.Query
@@ -355,12 +357,33 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 		rr, err := e.hub.Rerank(rrCtx, rerankQuery, docs)
 		rrCancel()
 		if err == nil && len(rr) > 0 {
+			usedRerank = true
 			for _, r := range rr {
 				if r.Index >= 0 && r.Index < len(cands) {
 					cands[r.Index].RerankScore = r.Score
 					cands[r.Index].FinalScore = r.Score
 				}
 			}
+		}
+	}
+
+	// Degraded-mode safety guard: when a vector-backed sticker index lost BOTH embed and rerank
+	// (e.g. local inference server offline), FTS5 CJK bigram OR-matching alone can surface unrelated
+	// moods on a single incidental bigram (like "准备" -> "准备休息"). Require stronger lexical match
+	// for optional reaction stickers and tighten Top-K to avoid random mismatched stickers.
+	if e.hub != nil && hasVecs && !usedSemantic && !usedRerank && !opts.ExplicitLookup {
+		filtered := cands[:0]
+		for _, c := range cands {
+			if hasSolidLexicalStickerMatch(opts.Query, c.Sticker) {
+				filtered = append(filtered, c)
+			}
+		}
+		cands = filtered
+		if len(cands) == 0 {
+			return nil, nil
+		}
+		if opts.TopK > 2 {
+			opts.TopK = 2
 		}
 	}
 
@@ -491,6 +514,48 @@ func (e *Engine) PickOne(ctx context.Context, opts SearchOptions) (*SearchHit, e
 		}
 	}
 	return &hits[0], nil
+}
+
+// hasSolidLexicalStickerMatch checks whether a candidate sticker genuinely matches query in degraded
+// FTS5-only mode (when both embed and rerank are unavailable), preventing single incidental bigram misfires.
+func hasSolidLexicalStickerMatch(query string, st model.Sticker) bool {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return false
+	}
+	doc := strings.ToLower(st.IntentText + " " + st.ContentText + " " + st.OCRText)
+	if strings.Contains(doc, q) {
+		return true
+	}
+	var qRunes []rune
+	for _, r := range q {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r >= 0x4E00 {
+			qRunes = append(qRunes, r)
+		}
+	}
+	if len(qRunes) < 2 {
+		return false
+	}
+	if len(qRunes) <= 3 {
+		return strings.Contains(doc, string(qRunes))
+	}
+	matched := 0
+	seen := make(map[string]struct{}, len(qRunes)-1)
+	for i := 0; i < len(qRunes)-1; i++ {
+		bg := string(qRunes[i : i+2])
+		if _, dup := seen[bg]; dup {
+			continue
+		}
+		seen[bg] = struct{}{}
+		if strings.Contains(doc, bg) {
+			matched++
+		}
+	}
+	need := 2
+	if len(seen) >= 5 {
+		need = 3
+	}
+	return matched >= need
 }
 
 func (e *Engine) stickerFileSize(st model.Sticker) int64 {

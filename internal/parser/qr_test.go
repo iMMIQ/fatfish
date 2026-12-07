@@ -81,3 +81,23 @@ func TestBilibiliPinnedCommentNotDuplicatedAndQQNoiseIgnored(t *testing.T) {
 		t.Fatalf("expected internal QQ VIP URLs to be ignored, got %+v", links)
 	}
 }
+
+func TestPaymentQRFilteredAndScrapedTextCleaned(t *testing.T) {
+	payPNG := makeQRPNG(t, "https://qr.alipay.com/fkx1234567890", 220, false)
+	if got := DecodeQRURLs(payPNG, nil, nil, 2); len(got) != 0 {
+		t.Fatalf("expected Alipay payment QR URL to be ignored, got %+v", got)
+	}
+	if !isLowValueGenericPage("Document", "", "") {
+		t.Fatal("expected bare 'Document' SPA shell title to be rejected")
+	}
+	if !isLowValueGenericPage("Vite App", "", "") {
+		t.Fatal("expected bare 'Vite App' SPA shell title to be rejected")
+	}
+	if got := cleanMetaText(`标题文本\x0a正文内容`); strings.Contains(got, `\x0a`) || !strings.Contains(got, "标题文本 正文内容") {
+		t.Fatalf("expected WeChat JS \\x0a escape to be cleaned, got %q", got)
+	}
+	noisy := "\uE60F\uEA09房型点评\uE944图片加载中\uE674图片加载中 正常介绍"
+	if got := collapseSpaces(noisy); strings.Contains(got, "图片加载中") || strings.ContainsRune(got, '\uE60F') || !strings.Contains(got, "正常介绍") {
+		t.Fatalf("expected PUA icon glyphs and image placeholders to be stripped, got %q", got)
+	}
+}

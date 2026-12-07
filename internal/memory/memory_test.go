@@ -533,3 +533,21 @@ func TestDistillAdaptiveHalvingWindowCapAndEmbedBackfill(t *testing.T) {
 		t.Fatalf("expected 2 embedded episodes in DB, got %d", cnt)
 	}
 }
+
+func TestProfileFactAndJokeHygieneFilters(t *testing.T) {
+	for _, bad := range []string{"今日需加班", "明天要出差", "昨晚熬夜打游戏", "今天买了咖啡"} {
+		if isValidProfileFact(bad) {
+			t.Fatalf("expected ephemeral single-day fact %q to be rejected", bad)
+		}
+	}
+	for _, good := range []string{"常驻杭州", "持有洲际高卡", "从事后端开发"} {
+		if !isValidProfileFact(good) {
+			t.Fatalf("expected enduring fact %q to be accepted", good)
+		}
+	}
+	for _, noisyJoke := range []string{"@路人 [Face]", "好家伙 / 666666 / 太强了", "666"} {
+		if !isLowQualityProfileNoise(noisyJoke) {
+			t.Fatalf("expected noisy joke %q to be rejected", noisyJoke)
+		}
+	}
+}

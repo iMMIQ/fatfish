@@ -115,3 +115,22 @@ func TestStickerPackFilterNoRWMutexDeadlock(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestHasSolidLexicalStickerMatchDegradedGuard(t *testing.T) {
+	sleepy := model.Sticker{
+		StickerID:   "stk_sleep",
+		IntentText:  "用于困倦、睡觉、准备休息、工作时小睡",
+		ContentText: "一只小猪呼呼大睡",
+	}
+	working := model.Sticker{
+		StickerID:   "stk_work",
+		IntentText:  "用于认真干活、敲键盘、准备维权打官司",
+		ContentText: "认真敲键盘工作",
+	}
+	if hasSolidLexicalStickerMatch("准备干活", sleepy) {
+		t.Fatal("expected single incidental bigram '准备' not to match sleepy sticker in degraded FTS5 mode")
+	}
+	if !hasSolidLexicalStickerMatch("准备干活", working) {
+		t.Fatal("expected genuine multi-bigram overlap to match working sticker in degraded mode")
+	}
+}

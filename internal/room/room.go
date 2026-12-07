@@ -347,6 +347,7 @@ type Room struct {
 	msgCount          atomic.Uint64
 	lastProactive      time.Time
 	lastProactiveReact time.Time
+	lastReactByUser    map[string]time.Time // per-user proactive reaction cooldown so no single member gets spammed
 	recentReactEmojis  []string
 	lastLinkProactive  time.Time
 	lastPlusOne       time.Time
@@ -369,9 +370,14 @@ type Room struct {
 	debounceAt        time.Time
 
 	// Managed single turn worker state (owned strictly by Room.run(); turnBusy mirrors turnActive for lock-free checks)
-	turnActive bool
-	turnBusy   atomic.Bool
-	turnCancel context.CancelFunc
+	turnActive        bool
+	turnBusy          atomic.Bool
+	turnPhase         atomic.Int32 // 0=generating, 1=cancelling, 2=delivering
+	turnCancel        context.CancelFunc
+	turnTriggerKind   string
+	turnTriggerSender string
+	turnEnqueuedAt    time.Time
+	turnSuperseded    int
 
 	// Thread continuation state
 	threadUserID         string
@@ -390,6 +396,7 @@ type Room struct {
 	lastHumanShortPhrase string
 	lastHumanShortAt     time.Time
 	botCommandPhrases    map[string]time.Time
+	recentBotPhrases     map[string]time.Time // recent bot-authored bubbles so +1 never echoes the bot's own line
 
 	// Burst user tracking (rolling 30s window for PolicyEnv.BurstUsers)
 	recentSenders []senderStamp
@@ -441,20 +448,28 @@ type linkPreviewOutcome struct {
 }
 
 type turnOutcome struct {
-	epoch                int64
-	trig                 triggerState
-	committed            bool
-	proactiveActed       bool
-	proactiveReactEmoji  string
-	proactiveReactTarget string
-	skippedThread        bool
-	advisory             bool
-	advisoryDomain       AdvisoryDomain
-	uncommittedBatch     []model.Message
-	segID                int64
-	seenMembers          []string
-	tailEmoji            string
+	epoch                  int64
+	trig                   triggerState
+	committed              bool
+	proactiveActed         bool
+	proactiveReactEmoji    string
+	proactiveReactTarget   string
+	proactiveReactTargetID string
+	skippedThread          bool
+	advisory               bool
+	advisoryDomain         AdvisoryDomain
+	uncommittedBatch       []model.Message
+	segID                  int64
+	seenMembers            []string
+	tailEmoji              string
+	botPhrases             []string
 }
+
+const (
+	turnPhaseGenerating int32 = 0
+	turnPhaseCancelling int32 = 1
+	turnPhaseDelivering int32 = 2
+)
 
 type senderStamp struct {
 	userID string
@@ -516,6 +531,8 @@ func newRoom(mgr *Manager, ch model.ChannelID) *Room {
 		inflightPerc:      make(map[int64]*inflightPerception),
 		plusOneUsers:      make(map[string]struct{}),
 		botCommandPhrases: make(map[string]time.Time),
+		lastReactByUser:   make(map[string]time.Time),
+		recentBotPhrases:  make(map[string]time.Time),
 	}
 	r.epoch.Store(1)
 	return r
@@ -794,6 +811,12 @@ func (r *Room) run() {
 			r.turnActive = false
 			r.turnBusy.Store(false)
 			r.turnCancel = nil
+			r.turnTriggerKind = ""
+			r.turnTriggerSender = ""
+			r.turnEnqueuedAt = time.Time{}
+			if out.committed {
+				r.turnSuperseded = 0
+			}
 			r.applyTurnOutcome(out)
 			if r.pendingTrigger != nil && !r.debounceArmed {
 				armDebounce(10 * time.Millisecond)
@@ -1012,13 +1035,17 @@ func (r *Room) onPerceptionPatch(patch perceptionPatch) (time.Duration, bool) {
 						if serr == nil {
 							textSentOK.Store(true)
 							r.recordOutbound(time.Now())
+							l0Preview := "[自动展开的链接预览]\n" + previewBody
+							if sn := strings.TrimSpace(trigMsg.SenderName); sn != "" {
+								l0Preview = fmt.Sprintf("[替 %s 自动展开的链接预览]\n%s", sn, previewBody)
+							}
 							bm := model.Message{
 								ChannelID:     r.ch,
 								PlatformMsgID: pid,
 								SenderID:      r.mgr.tr.SelfID(),
 								SenderName:    botName,
 								FromBot:       true,
-								Parts:         []model.Part{{Kind: model.PartText, Text: previewBody}},
+								Parts:         []model.Part{{Kind: model.PartText, Text: l0Preview}},
 								CreatedAt:     time.Now(),
 							}
 							_ = r.mgr.store.AppendMessage(r.mgr.shutdownCtx, &bm)
@@ -1324,6 +1351,10 @@ func (r *Room) downloadAndSendLinkGallery(
 		return
 	}
 	if !textSentOK.Load() || r.epoch.Load() != expEpoch || r.isMuted(time.Now()) {
+		return
+	}
+	// Skip sending a redundant 1-image "gallery" when the link is a video post (its single image is just the video cover).
+	if len(imgs) == 1 && (it.result.Video != nil || it.durationSec > 0) {
 		return
 	}
 	// If the single image is landscape (height/width <= 0.75) and was already rendered cleanly
@@ -1766,7 +1797,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 			}
 		}
 		if msg.PokedBot && pokedForPolicy && r.ch.IsGroup() {
-			if r.pokeWindowAt.IsZero() || now.Sub(r.pokeWindowAt) > 2*time.Minute {
+			if r.pokeWindowAt.IsZero() || now.Sub(r.pokeWindowAt) > 10*time.Minute {
 				r.pokeStreak = 0
 			}
 			r.pokeStreak++
@@ -1810,9 +1841,33 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		r.lastHumanShortAt = now
 	}
 
+	mentionedOther := msg.MentionedOther()
+	repliedToOther := msg.RepliedToOther()
+	mentionedIgnoredBot := r.mentionsIgnoredBot(msg)
+	hitNickname := !mentionedIgnoredBot && r.mgr.policy.HitNickname(msg.TextOnly())
+	textOnly := strings.TrimSpace(msg.TextOnly())
+	recentlySpoke := !r.lastBotReplyAt.IsZero() && now.Sub(r.lastBotReplyAt) <= 90*time.Second
+	recentlyReacted := !r.lastProactiveReact.IsZero() && now.Sub(r.lastProactiveReact) <= 3*time.Minute
+	dismissedDirect := r.ch.IsGroup() && isDismissalPhrase(textOnly) && (r.threadUserID == msg.SenderID || msg.RepliedToBot || msg.MentionedBot || hitNickname)
+	complainedAboutBot := r.ch.IsGroup() && isBotComplaintPhrase(textOnly, hitNickname, recentlySpoke || recentlyReacted || r.threadUserID == msg.SenderID || msg.RepliedToBot)
+	dismissedBot := dismissedDirect || complainedAboutBot
+	if dismissedBot {
+		r.threadUserID = ""
+		r.threadTurns = 0
+		r.threadAdvisory = false
+		r.threadAdvisoryDomain = AdvisoryDomainNone
+		// Give the room breathing room after any dismissal or annoyance complaint instead of jumping back in.
+		backoffUntil := now.Add(12 * time.Minute)
+		if backoffUntil.After(r.proactiveBackoffUntil) {
+			r.proactiveBackoffUntil = backoffUntil
+		}
+	}
+
 	// Zero-latency +1 repeater & playful chain break (group only, >= min_users distinct users).
+	// Never +1 during complaint backoff or on dismissal messages (avoids echoing insults aimed at the bot).
 	plusOneBreakTriggered := false
-	if r.ch.IsGroup() && !mentionOnly && cfg.Policy.PlusOne.Enabled && !msg.MentionedBot && !msg.RepliedToBot && !pokedForPolicy {
+	backoffActive := !r.proactiveBackoffUntil.IsZero() && now.Before(r.proactiveBackoffUntil)
+	if r.ch.IsGroup() && !mentionOnly && !dismissedBot && !backoffActive && cfg.Policy.PlusOne.Enabled && !msg.MentionedBot && !msg.RepliedToBot && !pokedForPolicy {
 		switch r.tryPlusOne(ctx, msg, cfg) {
 		case plusOneEcho:
 			launchPerception(false, false, r.msgCount.Load())
@@ -1832,10 +1887,6 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 			botLocalHour, botSleeping, botInTransit = bh, bs, bt
 		}
 	}
-	mentionedOther := msg.MentionedOther()
-	repliedToOther := msg.RepliedToOther()
-	mentionedIgnoredBot := r.mentionsIgnoredBot(msg)
-	hitNickname := !mentionedIgnoredBot && r.mgr.policy.HitNickname(msg.TextOnly())
 	threadMax := r.mgr.policy.ThreadMaxTurns(r.ch)
 	threadWindowSec := cfg.Policy.ThreadContinuationSec
 	if r.threadAdvisory && cfg.Policy.Advisory.IsEnabled() {
@@ -1844,22 +1895,6 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		}
 		if cfg.Policy.Advisory.ThreadContinuationSec > threadWindowSec {
 			threadWindowSec = cfg.Policy.Advisory.ThreadContinuationSec
-		}
-	}
-	textOnly := strings.TrimSpace(msg.TextOnly())
-	recentlySpoke := !r.lastBotReplyAt.IsZero() && now.Sub(r.lastBotReplyAt) <= 90*time.Second
-	dismissedDirect := r.ch.IsGroup() && isDismissalPhrase(textOnly) && (r.threadUserID == msg.SenderID || msg.RepliedToBot || msg.MentionedBot || hitNickname)
-	complainedAboutBot := r.ch.IsGroup() && isBotComplaintPhrase(textOnly, hitNickname, recentlySpoke || r.threadUserID == msg.SenderID || msg.RepliedToBot)
-	dismissedBot := dismissedDirect || complainedAboutBot
-	if dismissedBot {
-		r.threadUserID = ""
-		r.threadTurns = 0
-		r.threadAdvisory = false
-		r.threadAdvisoryDomain = AdvisoryDomainNone
-		// Give the room breathing room after any dismissal or annoyance complaint instead of jumping back in.
-		backoffUntil := now.Add(12 * time.Minute)
-		if backoffUntil.After(r.proactiveBackoffUntil) {
-			r.proactiveBackoffUntil = backoffUntil
 		}
 	}
 	inThread := !mentionOnly &&
@@ -1926,6 +1961,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	linkCooldownOK := r.lastLinkProactive.IsZero() || time.Since(r.lastLinkProactive) >= time.Duration(cfg.LinkParser.CooldownSec)*time.Second
 	linkProactiveCandidate := r.ch.IsGroup() &&
 		!mentionOnly &&
+		!linkChannelDisabled(cfg.LinkParser.QuietChannels, r.ch) &&
 		hasLinkCandidate &&
 		!shouldReply &&
 		linkCooldownOK &&
@@ -2040,6 +2076,11 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		enqueuedAt:       time.Now(),
 		enqMsgCnt:        r.msgCount.Load(),
 	}
+
+	// If an in-flight pre-delivery turn from the SAME sender is still generating (e.g. implicit thread
+	// on an image immediately followed by an explicit mention, or an early-enter typo followed within
+	// seconds by a correction), cancel the stale generation cleanly so both messages coalesce into one reply.
+	r.maybeSupersedeInFlightTurn(msg.SenderID, trigKind, now)
 
 	// Pure @mention with no text waits mention_wait_sec for follow-up message from same sender.
 	if msg.MentionedBot && plain == "" {
@@ -2498,11 +2539,17 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) perceptionR
 			if compact == "" {
 				continue
 			}
-			// Skip redundant low-info or verbatim-duplicate generic preview when the QQ share card already carries it.
+			// Skip redundant low-info or verbatim-duplicate generic preview when the QQ share card
+			// OR the user's own plain text already carries the title/summary verbatim (e.g. news alerts / pasted translations).
 			resSum := strings.TrimSpace(res.Summary)
-			isRedundantGeneric := res.Platform == "generic" && hasRichCard &&
+			userNoURL := stripURLsForDedup(msg.TextOnly())
+			isRedundantCard := hasRichCard &&
 				((resSum == "" && strings.TrimSpace(res.Author) == "" && strings.TrimSpace(res.Stats) == "") ||
 					cardCoversGenericSummary(cardSummaryText, resSum))
+			isRedundantPlainText := userNoURL != "" &&
+				((resSum != "" && cardCoversGenericSummary(userNoURL, resSum)) ||
+					(res.Title != "" && cardCoversGenericSummary(userNoURL, res.Title)))
+			isRedundantGeneric := res.Platform == "generic" && (isRedundantCard || isRedundantPlainText)
 			if isRedundantGeneric {
 				continue
 			}
@@ -2773,8 +2820,9 @@ func isLikelyBotCommandPhrase(txt string) bool {
 func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.Config) plusOneAction {
 	txt := strings.TrimSpace(msg.PlainText())
 	runes := []rune(txt)
+	now := time.Now()
 	if txt == "" || len(runes) < 2 || len(runes) > 24 || strings.Contains(txt, "\n") ||
-		isLikelyBotCommandPhrase(txt) || r.isObservedBotCommand(txt, time.Now()) {
+		isLikelyBotCommandPhrase(txt) || r.isObservedBotCommand(txt, now) || r.isRecentBotPhrase(txt, now) {
 		r.plusOnePhrase = ""
 		r.plusOneUsers = make(map[string]struct{})
 		return plusOneNone
@@ -2905,18 +2953,25 @@ func (r *Room) startTurn(trig triggerState) {
 
 	// Determine whether proactive gate is allowed to emit an emoji reaction on this turn:
 	// - Never double-react on link messages that already received link_parser.reaction_emoji_id.
-	// - Enforce a dedicated longer reaction cooldown (max(proactive_cooldown*8, 600s)) so groups
-	//   don't get spammed with mechanical reactions every few minutes.
+	// - Enforce a dedicated channel reaction cooldown (max(proactive_cooldown*15, 1200s)) AND a
+	//   45-minute per-user cooldown so no single active member gets repeatedly poked with reactions.
 	trig.reactAllowed = true
 	if trig.kind == "link" && strings.TrimSpace(cfg.LinkParser.ReactionEmojiID) != "" {
 		trig.reactAllowed = false
-	} else if cfg.Policy.ProactiveCooldownSec > 0 && !r.lastProactiveReact.IsZero() {
-		reactCD := cfg.Policy.ProactiveCooldownSec * 8
-		if reactCD < 600 {
-			reactCD = 600
+	} else {
+		if cfg.Policy.ProactiveCooldownSec > 0 && !r.lastProactiveReact.IsZero() {
+			reactCD := cfg.Policy.ProactiveCooldownSec * 15
+			if reactCD < 1200 {
+				reactCD = 1200
+			}
+			if time.Since(r.lastProactiveReact) < time.Duration(reactCD)*time.Second {
+				trig.reactAllowed = false
+			}
 		}
-		if time.Since(r.lastProactiveReact) < time.Duration(reactCD)*time.Second {
-			trig.reactAllowed = false
+		if trig.reactAllowed && trig.msg.SenderID != "" {
+			if lastU, ok := r.lastReactByUser[trig.msg.SenderID]; ok && time.Since(lastU) < 45*time.Minute {
+				trig.reactAllowed = false
+			}
 		}
 	}
 	if len(r.recentReactEmojis) > 0 {
@@ -2926,7 +2981,11 @@ func (r *Room) startTurn(trig triggerState) {
 	turnCtx, cancel := context.WithCancel(r.mgr.shutdownCtx)
 	r.turnActive = true
 	r.turnBusy.Store(true)
+	r.turnPhase.Store(turnPhaseGenerating)
 	r.turnCancel = cancel
+	r.turnTriggerKind = trig.kind
+	r.turnTriggerSender = trig.msg.SenderID
+	r.turnEnqueuedAt = trig.enqueuedAt
 	if trig.kind == "poke" {
 		r.lastPokeReply = time.Now()
 	}
@@ -2953,6 +3012,9 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 		}
 		if out.proactiveReactEmoji != "" {
 			r.lastProactiveReact = now
+			if out.proactiveReactTargetID != "" {
+				r.recordUserReaction(out.proactiveReactTargetID, now)
+			}
 			r.recentReactEmojis = append(r.recentReactEmojis, out.proactiveReactEmoji)
 			if len(r.recentReactEmojis) > 3 {
 				r.recentReactEmojis = r.recentReactEmojis[len(r.recentReactEmojis)-3:]
@@ -2997,6 +3059,9 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 	if out.committed {
 		now := time.Now()
 		r.lastBotReplyAt = now
+		for _, phrase := range out.botPhrases {
+			r.recordRecentBotPhrase(phrase, now)
+		}
 		if out.tailEmoji != "" {
 			r.recentTailEmojis = append(r.recentTailEmojis, out.tailEmoji)
 			if len(r.recentTailEmojis) > 3 {
@@ -3090,6 +3155,7 @@ func (r *Room) runTurnWorker(
 					outcome.proactiveActed = true
 					outcome.proactiveReactEmoji = emoji
 					outcome.proactiveReactTarget = trig.msg.SenderName
+					outcome.proactiveReactTargetID = trig.msg.SenderID
 					r.mgr.log.Info("proactive gate reacted", "channel", r.ch, "emoji", emoji)
 				}
 			}
@@ -3395,10 +3461,17 @@ func (r *Room) runTurnWorker(
 		PokeAfterReply: pokeAfter,
 	}
 
+	// Atomically transition generating -> delivering so an incoming same-sender superseding trigger
+	// can never cancel mid-delivery, and an already-superseded turn exits cleanly with zero frames committed.
+	if !r.turnPhase.CompareAndSwap(turnPhaseGenerating, turnPhaseDelivering) || ctx.Err() != nil {
+		return outcome
+	}
+
 	committed := r.deliverPlan(ctx, seg, plan, out.NewFrames, out.TrimUpToIndex, out.ContentFilterRecovered, out.Stats, trig, cfg)
 	if committed {
 		outcome.committed = true
 		outcome.uncommittedBatch = nil
+		outcome.botPhrases = plan.Bubbles
 	}
 	return outcome
 }
@@ -3911,7 +3984,7 @@ func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *con
 - "react"：极少数真正戳中笑点或吃瓜点、但不必打字时，贴一个贴合语境的 QQ 表情表态（避免机械重复 182）。
 
 若选 "react"，emoji_id 必须从以下数字 ID 中选一个：
-76(赞), 66(爱心), 182(笑哭), 179(doge/狗头), 271(吃瓜), 357(裂开/无语), 424(续火/热闹), 181(戳一戳), 319(比心)
+76(赞), 66(爱心), 182(笑哭), 179(doge/狗头), 271(吃瓜), 357(裂开，仅明显翻车/惨案时用), 181(戳一戳), 319(比心)
 
 只输出严格 JSON：{"action":"reply"|"react"|"ignore","emoji_id":"数字ID或空字符串"}`, botName)
 		} else {
@@ -3926,13 +3999,13 @@ func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *con
 		if len(trig.recentReactEmojis) > 0 {
 			recentHint = "\n近期本群刚贴过的表情ID（绝不要重复使用最近用过的ID，尤其禁止连续刷 182）：" + strings.Join(trig.recentReactEmojis, ", ")
 		}
-		gatePrompt = fmt.Sprintf(`你是群友“%s”，正在潜水看群聊。判断对最新一条消息应该怎么反应，核心原则是“默认潜水、有梗再冒泡、善用无声贴表情”：
-- "ignore"：默认首选！普通灌水、常规闲聊、行情播报、别人正在私聊或你刚发过言，保持潜水。
+		gatePrompt = fmt.Sprintf(`你是群友“%s”，正在潜水看群聊。判断对最新一条消息应该怎么反应，核心原则是“默认潜水、宁缺毋滥、别频繁贴表情骚扰群友”：
+- "ignore"：默认首选！普通灌水、常规闲聊、日常吐槽、技术排错、行情播报、别人正在互聊或你刚发过言，保持潜水。
 - "reply"：当真的有极佳接梗/吐槽/反击点，或大家聊得很热且你顺口接一句 2~10 字短评会很有意思时选择（不要打断别人明显在 @ 别人的对话）。
-- "react"：当消息有槽点、笑点、吃瓜点、离谱反转、晒图/分享好东西或气氛很热，不值得打字但顺手贴一个贴合语境的 QQ 表情表态很像活人时选择！优先按语境选用 271(吃瓜)/179(doge)/357(裂开)/76(赞)/424(热闹)/66(爱心)，切忌机械连刷 182(笑哭)。
+- "react"：仅在极少数真正爆笑、超级吃瓜反转或晒出惊艳好东西、不必打字但贴一个极贴切的 QQ 表情恰到好处时才选！普通发言绝不要乱贴，更不要对普通技术/生活碎碎念乱贴 357(裂开)。
 
 若选 "react"，emoji_id 必须从以下数字 ID 中选一个：
-271(吃瓜), 179(doge/狗头), 357(裂开/无语), 76(赞), 424(续火/热闹), 66(爱心), 181(戳一戳), 319(比心), 182(笑哭，仅真正爆笑时偶尔用)%s
+271(吃瓜), 179(doge/狗头), 76(赞), 66(爱心), 319(比心), 357(裂开，仅明显翻车/惨案时偶尔用), 182(笑哭，仅真正爆笑时偶尔用)%s
 
 只输出严格 JSON：{"action":"reply"|"react"|"ignore","emoji_id":"数字ID或空字符串"}`, botName, recentHint)
 	} else {
@@ -4572,6 +4645,7 @@ func isBotComplaintPhrase(s string, hitNickname bool, recentlyEngaged bool) bool
 		for _, kw := range []string{
 			"好烦", "太烦", "真烦", "烦死", "闭嘴", "屏蔽", "禁言", "踢了", "踢掉", "踢出去",
 			"不想理", "拉黑", "吵死", "刷屏", "乱入", "拱火", "别理", "滚", "爬", "关掉", "关了",
+			"不要贴", "别贴", "老是贴", "贴表情", "很睿智", "好睿智", "想飞吗", "真想飞", "飞机票",
 		} {
 			if strings.Contains(low, kw) {
 				return true
@@ -4582,6 +4656,8 @@ func isBotComplaintPhrase(s string, hitNickname bool, recentlyEngaged bool) bool
 		for _, kw := range []string{
 			"好烦啊", "太烦了", "能不能禁言", "给他踢了", "把它踢了", "给它踢了", "都屏蔽了", "已屏蔽",
 			"屏蔽了", "随机乱入", "草泥马", "cnm", "别插嘴", "别插话", "吵死了",
+			"不要贴", "别贴表情", "老是给他发", "发表情消息", "很睿智", "好睿智",
+			"想飞吗", "真想飞", "飞机票", "送你飞", "猪鼻吧",
 		} {
 			if strings.Contains(low, kw) {
 				return true
@@ -4589,6 +4665,98 @@ func isBotComplaintPhrase(s string, hitNickname bool, recentlyEngaged bool) bool
 		}
 	}
 	return false
+}
+
+func (r *Room) recordUserReaction(userID string, now time.Time) {
+	if userID == "" {
+		return
+	}
+	if r.lastReactByUser == nil {
+		r.lastReactByUser = make(map[string]time.Time)
+	}
+	r.lastReactByUser[userID] = now
+	if len(r.lastReactByUser) > 64 {
+		cutoff := now.Add(-2 * time.Hour)
+		for k, ts := range r.lastReactByUser {
+			if ts.Before(cutoff) {
+				delete(r.lastReactByUser, k)
+			}
+		}
+	}
+}
+
+func (r *Room) recordRecentBotPhrase(phrase string, now time.Time) {
+	norm := strings.ToLower(strings.TrimSpace(phrase))
+	if norm == "" {
+		return
+	}
+	if r.recentBotPhrases == nil {
+		r.recentBotPhrases = make(map[string]time.Time)
+	}
+	r.recentBotPhrases[norm] = now
+	if len(r.recentBotPhrases) > 32 {
+		cutoff := now.Add(-3 * time.Minute)
+		for k, ts := range r.recentBotPhrases {
+			if ts.Before(cutoff) {
+				delete(r.recentBotPhrases, k)
+			}
+		}
+	}
+}
+
+func (r *Room) isRecentBotPhrase(phrase string, now time.Time) bool {
+	if len(r.recentBotPhrases) == 0 {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimSpace(phrase))
+	ts, ok := r.recentBotPhrases[norm]
+	if !ok {
+		return false
+	}
+	if now.Sub(ts) > 2*time.Minute {
+		delete(r.recentBotPhrases, norm)
+		return false
+	}
+	return true
+}
+
+func (r *Room) maybeSupersedeInFlightTurn(senderID, newTrigKind string, now time.Time) {
+	if !r.turnActive || r.turnCancel == nil || senderID == "" || r.turnTriggerSender != senderID {
+		return
+	}
+	isNewExplicit := newTrigKind == "mention" || newTrigKind == "reply"
+	if !isNewExplicit {
+		return
+	}
+	supersedeImplicit := r.turnTriggerKind == "thread" || r.turnTriggerKind == "proactive"
+	supersedeRapidExplicit := (r.turnTriggerKind == "mention" || r.turnTriggerKind == "reply") &&
+		!r.turnEnqueuedAt.IsZero() && now.Sub(r.turnEnqueuedAt) <= 10*time.Second &&
+		r.turnSuperseded < 1
+	if !supersedeImplicit && !supersedeRapidExplicit {
+		return
+	}
+	if r.turnPhase.CompareAndSwap(turnPhaseGenerating, turnPhaseCancelling) {
+		if supersedeRapidExplicit {
+			r.turnSuperseded++
+		}
+		r.turnCancel()
+	}
+}
+
+func stripURLsForDedup(s string) string {
+	fields := strings.Fields(strings.TrimSpace(s))
+	if len(fields) == 0 {
+		return ""
+	}
+	kept := make([]string, 0, len(fields))
+	for _, f := range fields {
+		low := strings.ToLower(f)
+		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	return strings.Join(kept, " ")
 }
 
 // cardCoversGenericSummary reports whether a QQ share card's existing title/summary already

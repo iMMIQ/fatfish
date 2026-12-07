@@ -835,7 +835,7 @@ func (s *Service) maybeDispatchProactive(ctx context.Context, st *model.TravelSt
 		return
 	}
 
-	targets := s.resolveProactiveChannels(ctx, cfg.ProactiveChannels, filter)
+	targets := s.resolveProactiveChannels(ctx, cfg.ProactiveChannels, filter, now)
 	if len(targets) == 0 {
 		return
 	}
@@ -875,10 +875,16 @@ func (s *Service) buildProactivePrompt(ctx context.Context, ch model.ChannelID, 
 	return b.String()
 }
 
-func (s *Service) resolveProactiveChannels(ctx context.Context, configured []string, filter ChannelFilter) []model.ChannelID {
+const travelWildcardActiveWindow = 14 * 24 * time.Hour
+
+func (s *Service) resolveProactiveChannels(ctx context.Context, configured []string, filter ChannelFilter, now ...time.Time) []model.ChannelID {
 	chs, err := s.store.ListChannels(ctx)
 	if err != nil {
 		return nil
+	}
+	refNow := time.Now()
+	if len(now) > 0 && !now[0].IsZero() {
+		refNow = now[0]
 	}
 	wantAll := false
 	allowSet := make(map[string]bool, len(configured))
@@ -901,9 +907,24 @@ func (s *Service) resolveProactiveChannels(ctx context.Context, configured []str
 		if mo, ok := filter.(interface{ IsMentionOnly(model.ChannelID) bool }); ok && mo.IsMentionOnly(c.ChannelID) {
 			continue
 		}
-		if wantAll || allowSet[string(c.ChannelID)] || allowSet[c.ChannelID.NativeID()] || allowSet["group:"+c.ChannelID.NativeID()] {
-			out = append(out, c.ChannelID)
+		explicit := allowSet[string(c.ChannelID)] || allowSet[c.ChannelID.NativeID()] || allowSet["group:"+c.ChannelID.NativeID()]
+		if !wantAll && !explicit {
+			continue
 		}
+		if !c.MuteUntil.IsZero() && c.MuteUntil.After(refNow) {
+			continue
+		}
+		// Wildcard "*" only broadcasts to recently active groups so dormant or kicked groups never trigger risk hits.
+		if wantAll && !explicit {
+			if lastHuman, ok, lerr := s.store.LatestHumanMessageTime(ctx, c.ChannelID); lerr == nil && ok {
+				if refNow.Sub(lastHuman) > travelWildcardActiveWindow {
+					continue
+				}
+			} else if !c.UpdatedAt.IsZero() && refNow.Sub(c.UpdatedAt) > travelWildcardActiveWindow {
+				continue
+			}
+		}
+		out = append(out, c.ChannelID)
 	}
 	return out
 }

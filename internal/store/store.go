@@ -187,6 +187,23 @@ func (s *Store) ListChannels(ctx context.Context) ([]ChannelState, error) {
 	return out, rows.Err()
 }
 
+// LatestHumanMessageTime returns the timestamp of the most recent non-bot message in ch.
+// Returns (zero, false, nil) when ch has no human messages recorded.
+func (s *Store) LatestHumanMessageTime(ctx context.Context, ch model.ChannelID) (time.Time, bool, error) {
+	var maxMs sql.NullInt64
+	err := s.readDB.QueryRowContext(ctx,
+		`SELECT MAX(created_at) FROM messages WHERE channel_id = ? AND from_bot = 0`,
+		string(ch),
+	).Scan(&maxMs)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if !maxMs.Valid || maxMs.Int64 <= 0 {
+		return time.Time{}, false, nil
+	}
+	return time.UnixMilli(maxMs.Int64), true, nil
+}
+
 func (s *Store) BumpChannelEpoch(ctx context.Context, ch model.ChannelID) (int64, error) {
 	now := time.Now().UnixMilli()
 	_, err := s.writeDB.ExecContext(ctx,

@@ -786,6 +786,9 @@ func (c *Client) callAPIWithTimeout(ctx context.Context, action string, params m
 			return apiResponse{}, errors.New("onebot: connection closed while awaiting response")
 		}
 		if resp.RetCode == 1200 {
+			if isForwardPackagingFailure(action, resp.Wording) {
+				return resp, fmt.Errorf("onebot api %s forward failed: retcode=%d msg=%s %s", action, resp.RetCode, resp.Message, resp.Wording)
+			}
 			return resp, fmt.Errorf("%w: %s", transport.ErrRiskMuted, resp.Wording)
 		}
 		if resp.RetCode != 0 {
@@ -795,6 +798,25 @@ func (c *Client) callAPIWithTimeout(ctx context.Context, action string, params m
 	case <-reqCtx.Done():
 		return apiResponse{}, reqCtx.Err()
 	}
+}
+
+// isForwardPackagingFailure distinguishes NapCat/NTQQ merged-forward upload/packaging errors
+// (which also arrive under retcode 1200, e.g. "发送转发消息（res_id：... 失败") from true group mute/risk-control blocks,
+// allowing the caller to fall back cleanly to plain-text bubbles without triggering a 30-minute channel mute.
+func isForwardPackagingFailure(action, wording string) bool {
+	if action != "send_group_forward_msg" && action != "send_private_forward_msg" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(wording))
+	for _, muteCue := range []string{"禁言", "mute", "banned", "风控", "安全限制", "频繁", "被踢", "不在群"} {
+		if strings.Contains(low, muteCue) {
+			return false
+		}
+	}
+	return strings.Contains(low, "转发消息") ||
+		strings.Contains(low, "res_id") ||
+		strings.Contains(low, "multimsg") ||
+		strings.Contains(low, "forward")
 }
 
 func (c *Client) closeBrokenConn(conn *websocket.Conn, cause error) {

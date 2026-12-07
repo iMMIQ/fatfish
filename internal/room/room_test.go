@@ -1691,6 +1691,54 @@ policy:
 	}
 }
 
+func TestSocialHygieneReactionsPlusOneAndSupersede(t *testing.T) {
+	// 1. Reaction complaints and QQ kick/ban slang trigger backoff detection.
+	if !isBotComplaintPhrase("大肥鱼不要贴你那个表情包了", true, false) {
+		t.Fatal("expected reaction complaint with nickname to trigger complaint backoff")
+	}
+	if !isBotComplaintPhrase("想飞吗", false, true) || !isBotComplaintPhrase("猪鼻吧", false, true) || !isBotComplaintPhrase("很睿智", false, true) {
+		t.Fatal("expected QQ kick/annoyance slang after recent engagement to trigger complaint backoff")
+	}
+
+	// 2. +1 never echoes a phrase the bot itself just originated.
+	r := newRoom(nil, model.MakeChannelID("onebot", "10001", model.ChannelGroup, "99999"))
+	now := time.Now()
+	r.recordRecentBotPhrase("恭喜发财 明天暴富", now)
+	if !r.isRecentBotPhrase("恭喜发财 明天暴富", now.Add(5*time.Second)) {
+		t.Fatal("expected recent bot phrase to be recognized within 2m window")
+	}
+	if r.isRecentBotPhrase("恭喜发财 明天暴富", now.Add(3*time.Minute)) {
+		t.Fatal("expected recent bot phrase to expire after 2m window")
+	}
+
+	// 3. Plain-text URL stripping catches duplicate generic previews when user already pasted the content.
+	userMsg := "重大快讯：某平台今日发布系统维护公告并暂停充值提现一小时 https://example.com/alert/123"
+	stripped := stripURLsForDedup(userMsg)
+	if !cardCoversGenericSummary(stripped, "重大快讯：某平台今日发布系统维护公告并暂停充值提现一小时") {
+		t.Fatalf("expected plain-text dedup to detect verbatim summary already in message, stripped=%q", stripped)
+	}
+
+	// 4. Same-sender superseding cancels pre-delivery implicit/rapid turns, but never cancels during delivery.
+	canceled := false
+	r.turnActive = true
+	r.turnCancel = func() { canceled = true }
+	r.turnTriggerKind = "thread"
+	r.turnTriggerSender = "u1"
+	r.turnEnqueuedAt = now
+	r.turnPhase.Store(turnPhaseGenerating)
+	r.maybeSupersedeInFlightTurn("u1", "mention", now.Add(2*time.Second))
+	if !canceled || r.turnPhase.Load() != turnPhaseCancelling {
+		t.Fatal("expected explicit mention from same sender to supersede generating thread turn")
+	}
+
+	canceled = false
+	r.turnPhase.Store(turnPhaseDelivering)
+	r.maybeSupersedeInFlightTurn("u1", "mention", now.Add(3*time.Second))
+	if canceled {
+		t.Fatal("must NEVER cancel an in-flight turn once delivery has started")
+	}
+}
+
 func tinyPNGBytes() []byte {
 	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
 	img.Set(0, 0, color.RGBA{R: 120, G: 180, B: 240, A: 255})

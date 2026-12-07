@@ -239,6 +239,7 @@ type LinkParserConfig struct {
 	PlatformCookies     map[string]string `yaml:"platform_cookies"`         // Optional per-platform cookies (douyin, xiaohongshu, weibo, kuaishou, bilibili)
 	DisabledPlatforms   []string          `yaml:"disabled_platforms"`       // Optional platform names to skip dedicated parsing
 	IgnoreDomains       []string          `yaml:"ignore_domains"`
+	QuietChannels       []string          `yaml:"quiet_channels"`           // Parse links silently into context for @mentions without sending public previews/videos/galleries
 	DisabledChannels    []string          `yaml:"disabled_channels"`
 }
 

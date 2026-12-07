@@ -267,3 +267,46 @@ func TestResolveProactiveChannelsSkipsMentionOnly(t *testing.T) {
 		t.Fatalf("expected only chNormal in proactive travel targets, got %v", targets)
 	}
 }
+
+func TestResolveProactiveChannelsSkipsDormantAndMuted(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	now := time.Now()
+	chActive := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "11111")
+	chDormant := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "22222")
+	chMuted := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "33333")
+	_, _ = st.EnsureChannel(ctx, chActive)
+	_, _ = st.EnsureChannel(ctx, chDormant)
+	_, _ = st.EnsureChannel(ctx, chMuted)
+
+	_ = st.AppendMessage(ctx, &model.Message{
+		ChannelID: chActive, SenderID: "u1", SenderName: "Alice",
+		Parts: []model.Part{{Kind: model.PartText, Text: "hi"}}, CreatedAt: now.Add(-2 * time.Hour),
+	})
+	_ = st.AppendMessage(ctx, &model.Message{
+		ChannelID: chDormant, SenderID: "u2", SenderName: "Bob",
+		Parts: []model.Part{{Kind: model.PartText, Text: "old"}}, CreatedAt: now.Add(-30 * 24 * time.Hour),
+	})
+	_ = st.AppendMessage(ctx, &model.Message{
+		ChannelID: chMuted, SenderID: "u3", SenderName: "Cara",
+		Parts: []model.Part{{Kind: model.PartText, Text: "recent"}}, CreatedAt: now.Add(-1 * time.Hour),
+	})
+	_ = st.SetChannelMuteUntil(ctx, chMuted, now.Add(30*time.Minute))
+
+	svc := NewService(st, nil, config.TravelConfig{
+		Enabled:           true,
+		ProactiveEnabled:  true,
+		ProactiveChannels: []string{"*"},
+	}, time.UTC, "", "", nil, nil)
+
+	targets := svc.resolveProactiveChannels(ctx, []string{"*"}, nil, now)
+	if len(targets) != 1 || targets[0] != chActive {
+		t.Fatalf("expected only chActive for wildcard proactive travel, got %v", targets)
+	}
+}

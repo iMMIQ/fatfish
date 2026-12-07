@@ -235,3 +235,15 @@ func TestWriteErrorClosesBrokenConnAndAllowsReconnect(t *testing.T) {
 		t.Fatal("pending caller was not unblocked on broken conn teardown")
 	}
 }
+
+func TestIsForwardPackagingFailure(t *testing.T) {
+	if !isForwardPackagingFailure("send_group_forward_msg", "发送转发消息（res_id：abc123）失败") {
+		t.Fatal("expected res_id forward upload error to be classified as forward packaging failure")
+	}
+	if isForwardPackagingFailure("send_group_forward_msg", "发送转发消息失败：账号已被禁言") {
+		t.Fatal("expected explicit mute wording on forward send to remain ErrRiskMuted")
+	}
+	if isForwardPackagingFailure("send_group_msg", "发送转发消息（res_id：abc123）失败") {
+		t.Fatal("expected non-forward action not to match forward packaging failure")
+	}
+}

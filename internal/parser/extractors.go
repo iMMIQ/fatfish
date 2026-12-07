@@ -879,7 +879,7 @@ func (s *Service) extractWeixin(ctx context.Context, cli *http.Client, targetURL
 	}
 	if title == "" {
 		if m := wxMsgTitleRe.FindStringSubmatch(utf8HTML); len(m) >= 2 {
-			title = cleanMetaText(m[1])
+			title = cleanMetaText(unescapeWeixinJSText(m[1]))
 		}
 	}
 	author := cleanMetaText(doc.Find("#js_name").First().Text())
@@ -888,13 +888,13 @@ func (s *Service) extractWeixin(ctx context.Context, cli *http.Client, targetURL
 	}
 	if author == "" {
 		if m := wxNickRe.FindStringSubmatch(utf8HTML); len(m) >= 3 {
-			author = cleanMetaText(firstNonEmpty(m[1], m[2]))
+			author = cleanMetaText(unescapeWeixinJSText(firstNonEmpty(m[1], m[2])))
 		}
 	}
 	desc := metaContent(doc, "og:description", "description")
 	if desc == "" {
 		if m := wxMsgDescRe.FindStringSubmatch(utf8HTML); len(m) >= 2 {
-			desc = cleanMetaText(m[1])
+			desc = cleanMetaText(unescapeWeixinJSText(m[1]))
 		}
 	}
 
@@ -1284,11 +1284,26 @@ func decodeHTMLToUTF8(data []byte, contentType string) string {
 	return string(decoded)
 }
 
+func unescapeWeixinJSText(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	r := strings.NewReplacer(
+		`\x0a`, " ", `\x0A`, " ",
+		`\x0d`, " ", `\x0D`, " ",
+		`\x26`, "&", `\x27`, "'", `\x22`, `"`, `\x3c`, "<", `\x3e`, ">",
+		`\x5c`, `\`, `\/`, "/",
+		`\r\n`, " ", `\n`, " ", `\r`, " ", `\t`, " ",
+	)
+	return r.Replace(s)
+}
+
 func cleanMetaText(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
 	}
+	s = unescapeWeixinJSText(s)
 	s = html.UnescapeString(s)
 	if strings.Contains(s, "<") && strings.Contains(s, ">") {
 		s = stripHTMLTagsSimple(s)
@@ -1453,6 +1468,19 @@ func isLowValueGenericPage(title, desc, body string) bool {
 		"注册",
 		"sign in",
 		"log in",
+		"document",
+		"untitled",
+		"index",
+		"home",
+		"loading",
+		"vite app",
+		"react app",
+		"vue app",
+		"next.js",
+		"nuxt",
+		"网页",
+		"页面",
+		"404",
 	} {
 		if low == shell || strings.HasPrefix(low, shell) {
 			return true
@@ -1500,7 +1528,43 @@ func isDigits(s string) bool {
 }
 
 func collapseSpaces(s string) string {
+	s = stripScrapedNoise(s)
 	return strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+}
+
+// stripScrapedNoise removes icon-font Private Use Area glyphs (e.g. \uE60F on OTA/mobile sites)
+// and repeated image-placeholder boilerplate leaked from unrendered DOM nodes.
+func stripScrapedNoise(s string) string {
+	if s == "" {
+		return ""
+	}
+	hasPUA := false
+	for _, r := range s {
+		if isPrivateUseRune(r) {
+			hasPUA = true
+			break
+		}
+	}
+	if hasPUA {
+		var b strings.Builder
+		b.Grow(len(s))
+		for _, r := range s {
+			if isPrivateUseRune(r) {
+				b.WriteByte(' ')
+				continue
+			}
+			b.WriteRune(r)
+		}
+		s = b.String()
+	}
+	if strings.Contains(s, "图片加载中") {
+		s = strings.ReplaceAll(s, "图片加载中", " ")
+	}
+	return s
+}
+
+func isPrivateUseRune(r rune) bool {
+	return (r >= 0xE000 && r <= 0xF8FF) || (r >= 0xF0000 && r <= 0xFFFFD) || (r >= 0x100000 && r <= 0x10FFFD)
 }
 
 func formatDuration(sec int) string {
