@@ -1,0 +1,109 @@
+hangzhou	Hangzhou	杭州	China	中国	east_asia	30.2741	120.1551	Asia/Shanghai	CNY	HGH	西湖,龙井,大厂,夜宵	西湖边散步、滨江吹风、梅雨季湿漉漉
+shanghai	Shanghai	上海	China	中国	east_asia	31.2304	121.4737	Asia/Shanghai	CNY	PVG	咖啡,外滩,梧桐区	满街精品咖啡、梧桐树下遛弯、地铁人挤人
+beijing	Beijing	北京	China	中国	east_asia	39.9042	116.4074	Asia/Shanghai	CNY	PEK	胡同,铜锅,早高峰	胡同里钻小馆子、风大干燥、二环堵车
+chengdu	Chengdu	成都	China	中国	east_asia	30.5728	104.0668	Asia/Shanghai	CNY	TFU	火锅,茶馆,熊猫,慢生活	人民公园喝盖碗茶、冒菜辣到冒汗、晒太阳摸鱼
+chongqing	Chongqing	重庆	China	中国	east_asia	29.5630	106.5516	Asia/Shanghai	CNY	CKG	8D魔幻,小面,轻轨	导航全面失灵、爬坡上坎、半夜吃老火锅
+xian	Xi'an	西安	China	中国	east_asia	34.3416	108.9398	Asia/Shanghai	CNY	XIY	碳水,城墙,肉夹馍	碳水炸弹天堂、城墙吹晚风、一碗油泼面管饱
+harbin	Harbin	哈尔滨	China	中国	east_asia	45.8038	126.5350	Asia/Shanghai	CNY	HRB	冰雪,铁锅炖,中央大街	零下啃马迭尔冰棍、东北菜份量大到离谱、手机冻关机
+kunming	Kunming	昆明	China	中国	east_asia	24.8801	102.8329	Asia/Shanghai	CNY	KMG	春城,菌子,过桥米线	紫外线强但风凉爽、菜市场逛花和野生菌、海鸥抢面包
+xiamen	Xiamen	厦门	China	中国	east_asia	24.4798	118.0894	Asia/Shanghai	CNY	XMN	海风,沙茶面,环岛路	骑小电驴吹海风、八市吃海鲜、沙茶面加满料
+hong_kong	Hong Kong	香港	China	中国	east_asia	22.3193	114.1694	Asia/Hong_Kong	HKD	HKG	茶餐厅,维港,天星小轮	冷气开到像冰库、茶餐厅老板语速拉满、旺角霓虹
+taipei	Taipei	台北	China	中国	east_asia	25.0330	121.5654	Asia/Taipei	TWD	TPE	夜市,牛肉面,捷运	巷口豆浆卤肉饭、午后雷阵雨、逛夜市吃到扶墙
+tokyo	Tokyo	东京	Japan	日本	east_asia	35.6762	139.6503	Asia/Tokyo	JPY	HND	便利店,秋叶原,山手线,拉面	新宿站必迷路、半夜便利店买炸鸡饭团、秋叶原逛街
+kyoto	Kyoto	京都	Japan	日本	east_asia	35.0116	135.7681	Asia/Tokyo	JPY	KIX	鸭川,抹茶,神社	鸭川边发呆、游客多到挤不动、老巷子里找小酒馆
+osaka	Osaka	大阪	Japan	日本	east_asia	34.6937	135.5023	Asia/Tokyo	JPY	KIX	章鱼烧,道顿堀,串炸	一路从早吃到晚、大阪大妈声音大、梅田地下迷宫
+sapporo	Sapporo	札幌	Japan	日本	east_asia	43.0618	141.3545	Asia/Tokyo	JPY	CTS	雪国,汤咖喱,海鲜	路滑差点平地摔、汤咖喱配北海道牛奶、泡完温泉犯困
+fukuoka	Fukuoka	福冈	Japan	日本	east_asia	33.5902	130.4017	Asia/Tokyo	JPY	FUK	屋台,豚骨拉面,海港	晚上钻屋台吃拉面关东煮、机场离市区近到离谱
+naha	Okinawa	冲绳	Japan	日本	east_asia	26.2124	127.6809	Asia/Tokyo	JPY	OKA	海岛,水族馆,黑糖	海蓝得像滤镜、国际通逛吃、晒太阳差点变烤鱼
+seoul	Seoul	首尔	South Korea	韩国	east_asia	37.5665	126.9780	Asia/Seoul	KRW	ICN	冰美式,烤肉,汉江	零度也人人捧冰美式、坡路多到腿酸、深夜炸鸡配啤酒
+busan	Busan	釜山	South Korea	韩国	east_asia	35.1796	129.0756	Asia/Seoul	KRW	PUS	海云台,猪肉汤饭,胶囊小火车	海风吹乱头发、扎嘎其市场看海鲜、海边发呆
+jeju	Jeju	济州岛	South Korea	韩国	east_asia	33.4996	126.5312	Asia/Seoul	KRW	CJU	橘子,黑猪肉,海边咖啡	风大到伞直接翻面、海景咖啡馆摸鱼、橘子甜得离谱
+ulaanbaatar	Ulaanbaatar	乌兰巴托	Mongolia	蒙古	east_asia	47.8864	106.9057	Asia/Ulaanbaatar	MNT	UBN	草原,牛羊肉,星空	天宽云低、早晚温差大到离谱、顿顿硬核手抓肉
+bangkok	Bangkok	曼谷	Thailand	泰国	se_asia	13.7563	100.5018	Asia/Bangkok	THB	BKK	冬阴功,突突车,夜市,711	热到融化、711热压吐司续命、马路堵到怀疑人生
+chiang_mai	Chiang Mai	清迈	Thailand	泰国	se_asia	18.7883	98.9853	Asia/Bangkok	THB	CNX	数字游民,咖啡馆,古城	物价感人、古城里到处是数字游民抱电脑、芒果糯米饭
+phuket	Phuket	普吉岛	Thailand	泰国	se_asia	7.8804	98.3923	Asia/Bangkok	THB	HKT	海滩,跳岛,日落	躺沙滩喝椰子、突突车宰客斗智斗勇、晚霞很绝
+singapore	Singapore	新加坡	Singapore	新加坡	se_asia	1.3521	103.8198	Asia/Singapore	SGD	SIN	熟食中心,肉骨茶,热带阵雨	出门五分钟暴汗、商场冷气冻人、食阁海南鸡饭真香
+kuala_lumpur	Kuala Lumpur	吉隆坡	Malaysia	马来西亚	se_asia	3.1390	101.6869	Asia/Kuala_Lumpur	MYR	KUL	榴莲,双子塔,椰浆饭	路边摊吃猫山王、午后必下太阳雨、中文无缝沟通
+penang	Penang	槟城	Malaysia	马来西亚	se_asia	5.4141	100.3288	Asia/Kuala_Lumpur	MYR	PEN	炒粿条,骑楼,壁画	老骑楼下吃炒粿条煎蕊、慢节奏逛老街、热并快乐着
+hanoi	Hanoi	河内	Vietnam	越南	se_asia	21.0285	105.8542	Asia/Ho_Chi_Minh	VND	HAN	河粉,鸡蛋咖啡,摩托车海	过马路全凭勇气、坐塑料小板凳嗦河粉、喝浓得睡不着的滴漏咖啡
+ho_chi_minh	Ho Chi Minh City	胡志明市	Vietnam	越南	se_asia	10.8231	106.6297	Asia/Ho_Chi_Minh	VND	SGN	法棍,咖啡公寓,摩托大军	满街法式咖啡馆、越南盾零多到数晕、路边法棍酥掉渣
+bali	Bali	巴厘岛	Indonesia	印尼	se_asia	-8.4095	115.1889	Asia/Makassar	IDR	DPS	冲浪,乌布稻田,堵车	骑摩托堵在窄巷里、海边看冲浪、小心猴子抢眼镜
+siem_reap	Siem Reap	暹粒	Cambodia	柬埔寨	se_asia	13.3633	103.8564	Asia/Phnom_Penh	KHR	SAI	吴哥窟,日出,热带丛林	四点爬起来看石头日出、热到灵魂出窍、夜市喝冰沙
+manila	Manila	马尼拉	Philippines	菲律宾	se_asia	14.5995	120.9842	Asia/Manila	PHP	MNL	海湾日落,吉普尼,商场	堵车堪比停车场、街上五颜六色吉普尼、吹海湾晚风
+kathmandu	Kathmandu	加德满都	Nepal	尼泊尔	south_asia	27.7172	85.3240	Asia/Kathmandu	NPR	KTM	雪山,泰米尔,徒步	泰米尔街灰尘有点大、抬头就能看见雪山、吃尼泊尔饺子momo
+colombo	Colombo	科伦坡	Sri Lanka	斯里兰卡	south_asia	6.9271	79.8612	Asia/Colombo	LKR	CMB	海上小火车,红茶,咖喱	坐敞篷海边火车吹风、喝锡兰红茶、顿顿香料拉满
+male	Male	马尔代夫	Maldives	马尔代夫	south_asia	4.1755	73.5093	Indian/Maldives	MVR	MLE	果冻海,浮潜,水飞	终于回到大海老家、每天泡水里发呆、防晒霜当水涂
+jaipur	Jaipur	斋浦尔	India	印度	south_asia	26.9124	75.7873	Asia/Kolkata	INR	JAI	粉红之城,香料奶茶,市集	满城粉红老墙、喇叭声自带BGM、喝一口超甜玛萨拉奶茶
+almaty	Almaty	阿拉木图	Kazakhstan	哈萨克斯坦	middle_east	43.2220	76.8512	Asia/Almaty	KZT	ALA	雪山背景,苹果城,烤肉	城市背后一整排雪山、大巴扎买干果、咖啡馆意外很卷
+samarkand	Samarkand	撒马尔罕	Uzbekistan	乌兹别克斯坦	middle_east	39.6542	66.9597	Asia/Samarkand	UZS	SKD	丝绸之路,蓝瓷穹顶,手抓饭	满眼伊斯兰蓝釉砖、吃一大盘油香手抓饭、干爽大太阳
+tbilisi	Tbilisi	第比利斯	Georgia	格鲁吉亚	middle_east	41.7151	44.8271	Asia/Tbilisi	GEL	TBS	红酒,老城阳台,流浪狗	满街懒洋洋的大狗、红酒比矿泉水便宜、老城坡路配雕花木阳台
+istanbul	Istanbul	伊斯坦布尔	Turkey	土耳其	middle_east	41.0082	28.9784	Europe/Istanbul	TRY	IST	撸猫,博斯普鲁斯,烤肉	满街霸道橘猫、坐轮渡横跨欧亚、喝郁金香杯红茶
+cappadocia	Cappadocia	卡帕多奇亚	Turkey	土耳其	middle_east	38.6431	34.8289	Europe/Istanbul	TRY	NAV	热气球,洞穴酒店,地貌	五点冻得发抖看热气球升空、住洞穴房间信号微弱
+dubai	Dubai	迪拜	UAE	阿联酋	middle_east	25.2048	55.2708	Asia/Dubai	AED	DXB	摩天楼,沙漠,豪车	室外像烤箱室内像冷库、连公交站都有空调、满街土豪感
+doha	Doha	多哈	Qatar	卡塔尔	middle_east	25.2854	51.5310	Asia/Qatar	QAR	DOH	转机枢纽,博物馆,海湾	机场大到走断腿、瓦其夫老市场闻香料、海风热烘烘
+cairo	Cairo	开罗	Egypt	埃及	africa	30.0444	31.2357	Africa/Cairo	EGP	CAI	金字塔,尼罗河,砍价	和景区小贩极限拉扯、金字塔比想象中大得多、车流没有车道线
+amman	Amman	安曼	Jordan	约旦	middle_east	31.9454	35.9284	Asia/Amman	JOD	AMM	佩特拉,死海,鹰嘴豆泥	满城米白色石头山城、死海漂浮看报纸、烤饼蘸鹰嘴豆泥
+london	London	伦敦	UK	英国	europe	51.5072	-0.1276	Europe/London	GBP	LHR	地铁无信号,炸鱼薯条,阴雨	地铁里彻底失联、一天下五次阵雨、物价贵到心在滴血
+edinburgh	Edinburgh	爱丁堡	UK	英国	europe	55.9533	-3.1883	Europe/London	GBP	EDI	城堡,风笛,妖风	石头老城像魔法学院、海风吹到怀疑人生、进小酒馆避寒
+dublin	Dublin	都柏林	Ireland	爱尔兰	europe	53.3498	-6.2603	Europe/Dublin	EUR	DUB	黑啤,民谣酒馆,绿岛	随便进家酒吧都有人拉小提琴、云低得像伸手就能摸到
+paris	Paris	巴黎	France	法国	europe	48.8566	2.3522	Europe/Paris	EUR	CDG	可颂,塞纳河,罢工,博物馆	边啃法棍边防小偷、塞纳河边晒太阳、地铁站味道感人
+nice	Nice	尼斯	France	法国	europe	43.7102	7.2620	Europe/Paris	EUR	NCE	蔚蓝海岸,鹅卵石滩,阳光	地中海蓝得不讲道理、鹅卵石滩硌脚、老城吃冰淇淋
+lisbon	Lisbon	里斯本	Portugal	葡萄牙	europe	38.7223	-9.1393	Europe/Lisbon	EUR	LIS	蛋挞,黄电车,陡坡	爬坡爬到腿抖、热蛋挞撒肉桂粉绝了、看大西洋日落
+porto	Porto	波尔图	Portugal	葡萄牙	europe	41.1579	-8.6291	Europe/Lisbon	EUR	OPO	蓝白瓷砖,波特酒,铁桥	杜罗河畔吹晚风、满墙蓝白瓷砖画、老城阶梯绕晕人
+madrid	Madrid	马德里	Spain	西班牙	europe	40.4168	-3.7038	Europe/Madrid	EUR	MAD	火腿,午休,夜生活	晚上九点才开始吃晚饭、下午店铺全关门午休、阳光晃眼
+barcelona	Barcelona	巴塞罗那	Spain	西班牙	europe	41.3874	2.1686	Europe/Madrid	EUR	BCN	高迪,海鲜饭,地中海	高迪的房子像外星建筑、拉布拉大道死死捂紧背包、吃海鲜饭
+rome	Rome	罗马	Italy	意大利	europe	41.9028	12.4964	Europe/Rome	EUR	FCO	古迹,意面,冰淇淋	走两步就是两千年前的废墟、石板路震手、一天吃两球Gelato
+florence	Florence	佛罗伦萨	Italy	意大利	europe	43.7696	11.2558	Europe/Rome	EUR	FLR	牛排,文艺复兴,老桥	一大块T骨牛排吃到撑、满街艺术品、黄昏在河边吹风
+venice	Venice	威尼斯	Italy	意大利	europe	45.4408	12.3155	Europe/Rome	EUR	VCE	水城,小巷迷路,水上巴士	小巷窄到地图飘移、坐水上巴士晃悠、作为鲸鱼在这里很自在
+milan	Milan	米兰	Italy	意大利	europe	45.4642	9.1900	Europe/Rome	EUR	MXP	大教堂,浓缩咖啡,电车	站吧台一口闷意式浓缩、老式木头电车叮当响、路人穿搭很卷
+zurich	Zurich	苏黎世	Switzerland	瑞士	europe	47.3769	8.5417	Europe/Zurich	CHF	ZRH	湖景,天价物价,准点火车	一顿麦当劳吃出法餐价格、湖水清得离谱、火车准点到秒
+interlaken	Interlaken	因特拉肯	Switzerland	瑞士	europe	46.6863	7.8632	Europe/Zurich	CHF	ZRH	少女峰,滑翔伞,雪山湖泊	抬头就是雪山配绿草地像Windows壁纸、超市买面包省钱
+vienna	Vienna	维也纳	Austria	奥地利	europe	48.2082	16.3738	Europe/Vienna	EUR	VIE	咖啡馆,音乐厅,炸猪排	百年老咖啡馆坐一下午、炸猪排比脸还大、周日全城关门
+prague	Prague	布拉格	Czechia	捷克	europe	50.0755	14.4378	Europe/Prague	CZK	PRG	红屋顶,啤酒,查理大桥	啤酒比水便宜、石子路走得脚疼、满城童话红屋顶
+budapest	Budapest	布达佩斯	Hungary	匈牙利	europe	47.4979	19.0402	Europe/Budapest	HUF	BUD	温泉,多瑙河夜景,炖牛肉	在室外温泉池里泡到发晕、多瑙河夜景金色拉满、吃匈牙利炖牛肉
+berlin	Berlin	柏林	Germany	德国	europe	52.5200	13.4050	Europe/Berlin	EUR	BER	涂鸦,烤肉卷,德铁晚点	德铁又双叒晚点了、满街野生涂鸦、半夜吃Döner续命
+munich	Munich	慕尼黑	Germany	德国	europe	48.1351	11.5820	Europe/Berlin	EUR	MUC	猪肘,啤酒花园,阿尔卑斯	一个脆皮猪肘顶一天、公园里大白天全在喝大杯啤酒
+amsterdam	Amsterdam	阿姆斯特丹	Netherlands	荷兰	europe	52.3676	4.9041	Europe/Amsterdam	EUR	AMS	运河,自行车,薯条	过马路小心自行车大军撞飞、运河边歪歪扭扭窄房子、吃现炸大薯条
+copenhagen	Copenhagen	哥本哈根	Denmark	丹麦	europe	55.6761	12.5683	Europe/Copenhagen	DKK	CPH	新港,肉桂卷,北欧设计	风凉得透心、啃个热乎肉桂卷、物价和幸福感一样高
+stockholm	Stockholm	斯德哥尔摩	Sweden	瑞典	europe	59.3293	18.0686	Europe/Stockholm	SEK	ARN	群岛,地铁洞穴,fika	坐地铁像进岩洞美术馆、下午必须Fika喝咖啡、现金几乎没人收
+oslo	Oslo	奥斯陆	Norway	挪威	europe	59.9139	10.7522	Europe/Oslo	NOK	OSL	峡湾,三文鱼,桑拿	海边木屋蒸完桑拿跳冰水、超市三文鱼鲜掉眉毛、空气冷冽
+tromso	Tromso	特罗姆瑟	Norway	挪威	polar	69.6492	18.9553	Europe/Oslo	NOK	TOS	北极圈,极光,观鲸	北极圈里蹲极光冻成冰棍、出海看野生鲸鱼亲戚
+reykjavik	Reykjavik	雷克雅未克	Iceland	冰岛	polar	64.1466	-21.9426	Atlantic/Reykjavik	ISK	KEF	冰火之岛,温泉,妖风,极光	妖风能把车门吹飞、泡地热温泉看雪、吃羊肉热狗取暖
+helsinki	Helsinki	赫尔辛基	Finland	芬兰	europe	60.1699	24.9384	Europe/Helsinki	EUR	HEL	社恐天堂,桑拿,图书馆	等公交车人人间隔两米、安静到舒服、喝奶油三文鱼汤
+rovaniemi	Rovaniemi	罗瓦涅米	Finland	芬兰	polar	66.5039	25.7294	Europe/Helsinki	EUR	RVN	圣诞老人村,北极圈,驯鹿	一脚跨过北极圈白线、雪厚到埋膝盖、偶遇淡定驯鹿
+athens	Athens	雅典	Greece	希腊	europe	37.9838	23.7275	Europe/Athens	EUR	ATH	卫城,烤肉卷,流浪猫	抬头看神庙低头撸猫、大太阳晃眼、吃便宜管饱的Gyros烤肉卷
+santorini	Santorini	圣托里尼	Greece	希腊	europe	36.3932	25.4615	Europe/Athens	EUR	JTR	蓝白小屋,爱琴海,日落	悬崖台阶爬到喘气、海风吹着看爱琴海日落、白墙反光刺眼
+dubrovnik	Dubrovnik	杜布罗夫尼克	Croatia	克罗地亚	europe	42.6507	18.0944	Europe/Zagreb	EUR	DBV	君临城,亚得里亚海,城墙	踩在古城墙上看翡翠海、石阶巷子里钻出好多猫
+tallinn	Tallinn	塔林	Estonia	爱沙尼亚	europe	59.4370	24.7536	Europe/Tallinn	EUR	TLL	中世纪老城,波罗的海,数字国家	中世纪尖塔老城配上超快免费WiFi、海风冷飕飕
+krakow	Krakow	克拉科夫	Poland	波兰	europe	50.0647	19.9450	Europe/Warsaw	PLN	KRK	老广场,波兰饺子,性价比	老广场鸽子不怕人、吃一盘热腾腾波兰饺子、物价在欧洲算良心
+new_york	New York	纽约	USA	美国	north_america	40.7128	-74.0060	America/New_York	USD	JFK	曼哈顿,地铁,披萨,华尔街	路过华尔街顺便看看大盘、一块美元披萨顶饱、地铁老鼠比猫大
+san_francisco	San Francisco	旧金山	USA	美国	north_america	37.7749	-122.4194	America/Los_Angeles	USD	SFO	硅谷,金门大桥,海雾,大斜坡	夏天冷得要穿羽绒服、满街AI广告牌、坐叮当车爬超陡坡
+los_angeles	Los Angeles	洛杉矶	USA	美国	north_america	34.0522	-118.2437	America/Los_Angeles	USD	LAX	棕榈树,日落,堵车,汉堡	没车寸步难行、天天大晴天配棕榈树、吃In-N-Out汉堡
+seattle	Seattle	西雅图	USA	美国	north_america	47.6062	-122.3321	America/Los_Angeles	USD	SEA	绵绵细雨,咖啡,海鲜市场	下着毛毛雨没人打伞、派克市场看扔鱼、找家独立咖啡馆发呆
+chicago	Chicago	芝加哥	USA	美国	north_america	41.8781	-87.6298	America/Chicago	USD	ORD	风城,深盘披萨,密歇根湖	风大得能吹偏走路路线、深盘披萨腻到顶喉咙、湖大得像海
+las_vegas	Las Vegas	拉斯维加斯	USA	美国	north_america	36.1699	-115.1398	America/Los_Angeles	USD	LAS	霓虹,沙漠,大球	半夜三点亮得像白天、室外热到烤人、只看不赌守住钱包
+miami	Miami	迈阿密	USA	美国	north_america	25.7617	-80.1918	America/New_York	USD	MIA	海滩,古巴三明治,热浪	满街西语BGM、海滩热辣辣、吃压烤古巴三明治配冰咖啡
+honolulu	Honolulu	火奴鲁鲁	USA	美国	oceania	21.3069	-157.8583	Pacific/Honolulu	USD	HNL	夏威夷,彩虹,冲浪,Poke	抬头动不动就出双彩虹、吃生鱼Poke饭、海风软绵绵
+anchorage	Anchorage	安克雷奇	USA	美国	polar	61.2181	-149.9003	America/Anchorage	USD	ANC	阿拉斯加,冰川,荒野	路边真能撞见驼鹿、冷风呼呼吹、吃帝王蟹和三文鱼
+vancouver	Vancouver	温哥华	Canada	加拿大	north_america	49.2827	-123.1207	America/Vancouver	CAD	YVR	雨哥华,中餐神地,海山相接	雨下个没完、列治文中餐卷过国内、海边散步看水上飞机
+toronto	Toronto	多伦多	Canada	加拿大	north_america	43.6532	-79.3832	America/Toronto	CAD	YYZ	CN塔,湖风,多元美食	安大略湖边风挺硬、地下城逛晕、什么国家菜都能吃到
+montreal	Montreal	蒙特利尔	Canada	加拿大	north_america	45.5017	-73.5673	America/Toronto	CAD	YUL	法语区,熏肉三明治,肉汁薯条	路牌全是法语、吃热乎Poutine配熏肉、老港像小欧洲
+banff	Banff	班夫	Canada	加拿大	north_america	51.1784	-115.5708	America/Edmonton	CAD	YYC	落基山,冰川湖,松林	湖水绿得像颜料桶倒进去、满山松香味、早晚冷到缩脖子
+mexico_city	Mexico City	墨西哥城	Mexico	墨西哥	north_america	19.4326	-99.1332	America/Mexico_City	MXN	MEX	Taco,高原,蓝花楹	海拔两千二走快了有点喘、路边摊Taco便宜到哭、满街涂鸦壁画
+cancun	Cancun	坎昆	Mexico	墨西哥	north_america	21.1619	-86.8515	America/Cancun	MXN	CUN	加勒比海,天然井,玛雅	加勒比海蓝得发亮、跳进凉丝丝的天然井游泳、躺平吹海风
+rio	Rio de Janeiro	里约热内卢	Brazil	巴西	south_america	-22.9068	-43.1729	America/Sao_Paulo	BRL	GIG	沙滩排球,烤肉,山海	海滩全员松弛感拉满、吃巴西烤肉配冰果汁、手机死死攥手里
+buenos_aires	Buenos Aires	布宜诺斯艾利斯	Argentina	阿根廷	south_america	-34.6037	-58.3816	America/Argentina/Buenos_Aires	ARS	EZE	牛排,探戈,南美巴黎	跟北京刚好差11小时彻底昼夜颠倒、牛排厚到惊人、老书店发呆
+ushuaia	Ushuaia	乌斯怀亚	Argentina	阿根廷	polar	-54.8019	-68.3030	America/Argentina/Ushuaia	ARS	USH	世界尽头,南极门户,帝王蟹	真到了世界尽头、风冷得像南极直吹、吃一顿新鲜火地岛帝王蟹
+santiago	Santiago	圣地亚哥	Chile	智利	south_america	-33.4489	-70.6693	America/Santiago	CLP	SCL	安第斯雪山,车厘子,红酒	抬头就能看见安第斯雪山、水果甜度超标、跟国内时差十二小时
+lima	Lima	利马	Peru	秘鲁	south_america	-12.0464	-77.0428	America/Lima	PEN	LIM	酸橘汁腌鱼,悬崖海岸,常年无雨	海雾蒙蒙几乎不下雨、吃酸爽的Ceviche生腌鱼、悬崖公园看滑翔伞
+cusco	Cusco	库斯科	Peru	秘鲁	south_america	-13.5319	-71.9675	America/Lima	PEN	CUZ	马丘比丘,羊驼,高原	海拔三千四走两步喘粗气、街边跟羊驼对视、喝古柯叶茶缓高反
+medellin	Medellin	麦德林	Colombia	哥伦比亚	south_america	6.2476	-75.5658	America/Bogota	COP	MDE	永恒之春,咖啡,缆车	常年二十多度舒服到不想走、坐城市缆车俯瞰山谷、喝现磨单品咖啡
+cape_town	Cape Town	开普敦	South Africa	南非	africa	-33.9249	18.4241	Africa/Johannesburg	ZAR	CPT	桌山,企鹅滩,好望角	海滩上看小企鹅摇摇摆摆、桌山云像桌布铺着、好望角风大到飞起
+marrakech	Marrakech	马拉喀什	Morocco	摩洛哥	africa	31.6295	-7.9811	Africa/Casablanca	MAD	RAK	老城迷宫,薄荷茶,塔吉锅	麦地那老巷彻底走晕、满城红土墙配薄荷茶、跟摊主砍价砍到口干
+nairobi	Nairobi	内罗毕	Kenya	肯尼亚	africa	-1.2921	36.8219	Africa/Nairobi	KES	NBO	草原动物,长颈鹿,肯尼亚咖啡	市区边上就能看野生动物、早晚意外凉爽、咖啡豆香气炸裂
+zanzibar	Zanzibar	桑给巴尔	Tanzania	坦桑尼亚	africa	-6.1659	39.2026	Africa/Dar_es_Salaam	TZS	ZNZ	香料岛,印度洋,石头城	印度洋海水清透、石头城空气里都是丁香肉桂味、退潮踩白沙
+sydney	Sydney	悉尼	Australia	澳大利亚	oceania	-33.8688	151.2093	Australia/Sydney	AUD	SYD	歌剧院,海港渡轮,澳白咖啡	坐渡轮吹海港风、喝一口丝滑Flat White、海鸥虎视眈眈抢薯条
+melbourne	Melbourne	墨尔本	Australia	澳大利亚	oceania	-37.8136	144.9631	Australia/Melbourne	AUD	MEL	一天四季,咖啡巷,免费电车	一小时内经历晴天暴雨妖风、涂鸦小巷喝咖啡、坐免费电车发呆
+auckland	Auckland	奥克兰	New Zealand	新西兰	oceania	-36.8509	174.7645	Pacific/Auckland	NZD	AKL	千帆之都,草坪发呆,南半球	满港白帆船、空气干净到呛人、下午五点商店就关门准备躺平
+queenstown	Queenstown	皇后镇	New Zealand	新西兰	oceania	-45.0312	168.6626	Pacific/Auckland	NZD	ZQN	雪山湖景,大汉堡,极限运动	排半小时买个比脸大的Fergburger、看别人蹦极自己坚决不上
+nadi	Fiji	斐济	Fiji	斐济	oceania	-17.7765	177.4356	Pacific/Fiji	FJD	NAN	南太平洋,Fiji Time,珊瑚海	全岛执行Fiji Time主打一个慢慢来、泡在南太平洋海水里摆烂

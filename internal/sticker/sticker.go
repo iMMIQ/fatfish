@@ -27,41 +27,54 @@ import (
 	"github.com/iMMIQ/fatfish/internal/vec"
 )
 
-type SearchHit struct {
-	Sticker      model.Sticker `json:"sticker"`
-	FinalScore   float64       `json:"final_score"`
-	IntentScore  float64       `json:"intent_score"`
-	ContentScore float64       `json:"content_score"`
-	FTSScore     float64       `json:"fts_score"`
-	RRFScore     float64       `json:"rrf_score"`
-	RerankScore  float64       `json:"rerank_score"`
-	DecayFactor  float64       `json:"decay_factor"`
-}
+type (
+	SearchHit struct {
+		Sticker      model.Sticker `json:"sticker"`
+		FinalScore   float64       `json:"final_score"`
+		IntentScore  float64       `json:"intent_score"`
+		ContentScore float64       `json:"content_score"`
+		FTSScore     float64       `json:"fts_score"`
+		RRFScore     float64       `json:"rrf_score"`
+		RerankScore  float64       `json:"rerank_score"`
+		DecayFactor  float64       `json:"decay_factor"`
+	}
+	Engine struct {
+		store    *store.Store
+		hub      *infer.Hub
+		cfg      config.StickerConfig
+		dim      int
+		log      *slog.Logger
+		mu       sync.RWMutex
+		stickers map[string]model.Sticker
+		idxs     [2]*vec.FlatF16Index
+		asyncSem chan struct{}
+		asyncWG  sync.WaitGroup
+	}
+	SearchOptions struct {
+		ChannelID                   model.ChannelID
+		Query, ContextQuery, PackID string
+		ExplicitLookup              bool
+		TopK                        int
+	}
+	EvalQuery struct {
+		Query       string   `yaml:"query"`
+		ExpectedIDs []string `yaml:"expected_ids"`
+	}
+	EvalReport struct {
+		Alpha, RecallAt5  float64
+		UniqueTop1, Total int
+	}
+)
 
-// Engine implements dual-vector (v_intent + v_content) sticker retrieval with doc-only centering,
-// 3-way hybrid recall (FTS5 + v_intent + v_content), RRF, Rerank, anti-repeat decay, and MMR.
-type Engine struct {
-	store                 *store.Store
-	hub                   *infer.Hub
-	cfg                   config.StickerConfig
-	dim                   int
-	log                   *slog.Logger
-	mu                    sync.RWMutex
-	stickers              map[string]model.Sticker
-	intentIdx, contentIdx *vec.FlatF16Index
-	asyncSem              chan struct{}
-	asyncWG               sync.WaitGroup
-}
+var stickerMimeByExt, meanMetaKeys = map[string]string{".gif": "image/gif", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}, [2]string{"sticker_mean_intent", "sticker_mean_content"}
 
 func NewEngine(st *store.Store, hub *infer.Hub, cfg config.StickerConfig, dim int, logger *slog.Logger) *Engine {
 	dim, alpha := cmp.Or(max(dim, 0), 2048), float32(cfg.DocCenteringAlpha)
 	return &Engine{
-		store: st, hub: hub, cfg: cfg, dim: dim, log: cmp.Or(logger, slog.Default()),
-		stickers: make(map[string]model.Sticker), intentIdx: vec.NewFlatF16Index(dim, alpha),
-		contentIdx: vec.NewFlatF16Index(dim, alpha), asyncSem: make(chan struct{}, 32),
+		store: st, hub: hub, cfg: cfg, dim: dim, log: cmp.Or(logger, slog.Default()), stickers: make(map[string]model.Sticker),
+		idxs: [2]*vec.FlatF16Index{vec.NewFlatF16Index(dim, alpha), vec.NewFlatF16Index(dim, alpha)}, asyncSem: make(chan struct{}, 32),
 	}
 }
-
 func (e *Engine) UpdateConfig(cfg config.StickerConfig) { e.mu.Lock(); e.cfg = cfg; e.mu.Unlock() }
 func (e *Engine) getConfig() config.StickerConfig       { e.mu.RLock(); defer e.mu.RUnlock(); return e.cfg }
 func (e *Engine) Drain(timeout time.Duration) {
@@ -69,44 +82,47 @@ func (e *Engine) Drain(timeout time.Duration) {
 		e.log.Warn("sticker async drain timed out", "timeout", timeout)
 	}
 }
-
-var stickerMimeByExt = map[string]string{".gif": "image/gif", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
-
 func MimeTypeFor(st model.Sticker) string {
 	return cmp.Or(stickerMimeByExt[strings.ToLower(filepath.Ext(st.RelPath))], "image/png")
 }
+func withTO(ctx context.Context, d time.Duration, fn func(context.Context)) {
+	c, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	fn(c)
+}
 
-// LoadIndex streams all ready stickers and pre-centered float16 dual vectors into RAM.
 func (e *Engine) LoadIndex(ctx context.Context) (int, error) {
 	cfg := e.getConfig()
 	cnt, _ := e.store.CountStickers(ctx, "ready")
-	alpha := float32(cfg.DocCenteringAlpha)
-	intentIdx, contentIdx := vec.NewFlatF16Index(e.dim, alpha), vec.NewFlatF16Index(e.dim, alpha)
-	intentIdx.Reserve(cnt)
-	contentIdx.Reserve(cnt)
-	stMap, maxBytes, skipped := make(map[string]model.Sticker, cnt), int64(max(cfg.MaxSendMiB, 0))<<20, 0
+	alpha, maxBytes, skipped := float32(cfg.DocCenteringAlpha), int64(max(cfg.MaxSendMiB, 0))<<20, 0
+	var idxs [2]*vec.FlatF16Index
+	for i := range 2 {
+		idxs[i] = vec.NewFlatF16Index(e.dim, alpha)
+		idxs[i].Reserve(cnt)
+	}
+	stMap := make(map[string]model.Sticker, cnt)
 	if _, err := e.store.StreamStickers(ctx, "ready", func(r store.StickerRow) {
 		if maxBytes > 0 && e.stickerFileSize(r.Sticker) > maxBytes {
 			skipped++
 			return
 		}
 		stMap[r.Sticker.StickerID] = r.Sticker
-		intentIdx.UpsertPreencoded(r.Sticker.StickerID, r.IntentF16)
-		contentIdx.UpsertPreencoded(r.Sticker.StickerID, r.ContentF16)
+		idxs[0].UpsertPreencoded(r.Sticker.StickerID, r.IntentF16)
+		idxs[1].UpsertPreencoded(r.Sticker.StickerID, r.ContentF16)
 	}); err != nil {
 		return 0, err
 	}
 	if skipped > 0 {
 		e.log.Info("skipped oversized stickers from vector index", "count", skipped, "max_send_mib", cfg.MaxSendMiB)
 	}
-	intentIdx.SetMean(e.loadMeanMeta(ctx, "sticker_mean_intent"), alpha)
-	contentIdx.SetMean(e.loadMeanMeta(ctx, "sticker_mean_content"), alpha)
+	for i, key := range meanMetaKeys {
+		idxs[i].SetMean(e.loadMeanMeta(ctx, key), alpha)
+	}
 	e.mu.Lock()
-	e.stickers, e.intentIdx, e.contentIdx = stMap, intentIdx, contentIdx
+	e.stickers, e.idxs = stMap, idxs
 	e.mu.Unlock()
 	return len(stMap), nil
 }
-
 func (e *Engine) saveMeanMeta(ctx context.Context, key string, mean []float32) {
 	if e.store != nil && len(mean) == e.dim {
 		_ = e.store.SetMeta(ctx, key, base64.StdEncoding.EncodeToString(vec.EncodeFloat16(mean)))
@@ -122,17 +138,6 @@ func (e *Engine) loadMeanMeta(ctx context.Context, key string) []float32 {
 	}
 	return nil
 }
-
-type SearchOptions struct {
-	ChannelID      model.ChannelID
-	Query          string
-	ContextQuery   string
-	PackID         string
-	ExplicitLookup bool
-	TopK           int
-}
-
-// Search runs 3-way hybrid recall (FTS5 + v_intent + v_content) -> Weighted RRF -> Rerank -> Decay -> MMR.
 func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, error) {
 	cfg := e.getConfig()
 	opts.TopK = cmp.Or(max(opts.TopK, 0), 5)
@@ -141,11 +146,10 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 		intentW = float32(cmp.Or(max(cfg.ExplicitIntentWeight, 0), 0.25))
 	}
 	var ftsIDs, recent, globalRecent []string
-	var intentHits, contentHits []vec.Hit
+	var vecHits [2][]vec.Hit
 	e.mu.RLock()
-	hasVecs := e.intentIdx.Len() > 0 || e.contentIdx.Len() > 0
+	hasVecs := e.idxs[0].Len() > 0 || e.idxs[1].Len() > 0
 	e.mu.RUnlock()
-
 	util.RunParallel(
 		func() { ftsIDs, _ = e.store.SearchStickersFTS(ctx, opts.Query, opts.PackID, 20) },
 		func() { globalRecent, _ = e.store.RecentStickerUsesGlobal(ctx, 12) },
@@ -158,13 +162,11 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 			if e.hub == nil || !hasVecs || strings.TrimSpace(opts.Query) == "" || e.hub.IsCircuitOpen("embed") {
 				return
 			}
-			embCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-			embs, err := e.hub.Embed(embCtx, []string{opts.Query})
-			cancel()
-			if err != nil || len(embs) != 1 || len(embs[0]) != e.dim {
+			var embs [][]float32
+			withTO(ctx, 4*time.Second, func(c context.Context) { embs, _ = e.hub.Embed(c, []string{opts.Query}) })
+			if len(embs) != 1 || len(embs[0]) != e.dim {
 				return
 			}
-			// Hold e.mu.RLock across both read-only scans; filter never re-locks e.mu.
 			e.mu.RLock()
 			defer e.mu.RUnlock()
 			var filter func(string) bool
@@ -172,43 +174,34 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 				filter = func(id string) bool { st, ok := e.stickers[id]; return ok && st.PackID == opts.PackID }
 			}
 			util.RunParallel(
-				func() { intentHits = e.intentIdx.Search(embs[0], 30, filter) },
-				func() { contentHits = e.contentIdx.Search(embs[0], 30, filter) },
+				func() { vecHits[0] = e.idxs[0].Search(embs[0], 30, filter) },
+				func() { vecHits[1] = e.idxs[1].Search(embs[0], 30, filter) },
 			)
 		},
 	)
-
 	ftsHits := vec.RankedHits(ftsIDs, 20)
-	ftsSc, intentSc, contentSc := vec.HitScores(ftsHits), vec.HitScores(intentHits), vec.HitScores(contentHits)
-	fused := vec.WeightedRRF([][]vec.Hit{ftsHits, intentHits, contentHits}, []float32{0.8, intentW, 1.0 - intentW}, 60, 25)
-	if len(fused) == 0 {
-		return nil, nil
-	}
+	ftsSc, intentSc, contentSc := vec.HitScores(ftsHits), vec.HitScores(vecHits[0]), vec.HitScores(vecHits[1])
+	fused := vec.WeightedRRF([][]vec.Hit{ftsHits, vecHits[0], vecHits[1]}, []float32{0.8, intentW, 1.0 - intentW}, 60, 25)
 	e.mu.RLock()
 	cands := make([]SearchHit, 0, len(fused))
 	for _, h := range fused {
 		if st, ok := e.stickers[h.ID]; ok {
-			cands = append(cands, SearchHit{
-				Sticker: st, IntentScore: intentSc[h.ID], ContentScore: contentSc[h.ID], FTSScore: ftsSc[h.ID],
-				RRFScore: float64(h.Score), FinalScore: float64(h.Score), DecayFactor: 1.0,
-			})
+			cands = append(cands, SearchHit{Sticker: st, IntentScore: intentSc[h.ID], ContentScore: contentSc[h.ID], FTSScore: ftsSc[h.ID], RRFScore: float64(h.Score), FinalScore: float64(h.Score), DecayFactor: 1.0})
 		}
 	}
 	e.mu.RUnlock()
 	if len(cands) == 0 {
 		return nil, nil
 	}
-
-	usedSemantic, usedRerank := len(intentHits) > 0 || len(contentHits) > 0, false
+	usedSemantic, usedRerank := len(vecHits[0]) > 0 || len(vecHits[1]) > 0, false
 	if rerankQ := cmp.Or(strings.TrimSpace(opts.ContextQuery), opts.Query); e.hub != nil && len(cands) > 1 && rerankQ != "" && !e.hub.IsCircuitOpen("rerank") {
 		docs := make([]string, len(cands))
 		for i, c := range cands {
 			docs[i] = strings.TrimSpace(c.Sticker.IntentText + " | " + c.Sticker.ContentText + " | " + c.Sticker.OCRText)
 		}
-		rrCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		rr, err := e.hub.Rerank(rrCtx, rerankQ, docs)
-		cancel()
-		if err == nil && len(rr) > 0 {
+		var rr []infer.RerankResult
+		withTO(ctx, 3*time.Second, func(c context.Context) { rr, _ = e.hub.Rerank(c, rerankQ, docs) })
+		if len(rr) > 0 {
 			usedRerank = true
 			vec.ApplyRerank(len(cands), rr, func(r infer.RerankResult) (int, float64) { return r.Index, r.Score }, func(i int, sc float64) { cands[i].RerankScore, cands[i].FinalScore = sc, sc })
 		}
@@ -219,7 +212,6 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 		}
 		opts.TopK = min(opts.TopK, 2)
 	}
-
 	applyRecentDecay(cands, recent, 0.85, 8.0)
 	applyRecentDecay(cands, globalRecent, 0.45, 5.0)
 	slices.SortFunc(cands, func(a, b SearchHit) int {
@@ -227,33 +219,25 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 	})
 	mmrIn, candIDs, candByID := make([]vec.Hit, len(cands)), make([]string, len(cands)), make(map[string]SearchHit, len(cands))
 	for i, c := range cands {
-		id := c.Sticker.StickerID
-		mmrIn[i], candIDs[i], candByID[id] = vec.Hit{ID: id, Score: float32(c.FinalScore)}, id, c
+		mmrIn[i], candIDs[i], candByID[c.Sticker.StickerID] = vec.Hit{ID: c.Sticker.StickerID, Score: float32(c.FinalScore)}, c.Sticker.StickerID, c
 	}
-	diverse := vec.MMRRerankF16(mmrIn, e.lookupMMRVecs(candIDs), float32(cfg.MMRLambda), opts.TopK)
+	e.mu.RLock()
+	vecs := e.idxs[0].LookupF16Batch(candIDs)
+	if len(vecs) < len(candIDs) {
+		if extra := e.idxs[1].LookupF16Batch(slices.DeleteFunc(slices.Clone(candIDs), func(id string) bool { return vecs[id] != nil })); vecs == nil {
+			vecs = extra
+		} else {
+			maps.Copy(vecs, extra)
+		}
+	}
+	e.mu.RUnlock()
+	diverse := vec.MMRRerankF16(mmrIn, vecs, float32(cfg.MMRLambda), opts.TopK)
 	out := make([]SearchHit, len(diverse))
 	for i, d := range diverse {
 		out[i] = candByID[d.ID]
 	}
 	return out, nil
 }
-
-func (e *Engine) lookupMMRVecs(ids []string) map[string][]uint16 {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	vecs := e.intentIdx.LookupF16Batch(ids)
-	if len(vecs) < len(ids) {
-		missing := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { _, ok := vecs[id]; return ok })
-		if extra := e.contentIdx.LookupF16Batch(missing); len(extra) > 0 {
-			if vecs == nil {
-				return extra
-			}
-			maps.Copy(vecs, extra)
-		}
-	}
-	return vecs
-}
-
 func applyRecentDecay(cands []SearchHit, recent []string, strength, tau float64) {
 	firstPos := make(map[string]int, len(recent))
 	for idx, id := range recent {
@@ -268,8 +252,6 @@ func applyRecentDecay(cands []SearchHit, recent []string, strength, tau float64)
 		}
 	}
 }
-
-// PickOne selects a sticker from Top-8 via calibrated softmax sampling, preferring files within MaxSendMiB.
 func (e *Engine) PickOne(ctx context.Context, opts SearchOptions) (*SearchHit, error) {
 	opts.TopK = 8
 	hits, err := e.Search(ctx, opts)
@@ -284,11 +266,11 @@ func (e *Engine) PickOne(ctx context.Context, opts SearchOptions) (*SearchHit, e
 	if len(hits) == 1 {
 		return &hits[0], nil
 	}
-	temp, maxS := 0.25, hits[0].FinalScore
+	temp, maxS, sum := 0.25, hits[0].FinalScore, 0.0
 	if span := maxS - hits[len(hits)-1].FinalScore; span > 0 && span < 0.1 {
 		temp = max(span*0.55, 0.003)
 	}
-	weights, sum := make([]float64, len(hits)), 0.0
+	weights := make([]float64, len(hits))
 	for i, h := range hits {
 		weights[i] = math.Exp((h.FinalScore - maxS) / temp)
 		sum += weights[i]
@@ -300,8 +282,6 @@ func (e *Engine) PickOne(ctx context.Context, opts SearchOptions) (*SearchHit, e
 	}
 	return &hits[0], nil
 }
-
-// hasSolidLexicalStickerMatch guards degraded FTS5-only mode against single incidental bigram misfires.
 func hasSolidLexicalStickerMatch(query string, st model.Sticker) bool {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
@@ -324,7 +304,6 @@ func hasSolidLexicalStickerMatch(query string, st model.Sticker) bool {
 	}
 	return matched >= 2 && (len(seen) < 5 || matched >= 3)
 }
-
 func (e *Engine) stickerPath(st model.Sticker) string {
 	if filepath.IsAbs(st.RelPath) {
 		return st.RelPath
@@ -344,19 +323,8 @@ func stickerTexts(st model.Sticker) (string, string) {
 	it, ct := strings.TrimSpace(st.IntentText), strings.TrimSpace(st.ContentText+" "+st.OCRText)
 	return cmp.Or(it, ct), cmp.Or(ct, it)
 }
-func (e *Engine) removeFromIndex(stickerID string) {
-	e.mu.Lock()
-	delete(e.stickers, stickerID)
-	e.intentIdx.Delete(stickerID)
-	e.contentIdx.Delete(stickerID)
-	e.mu.Unlock()
-}
 
-// DispatchAsync sends a post-ACK reaction sticker on a bounded worker pool (max=32) with epoch check.
-func (e *Engine) DispatchAsync(
-	ctx context.Context, ch model.ChannelID, expectedEpoch int64, intentQuery, contextQuery string,
-	checkEpoch func() int64, sendFn func(ctx context.Context, st model.Sticker, imgBytes []byte) error,
-) bool {
+func (e *Engine) DispatchAsync(ctx context.Context, ch model.ChannelID, expectedEpoch int64, intentQuery, contextQuery string, checkEpoch func() int64, sendFn func(context.Context, model.Sticker, []byte) error) bool {
 	cfg := e.getConfig()
 	if !cfg.Enabled || strings.TrimSpace(intentQuery) == "" {
 		return false
@@ -367,17 +335,12 @@ func (e *Engine) DispatchAsync(
 		return false
 	}
 	stale := func() bool { return checkEpoch != nil && checkEpoch() != expectedEpoch }
-	withTO := func(d time.Duration, fn func(context.Context)) {
-		c, cancel := context.WithTimeout(ctx, d)
-		defer cancel()
-		fn(c)
-	}
 	e.asyncWG.Go(func() {
 		defer func() { <-e.asyncSem }()
 		to := time.Duration(cmp.Or(max(cfg.AsyncSendTimeoutSec, 0), 15)) * time.Second
 		var hit *SearchHit
 		var err error
-		withTO(min(to, 6*time.Second), func(c context.Context) {
+		withTO(ctx, min(to, 6*time.Second), func(c context.Context) {
 			hit, err = e.PickOne(c, SearchOptions{ChannelID: ch, Query: intentQuery, ContextQuery: contextQuery})
 		})
 		if err != nil || hit == nil || stale() {
@@ -390,17 +353,15 @@ func (e *Engine) DispatchAsync(
 			}
 			return
 		}
-		withTO(max(to, 10*time.Second), func(c context.Context) { err = sendFn(c, hit.Sticker, raw) })
+		withTO(ctx, max(to, 10*time.Second), func(c context.Context) { err = sendFn(c, hit.Sticker, raw) })
 		if err != nil {
 			e.log.Warn("async sticker send failed", "id", hit.Sticker.StickerID, "err", err)
 			return
 		}
-		withTO(3*time.Second, func(c context.Context) { _ = e.store.RecordStickerUse(c, ch, hit.Sticker.StickerID) })
+		withTO(ctx, 3*time.Second, func(c context.Context) { _ = e.store.RecordStickerUse(c, ch, hit.Sticker.StickerID) })
 	})
 	return true
 }
-
-// EnrichAndTag populates missing intent_text and optionally tags untagged needs_review stickers via vision.
 func (e *Engine) EnrichAndTag(ctx context.Context, tagUntagged bool) (int, int, error) {
 	if e.hub == nil {
 		return 0, 0, fmt.Errorf("sticker: inference hub required for enrich/tag")
@@ -414,8 +375,7 @@ func (e *Engine) EnrichAndTag(ctx context.Context, tagUntagged bool) (int, int, 
 	g.SetLimit(4)
 	for _, r := range rows {
 		st := r.Sticker
-		switch {
-		case st.Status == "ready" && strings.TrimSpace(st.IntentText) == "" && strings.TrimSpace(st.ContentText+st.OCRText) != "":
+		if st.Status == "ready" && strings.TrimSpace(st.IntentText) == "" && strings.TrimSpace(st.ContentText+st.OCRText) != "" {
 			g.Go(func() error {
 				resp, cerr := e.hub.Chat(gctx, "fast", infer.ChatRequest{Messages: []infer.ChatMessage{
 					{Role: "system", Content: "Given a sticker visual description/OCR, output a concise comma-separated list of emotions, tones, and chat reply scenes (intent_text) in Chinese. Output plain text only."},
@@ -426,23 +386,20 @@ func (e *Engine) EnrichAndTag(ctx context.Context, tagUntagged bool) (int, int, 
 				}
 				return nil
 			})
-		case tagUntagged && st.Status == "needs_review" && strings.TrimSpace(st.ContentText+st.IntentText) == "":
+		} else if tagUntagged && st.Status == "needs_review" && strings.TrimSpace(st.ContentText+st.IntentText) == "" {
 			g.Go(func() error {
-				raw, rerr := e.ReadStickerFile(st)
-				if rerr != nil || len(raw) == 0 {
-					return nil
-				}
-				dataURI := "data:" + MimeTypeFor(st) + ";base64," + base64.StdEncoding.EncodeToString(raw)
-				p, cerr := infer.ChatJSON[struct {
-					OCRText     string `json:"ocr_text"`
-					IntentText  string `json:"intent_text"`
-					ContentText string `json:"content_text"`
-				}](gctx, e.hub, "primary", infer.ChatRequest{Messages: []infer.ChatMessage{
-					{Role: "system", Content: `Tag this chat sticker as JSON: {"ocr_text":"...","intent_text":"emotions/reply scenes in Chinese","content_text":"visual description in Chinese"}`},
-					{Role: "user", Content: []infer.ContentPart{{Type: "text", Text: "Analyze this sticker:"}, {Type: "image_url", ImageURL: &infer.ImageURL{URL: dataURI}}}},
-				}})
-				if cerr == nil && (p.IntentText != "" || p.ContentText != "") && e.store.UpdateStickerStatus(gctx, st.StickerID, "needs_review", strings.TrimSpace(p.OCRText), strings.TrimSpace(p.IntentText), strings.TrimSpace(p.ContentText)) == nil {
-					taggedCnt.Add(1)
+				if raw, rerr := e.ReadStickerFile(st); rerr == nil && len(raw) > 0 {
+					p, cerr := infer.ChatJSON[struct {
+						OCRText     string `json:"ocr_text"`
+						IntentText  string `json:"intent_text"`
+						ContentText string `json:"content_text"`
+					}](gctx, e.hub, "primary", infer.ChatRequest{Messages: []infer.ChatMessage{
+						{Role: "system", Content: `Tag this chat sticker as JSON: {"ocr_text":"...","intent_text":"emotions/reply scenes in Chinese","content_text":"visual description in Chinese"}`},
+						{Role: "user", Content: []infer.ContentPart{{Type: "text", Text: "Analyze this sticker:"}, {Type: "image_url", ImageURL: &infer.ImageURL{URL: "data:" + MimeTypeFor(st) + ";base64," + base64.StdEncoding.EncodeToString(raw)}}}},
+					}})
+					if cerr == nil && (p.IntentText != "" || p.ContentText != "") && e.store.UpdateStickerStatus(gctx, st.StickerID, "needs_review", strings.TrimSpace(p.OCRText), strings.TrimSpace(p.IntentText), strings.TrimSpace(p.ContentText)) == nil {
+						taggedCnt.Add(1)
+					}
 				}
 				return nil
 			})
@@ -451,47 +408,45 @@ func (e *Engine) EnrichAndTag(ctx context.Context, tagUntagged bool) (int, int, 
 	_ = g.Wait()
 	return int(enrichedCnt.Load()), int(taggedCnt.Load()), nil
 }
-
-// ReindexOne embeds a single sticker (used when approving in Console) and updates the RAM index in-place.
 func (e *Engine) ReindexOne(ctx context.Context, stickerID string) error {
 	row, err := e.store.GetStickerByID(ctx, stickerID)
 	if err != nil || row.Sticker.Status != "ready" {
-		e.removeFromIndex(stickerID)
+		e.mu.Lock()
+		delete(e.stickers, stickerID)
+		for _, idx := range e.idxs {
+			idx.Delete(stickerID)
+		}
+		e.mu.Unlock()
 		return err
 	}
-	var freshEmbs [][]float32
-	var meanI, meanC []float32
+	var fresh [][]float32
+	var blobs [2][]byte
+	var means [2][]float32
 	alpha := float32(e.getConfig().DocCenteringAlpha)
 	if e.hub != nil {
 		if it, ct := stickerTexts(row.Sticker); it != "" {
 			if embs, err := e.hub.Embed(ctx, []string{it, ct}); err == nil && len(embs) == 2 && len(embs[0]) == e.dim && len(embs[1]) == e.dim {
-				freshEmbs, meanI, meanC = embs, e.loadMeanMeta(ctx, "sticker_mean_intent"), e.loadMeanMeta(ctx, "sticker_mean_content")
+				fresh, means = embs, [2][]float32{e.loadMeanMeta(ctx, meanMetaKeys[0]), e.loadMeanMeta(ctx, meanMetaKeys[1])}
 			}
 		}
 	}
-	var intentBlob, contentBlob []byte
 	e.mu.Lock()
 	e.stickers[stickerID] = row.Sticker
-	if len(freshEmbs) == 2 {
-		upsert := func(idx *vec.FlatF16Index, mean, v []float32) []byte {
-			idx.SetMean(mean, alpha)
-			idx.Upsert(stickerID, v)
-			b, _ := idx.EncodeID(stickerID)
-			return b
+	for k, idx := range e.idxs {
+		if len(fresh) == 2 {
+			idx.SetMean(means[k], alpha)
+			idx.Upsert(stickerID, fresh[k])
+			blobs[k], _ = idx.EncodeID(stickerID)
+		} else {
+			idx.UpsertPreencoded(stickerID, [2][]byte{row.IntentF16, row.ContentF16}[k])
 		}
-		intentBlob, contentBlob = upsert(e.intentIdx, meanI, freshEmbs[0]), upsert(e.contentIdx, meanC, freshEmbs[1])
-	} else {
-		e.intentIdx.UpsertPreencoded(stickerID, row.IntentF16)
-		e.contentIdx.UpsertPreencoded(stickerID, row.ContentF16)
 	}
 	e.mu.Unlock()
-	if len(freshEmbs) == 2 {
-		_ = e.store.UpdateStickerVectors(ctx, stickerID, intentBlob, contentBlob)
+	if len(fresh) == 2 {
+		_ = e.store.UpdateStickerVectors(ctx, stickerID, blobs[0], blobs[1])
 	}
 	return nil
 }
-
-// Reindex computes embeddings for all ready stickers, applies doc-only centering, persists f16 vectors, and reloads RAM.
 func (e *Engine) Reindex(ctx context.Context, alpha float64) (int, error) {
 	if e.hub == nil {
 		return 0, fmt.Errorf("sticker: inference hub required for reindex")
@@ -500,32 +455,32 @@ func (e *Engine) Reindex(ctx context.Context, alpha float64) (int, error) {
 	if err != nil || len(rows) == 0 {
 		return 0, err
 	}
-	intentTexts, contentTexts := make([]string, len(rows)), make([]string, len(rows))
+	texts := [2][]string{make([]string, len(rows)), make([]string, len(rows))}
 	for i, r := range rows {
-		intentTexts[i], contentTexts[i] = stickerTexts(r.Sticker)
+		texts[0][i], texts[1][i] = stickerTexts(r.Sticker)
 	}
-	var intentEmbs, contentEmbs [][]float32
+	var embs [2][][]float32
+	var idxs [2]*vec.FlatF16Index
 	eg, ectx := errgroup.WithContext(ctx)
-	eg.Go(func() (eerr error) { intentEmbs, eerr = e.hub.Embed(ectx, intentTexts); return eerr })
-	eg.Go(func() (eerr error) { contentEmbs, eerr = e.hub.Embed(ectx, contentTexts); return eerr })
+	for i := range 2 {
+		eg.Go(func() (eerr error) { embs[i], eerr = e.hub.Embed(ectx, texts[i]); return eerr })
+	}
 	if err := eg.Wait(); err != nil {
 		return 0, fmt.Errorf("sticker: embed: %w", err)
 	}
-	buildIdx := func(embs [][]float32, metaKey string) *vec.FlatF16Index {
+	for k := range 2 {
 		raw := make(map[string][]float32, len(rows))
 		for i, r := range rows {
-			if i < len(embs) && len(embs[i]) == e.dim {
-				raw[r.Sticker.StickerID] = embs[i]
+			if i < len(embs[k]) && len(embs[k][i]) == e.dim {
+				raw[r.Sticker.StickerID] = embs[k][i]
 			}
 		}
-		idx := vec.NewFlatF16Index(e.dim, float32(alpha))
-		e.saveMeanMeta(ctx, metaKey, idx.RebuildCentering(raw, float32(alpha)))
-		return idx
+		idxs[k] = vec.NewFlatF16Index(e.dim, float32(alpha))
+		e.saveMeanMeta(ctx, meanMetaKeys[k], idxs[k].RebuildCentering(raw, float32(alpha)))
 	}
-	iIdx, cIdx := buildIdx(intentEmbs, "sticker_mean_intent"), buildIdx(contentEmbs, "sticker_mean_content")
 	for _, r := range rows {
-		ib, _ := iIdx.EncodeID(r.Sticker.StickerID)
-		cb, _ := cIdx.EncodeID(r.Sticker.StickerID)
+		ib, _ := idxs[0].EncodeID(r.Sticker.StickerID)
+		cb, _ := idxs[1].EncodeID(r.Sticker.StickerID)
 		if err := e.store.UpdateStickerVectors(ctx, r.Sticker.StickerID, ib, cb); err != nil {
 			return 0, err
 		}
@@ -533,20 +488,7 @@ func (e *Engine) Reindex(ctx context.Context, alpha float64) (int, error) {
 	return e.LoadIndex(ctx)
 }
 
-type EvalQuery struct {
-	Query       string   `yaml:"query"`
-	ExpectedIDs []string `yaml:"expected_ids"`
-}
-type EvalReport struct {
-	Alpha, RecallAt5  float64
-	UniqueTop1, Total int
-}
-
 func (e *Engine) EvaluateBenchmark(ctx context.Context, alpha float64, queries []EvalQuery) EvalReport {
-	rep := EvalReport{Alpha: alpha, Total: len(queries)}
-	if len(queries) == 0 {
-		return rep
-	}
 	hits, top1Set := 0, make(map[string]bool)
 	for _, q := range queries {
 		if res, err := e.Search(ctx, SearchOptions{Query: q.Query, TopK: 5}); err == nil && len(res) > 0 {
@@ -556,6 +498,9 @@ func (e *Engine) EvaluateBenchmark(ctx context.Context, alpha float64, queries [
 			}
 		}
 	}
-	rep.RecallAt5, rep.UniqueTop1 = float64(hits)/float64(len(queries)), len(top1Set)
+	rep := EvalReport{Alpha: alpha, Total: len(queries), UniqueTop1: len(top1Set)}
+	if len(queries) > 0 {
+		rep.RecallAt5 = float64(hits) / float64(len(queries))
+	}
 	return rep
 }

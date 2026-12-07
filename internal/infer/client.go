@@ -65,72 +65,65 @@ func (m ChatMessage) MarshalJSON() ([]byte, error) {
 	return json.Marshal(alias(m))
 }
 
-type ContentPart struct {
-	Type     string    `json:"type"`
-	Text     string    `json:"text,omitempty"`
-	ImageURL *ImageURL `json:"image_url,omitempty"`
-}
-type ImageURL struct {
-	URL    string `json:"url"`
-	Detail string `json:"detail,omitempty"`
-}
-type ToolCall struct {
-	ID       string           `json:"id"`
-	Type     string           `json:"type"`
-	Function ToolCallFunction `json:"function"`
-}
-type ToolCallFunction struct {
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
-}
-type ToolDefinition struct {
-	Type     string                 `json:"type"`
-	Function ToolFunctionDefinition `json:"function"`
-}
-type ToolFunctionDefinition struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	Parameters  json.RawMessage `json:"parameters"`
-}
-
-type ChatRequest struct {
-	Model              string           `json:"model"`
-	Messages           []ChatMessage    `json:"messages"`
-	Tools              []ToolDefinition `json:"tools,omitempty"`
-	ToolChoice         any              `json:"tool_choice,omitempty"`
-	Temperature        *float64         `json:"temperature,omitempty"`
-	TopP               *float64         `json:"top_p,omitempty"`
-	PresencePenalty    *float64         `json:"presence_penalty,omitempty"`
-	FrequencyPenalty   *float64         `json:"frequency_penalty,omitempty"`
-	MaxTokens          int              `json:"max_tokens,omitempty"`
-	ReasoningEffort    string           `json:"reasoning_effort,omitempty"`
-	Thinking           map[string]any   `json:"thinking,omitempty"`
-	ResponseFormat     map[string]any   `json:"response_format,omitempty"`
-	ChatTemplateKwargs map[string]any   `json:"chat_template_kwargs,omitempty"`
-}
-
-type ChatUsage struct {
-	PromptTokens, CachedTokens, CompletionTokens, TotalTokens int
-}
-
-type ChatResponse struct {
-	Content, ReasoningContent string
-	ToolCalls                 []ToolCall
-	FinishReason, ModelUsed   string
-	FallbackUsed              bool
-	Usage                     ChatUsage
-	LatencyMs                 int64
-}
-
-type RerankResult struct {
-	Index int     `json:"index"`
-	Score float64 `json:"relevance_score"`
-}
-
-const (
-	defaultEmbedCacheEntries = 512
-	maxCachedEmbedFloats     = 1 << 18
+type (
+	ContentPart struct {
+		Type     string    `json:"type"`
+		Text     string    `json:"text,omitempty"`
+		ImageURL *ImageURL `json:"image_url,omitempty"`
+	}
+	ImageURL struct {
+		URL    string `json:"url"`
+		Detail string `json:"detail,omitempty"`
+	}
+	ToolCall struct {
+		ID       string           `json:"id"`
+		Type     string           `json:"type"`
+		Function ToolCallFunction `json:"function"`
+	}
+	ToolCallFunction struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	}
+	ToolDefinition struct {
+		Type     string                 `json:"type"`
+		Function ToolFunctionDefinition `json:"function"`
+	}
+	ToolFunctionDefinition struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+	}
+	ChatRequest struct {
+		Model              string           `json:"model"`
+		Messages           []ChatMessage    `json:"messages"`
+		Tools              []ToolDefinition `json:"tools,omitempty"`
+		ToolChoice         any              `json:"tool_choice,omitempty"`
+		Temperature        *float64         `json:"temperature,omitempty"`
+		TopP               *float64         `json:"top_p,omitempty"`
+		PresencePenalty    *float64         `json:"presence_penalty,omitempty"`
+		FrequencyPenalty   *float64         `json:"frequency_penalty,omitempty"`
+		MaxTokens          int              `json:"max_tokens,omitempty"`
+		ReasoningEffort    string           `json:"reasoning_effort,omitempty"`
+		Thinking           map[string]any   `json:"thinking,omitempty"`
+		ResponseFormat     map[string]any   `json:"response_format,omitempty"`
+		ChatTemplateKwargs map[string]any   `json:"chat_template_kwargs,omitempty"`
+	}
+	ChatUsage    struct{ PromptTokens, CachedTokens, CompletionTokens, TotalTokens int }
+	ChatResponse struct {
+		Content, ReasoningContent string
+		ToolCalls                 []ToolCall
+		FinishReason, ModelUsed   string
+		FallbackUsed              bool
+		Usage                     ChatUsage
+		LatencyMs                 int64
+	}
+	RerankResult struct {
+		Index int     `json:"index"`
+		Score float64 `json:"relevance_score"`
+	}
 )
+
+const defaultEmbedCacheEntries, maxCachedEmbedFloats = 512, 1 << 18
 
 var allRoles = []string{"primary", "primary_fallback", "fast", "distill", "embed", "rerank", "asr", "translate"}
 
@@ -158,14 +151,12 @@ func NewHub(cfg config.ModelsConfig) *Hub {
 }
 
 func (h *Hub) UpdateConfig(cfg config.ModelsConfig) { h.mu.Lock(); h.cfg = cfg; h.mu.Unlock() }
-
 func (h *Hub) breaker(role string) *CircuitBreaker {
 	if h == nil {
 		return nil
 	}
 	return h.breakers[role]
 }
-
 func (h *Hub) BreakerSnapshots() []BreakerSnapshot {
 	out := make([]BreakerSnapshot, 0, len(allRoles))
 	for _, n := range allRoles {
@@ -175,59 +166,43 @@ func (h *Hub) BreakerSnapshots() []BreakerSnapshot {
 	}
 	return out
 }
-
 func (h *Hub) IsCircuitOpen(role string) bool {
 	cb := h.breaker(role)
 	return cb != nil && cb.Snapshot().State == StateOpen
 }
-
 func (h *Hub) CircuitRemaining(role string) time.Duration {
 	if cb := h.breaker(role); cb != nil {
 		return cb.RemainingCooldown()
 	}
 	return 0
 }
-
 func (h *Hub) endpoint(role string) (ep config.ModelEndpointConfig, cb *CircuitBreaker, err error) {
 	h.mu.RLock()
 	cfg := h.cfg
 	h.mu.RUnlock()
-	switch role {
-	case "primary":
-		ep = cfg.Primary
-	case "primary_fallback":
-		if ep = cfg.PrimaryFallback; ep.Model != "" {
-			ep.BaseURL, ep.APIKey = cmp.Or(strings.TrimSpace(ep.BaseURL), cfg.Primary.BaseURL), cmp.Or(strings.TrimSpace(ep.APIKey), cfg.Primary.APIKey)
-			ep.TimeoutSec = cmp.Or(max(ep.TimeoutSec, 0), cfg.Primary.TimeoutSec)
-		}
-	case "fast":
-		if ep = cfg.Fast; !ep.IsEnabled() {
-			ep = cfg.Primary
-		}
-	case "distill":
-		ep = cfg.Distill
-	case "embed":
-		ep = cfg.Embed
-	case "rerank":
-		ep = cfg.Rerank
-	case "asr":
-		ep = cfg.ASR
-	case "translate":
-		ep = cfg.Translate
-	default:
+	eps := map[string]config.ModelEndpointConfig{
+		"primary": cfg.Primary, "primary_fallback": cfg.PrimaryFallback, "fast": cfg.Fast,
+		"distill": cfg.Distill, "embed": cfg.Embed, "rerank": cfg.Rerank, "asr": cfg.ASR, "translate": cfg.Translate,
+	}
+	ep, ok := eps[role]
+	if !ok {
 		return ep, nil, fmt.Errorf("infer: unknown role %q", role)
+	}
+	if role == "primary_fallback" && ep.Model != "" {
+		ep.BaseURL, ep.APIKey = cmp.Or(strings.TrimSpace(ep.BaseURL), cfg.Primary.BaseURL), cmp.Or(strings.TrimSpace(ep.APIKey), cfg.Primary.APIKey)
+		ep.TimeoutSec = cmp.Or(max(ep.TimeoutSec, 0), cfg.Primary.TimeoutSec)
+	} else if role == "fast" && !ep.IsEnabled() {
+		ep = cfg.Primary
 	}
 	if !ep.IsEnabled() {
 		return ep, h.breakers[role], fmt.Errorf("infer: %s endpoint is not configured", role)
 	}
 	return ep, h.breakers[role], nil
 }
-
 func (h *Hub) ModelKey(role string) string {
 	ep, _, _ := h.endpoint(role)
 	return role + "|" + strings.TrimRight(ep.BaseURL, "/") + "|" + ep.Model
 }
-
 func clampBatch(n int) int {
 	if n <= 0 || n > 128 {
 		return 64
@@ -256,10 +231,9 @@ func (h *Hub) doHTTP(ctx context.Context, ep config.ModelEndpointConfig, method,
 	if maxRespBytes <= 0 {
 		return resp.StatusCode, nil, nil
 	}
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
-	return resp.StatusCode, respBytes, err
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+	return resp.StatusCode, b, err
 }
-
 func (h *Hub) doPost(ctx context.Context, ep config.ModelEndpointConfig, cb *CircuitBreaker, fg bool, label, path, contentType string, body io.Reader, timeout time.Duration, maxRespBytes int64, onStatus func(int, []byte) error) ([]byte, error) {
 	if cb != nil {
 		if err := cb.Allow(); err != nil {
@@ -295,14 +269,12 @@ func (h *Hub) doPost(ctx context.Context, ep config.ModelEndpointConfig, cb *Cir
 	}
 	return respBytes, nil
 }
-
 func doJSON[Resp any](ctx context.Context, h *Hub, ep config.ModelEndpointConfig, cb *CircuitBreaker, fg bool, label, path string, reqBody any, defaultTimeout time.Duration, maxRespBytes int64, onStatus func(int, []byte) error) (out Resp, err error) {
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
 		return out, err
 	}
-	timeout := cmp.Or(max(time.Duration(ep.TimeoutSec)*time.Second, 0), defaultTimeout)
-	respBytes, err := h.doPost(ctx, ep, cb, fg, label, path, "application/json", bytes.NewReader(payload), timeout, maxRespBytes, onStatus)
+	respBytes, err := h.doPost(ctx, ep, cb, fg, label, path, "application/json", bytes.NewReader(payload), cmp.Or(max(time.Duration(ep.TimeoutSec)*time.Second, 0), defaultTimeout), maxRespBytes, onStatus)
 	if err != nil {
 		return out, err
 	}
@@ -314,8 +286,6 @@ func doJSON[Resp any](ctx context.Context, h *Hub, ep config.ModelEndpointConfig
 	}
 	return out, nil
 }
-
-// Chat sends a Chat Completions request with transparent primary -> primary_fallback failover (never stripping images).
 func (h *Hub) Chat(ctx context.Context, role string, req ChatRequest) (*ChatResponse, error) {
 	resp, err := h.chatOnce(ctx, role, req)
 	if err != nil && role == "primary" && ctx.Err() == nil && !IsContentFiltered(err) {
@@ -331,7 +301,6 @@ func (h *Hub) Chat(ctx context.Context, role string, req ChatRequest) (*ChatResp
 	}
 	return resp, err
 }
-
 func ChatJSON[T any](ctx context.Context, h *Hub, role string, req ChatRequest) (out T, err error) {
 	if h == nil {
 		return out, errors.New("infer: nil hub")
@@ -400,24 +369,22 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 			cb.AbortProbe()
 			return wrap(ErrContentFiltered)
 		}
-		if code != http.StatusServiceUnavailable {
-			return nil
-		}
-		if low := strings.ToLower(s); util.ContainsAny(low, "exceeds available device memory", "exceeds device memory") {
-			cb.AbortProbe()
-			return wrap(ErrDeviceMemoryExceeded)
-		} else if util.ContainsAny(low, "service_unavailable", "insufficient unified memory", "loaded-model capacity", "resource lock is busy", "overloaded") {
-			apiErr := wrap(ErrCapacityUnavailable)
-			if role == "distill" {
-				cb.Trip(apiErr, 3*time.Minute)
-			} else {
-				cb.Record(apiErr)
+		if code == http.StatusServiceUnavailable {
+			if low := strings.ToLower(s); util.ContainsAny(low, "exceeds available device memory", "exceeds device memory") {
+				cb.AbortProbe()
+				return wrap(ErrDeviceMemoryExceeded)
+			} else if util.ContainsAny(low, "service_unavailable", "insufficient unified memory", "loaded-model capacity", "resource lock is busy", "overloaded") {
+				apiErr := wrap(ErrCapacityUnavailable)
+				if role == "distill" {
+					cb.Trip(apiErr, 3*time.Minute)
+				} else {
+					cb.Record(apiErr)
+				}
+				return apiErr
 			}
-			return apiErr
 		}
 		return nil
 	}
-
 	start := time.Now()
 	parsed, err := doJSON[wireResp](ctx, h, ep, cb, role == "translate", "chat "+role, "/chat/completions", req, 60*time.Second, 16<<20, onStatus)
 	if err != nil {
@@ -436,7 +403,6 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 		Usage: ChatUsage{u.PromptTokens, cmp.Or(u.PromptTokensDetails.CachedTokens, max(0, u.PromptCacheHitTok)), u.CompletionTokens, u.TotalTokens},
 	}, nil
 }
-
 func (h *Hub) yieldForForeground(ctx context.Context) error {
 	for deadline := time.Now().Add(1500 * time.Millisecond); h.fgActive.Load() > 0 && time.Now().Before(deadline); {
 		select {
@@ -502,14 +468,13 @@ func (h *Hub) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 		cb.Record(nil)
 		for j, v := range chunk {
 			txt := batch[j]
-			if h.embCache != nil && len(v) > 0 && len(v) <= maxCachedEmbedFloats {
+			if h.embCache != nil && len(v) <= maxCachedEmbedFloats {
 				h.embCache.Add(keyPrefix+txt, slices.Clone(v))
 			}
 			for pi, origIdx := range missPos[txt] {
+				results[origIdx] = v
 				if pi > 0 {
 					results[origIdx] = slices.Clone(v)
-				} else {
-					results[origIdx] = v
 				}
 			}
 		}
@@ -533,8 +498,7 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 			Score          float64 `json:"score"`
 		} `json:"results"`
 	}
-	var all []RerankResult
-	offset := 0
+	all, offset := []RerankResult(nil), 0
 	for batch := range slices.Chunk(docs, clampBatch(ep.MaxBatch)) {
 		parsed, err := doJSON[wireResp](ctx, h, ep, cb, true, "rerank", "/rerank", map[string]any{"model": ep.Model, "query": query, "documents": batch}, 15*time.Second, 8<<20, nil)
 		if err != nil {
@@ -556,11 +520,9 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 	}
 	return all, nil
 }
-
 func (h *Hub) Transcribe(ctx context.Context, filename string, audioBytes []byte) (string, error) {
 	return h.TranscribeWithTimeout(ctx, filename, audioBytes, 0)
 }
-
 func (h *Hub) TranscribeWithTimeout(ctx context.Context, filename string, audioBytes []byte, timeoutOverride time.Duration) (string, error) {
 	if len(audioBytes) == 0 {
 		return "", errors.New("infer: empty audio bytes")
@@ -594,7 +556,6 @@ func (h *Hub) TranscribeWithTimeout(ctx context.Context, filename string, audioB
 	}
 	return strings.TrimSpace(parsed.Text), nil
 }
-
 func (h *Hub) Translate(ctx context.Context, text, targetLang string) (string, error) {
 	if strings.TrimSpace(text) == "" {
 		return "", nil
@@ -603,18 +564,15 @@ func (h *Hub) Translate(ctx context.Context, text, targetLang string) (string, e
 		{Role: "system", Content: "Translate the following content accurately into " + cmp.Or(targetLang, "Simplified Chinese") + ". Output only the translation."},
 		{Role: "user", Content: text},
 	}}
-	if _, _, err := h.endpoint("translate"); err == nil {
-		if resp, err := h.Chat(ctx, "translate", req); err == nil {
-			return strings.TrimSpace(resp.Content), nil
-		}
+	resp, err := h.Chat(ctx, "translate", req)
+	if err != nil {
+		resp, err = h.Chat(ctx, "primary", req)
 	}
-	resp, err := h.Chat(ctx, "primary", req)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(resp.Content), nil
 }
-
 func (h *Hub) ProbeEndpoint(ctx context.Context, role string) error {
 	ep, _, err := h.endpoint(role)
 	if err != nil {

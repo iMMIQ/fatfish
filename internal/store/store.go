@@ -417,28 +417,29 @@ func (s *Store) EnforceMediaQuotas(ctx context.Context, roomMaxBytes, totalMaxBy
 
 // --- Segments & FrozenFrames (KV Prefix Cache) ---
 
-type SegmentRecord struct {
-	ID             int64           `db:"id"`
-	ChannelID      model.ChannelID `db:"channel_id"`
-	Epoch          int64           `db:"epoch"`
-	ScopeHash      string          `db:"scope_hash"`
-	PinnedSnapshot string          `db:"pinned_snapshot"`
-	SummaryText    string          `db:"summary_text"`
-	CreatedAt      time.Time       `db:"created_at"`
-	LastActiveAt   time.Time       `db:"last_active_at"`
-	ClosedAt       time.Time       `db:"closed_at"`
-}
-
-type FrameRecord struct {
-	ID          int64           `db:"id"`
-	SegmentID   int64           `db:"segment_id"`
-	ChannelID   model.ChannelID `db:"channel_id"`
-	FrameIndex  int             `db:"frame_index"`
-	Role        string          `db:"role"`
-	PayloadJSON string          `db:"payload_json"`
-	EstTokens   int             `db:"est_tokens"`
-	CreatedAt   time.Time       `db:"created_at"`
-}
+type (
+	SegmentRecord struct {
+		ID             int64           `db:"id"`
+		ChannelID      model.ChannelID `db:"channel_id"`
+		Epoch          int64           `db:"epoch"`
+		ScopeHash      string          `db:"scope_hash"`
+		PinnedSnapshot string          `db:"pinned_snapshot"`
+		SummaryText    string          `db:"summary_text"`
+		CreatedAt      time.Time       `db:"created_at"`
+		LastActiveAt   time.Time       `db:"last_active_at"`
+		ClosedAt       time.Time       `db:"closed_at"`
+	}
+	FrameRecord struct {
+		ID          int64           `db:"id"`
+		SegmentID   int64           `db:"segment_id"`
+		ChannelID   model.ChannelID `db:"channel_id"`
+		FrameIndex  int             `db:"frame_index"`
+		Role        string          `db:"role"`
+		PayloadJSON string          `db:"payload_json"`
+		EstTokens   int             `db:"est_tokens"`
+		CreatedAt   time.Time       `db:"created_at"`
+	}
+)
 
 func (s *Store) CreateSegment(ctx context.Context, seg *SegmentRecord) error {
 	now := time.Now()

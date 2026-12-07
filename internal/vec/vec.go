@@ -11,8 +11,7 @@ import (
 	"github.com/x448/float16"
 )
 
-// f16ToF32LUT caches IEEE 754 binary16 -> float32 conversions (256 KiB static table)
-// to eliminate per-element bit-twiddling during dot-product scans.
+// f16ToF32LUT caches IEEE 754 binary16 -> float32 conversions (256 KiB static table).
 var f16ToF32LUT [65536]float32
 
 func init() {
@@ -21,30 +20,30 @@ func init() {
 	}
 }
 
-// Hit represents a single scored nearest-neighbor result.
-type Hit struct {
-	ID    string
-	Score float32
-}
+type (
+	// Hit represents a single scored nearest-neighbor result.
+	Hit struct {
+		ID    string
+		Score float32
+	}
+	// FlatF16Index stores L2-normalized float16 vectors with optional doc-only centering: norm(d_i - alpha*mu_doc).
+	FlatF16Index struct {
+		mu    sync.RWMutex
+		dim   int
+		alpha float32
+		mean  []float32
+		ids   []string
+		pos   map[string]int
+		data  []uint16
+	}
+)
 
-// FlatF16Index stores L2-normalized vectors in a contiguous []uint16 slice (IEEE 754 binary16),
-// with optional document-only mean-centering: d'_i = norm(d_i - alpha*mu_doc) while queries stay unshifted.
-type FlatF16Index struct {
-	mu    sync.RWMutex
-	dim   int
-	alpha float32
-	mean  []float32
-	ids   []string
-	pos   map[string]int
-	data  []uint16 // len = len(ids) * dim
-}
-
-// NewFlatF16Index creates a pure-Go float16 flat vector index.
 func NewFlatF16Index(dim int, docCenteringAlpha float32) *FlatF16Index {
 	return &FlatF16Index{dim: dim, alpha: docCenteringAlpha, pos: make(map[string]int)}
 }
+func (idx *FlatF16Index) slot(s int) []uint16 { return idx.data[s*idx.dim : (s+1)*idx.dim] }
+func (idx *FlatF16Index) Len() int            { idx.mu.RLock(); defer idx.mu.RUnlock(); return len(idx.ids) }
 
-// Reserve pre-allocates backing storage for at least n vectors.
 func (idx *FlatF16Index) Reserve(n int) {
 	if n <= 0 {
 		return
@@ -52,15 +51,13 @@ func (idx *FlatF16Index) Reserve(n int) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if extra := n - len(idx.ids); extra > 0 {
-		idx.ids = slices.Grow(idx.ids, extra)
-		idx.data = slices.Grow(idx.data, extra*idx.dim)
+		idx.ids, idx.data = slices.Grow(idx.ids, extra), slices.Grow(idx.data, extra*idx.dim)
 	}
 	if len(idx.pos) == 0 {
 		idx.pos = make(map[string]int, n)
 	}
 }
 
-// SetMean configures the corpus mean vector used for document-only centering.
 func (idx *FlatF16Index) SetMean(mean []float32, alpha float32) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
@@ -70,17 +67,14 @@ func (idx *FlatF16Index) SetMean(mean []float32, alpha float32) {
 	}
 }
 
-// putSlot returns the dim-length uint16 backing slice for id, appending a new slot if absent.
-// Caller must hold idx.mu.Lock().
 func (idx *FlatF16Index) putSlot(id string) []uint16 {
-	slot, ok := idx.pos[id]
+	s, ok := idx.pos[id]
 	if !ok {
-		slot = len(idx.ids)
-		idx.pos[id] = slot
-		idx.ids = append(idx.ids, id)
+		s = len(idx.ids)
+		idx.pos[id], idx.ids = s, append(idx.ids, id)
 		idx.data = slices.Grow(idx.data, idx.dim)[:len(idx.data)+idx.dim]
 	}
-	return idx.data[slot*idx.dim : (slot+1)*idx.dim]
+	return idx.slot(s)
 }
 
 func (idx *FlatF16Index) putF32(id string, v, buf []float32) {
@@ -103,17 +97,14 @@ func (idx *FlatF16Index) RebuildCentering(raw map[string][]float32, alpha float3
 	defer idx.mu.Unlock()
 	idx.alpha, idx.mean = alpha, nil
 	idx.ids, idx.data, idx.pos = idx.ids[:0], idx.data[:0], make(map[string]int, len(raw))
-
-	mean := make([]float32, idx.dim)
-	ids := make([]string, 0, len(raw))
+	mean, ids := make([]float32, idx.dim), make([]string, 0, len(raw))
 	for id, v := range raw {
-		if len(v) != idx.dim {
-			continue
+		if len(v) == idx.dim {
+			for i, x := range v {
+				mean[i] += x
+			}
+			ids = append(ids, id)
 		}
-		for i, x := range v {
-			mean[i] += x
-		}
-		ids = append(ids, id)
 	}
 	if len(ids) == 0 {
 		return nil
@@ -124,8 +115,7 @@ func (idx *FlatF16Index) RebuildCentering(raw map[string][]float32, alpha float3
 	}
 	idx.mean = mean
 	slices.Sort(ids)
-	idx.ids = slices.Grow(idx.ids, len(ids))
-	idx.data = slices.Grow(idx.data, len(ids)*idx.dim)
+	idx.ids, idx.data = slices.Grow(idx.ids, len(ids)), slices.Grow(idx.data, len(ids)*idx.dim)
 	tmp := make([]float32, idx.dim)
 	for _, id := range ids {
 		idx.putF32(id, raw[id], tmp)
@@ -133,7 +123,6 @@ func (idx *FlatF16Index) RebuildCentering(raw map[string][]float32, alpha float3
 	return slices.Clone(mean)
 }
 
-// Upsert inserts or replaces a document vector, applying doc-only centering if configured.
 func (idx *FlatF16Index) Upsert(id string, v []float32) {
 	if len(v) != idx.dim {
 		return
@@ -143,7 +132,6 @@ func (idx *FlatF16Index) Upsert(id string, v []float32) {
 	idx.putF32(id, v, make([]float32, idx.dim))
 }
 
-// UpsertPreencoded inserts an already normalized/centered float16 vector directly (used on DB boot).
 func (idx *FlatF16Index) UpsertPreencoded(id string, blob []byte) bool {
 	if len(blob) != idx.dim*2 {
 		return false
@@ -157,56 +145,46 @@ func (idx *FlatF16Index) UpsertPreencoded(id string, blob []byte) bool {
 	return true
 }
 
-// Delete removes id via O(1) swap-delete.
 func (idx *FlatF16Index) Delete(id string) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	slot, ok := idx.pos[id]
+	s, ok := idx.pos[id]
 	if !ok {
 		return
 	}
 	last := len(idx.ids) - 1
-	if slot != last {
+	if s != last {
 		lastID := idx.ids[last]
-		idx.ids[slot], idx.pos[lastID] = lastID, slot
-		copy(idx.data[slot*idx.dim:(slot+1)*idx.dim], idx.data[last*idx.dim:(last+1)*idx.dim])
+		idx.ids[s], idx.pos[lastID] = lastID, s
+		copy(idx.slot(s), idx.slot(last))
 	}
 	delete(idx.pos, id)
 	idx.ids[last] = ""
 	idx.ids, idx.data = idx.ids[:last], idx.data[:last*idx.dim]
 }
 
-// Len returns the number of indexed vectors.
-func (idx *FlatF16Index) Len() int {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	return len(idx.ids)
-}
-
-// Vector returns the decoded float32 vector for an indexed id.
 func (idx *FlatF16Index) Vector(id string) ([]float32, bool) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	slot, ok := idx.pos[id]
+	s, ok := idx.pos[id]
 	if !ok {
 		return nil, false
 	}
 	out := make([]float32, idx.dim)
-	for i, bits := range idx.data[slot*idx.dim : (slot+1)*idx.dim] {
+	for i, bits := range idx.slot(s) {
 		out[i] = f16ToF32LUT[bits]
 	}
 	return out, true
 }
 
-// EncodeID serializes the stored float16 vector for id directly as little-endian bytes.
 func (idx *FlatF16Index) EncodeID(id string) ([]byte, bool) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	slot, ok := idx.pos[id]
+	s, ok := idx.pos[id]
 	if !ok {
 		return nil, false
 	}
-	src := idx.data[slot*idx.dim : (slot+1)*idx.dim]
+	src := idx.slot(s)
 	out := make([]byte, len(src)*2)
 	for i, bits := range src {
 		binary.LittleEndian.PutUint16(out[i*2:], bits)
@@ -218,34 +196,25 @@ func (idx *FlatF16Index) EncodeID(id string) ([]byte, bool) {
 func (idx *FlatF16Index) LookupF16Batch(ids []string) map[string][]uint16 {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	var (
-		out  map[string][]uint16
-		slab []uint16
-	)
-	dim := idx.dim
+	var out map[string][]uint16
+	var slab []uint16
 	for i, id := range ids {
-		if _, dup := out[id]; dup {
-			continue
+		if _, dup := out[id]; !dup {
+			if s, ok := idx.pos[id]; ok {
+				if out == nil {
+					slab, out = make([]uint16, (len(ids)-i)*idx.dim), make(map[string][]uint16, len(ids)-i)
+				}
+				copy(slab[:idx.dim], idx.slot(s))
+				out[id], slab = slab[:idx.dim:idx.dim], slab[idx.dim:]
+			}
 		}
-		slot, ok := idx.pos[id]
-		if !ok {
-			continue
-		}
-		if out == nil {
-			rem := len(ids) - i
-			slab = make([]uint16, rem*dim)
-			out = make(map[string][]uint16, rem)
-		}
-		copy(slab[:dim], idx.data[slot*dim:(slot+1)*dim])
-		out[id], slab = slab[:dim:dim], slab[dim:]
 	}
 	return out
 }
 
 // DotF16 computes the inner product of two IEEE 754 binary16 slices via the static LUT.
 func DotF16(a, b []uint16) float32 {
-	n := min(len(a), len(b))
-	lut := &f16ToF32LUT
+	n, lut := min(len(a), len(b)), &f16ToF32LUT
 	a, b = a[:n], b[:n]
 	var d0, d1 float32
 	i := 0
@@ -261,15 +230,8 @@ func DotF16(a, b []uint16) float32 {
 }
 
 func hitBetter(a, b Hit) bool { return a.Score > b.Score || (a.Score == b.Score && a.ID < b.ID) }
+func cmpHitDesc(a, b Hit) int { return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.ID, b.ID)) }
 
-func cmpHitDesc(a, b Hit) int {
-	if c := cmp.Compare(b.Score, a.Score); c != 0 {
-		return c
-	}
-	return cmp.Compare(a.ID, b.ID)
-}
-
-// pushTopK maintains a min-heap of at most k best hits (worst of top-k at index 0).
 func pushTopK(h []Hit, cand Hit, k int) []Hit {
 	if len(h) < k {
 		h = append(h, cand)
@@ -290,8 +252,7 @@ func pushTopK(h []Hit, cand Hit, k int) []Hit {
 		if !hitBetter(h[i], h[worst]) {
 			break
 		}
-		h[i], h[worst] = h[worst], h[i]
-		i = worst
+		h[i], h[worst], i = h[worst], h[i], worst
 	}
 	return h
 }
@@ -305,31 +266,27 @@ func (idx *FlatF16Index) scanRangeTopK(qn []float32, start, end, k int, filter f
 	lut := &f16ToF32LUT
 	qn = qn[:dim:dim]
 	_ = qn[dim-1]
-	for slot := start; slot < end; slot++ {
-		id := ids[slot]
-		if filter != nil && !filter(id) {
-			continue
+	for s := start; s < end; s++ {
+		if id := ids[s]; filter == nil || filter(id) {
+			v := data[s*dim : (s+1)*dim : (s+1)*dim]
+			_ = v[dim-1]
+			var d0, d1 float32
+			i := 0
+			for ; i+7 < dim; i += 8 {
+				d0 += qn[i]*lut[v[i]] + qn[i+1]*lut[v[i+1]] + qn[i+2]*lut[v[i+2]] + qn[i+3]*lut[v[i+3]]
+				d1 += qn[i+4]*lut[v[i+4]] + qn[i+5]*lut[v[i+5]] + qn[i+6]*lut[v[i+6]] + qn[i+7]*lut[v[i+7]]
+			}
+			dot := d0 + d1
+			for ; i < dim; i++ {
+				dot += qn[i] * lut[v[i]]
+			}
+			hp = pushTopK(hp, Hit{ID: id, Score: dot}, k)
 		}
-		v := data[slot*dim : (slot+1)*dim : (slot+1)*dim]
-		_ = v[dim-1]
-		var d0, d1 float32
-		i := 0
-		for ; i+7 < dim; i += 8 {
-			d0 += qn[i]*lut[v[i]] + qn[i+1]*lut[v[i+1]] + qn[i+2]*lut[v[i+2]] + qn[i+3]*lut[v[i+3]]
-			d1 += qn[i+4]*lut[v[i+4]] + qn[i+5]*lut[v[i+5]] + qn[i+6]*lut[v[i+6]] + qn[i+7]*lut[v[i+7]]
-		}
-		dot := d0 + d1
-		for ; i < dim; i++ {
-			dot += qn[i] * lut[v[i]]
-		}
-		hp = pushTopK(hp, Hit{ID: id, Score: dot}, k)
 	}
 	return hp
 }
 
-// Search performs an L2-normalized dot-product scan against unshifted query q using the static
-// float16 LUT and bounded Top-K heap, sharding across CPU cores automatically for n >= 2048.
-// filter, if non-nil, must be safe for concurrent read-only invocation.
+// Search performs an L2-normalized dot-product scan against unshifted q, sharding across cores for n >= 2048.
 func (idx *FlatF16Index) Search(q []float32, k int, filter func(id string) bool) []Hit {
 	if k <= 0 || len(q) != idx.dim {
 		return nil
@@ -340,17 +297,14 @@ func (idx *FlatF16Index) Search(q []float32, k int, filter func(id string) bool)
 	}
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-
 	n := len(idx.ids)
 	if n == 0 {
 		return nil
 	}
 	k = min(k, n)
-
 	var hits []Hit
 	if workers := min(runtime.GOMAXPROCS(0), 4); n >= 2048 && workers > 1 {
-		partials := make([][]Hit, workers)
-		chunk := (n + workers - 1) / workers
+		partials, chunk := make([][]Hit, workers), (n+workers-1)/workers
 		var wg sync.WaitGroup
 		for w := range workers {
 			if s := w * chunk; s < n {
@@ -387,17 +341,12 @@ func NormalizeInPlace(v []float32) bool {
 	}
 	return true
 }
-
-// Dot computes the inner product of two float32 vectors.
-func Dot(a, b []float32) float32 {
-	var s float32
+func Dot(a, b []float32) (s float32) {
 	for i := range min(len(a), len(b)) {
 		s += a[i] * b[i]
 	}
 	return s
 }
-
-// EncodeFloat16 serializes a float32 slice as little-endian IEEE 754 binary16 bytes.
 func EncodeFloat16(v []float32) []byte {
 	out := make([]byte, len(v)*2)
 	for i, x := range v {
@@ -405,8 +354,6 @@ func EncodeFloat16(v []float32) []byte {
 	}
 	return out
 }
-
-// DecodeFloat16 deserializes little-endian IEEE 754 binary16 bytes into float32.
 func DecodeFloat16(b []byte) []float32 {
 	out := make([]float32, len(b)/2)
 	for i := range out {
@@ -417,12 +364,10 @@ func DecodeFloat16(b []byte) []float32 {
 
 // WeightedRRF fuses multiple ranked candidate lists via Reciprocal Rank Fusion (typical kConst = 60).
 func WeightedRRF(lists [][]Hit, weights []float32, kConst float32, topK int) []Hit {
-	if kConst <= 0 {
-		kConst = 60
-	}
+	kConst = cmp.Or(max(kConst, 0), float32(60))
 	scores := make(map[string]float32)
 	for li, list := range lists {
-		w := float32(1.0)
+		w := float32(1)
 		if li < len(weights) {
 			w = weights[li]
 		}
@@ -435,8 +380,8 @@ func WeightedRRF(lists [][]Hit, weights []float32, kConst float32, topK int) []H
 		out = append(out, Hit{ID: id, Score: sc})
 	}
 	slices.SortFunc(out, cmpHitDesc)
-	if topK > 0 && len(out) > topK {
-		out = out[:topK]
+	if topK > 0 {
+		out = out[:min(len(out), topK)]
 	}
 	return out
 }
@@ -446,31 +391,23 @@ func MMRRerankF16(candidates []Hit, vecs map[string][]uint16, lambda float32, to
 	if len(candidates) == 0 || topK <= 0 {
 		return nil
 	}
-	topK = min(topK, len(candidates))
-	if lambda <= 0 {
-		lambda = 0.7
-	}
-	lambda = min(lambda, 1)
+	topK, lambda = min(topK, len(candidates)), min(cmp.Or(max(lambda, 0), float32(0.7)), 1)
 	minS, maxS := candidates[0].Score, candidates[0].Score
 	for _, c := range candidates[1:] {
 		minS, maxS = min(minS, c.Score), max(maxS, c.Score)
 	}
-
-	selected := make([]Hit, 0, topK)
-	used := make([]bool, len(candidates))
-	maxSim := make([]float32, len(candidates))
+	selected, used, maxSim := make([]Hit, 0, topK), make([]bool, len(candidates)), make([]float32, len(candidates))
 	for range topK {
 		bestIdx, bestVal := -1, float32(math.Inf(-1))
 		for i, c := range candidates {
-			if used[i] {
-				continue
-			}
-			rel := float32(1)
-			if maxS != minS {
-				rel = (c.Score - minS) / (maxS - minS)
-			}
-			if score := lambda*rel - (1-lambda)*maxSim[i]; score > bestVal {
-				bestVal, bestIdx = score, i
+			if !used[i] {
+				rel := float32(1)
+				if maxS != minS {
+					rel = (c.Score - minS) / (maxS - minS)
+				}
+				if score := lambda*rel - (1-lambda)*maxSim[i]; score > bestVal {
+					bestVal, bestIdx = score, i
+				}
 			}
 		}
 		if bestIdx < 0 {
@@ -480,11 +417,8 @@ func MMRRerankF16(candidates []Hit, vecs map[string][]uint16, lambda float32, to
 		selected = append(selected, candidates[bestIdx])
 		if vs := vecs[candidates[bestIdx].ID]; len(vs) > 0 && len(selected) < topK {
 			for i, c := range candidates {
-				if used[i] {
-					continue
-				}
-				if vc := vecs[c.ID]; len(vc) > 0 {
-					maxSim[i] = max(maxSim[i], DotF16(vc, vs))
+				if !used[i] && len(vecs[c.ID]) > 0 {
+					maxSim[i] = max(maxSim[i], DotF16(vecs[c.ID], vs))
 				}
 			}
 		}

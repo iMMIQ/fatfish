@@ -27,15 +27,13 @@ func toUnixMs(t time.Time) int64  { return pick(t.IsZero(), 0, t.UnixMilli()) }
 func tsOrNow(t time.Time) int64   { return cmp.Or(toUnixMs(t), nowMs()) }
 func defaultLimit(n, def int) int { return cmp.Or(max(n, 0), def) }
 func mustJSON(v any) string       { b, _ := json.Marshal(v); return string(b) }
-
 func optClause(cond bool, clause string, val any, args *[]any) string {
-	if !cond {
-		return ""
+	if cond {
+		*args = append(*args, val)
+		return clause
 	}
-	*args = append(*args, val)
-	return clause
+	return ""
 }
-
 func withTx(ctx context.Context, db *sqlx.DB, fn func(*sqlx.Tx) error) error {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
@@ -47,27 +45,23 @@ func withTx(ctx context.Context, db *sqlx.DB, fn func(*sqlx.Tx) error) error {
 	}
 	return err
 }
-
-func (s *Store) exec(ctx context.Context, query string, args ...any) error {
-	_, err := s.writeDB.ExecContext(ctx, query, args...)
+func (s *Store) exec(ctx context.Context, q string, args ...any) error {
+	_, err := s.writeDB.ExecContext(ctx, q, args...)
 	return err
 }
-func execInsertID(ctx context.Context, e sqlx.ExecerContext, query string, args ...any) (int64, error) {
-	res, err := e.ExecContext(ctx, query, args...)
+func execRes(ctx context.Context, e sqlx.ExecerContext, fn func(sql.Result) (int64, error), q string, args ...any) (int64, error) {
+	res, err := e.ExecContext(ctx, q, args...)
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	return fn(res)
 }
-func execRowsAffected(ctx context.Context, e sqlx.ExecerContext, query string, args ...any) (int64, error) {
-	res, err := e.ExecContext(ctx, query, args...)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
+func execInsertID(ctx context.Context, e sqlx.ExecerContext, q string, args ...any) (int64, error) {
+	return execRes(ctx, e, sql.Result.LastInsertId, q, args...)
 }
-
+func execRowsAffected(ctx context.Context, e sqlx.ExecerContext, q string, args ...any) (int64, error) {
+	return execRes(ctx, e, sql.Result.RowsAffected, q, args...)
+}
 func queryScalar[T any](ctx context.Context, q sqlx.QueryerContext, query string, args ...any) (v T, err error) {
 	return v, sqlx.GetContext(ctx, q, &v, query, args...)
 }
@@ -79,37 +73,30 @@ func queryScalarOrZero[T any](ctx context.Context, q sqlx.QueryerContext, query 
 }
 func queryNullableTime(ctx context.Context, q sqlx.QueryerContext, query string, args ...any) (time.Time, bool, error) {
 	ms, err := queryScalar[sql.NullInt64](ctx, q, query, args...)
-	if err == nil && ms.Valid && ms.Int64 > 0 {
-		return time.UnixMilli(ms.Int64), true, nil
-	}
-	return time.Time{}, false, err
+	ok := err == nil && ms.Valid && ms.Int64 > 0
+	return pick(ok, time.UnixMilli(ms.Int64), time.Time{}), ok, err
 }
 func queryCol[T any](ctx context.Context, db *sqlx.DB, query string, args ...any) (out []T, err error) {
 	return out, db.SelectContext(ctx, &out, query, args...)
 }
 func queryMap[K comparable, V any](ctx context.Context, q sqlx.QueryerContext, query string, args ...any) (map[K]V, error) {
 	out := make(map[K]V)
-	_, err := streamRows(ctx, q, func(r struct {
-		K K `db:"k"`
-		V V `db:"v"`
-	}) bool {
-		out[r.K] = r.V
-		return true
-	}, query, args...)
+	_, err := streamRows(ctx, q, func(r kvRow[K, V]) bool { out[r.K] = r.V; return true }, query, args...)
 	return out, err
 }
 
-// Reflection-cached struct scanner (unix-ms time.Time, JSON slices, nullable strings).
-var (
-	timeType      = reflect.TypeFor[time.Time]()
-	bytesType     = reflect.TypeFor[[]byte]()
-	fieldMapCache sync.Map
+var timeType, bytesType = reflect.TypeFor[time.Time](), reflect.TypeFor[[]byte]()
+var fieldMapCache sync.Map
+
+type (
+	kvRow[K comparable, V any] struct {
+		K K `db:"k"`
+		V V `db:"v"`
+	}
+	scanFunc func(any)
 )
 
-type scanFunc func(any) error
-
-func (f scanFunc) Scan(src any) error { return f(src) }
-
+func (f scanFunc) Scan(src any) error { f(src); return nil }
 func structFields(t reflect.Type) map[string][]int {
 	if m, ok := fieldMapCache.Load(t); ok {
 		return m.(map[string][]int)
@@ -118,18 +105,16 @@ func structFields(t reflect.Type) map[string][]int {
 	var walk func(reflect.Type, []int)
 	walk = func(rt reflect.Type, prefix []int) {
 		for i := range rt.NumField() {
-			f := rt.Field(i)
-			if !f.IsExported() {
-				continue
-			}
-			idx := append(slices.Clone(prefix), i)
-			if f.Type.Kind() == reflect.Struct && f.Type != timeType {
-				walk(f.Type, idx)
-				continue
-			}
-			jName, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-			if name := cmp.Or(f.Tag.Get("db"), jName); name != "" && name != "-" && m[name] == nil {
-				m[name] = idx
+			if f := rt.Field(i); f.IsExported() {
+				idx := append(slices.Clone(prefix), i)
+				if f.Type.Kind() == reflect.Struct && f.Type != timeType {
+					walk(f.Type, idx)
+				} else {
+					j, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+					if name := cmp.Or(f.Tag.Get("db"), j); name != "" && name != "-" && m[name] == nil {
+						m[name] = idx
+					}
+				}
 			}
 		}
 	}
@@ -142,34 +127,31 @@ func bindDest(fv reflect.Value) any {
 	ptr := fv.Addr().Interface()
 	switch {
 	case fv.Type() == timeType:
-		return scanFunc(func(src any) error {
+		return scanFunc(func(src any) {
 			if v, ok := src.(int64); ok && v > 0 {
 				*ptr.(*time.Time) = time.UnixMilli(v)
 			}
-			return nil
 		})
 	case fv.Kind() == reflect.String:
-		return scanFunc(func(src any) error {
-			if s, ok := src.(string); ok {
-				fv.SetString(s)
-			} else if b, ok := src.([]byte); ok {
-				fv.SetString(string(b))
-			}
-			return nil
-		})
+		return scanFunc(func(src any) { fv.SetString(string(rawBytes(src))) })
 	case fv.Kind() == reflect.Slice && fv.Type() != bytesType:
-		return scanFunc(func(src any) error {
-			if b, _ := src.([]byte); len(b) > 0 {
+		return scanFunc(func(src any) {
+			if b := rawBytes(src); len(b) > 0 {
 				_ = json.Unmarshal(b, ptr)
-			} else if s, _ := src.(string); s != "" {
-				_ = json.Unmarshal([]byte(s), ptr)
 			}
-			return nil
 		})
 	}
 	return ptr
 }
-
+func rawBytes(src any) []byte {
+	switch v := src.(type) {
+	case []byte:
+		return v
+	case string:
+		return []byte(v)
+	}
+	return nil
+}
 func streamRows[T any](ctx context.Context, q sqlx.QueryerContext, fn func(T) bool, query string, args ...any) (n int, err error) {
 	if strings.Contains(query, "IN (?)") {
 		if query, args, err = sqlx.In(query, args...); err != nil {
@@ -185,16 +167,15 @@ func streamRows[T any](ctx context.Context, q sqlx.QueryerContext, fn func(T) bo
 	if err != nil {
 		return 0, err
 	}
-	t := reflect.TypeFor[T]()
-	fmap := structFields(t)
 	var v, zero T
-	rv, dests := reflect.ValueOf(&v).Elem(), make([]any, len(cols))
+	t := reflect.TypeFor[T]()
+	fmap, rv, dests := structFields(t), reflect.ValueOf(&v).Elem(), make([]any, len(cols))
 	for i, c := range cols {
-		idx, ok := fmap[c]
-		if !ok {
+		if idx, ok := fmap[c]; ok {
+			dests[i] = bindDest(rv.FieldByIndex(idx))
+		} else {
 			return 0, fmt.Errorf("store: unmapped column %q for %s", c, t)
 		}
-		dests[i] = bindDest(rv.FieldByIndex(idx))
 	}
 	for rows.Next() {
 		v = zero
@@ -207,7 +188,6 @@ func streamRows[T any](ctx context.Context, q sqlx.QueryerContext, fn func(T) bo
 	}
 	return n, rows.Err()
 }
-
 func selectAll[T any](ctx context.Context, q sqlx.QueryerContext, query string, args ...any) (out []T, err error) {
 	_, err = streamRows(ctx, q, func(v T) bool { out = append(out, v); return true }, query, args...)
 	return out, err

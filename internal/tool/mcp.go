@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/sync/errgroup"
@@ -27,123 +28,119 @@ import (
 
 const defaultMCPMaxOutputRunes = 8000
 
-// CachedMCPTool is persisted in SQLite `mcp_tool_cache` so transient MCP outages
-// never cause declared OpenAI tool schemas to flap (preserving KV Prefix Cache).
-type CachedMCPTool struct {
-	RemoteName  string          `json:"remote_name"`
-	FullName    string          `json:"full_name"`
-	Description string          `json:"description"`
-	ReadOnly    bool            `json:"read_only,omitempty"`
-	Parameters  json.RawMessage `json:"parameters"`
-}
-
-// mcpManagedSession ref-counts active CallTool users so detaching a broken session
-// never closes it underneath sibling concurrent calls.
-type mcpManagedSession struct {
-	sess     *mcp.ClientSession
-	mu       sync.Mutex
-	active   int
-	detached bool
-}
-
-func (m *mcpManagedSession) acquire() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.detached {
-		return false
+type (
+	// CachedMCPTool persists MCP tool schemas in SQLite so outages never flap OpenAI tool declarations.
+	CachedMCPTool struct {
+		RemoteName  string          `json:"remote_name"`
+		FullName    string          `json:"full_name"`
+		Description string          `json:"description"`
+		ReadOnly    bool            `json:"read_only,omitempty"`
+		Parameters  json.RawMessage `json:"parameters"`
 	}
-	m.active++
-	return true
-}
-
-func (m *mcpManagedSession) releaseOrDetach(detach bool) {
-	m.mu.Lock()
-	if detach {
-		m.detached = true
-	} else {
-		m.active--
+	mcpSession struct {
+		sess     *mcp.ClientSession
+		active   int
+		detached bool
 	}
-	closeNow := m.detached && m.active == 0
-	m.mu.Unlock()
-	if closeNow && m.sess != nil {
-		_ = m.sess.Close()
+	mcpServerConn struct {
+		cfg       config.MCPServerConfig
+		mu        sync.Mutex
+		session   *mcpSession
+		connectSF singleflight.Group
+	}
+	// MCPBridge connects Streamable HTTP and stdio MCP servers with SQLite cached manifest fallback.
+	MCPBridge struct {
+		store     *store.Store
+		hub       *infer.Hub
+		log       *slog.Logger
+		transport *http.Transport
+		mu        sync.Mutex
+		servers   map[string]*mcpServerConn
+	}
+	rtFunc func(*http.Request) (*http.Response, error)
+)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func mcpTimeout(sec int) time.Duration                             { return time.Duration(cmp.Or(max(sec, 0), 30)) * time.Second }
+func (c *mcpServerConn) acquire(target *mcpSession) *mcpSession {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ms := cmp.Or(target, c.session); ms != nil && !ms.detached {
+		ms.active++
+		return ms
+	}
+	return nil
+}
+func (c *mcpServerConn) release(ms *mcpSession, invalidate bool) {
+	c.mu.Lock()
+	var toClose *mcp.ClientSession
+	if target := cmp.Or(ms, c.session); target != nil {
+		if invalidate && c.session == target {
+			c.session, target.detached = nil, true
+		}
+		if ms != nil {
+			target.active--
+		}
+		if target.detached && target.active == 0 {
+			toClose = target.sess
+		}
+	}
+	c.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
 	}
 }
-
-type mcpServerConn struct {
-	cfg       config.MCPServerConfig
-	mu        sync.Mutex
-	session   *mcpManagedSession
-	connectSF singleflight.Group
-}
-
-// MCPBridge connects Streamable HTTP and stdio MCP servers and registers namespaced
-// tools (`mcp_<server>_<tool>`) with SQLite cached manifest fallback.
-type MCPBridge struct {
-	store     *store.Store
-	hub       *infer.Hub
-	log       *slog.Logger
-	transport *http.Transport
-	mu        sync.Mutex
-	servers   map[string]*mcpServerConn
-}
-
 func NewMCPBridge(st *store.Store, logger *slog.Logger) *MCPBridge {
 	return &MCPBridge{
-		store: st, log: cmp.Or(logger, slog.Default()),
-		transport: &http.Transport{
-			Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 16,
-			IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
-		},
-		servers: make(map[string]*mcpServerConn),
+		store: st, log: cmp.Or(logger, slog.Default()), servers: make(map[string]*mcpServerConn),
+		transport: &http.Transport{ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second},
 	}
 }
-
-// SetHub attaches an optional inference hub for semantic chunk reranking of oversized MCP outputs.
-func (b *MCPBridge) SetHub(hub *infer.Hub) {
+func (b *MCPBridge) SetHub(hub *infer.Hub) { b.mu.Lock(); b.hub = hub; b.mu.Unlock() }
+func (b *MCPBridge) Close() {
 	b.mu.Lock()
-	b.hub = hub
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	for _, conn := range b.servers {
+		conn.release(nil, true)
+	}
+}
+func forEachServer(ctx context.Context, servers []config.MCPServerConfig, fn func(context.Context, int, config.MCPServerConfig)) {
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(4)
+	for i, scfg := range servers {
+		if strings.TrimSpace(scfg.Name) != "" {
+			g.Go(func() error { fn(gctx, i, scfg); return nil })
+		}
+	}
+	_ = g.Wait()
 }
 
 // InitAndRegister discovers configured MCP servers in parallel, refreshes `mcp_tool_cache`,
 // or falls back to cached tool declarations on outage so `tools` never flaps.
 func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPServerConfig, reg *Registry) {
 	discovered := make([][]CachedMCPTool, len(servers))
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(4)
-
-	for i, scfg := range servers {
-		if strings.TrimSpace(scfg.Name) == "" {
-			continue
-		}
+	forEachServer(ctx, servers, func(gctx context.Context, i int, scfg config.MCPServerConfig) {
 		conn := &mcpServerConn{cfg: scfg}
 		b.mu.Lock()
 		b.servers[scfg.Name] = conn
 		b.mu.Unlock()
-
-		g.Go(func() error {
-			tools, err := b.discoverServer(gctx, conn)
-			if err != nil {
-				b.log.Warn("mcp server unavailable at boot, loading cached manifest", "server", scfg.Name, "err", err)
-				tools = b.loadCached(gctx, scfg.Name)
-			} else if len(tools) > 0 && b.store != nil {
-				if raw, merr := json.Marshal(tools); merr == nil {
-					_ = b.store.SaveMCPToolCache(gctx, scfg.Name, string(raw))
+		tools, err := b.discoverServer(gctx, conn, mcpTimeout(scfg.TimeoutSec))
+		if err != nil {
+			b.log.Warn("mcp server unavailable at boot, loading cached manifest", "server", scfg.Name, "err", err)
+			if b.store != nil {
+				if raw, lerr := b.store.LoadMCPToolCache(gctx, scfg.Name); lerr == nil {
+					_ = json.Unmarshal([]byte(raw), &tools)
 				}
 			}
-			discovered[i] = tools
-			return nil
-		})
-	}
-	_ = g.Wait()
-
-	for i, scfg := range servers {
-		if strings.TrimSpace(scfg.Name) == "" {
-			continue
+		} else if len(tools) > 0 && b.store != nil {
+			if raw, merr := json.Marshal(tools); merr == nil {
+				_ = b.store.SaveMCPToolCache(gctx, scfg.Name, string(raw))
+			}
 		}
-		timeout := time.Duration(cmp.Or(max(scfg.TimeoutSec, 0), 30)) * time.Second
-		maxRunes := cmp.Or(max(scfg.MaxOutputRunes, 0), defaultMCPMaxOutputRunes)
+		discovered[i] = tools
+	})
+	for i, scfg := range servers {
+		timeout, maxRunes := mcpTimeout(scfg.TimeoutSec), cmp.Or(max(scfg.MaxOutputRunes, 0), defaultMCPMaxOutputRunes)
 		for _, ct := range discovered[i] {
 			_ = reg.RegisterRaw(Entry{
 				Name: ct.FullName, Description: ct.Description, Parameters: ct.Parameters,
@@ -156,39 +153,26 @@ func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPSer
 	}
 }
 
-func (b *MCPBridge) discoverServer(ctx context.Context, conn *mcpServerConn) ([]CachedMCPTool, error) {
-	sess, err := b.connect(ctx, conn.cfg)
+func (b *MCPBridge) discoverServer(ctx context.Context, conn *mcpServerConn, timeout time.Duration) ([]CachedMCPTool, error) {
+	ms, err := b.acquireSession(ctx, conn, timeout)
 	if err != nil {
 		return nil, err
 	}
-	ms := &mcpManagedSession{sess: sess}
-	ms.acquire()
-	defer ms.releaseOrDetach(false)
-
-	conn.mu.Lock()
-	old := conn.session
-	conn.session = ms
-	conn.mu.Unlock()
-	if old != nil {
-		old.releaseOrDetach(true)
-	}
-
-	res, err := sess.ListTools(ctx, &mcp.ListToolsParams{})
+	res, err := ms.sess.ListTools(ctx, &mcp.ListToolsParams{})
+	conn.release(ms, err != nil)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]CachedMCPTool, 0, len(res.Tools))
 	for _, t := range res.Tools {
-		params, _ := json.Marshal(t.InputSchema)
-		if len(params) == 0 || string(params) == "null" {
-			params = emptyObjectSchema
-		}
-		cleaned, err := StripSchemaMeta(params)
-		if err != nil {
-			cleaned = emptyObjectSchema
+		params := emptyObjectSchema
+		if raw, _ := json.Marshal(t.InputSchema); len(raw) > 0 && string(raw) != "null" {
+			if cleaned, cerr := StripSchemaMeta(raw); cerr == nil {
+				params = cleaned
+			}
 		}
 		out = append(out, CachedMCPTool{
-			RemoteName: t.Name, Description: t.Description, Parameters: cleaned,
+			RemoteName: t.Name, Description: t.Description, Parameters: params,
 			FullName: fmt.Sprintf("mcp_%s_%s", sanitizeToolPart(conn.cfg.Name), sanitizeToolPart(t.Name)),
 			ReadOnly: t.Annotations != nil && t.Annotations.ReadOnlyHint,
 		})
@@ -196,46 +180,26 @@ func (b *MCPBridge) discoverServer(ctx context.Context, conn *mcpServerConn) ([]
 	return out, nil
 }
 
-func (b *MCPBridge) loadCached(ctx context.Context, serverName string) []CachedMCPTool {
-	if b.store == nil {
-		return nil
-	}
-	var tools []CachedMCPTool
-	if raw, err := b.store.LoadMCPToolCache(ctx, serverName); err == nil && raw != "" && json.Unmarshal([]byte(raw), &tools) == nil {
-		return tools
-	}
-	return nil
-}
-
-func (b *MCPBridge) acquireSession(ctx context.Context, conn *mcpServerConn, timeout time.Duration) (*mcpManagedSession, error) {
-	current := func() *mcpManagedSession {
-		conn.mu.Lock()
-		defer conn.mu.Unlock()
-		return conn.session
-	}
+func (b *MCPBridge) acquireSession(ctx context.Context, conn *mcpServerConn, timeout time.Duration) (*mcpSession, error) {
 	for range 2 {
-		if ms := current(); ms != nil && ms.acquire() {
+		if ms := conn.acquire(nil); ms != nil {
 			return ms, nil
 		}
 		ch := conn.connectSF.DoChan("connect", func() (any, error) {
-			if ms := current(); ms != nil {
-				return ms, nil
-			}
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 			defer cancel()
 			sess, err := b.connect(cctx, conn.cfg)
 			if err != nil {
 				return nil, err
 			}
-			ms := &mcpManagedSession{sess: sess}
 			conn.mu.Lock()
 			defer conn.mu.Unlock()
-			if conn.session != nil {
+			if conn.session != nil && !conn.session.detached {
 				_ = sess.Close()
 				return conn.session, nil
 			}
-			conn.session = ms
-			return ms, nil
+			conn.session = &mcpSession{sess: sess}
+			return conn.session, nil
 		})
 		select {
 		case <-ctx.Done():
@@ -244,7 +208,7 @@ func (b *MCPBridge) acquireSession(ctx context.Context, conn *mcpServerConn, tim
 			if res.Err != nil {
 				return nil, res.Err
 			}
-			if ms := res.Val.(*mcpManagedSession); ms.acquire() {
+			if ms := conn.acquire(res.Val.(*mcpSession)); ms != nil {
 				return ms, nil
 			}
 		}
@@ -266,69 +230,50 @@ func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, r
 	if len(rawArgs) > 0 && string(rawArgs) != "null" {
 		_ = json.Unmarshal(rawArgs, &argMap)
 	}
-
-	var lastResult ToolResult
+	var last ToolResult
 	for attempt := range 2 {
 		if attempt > 0 {
 			select {
 			case <-time.After(300 * time.Millisecond):
 			case <-callCtx.Done():
-				return lastResult, nil
+				return last, nil
 			}
 		}
 		ms, err := b.acquireSession(callCtx, conn, timeout)
 		if err != nil {
-			lastResult = ToolResult{
-				TextForLLM: fmt.Sprintf("MCP server %q is temporarily unavailable (%v). Continue without this tool.", serverName, err),
-				SoftError:  fmt.Sprintf("connect %s: %v", serverName, err),
-			}
+			last = ToolResult{TextForLLM: fmt.Sprintf("MCP server %q is temporarily unavailable (%v). Continue without this tool.", serverName, err), SoftError: fmt.Sprintf("connect %s: %v", serverName, err)}
 			continue
 		}
 		res, err := ms.sess.CallTool(callCtx, &mcp.CallToolParams{Name: remoteName, Arguments: argMap})
+		conn.release(ms, err != nil)
 		if err != nil {
-			conn.mu.Lock()
-			if conn.session == ms {
-				conn.session = nil
-				ms.releaseOrDetach(true)
-			}
-			conn.mu.Unlock()
-			ms.releaseOrDetach(false)
-			lastResult = ToolResult{
-				TextForLLM: fmt.Sprintf("MCP tool %s.%s temporarily failed: %v", serverName, remoteName, err),
-				SoftError:  fmt.Sprintf("call %s.%s: %v", serverName, remoteName, err),
-			}
+			last = ToolResult{TextForLLM: fmt.Sprintf("MCP tool %s.%s temporarily failed: %v", serverName, remoteName, err), SoftError: fmt.Sprintf("call %s.%s: %v", serverName, remoteName, err)}
 			if callCtx.Err() != nil {
-				return lastResult, nil
+				return last, nil
 			}
 			continue
 		}
-		ms.releaseOrDetach(false)
-
-		texts := make([]string, 0, len(res.Content))
+		var texts []string
 		for _, c := range res.Content {
 			if tc, ok := c.(*mcp.TextContent); ok && tc.Text != "" {
 				texts = append(texts, tc.Text)
-			} else if raw, err := c.MarshalJSON(); err == nil {
+			} else if raw, merr := c.MarshalJSON(); merr == nil {
 				texts = append(texts, string(raw))
 			}
 		}
 		joined := strings.Join(texts, "\n")
 		if res.IsError {
-			lastResult = ToolResult{TextForLLM: "MCP tool error: " + util.ClipRunes(joined, 2000), SoftError: util.ClipRunes(joined, 500)}
-			if attempt == 0 && isTransientMCPError(joined) && callCtx.Err() == nil {
+			last = ToolResult{TextForLLM: "MCP tool error: " + util.ClipRunes(joined, 2000), SoftError: util.ClipRunes(joined, 500)}
+			if attempt == 0 && callCtx.Err() == nil && util.ContainsAny(strings.ToLower(joined),
+				"-500", "500 internal server error", "unexpected system error", "temporarily unavailable", "网络错误", "请稍后重试") {
 				continue
 			}
-			return lastResult, nil
+			return last, nil
 		}
 		joined = trimMCPOutput(ctx, hub, compactMCPSearchOutput(serverName, remoteName, joined), argMap, maxRunes)
 		return ToolResult{TextForLLM: netutil.WrapExternalData("mcp:"+serverName+":"+remoteName, joined)}, nil
 	}
-	return lastResult, nil
-}
-
-func isTransientMCPError(msg string) bool {
-	return util.ContainsAny(strings.ToLower(msg),
-		"-500", "500 internal server error", "unexpected system error", "temporarily unavailable", "网络错误", "请稍后重试")
+	return last, nil
 }
 
 func isKnownReadOnlyMCP(serverName, remoteName string) bool {
@@ -339,73 +284,58 @@ func isKnownReadOnlyMCP(serverName, remoteName string) bool {
 }
 
 func trimMCPOutput(ctx context.Context, hub *infer.Hub, content string, argMap map[string]any, maxRunes int) string {
-	maxRunes = cmp.Or(max(maxRunes, 0), defaultMCPMaxOutputRunes)
-	if len([]rune(content)) <= maxRunes {
+	if maxRunes = cmp.Or(max(maxRunes, 0), defaultMCPMaxOutputRunes); utf8.RuneCountInString(content) <= maxRunes {
 		return content
 	}
-	for _, k := range []string{"query", "search_query", "q", "keyword", "keywords", "topic"} {
-		if s, ok := argMap[k].(string); ok && strings.TrimSpace(s) != "" && hub != nil {
-			return selectRelevantChunksWithHub(ctx, hub, content, strings.TrimSpace(s), 6, maxRunes)
+	if hub != nil {
+		for _, k := range []string{"query", "search_query", "q", "keyword", "keywords", "topic"} {
+			if s, _ := argMap[k].(string); strings.TrimSpace(s) != "" {
+				return selectRelevantChunksWithHub(ctx, hub, content, strings.TrimSpace(s), 6, maxRunes)
+			}
 		}
 	}
 	return clipRunes(content, maxRunes)
 }
 
-// compactMCPSearchOutput unwraps double-encoded JSON search arrays into a compact numbered list,
-// stripping opaque tracking redirects and redundant metadata.
+// compactMCPSearchOutput unwraps double-encoded JSON search arrays into a compact numbered list.
 func compactMCPSearchOutput(serverName, remoteName, raw string) string {
 	if !strings.Contains(strings.ToLower(serverName+" "+remoteName), "search") {
 		return raw
 	}
 	trimmed := strings.TrimSpace(raw)
-	var unwrapped string
-	if strings.HasPrefix(trimmed, `"`) && json.Unmarshal([]byte(trimmed), &unwrapped) == nil {
+	if unwrapped := ""; strings.HasPrefix(trimmed, `"`) && json.Unmarshal([]byte(trimmed), &unwrapped) == nil {
 		trimmed = strings.TrimSpace(unwrapped)
 	}
-	type searchItem struct {
+	var items []struct {
 		Title, Link, URL, Content, Snippet, Media, Source, Date string
 		PublishDate                                             string `json:"publish_date"`
 	}
-	var items []searchItem
 	if !strings.HasPrefix(trimmed, "[") || json.Unmarshal([]byte(trimmed), &items) != nil || len(items) == 0 {
 		return raw
 	}
-
+	trimOr := func(a, b string) string { return cmp.Or(strings.TrimSpace(a), strings.TrimSpace(b)) }
 	var b strings.Builder
 	written := 0
 	for _, it := range items {
-		title := strings.Join(strings.Fields(it.Title), " ")
-		body := strings.Join(strings.Fields(cmp.Or(strings.TrimSpace(it.Content), strings.TrimSpace(it.Snippet))), " ")
-		link := cmp.Or(strings.TrimSpace(it.Link), strings.TrimSpace(it.URL))
+		title, body := strings.Join(strings.Fields(it.Title), " "), util.ClipSingleLine(trimOr(it.Content, it.Snippet), 280)
 		if title == "" && body == "" {
 			continue
 		}
 		written++
-		meta := slices.DeleteFunc([]string{
-			cmp.Or(strings.TrimSpace(it.Media), strings.TrimSpace(it.Source)),
-			cmp.Or(strings.TrimSpace(it.PublishDate), strings.TrimSpace(it.Date)),
-		}, func(s string) bool { return s == "" })
 		fmt.Fprintf(&b, "%d. %s", written, title)
-		if len(meta) > 0 {
+		if meta := slices.DeleteFunc([]string{trimOr(it.Media, it.Source), trimOr(it.PublishDate, it.Date)}, func(s string) bool { return s == "" }); len(meta) > 0 {
 			fmt.Fprintf(&b, " (%s)", strings.Join(meta, " | "))
 		}
 		b.WriteByte('\n')
 		if body != "" {
-			b.WriteString(util.ClipRunes(body, 280) + "\n")
+			b.WriteString(body + "\n")
 		}
-		if link != "" && !isOpaqueSearchRedirect(link) && len(link) <= 180 {
+		if link := trimOr(it.Link, it.URL); link != "" && len(link) <= 180 &&
+			!util.ContainsAny(strings.ToLower(link), "google.com/goto?", "google.com/url?", "baidu.com/link?url=", "bing.com/ck/a?") {
 			b.WriteString(link + "\n")
 		}
 	}
-	if written == 0 {
-		return raw
-	}
-	return strings.TrimSpace(b.String())
-}
-
-func isOpaqueSearchRedirect(u string) bool {
-	return util.ContainsAny(strings.ToLower(strings.TrimSpace(u)),
-		"google.com/goto?", "google.com/url?", "baidu.com/link?url=", "bing.com/ck/a?")
+	return cmp.Or(strings.TrimSpace(b.String()), raw)
 }
 
 func (b *MCPBridge) connect(ctx context.Context, scfg config.MCPServerConfig) (*mcp.ClientSession, error) {
@@ -421,21 +351,22 @@ func (b *MCPBridge) connect(ctx context.Context, scfg config.MCPServerConfig) (*
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
 		return cli.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
-
 	case "streamable_http", "http", "":
 		if strings.TrimSpace(scfg.URL) == "" {
 			return nil, fmt.Errorf("mcp: http server %q missing url", scfg.Name)
 		}
-		var baseRT http.RoundTripper = http.DefaultTransport
-		if b.transport != nil {
-			baseRT = b.transport
-		}
+		base := cmp.Or[http.RoundTripper](b.transport, http.DefaultTransport)
 		httpCli := &http.Client{
-			Transport: &headerRoundTripper{base: baseRT, headers: scfg.Headers},
-			Timeout:   time.Duration(max(scfg.TimeoutSec, 30)) * time.Second,
+			Timeout: time.Duration(max(scfg.TimeoutSec, 30)) * time.Second,
+			Transport: rtFunc(func(req *http.Request) (*http.Response, error) {
+				clone := req.Clone(req.Context())
+				for k, v := range scfg.Headers {
+					clone.Header.Set(k, v)
+				}
+				return base.RoundTrip(clone)
+			}),
 		}
 		return cli.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: scfg.URL, HTTPClient: httpCli, DisableStandaloneSSE: true}, nil)
-
 	default:
 		return nil, fmt.Errorf("mcp: unsupported transport %q", scfg.Transport)
 	}
@@ -445,55 +376,19 @@ func (b *MCPBridge) connect(ctx context.Context, scfg config.MCPServerConfig) (*
 func (b *MCPBridge) Probe(ctx context.Context, servers []config.MCPServerConfig) map[string]error {
 	results := make(map[string]error, len(servers))
 	var resMu sync.Mutex
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(4)
-	for _, scfg := range servers {
-		if strings.TrimSpace(scfg.Name) == "" {
-			continue
+	forEachServer(ctx, servers, func(gctx context.Context, _ int, scfg config.MCPServerConfig) {
+		pctx, cancel := context.WithTimeout(gctx, 8*time.Second)
+		defer cancel()
+		sess, err := b.connect(pctx, scfg)
+		if err == nil {
+			_, err = sess.ListTools(pctx, &mcp.ListToolsParams{})
+			_ = sess.Close()
 		}
-		g.Go(func() error {
-			pctx, cancel := context.WithTimeout(gctx, 8*time.Second)
-			defer cancel()
-			sess, err := b.connect(pctx, scfg)
-			if err == nil {
-				_, err = sess.ListTools(pctx, &mcp.ListToolsParams{})
-				_ = sess.Close()
-			}
-			resMu.Lock()
-			results[scfg.Name] = err
-			resMu.Unlock()
-			return nil
-		})
-	}
-	_ = g.Wait()
+		resMu.Lock()
+		results[scfg.Name] = err
+		resMu.Unlock()
+	})
 	return results
-}
-
-// Close cleanly closes all active MCP client sessions.
-func (b *MCPBridge) Close() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, conn := range b.servers {
-		conn.mu.Lock()
-		if conn.session != nil {
-			conn.session.releaseOrDetach(true)
-			conn.session = nil
-		}
-		conn.mu.Unlock()
-	}
-}
-
-type headerRoundTripper struct {
-	base    http.RoundTripper
-	headers map[string]string
-}
-
-func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	clone := req.Clone(req.Context())
-	for k, v := range h.headers {
-		clone.Header.Set(k, v)
-	}
-	return h.base.RoundTrip(clone)
 }
 
 func sanitizeToolPart(s string) string {

@@ -2,7 +2,8 @@
 """Lightweight HTTP sidecar for social media extraction and bounded media fetch."""
 from __future__ import annotations
 
-import concurrent.futures as cf, gzip, hashlib, html, http.server, json, os, re, threading, time, urllib.error, urllib.parse as up, urllib.request as ur, zlib
+import concurrent.futures as cf, gzip, hashlib, html, http.server, json, os, re, threading, time, zlib
+import urllib.error, urllib.parse as up, urllib.request as ur
 from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any
@@ -17,10 +18,7 @@ MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/
 BOT_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 BILI_REF = {"Referer": "https://www.bilibili.com/"}
 DEFAULT_MAX_MEDIA_BYTES, LOOPBACK = 20 << 20, {"127.0.0.1", "localhost", "::1"}
-WBI_MIXIN_TAB = (
-    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
-    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
-)
+WBI_MIXIN_TAB = (46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13)
 SHORTENERS = {"b23.tv", "bili2233.cn", "v.douyin.com", "xhslink.com", "xhslink.cn", "v.kuaishou.com"}
 LOW_REPLIES = {"第一", "沙发", "前排", "热乎", "热乎的", "打卡", "来了", "围观", "好耶", "666", "草", "哈哈", "哈哈哈"}
 BLOCKED_TITLES = ("登录", "验证码", "安全验证", "访问受限", "just a moment", "attention required", "access denied", "page not found", "404")
@@ -30,130 +28,110 @@ PLATFORM_HOSTS = (
     ("kuaishou", ("kuaishou.com", "chenzhongtech.com")), ("netease", ("music.163.com",)),
     ("twitter", ("x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com")),
 )
-RE_BVID, RE_TS_LINE, RE_EMOTE = re.compile(r"BV[0-9A-Za-z]{10}"), re.compile(r"\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]"), re.compile(r"\[[^\[\]]{1,12}\]")
-RE_XHS_TOPIC, RE_JS_UNDEF = re.compile(r"\[话题\]#?"), re.compile(r'"(?:\\.|[^"\\])*"|(?<![\w$])undefined(?![\w$])')
+RE_BVID, RE_TS_LINE = re.compile(r"BV[0-9A-Za-z]{10}"), re.compile(r"\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]")
+RE_EMOTE, RE_XHS_TOPIC = re.compile(r"\[[^\[\]]{1,12}\]"), re.compile(r"\[话题\]#?")
+RE_JS_UNDEF = re.compile(r'"(?:\\.|[^"\\])*"|(?<![\w$])undefined(?![\w$])')
 RE_BR, RE_TAGS = re.compile(r"(?i)<br\s*/?>"), re.compile(r"<[^>]+>")
+_RESULT_DEFAULTS: dict[str, Any] = {
+    "platform": "", "url": "", "canonical_url": "", "title": "", "author": "", "summary": "", "raw_text": "",
+    "stats": "", "published_at": "", "duration_sec": 0, "cover_url": "", "cover_headers": {}, "images": [],
+    "video": None, "audio": None, "bvid": "", "cid": 0, "has_subtitles": False, "repost_author": "",
+    "repost_text": "", "ai_summary": "", "pinned_comment": "", "top_comments": "", "argue_msg": "",
+}
 
 class UnsupportedError(Exception): pass
 class UpstreamError(Exception): pass
 class MediaTooLargeError(Exception): pass
 class _NoRedirect(ur.HTTPRedirectHandler):
-    redirect_request = lambda *_: None
+    def redirect_request(self, *_: Any) -> None: return None
 
-
-class _HTMLParser(HTMLParser):
+class _BodyHTML(HTMLParser):
     SKIP = {"script", "style", "noscript", "svg", "nav", "footer"}
     def __init__(self, ids: set[str], cls: set[str]):
-        super().__init__(convert_charrefs=True)
-        self.meta: dict[str, str] = {}
-        self.title, self.target, self._in_t, self._skip, self._hit, self._ids, self._cls = [], [], False, 0, 0, ids, cls
+        super().__init__(convert_charrefs=True); self.out, self._skip, self._hit, self._ids, self._cls = [], 0, 0, ids, cls
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        t, amap = tag.lower(), {k.lower(): (v or "") for k, v in attrs}
-        if t == "meta":
-            k, v = (amap.get("property") or amap.get("name") or "").strip().lower(), amap.get("content", "").strip()
-            if k and v and k not in self.meta: self.meta[k] = v
-            return
-        self._in_t = self._in_t or t == "title"
+        t, a = tag.lower(), {k.lower(): (v or "") for k, v in attrs}
         if t in self.SKIP: self._skip += 1
         elif self._hit: self._hit += 1
-        elif amap.get("id", "") in self._ids or (set(amap.get("class", "").split()) & self._cls): self._hit = 1
+        elif a.get("id", "") in self._ids or (set(a.get("class", "").split()) & self._cls): self._hit = 1
     def handle_endtag(self, tag: str) -> None:
-        t = tag.lower()
-        if t == "title": self._in_t = False
-        if t in self.SKIP and self._skip: self._skip -= 1
+        if tag.lower() in self.SKIP and self._skip: self._skip -= 1
         elif self._hit: self._hit -= 1
     def handle_data(self, data: str) -> None:
-        if self._in_t: self.title.append(data)
-        if self._hit and not self._skip: self.target.append(data)
-
-
+        if self._hit and not self._skip: self.out.append(data)
 def parse_html(s: str, ids: set[str] | None = None, cls: set[str] | None = None) -> tuple[dict[str, str], str, str]:
-    p = _HTMLParser(ids or set(), cls or set()); p.feed(s)
-    return p.meta, collapse("".join(p.title)), collapse(" ".join(p.target))
-
+    meta: dict[str, str] = {}
+    for tag in re.findall(r"(?is)<meta\b([^>]+)>", s):
+        a = {k.lower(): html.unescape(v or w or "") for k, v, w in re.findall(r'([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', tag)}
+        if (k := (a.get("property") or a.get("name") or "").strip().lower()) and (v := a.get("content", "").strip()): meta.setdefault(k, v)
+    title = collapse(html.unescape(m.group(1))) if (m := re.search(r"(?is)<title[^>]*>(.*?)</title>", s)) else ""
+    if not ids and not cls: return meta, title, ""
+    p = _BodyHTML(ids or set(), cls or set()); p.feed(s)
+    return meta, title, collapse(" ".join(p.out))
 def dig(obj: Any, *keys: str, default: Any = None) -> Any:
     for k in keys:
         if not isinstance(obj, dict) or (obj := obj.get(k)) is None: return default
     return obj
 
 def collapse(s: str) -> str: return " ".join((s or "").replace("图片加载中", " ").split())
-def clip(s: str, n: int) -> str: s = (s or "").strip(); return s if len(s) <= n else s[: max(0, n - 1)].rstrip() + "…"
+def clip(s: str, n: int) -> str: return s if len(s := (s or "").strip()) <= n else s[: max(0, n - 1)].rstrip() + "…"
 def first(*vals: Any) -> str: return next((v.strip() for v in vals if isinstance(v, str) and v.strip()), "")
 def strip_html(raw: str) -> str: return html.unescape(RE_TAGS.sub("", RE_BR.sub("\n", raw))).strip() if raw and raw.strip() else ""
 def raw_doc(*lines: str) -> str: return "\n".join(x for x in lines if x).strip()
 def img_obj(url: str, hdrs: dict[str, str] | None = None, w: Any = 0, h: Any = 0) -> dict[str, Any]: return {"url": url, "width": int(w or 0), "height": int(h or 0), "headers": dict(hdrs or {})}
 def vid_obj(url: str, hdrs: dict[str, str] | None = None, dur: Any = 0, w: Any = 0, h: Any = 0) -> dict[str, Any]: return {"url": url, "duration_sec": int(dur or 0), "width": int(w or 0), "height": int(h or 0), "headers": dict(hdrs or {})}
 def replace_js_undefined(s: str) -> str: return RE_JS_UNDEF.sub(lambda m: m.group(0) if m.group(0)[0] == '"' else "null", s) if "undefined" in s else s
-def derive_wbi_mixin_key(ik: str, sk: str) -> str: o = ik + sk; return "".join(o[i] for i in WBI_MIXIN_TAB[:32] if i < len(o))
+def derive_wbi_mixin_key(ik: str, sk: str) -> str: return "".join((ik + sk)[i] for i in WBI_MIXIN_TAB if i < len(ik) + len(sk))
 def extract_wbi_stem(u: str) -> str: return (up.urlparse((u or "").strip()).path or u).rsplit("/", 1)[-1].rsplit(".", 1)[0].strip()
-def fmt_dur(sec: int) -> str: h, r = divmod(max(0, int(sec or 0)), 3600); m, s = divmod(r, 60); return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
-def ts_date(ts: Any) -> str: n = int(ts or 0); return datetime.fromtimestamp(n // 1000 if n > 1e12 else n).strftime("%Y-%m-%d") if n > 0 else ""
+def ts_date(ts: Any) -> str: return datetime.fromtimestamp(n // 1000 if n > 1e12 else n).strftime("%Y-%m-%d") if (n := int(ts or 0)) > 0 else ""
+def fmt_dur(sec: int) -> str: h, r = divmod(max(0, int(sec or 0)), 3600); return f"{h}:{r // 60:02d}:{r % 60:02d}" if h else f"{r // 60:02d}:{r % 60:02d}"
 def merge_bili_cookie(uc: str, gc: str) -> str: uc, gc = (uc or "").strip(), (gc or "").strip(); return (uc or gc) if (not uc or not gc or "buvid3=" in uc.lower()) else f"{uc.rstrip('; ')}; {gc}"
 def detect_platform(raw_url: str) -> str: h = (up.urlparse(raw_url).hostname or "").lower(); return next((p for p, ds in PLATFORM_HOSTS if any(h == d or h.endswith("." + d) for d in ds)), "")
+def fmt_num(n: int, cn: bool = True) -> str: n = int(n or 0); return (f"{n/1e8:.1f}亿" if n >= 1e8 else f"{n/1e4:.1f}万" if n >= 1e4 else str(n)) if cn else (f"{n/1e6:.1f}M" if n >= 1e6 else f"{n/1e3:.1f}k" if n >= 1e3 else str(n))
+def pick_img(urls: list[str]) -> str: normed = [u for r in (urls or []) if (u := norm_https(r))]; return next((u for u in normed if ".heic" not in u.lower() and any(e in u.lower() for e in (".jpg", ".jpeg", ".png", ".webp"))), normed[0] if normed else "")
 
-def fmt_num(n: int, cn: bool = True) -> str:
-    n = int(n or 0)
-    return (f"{n/1e8:.1f}亿" if n >= 1e8 else f"{n/1e4:.1f}万" if n >= 1e4 else str(n)) if cn else (f"{n/1e6:.1f}M" if n >= 1e6 else f"{n/1e3:.1f}k" if n >= 1e3 else str(n))
-
+def collect_imgs(items: Any, fn: Any, hdr: dict[str, str] | None = None, bili: bool = False) -> list[dict[str, Any]]:
+    out, seen = [], set()
+    for x in items or []:
+        u, w, h = fn(x)
+        if (us := norm_https(u, bili)) and us not in seen and len(out) < 9: seen.add(us); out.append(img_obj(us, hdr, w, h))
+    return out
 def fmt_stats(counts: list[tuple[Any, str]], *prefix: str, cn: bool = True) -> str:
     segs = [p for p in prefix if p]
     for val, suf in counts:
         if isinstance(val, (int, float)) and val > 0: segs.append(f"{fmt_num(int(val), cn)}{suf}")
         elif isinstance(val, str) and (s := val.strip()) and s != "0": segs.append((fmt_num(int(s), cn) if s.isdigit() else s) + suf)
     return " · ".join(segs)
-
 def norm_https(raw: str, bili_only: bool = False) -> str:
     s = (raw or "").strip()
     if s.startswith("//"): return "https:" + s
-    if s.startswith("http://") and (h := (up.urlparse(s).hostname or "").lower()) not in LOOPBACK and (not bili_only or h.endswith((".hdslb.com", ".bilibili.com"))):
-        return "https://" + s[7:]
-    return s
-
+    return "https://" + s[7:] if s.startswith("http://") and (h := (up.urlparse(s).hostname or "").lower()) not in LOOPBACK and (not bili_only or h.endswith((".hdslb.com", ".bilibili.com"))) else s
 def extract_js_json(html_str: str, marker: str) -> dict[str, Any] | None:
-    if (idx := html_str.find(marker)) < 0 or (eq := html_str.find("=", idx + len(marker), idx + len(marker) + 36)) < 0 or (start := html_str.find("{", eq + 1, eq + 68)) < 0:
-        return None
-    end = html_str.find("</script", start)
-    try:
-        obj, _ = json.JSONDecoder().raw_decode(replace_js_undefined(html_str[start:] if end < 0 else html_str[start:end]))
-        return obj if isinstance(obj, dict) else None
+    if (i := html_str.find(marker)) < 0 or (eq := html_str.find("=", i + len(marker), i + len(marker) + 36)) < 0 or (st := html_str.find("{", eq + 1, eq + 68)) < 0: return None
+    end = html_str.find("</script", st)
+    try: obj, _ = json.JSONDecoder().raw_decode(replace_js_undefined(html_str[st:] if end < 0 else html_str[st:end])); return obj if isinstance(obj, dict) else None
     except Exception: return None
-
-def pick_img(urls: list[str]) -> str:
-    normed = [u for r in (urls or []) if (u := norm_https(r))]
-    return next((u for u in normed if ".heic" not in u.lower() and any(e in u.lower() for e in (".jpg", ".jpeg", ".png", ".webp"))), normed[0] if normed else "")
-
 def sign_wbi_params(params: dict[str, Any], mixin_key: str, now_ts: int | None = None) -> str:
     if not mixin_key: return up.urlencode(params)
     cleaned = {k: re.sub(r"[!'()*]", "", str(v)) for k, v in params.items() if v is not None} | {"wts": str(int(time.time() if now_ts is None else now_ts))}
     q = "&".join(f"{up.quote(k, safe='-_.~')}={up.quote(cleaned[k], safe='-_.~')}" for k in sorted(cleaned))
     return f"{q}&w_rid={hashlib.md5((q + mixin_key).encode()).hexdigest()}"
-
 def make_result(platform: str, url: str, **kw: Any) -> dict[str, Any]:
-    res: dict[str, Any] = {
-        "platform": platform, "url": url, "canonical_url": url, "title": "", "author": "", "summary": "", "raw_text": "",
-        "stats": "", "published_at": "", "duration_sec": 0, "cover_url": "", "cover_headers": {}, "images": [], "video": None,
-        "audio": None, "bvid": "", "cid": 0, "has_subtitles": False, "repost_author": "", "repost_text": "",
-        "ai_summary": "", "pinned_comment": "", "top_comments": "", "argue_msg": "",
-    }
-    res.update({k: v for k, v in kw.items() if k in res and v is not None})
+    res = _RESULT_DEFAULTS | {"platform": platform, "url": url, "canonical_url": url, "cover_headers": {}, "images": []} | {k: v for k, v in kw.items() if k in _RESULT_DEFAULTS and v is not None}
     res["canonical_url"], res["duration_sec"], res["cid"], res["has_subtitles"] = res["canonical_url"] or url, int(res["duration_sec"] or 0), int(res["cid"] or 0), bool(res["has_subtitles"])
     return res
-
 def _opener(url: str, proxy: str, follow: bool = True) -> ur.OpenerDirector:
-    proxies = {"http": proxy, "https": proxy} if proxy and (up.urlparse(url).hostname or "").lower() not in LOOPBACK else {}
-    return ur.build_opener(ur.ProxyHandler(proxies), *([] if follow else [_NoRedirect()]))
-
+    return ur.build_opener(ur.ProxyHandler({"http": proxy, "https": proxy} if proxy and (up.urlparse(url).hostname or "").lower() not in LOOPBACK else {}), *([] if follow else [_NoRedirect()]))
 def http_fetch(url: str, headers: dict[str, str] | None = None, timeout: float = 12.0, max_bytes: int = 4 << 20, proxy_url: str = "", binary: bool = False) -> tuple[bytes, dict[str, str], int]:
     hdrs = {"User-Agent": BROWSER_UA, "Accept-Language": "zh-CN,zh;q=0.9"} | ({} if binary else {"Accept-Encoding": "gzip, deflate"})
-    if headers:
-        lmap = {k.lower(): k for k in hdrs}
-        for k, v in headers.items():
-            if v is not None: hdrs.pop(lmap.pop(k.lower(), ""), None); hdrs[k], lmap[k.lower()] = v, k
+    for k, v in (headers or {}).items():
+        if v is not None:
+            for ek in [ek for ek in hdrs if ek.lower() == k.lower()]: hdrs.pop(ek)
+            hdrs[k] = v
     try:
         with _opener(url, proxy_url).open(ur.Request(url, headers=hdrs, method="GET"), timeout=timeout) as resp:
-            rh = {k.lower(): v for k, v in resp.headers.items()}
+            rh, buf = {k.lower(): v for k, v in resp.headers.items()}, bytearray()
             if (cl := rh.get("content-length", "").strip()).isdigit() and int(cl) > max_bytes: raise MediaTooLargeError("media exceeds max_bytes")
-            buf = bytearray()
             while chunk := resp.read(min(65536, max_bytes + 1 - len(buf))):
                 buf.extend(chunk)
                 if len(buf) > max_bytes: raise MediaTooLargeError("media exceeds max_bytes")
@@ -164,22 +142,11 @@ def http_fetch(url: str, headers: dict[str, str] | None = None, timeout: float =
     except MediaTooLargeError: raise
     except urllib.error.HTTPError as exc: code = exc.code; exc.close(); raise UpstreamError(f"HTTP {code} for {url}") from exc
     except Exception as exc: raise UpstreamError(str(exc)) from exc
-
-def fetch_json(url: str, hdrs: dict[str, str] | None = None, timeout: float = 12.0, max_b: int = 2 << 20, proxy: str = "") -> dict[str, Any]:
-    return json.loads(http_fetch(url, hdrs, timeout, max_b, proxy)[0])
-
-def fetch_html(url: str, hdrs: dict[str, str] | None = None, timeout: float = 12.0, max_b: int = 4 << 20, proxy: str = "") -> str:
-    body, rh, _ = http_fetch(url, hdrs, timeout, max_b, proxy)
-    m = re.search(r"charset=([^\s;]+)", rh.get("content-type", ""), re.I)
-    try: return body.decode(m.group(1).strip("\"'") if m else "utf-8", errors="replace")
-    except LookupError: return body.decode("utf-8", errors="replace")
-
 def expand_short_url(raw_url: str, timeout: float = 6.0, proxy: str = "") -> str:
     cur = raw_url
     for _ in range(5):
         u = up.urlparse(cur); host = (u.hostname or "").lower()
-        if host in {"b23.tv", "bili2233.cn"} and (m := RE_BVID.search(u.path)):
-            return f"https://www.bilibili.com/video/{m.group(0)}" + (f"?{u.query}" if u.query else "")
+        if host in {"b23.tv", "bili2233.cn"} and (m := RE_BVID.search(u.path)): return f"https://www.bilibili.com/video/{m.group(0)}" + (f"?{u.query}" if u.query else "")
         if host not in SHORTENERS: return cur
         try:
             with _opener(cur, proxy, follow=False).open(ur.Request(cur, headers={"User-Agent": MOBILE_UA}), timeout=timeout) as resp: loc = resp.headers.get("Location")
@@ -188,6 +155,17 @@ def expand_short_url(raw_url: str, timeout: float = 6.0, proxy: str = "") -> str
         if not loc: return cur
         cur = up.urljoin(cur, loc)
     return cur
+class _Ctx:
+    __slots__ = ("to", "proxy", "cookies")
+    def __init__(self, to: float = 12.0, proxy: str = "", cookies: dict[str, str] | None = None): self.to, self.proxy, self.cookies = to, proxy, cookies or {}
+    def ck(self, plat: str) -> str: return (self.cookies.get(plat) or "").strip()
+    def hdr(self, base: dict[str, str], plat: str = "", ck: str = "") -> dict[str, str]: c = ck.strip() if ck else (self.ck(plat) if plat else ""); return base | ({"Cookie": c} if c else {})
+    def json(self, url: str, hdrs: dict[str, str] | None = None, to: float | None = None, mb: int = 2 << 20) -> dict[str, Any]: return json.loads(http_fetch(url, hdrs, min(self.to, to) if to else self.to, mb, self.proxy)[0])
+    def html(self, url: str, hdrs: dict[str, str] | None = None, to: float | None = None, mb: int = 4 << 20) -> str:
+        b, rh, _ = http_fetch(url, hdrs, min(self.to, to) if to else self.to, mb, self.proxy)
+        m = re.search(r"charset=([^\s;]+)", rh.get("content-type", ""), re.I)
+        try: return b.decode(m.group(1).strip("\"'") if m else "utf-8", errors="replace")
+        except LookupError: return b.decode("utf-8", errors="replace")
 
 
 class Extractor:
@@ -195,112 +173,91 @@ class Extractor:
         self.bili_api, self.bili_web, self.bili_live_api = "https://api.bilibili.com", "https://www.bilibili.com", "https://api.live.bilibili.com"
         self.douyin_share, self.weibo_mobile, self.netease_api = "https://www.iesdouyin.com", "https://m.weibo.cn", "https://music.163.com"
         self.twitter_api, self.twitter_fallback = "https://api.fxtwitter.com", "https://api.vxtwitter.com"
-        self._lock, self._wbi, self._buvid = threading.Lock(), ("", 0.0, 0.0), ("", 0.0, 0.0)
+        self._lock, self._cache = threading.Lock(), {"wbi": ("", 0.0, 0.0), "buvid": ("", 0.0, 0.0)}
 
-    def _ensure_bili_session(self, hdrs: dict[str, str], timeout: float, proxy: str) -> tuple[str, str]:
+    def _bili_session(self, hdrs: dict[str, str], c: _Ctx) -> tuple[str, str]:
         now = time.time()
         with self._lock:
-            nw, nb = (not self._wbi[0] or now > self._wbi[1]) and now > self._wbi[2], (not self._buvid[0] or now > self._buvid[1]) and now > self._buvid[2]
-            if not nw and not nb: return self._wbi[0], self._buvid[0]
-        def _wbi() -> str:
-            img = dig(fetch_json(f"{self.bili_api}/x/web-interface/nav", hdrs, min(timeout, 3.0), 512 << 10, proxy), "data", "wbi_img") or {}
-            ik, sk = extract_wbi_stem(img.get("img_url", "")), extract_wbi_stem(img.get("sub_url", ""))
-            return derive_wbi_mixin_key(ik, sk) if ik and sk else ""
-        def _spi() -> str:
-            d = fetch_json(f"{self.bili_api}/x/frontend/finger/spi", hdrs, min(timeout, 3.0), 256 << 10, proxy)
+            need = [k for k, (v, exp, retry) in self._cache.items() if (not v or now > exp) and now > retry]
+            if not need: return self._cache["wbi"][0], self._cache["buvid"][0]
+        def _fetch(k: str) -> str:
+            if k == "wbi":
+                img = dig(c.json(f"{self.bili_api}/x/web-interface/nav", hdrs, 3.0, 512 << 10), "data", "wbi_img") or {}
+                ik, sk = extract_wbi_stem(img.get("img_url", "")), extract_wbi_stem(img.get("sub_url", ""))
+                return derive_wbi_mixin_key(ik, sk) if ik and sk else ""
+            d = c.json(f"{self.bili_api}/x/frontend/finger/spi", hdrs, 3.0, 256 << 10)
             b3, b4 = (dig(d, "data", "b_3") or "").strip(), (dig(d, "data", "b_4") or "").strip()
             return (f"buvid3={b3}; buvid4={b4}" if b4 else f"buvid3={b3}") if d.get("code") == 0 and b3 else ""
         with cf.ThreadPoolExecutor(max_workers=2) as pool:
-            jobs = [("_wbi", pool.submit(_wbi) if nw else None, 43200, 120), ("_buvid", pool.submit(_spi) if nb else None, 86400, 300)]
-            now2 = time.time()
-            for attr, fut, ttl, fttl in jobs:
-                if not fut: continue
+            futs, now2 = {k: pool.submit(_fetch, k) for k in need}, time.time()
+            for k, fut in futs.items():
                 try: val = fut.result()
                 except Exception: val = ""
-                with self._lock:
-                    cur = getattr(self, attr); setattr(self, attr, (val, now2 + ttl, 0.0) if val else (cur[0], cur[1], now2 + fttl))
-        with self._lock: return self._wbi[0], self._buvid[0]
-
-    def _bili_wbi_data(self, wbi_path: str, fb_url: str, params: dict[str, Any], mk: str, hdrs: dict[str, str], timeout: float, proxy: str) -> dict[str, Any] | None:
+                ttl, fttl = (43200, 120) if k == "wbi" else (86400, 300)
+                with self._lock: cur = self._cache[k]; self._cache[k] = (val, now2 + ttl, 0.0) if val else (cur[0], cur[1], now2 + fttl)
+        with self._lock: return self._cache["wbi"][0], self._cache["buvid"][0]
+    def _bili_wbi(self, wbi_path: str, fb_url: str, params: dict[str, Any], mk: str, hdrs: dict[str, str], c: _Ctx, to: float | None = None) -> dict[str, Any] | None:
         for u in ([f"{self.bili_api}{wbi_path}?{sign_wbi_params(params, mk)}"] if mk else []) + [fb_url]:
             try:
-                if (j := fetch_json(u, hdrs, timeout, 1 << 20, proxy)).get("code") == 0: return j.get("data") or {}
+                if (j := c.json(u, hdrs, to, 1 << 20)).get("code") == 0: return j.get("data") or {}
             except Exception: pass
         return None
-
     def extract(self, req: dict[str, Any]) -> dict[str, Any]:
         orig = (req.get("url") or "").strip()
         if not orig.startswith(("http://", "https://")): raise UnsupportedError("invalid or empty url")
-        timeout, deep = float(req.get("timeout_sec") or 12.0), bool(req.get("deep", True))
-        cookies = req.get("cookies") if isinstance(req.get("cookies"), dict) else {}
-        proxy, tw_base = (req.get("proxy_url") or "").strip(), (req.get("twitter_api_base") or "").strip()
-        target = expand_short_url(orig, min(timeout, 6.0), proxy)
+        c = _Ctx(float(req.get("timeout_sec") or 12.0), (req.get("proxy_url") or "").strip(), req.get("cookies") if isinstance(req.get("cookies"), dict) else {})
+        target = expand_short_url(orig, min(c.to, 6.0), c.proxy)
         plat = (req.get("platform") or "").strip().lower() or detect_platform(orig) or detect_platform(target)
-        handlers = {
-            "bilibili": lambda: self._extract_bilibili(orig, target, deep, cookies.get("bilibili", ""), timeout, proxy),
-            "douyin": lambda: self._extract_douyin(orig, target, cookies.get("douyin", ""), timeout, proxy),
-            "xiaohongshu": lambda: self._extract_xiaohongshu(orig, target, cookies.get("xiaohongshu", ""), timeout, proxy),
-            "weibo": lambda: self._extract_weibo(orig, target, cookies.get("weibo", ""), timeout, proxy),
-            "kuaishou": lambda: self._extract_kuaishou(orig, target, cookies.get("kuaishou", ""), timeout, proxy),
-            "netease": lambda: self._extract_netease(orig, target, timeout, proxy),
-            "twitter": lambda: self._extract_twitter(orig, target, tw_base or self.twitter_api, timeout, proxy),
-        }
+        fn = getattr(self, f"_extract_{plat}", None) if plat in {"bilibili", "douyin", "xiaohongshu", "weibo", "kuaishou", "netease", "twitter"} else None
         err: Exception | None = None
-        if fn := handlers.get(plat):
-            try: return fn()
+        if fn:
+            try: return fn(orig, target, c, req)
             except Exception as exc: err = exc
         if yt_dlp is not None:
-            try: return self._extract_ytdlp(orig, target, plat or "generic", cookies.get(plat, ""), timeout, proxy)
+            try: return self._extract_ytdlp(orig, target, plat or "generic", c)
             except Exception as yexc: err = err or (yexc if fn else UnsupportedError(str(yexc)))
-        raise err if err is not None else UnsupportedError(f"unsupported platform: {plat or 'unknown'}")
+        raise err or UnsupportedError(f"unsupported platform: {plat or 'unknown'}")
 
     # --- Bilibili ---
-
-    def _extract_bilibili(self, orig: str, target: str, deep: bool, ck: str, timeout: float, proxy: str) -> dict[str, Any]:
-        u = up.urlparse(target); host = (u.hostname or "").lower()
-        hdr = BILI_REF | {"Origin": "https://www.bilibili.com"} | ({"Cookie": ck.strip()} if ck.strip() else {})
-        if host == "live.bilibili.com" and (m := re.match(r"^/(?:blanc/|h5/)?(\d+)(?:/|$)", u.path)): return self._bili_live(orig, m.group(1), hdr, timeout, proxy)
-        if m := re.search(r"(?i)/bangumi/play/(ep|ss)(\d+)", u.path): return self._bili_bangumi(orig, m.group(1).lower(), m.group(2), hdr, timeout, proxy)
-        bv = RE_BVID.search(target); av = None if bv else re.search(r"(?i)(?:^|/)av(\d+)(?:$|[/?#])", u.path)
+    def _extract_bilibili(self, orig: str, target: str, c: _Ctx, req: dict[str, Any]) -> dict[str, Any]:
+        deep = bool(req.get("deep", True))
+        u = up.urlparse(target); host, hdr = (u.hostname or "").lower(), c.hdr(BILI_REF | {"Origin": "https://www.bilibili.com"}, "bilibili")
+        if host == "live.bilibili.com" and (m := re.match(r"^/(?:blanc/|h5/)?(\d+)(?:/|$)", u.path)): return self._bili_live(orig, m.group(1), hdr, c)
+        if m := re.search(r"(?i)/bangumi/play/(ep|ss)(\d+)", u.path): return self._bili_bangumi(orig, m.group(1).lower(), m.group(2), hdr, c)
+        bv, av = RE_BVID.search(target), re.search(r"(?i)(?:^|/)av(\d+)(?:$|[/?#])", u.path)
         if bv or av:
-            q = up.parse_qs(u.query); pr = (q.get("p") or [""])[0]
-            return self._bili_video(orig, bv.group(0) if bv else "", av.group(1) if av else "", int(pr) if pr.isdigit() and int(pr) >= 1 else 1, self._bili_start_sec(q), deep, hdr, ck, timeout, proxy)
-        if (host == "t.bilibili.com" or "/opus/" in u.path.lower()) and (m := re.search(r"/(?:opus/)?(\d{15,})", u.path)): return self._bili_opus(orig, m.group(1), hdr, ck, timeout, proxy)
-        if m := re.search(r"(?i)/read/cv(\d+)", u.path): return self._bili_article(orig, m.group(1), hdr, timeout, proxy)
+            q = up.parse_qs(u.query); pr, t, sp = (q.get("p") or [""])[0], (q.get("t") or [""])[0].strip(), (q.get("start_progress") or [""])[0].strip()
+            start = int(sp) // 1000 if sp.isdigit() and int(sp) >= 1000 else 0
+            if t:
+                try: start = max(0, int(float(t)))
+                except ValueError:
+                    if (m := re.match(r"(?i)^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$", t)) and any(m.groups()):
+                        start = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+            return self._bili_video(orig, bv.group(0) if bv else "", "" if bv else av.group(1), int(pr) if pr.isdigit() and int(pr) >= 1 else 1, start, deep, hdr, c)
+        if (host == "t.bilibili.com" or "/opus/" in u.path.lower()) and (m := re.search(r"/(?:opus/)?(\d{15,})", u.path)): return self._bili_opus(orig, m.group(1), hdr, c)
+        if m := re.search(r"(?i)/read/cv(\d+)", u.path): return self._bili_article(orig, m.group(1), hdr, c)
         raise UnsupportedError("unsupported bilibili url")
-
-    @staticmethod
-    def _bili_start_sec(q: dict[str, list[str]]) -> int:
-        if t := (q.get("t") or [""])[0].strip():
-            try: return max(0, int(float(t)))
-            except ValueError:
-                if (m := re.match(r"(?i)^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$", t)) and any(m.groups()):
-                    return int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
-        sp = (q.get("start_progress") or [""])[0].strip()
-        return int(sp) // 1000 if sp.isdigit() and int(sp) >= 1000 else 0
-
-    def _bili_video(self, orig: str, bvid: str, aid: str, page: int, start: int, deep: bool, base_hdr: dict[str, str], user_ck: str, timeout: float, proxy: str) -> dict[str, Any]:
+    def _bili_video(self, orig: str, bvid: str, aid: str, page: int, start: int, deep: bool, base_hdr: dict[str, str], c: _Ctx) -> dict[str, Any]:
         qp = f"bvid={up.quote(bvid)}" if bvid else f"aid={up.quote(aid)}"
         with cf.ThreadPoolExecutor(max_workers=2) as pool:
-            fv, fs = pool.submit(fetch_json, f"{self.bili_api}/x/web-interface/view?{qp}", base_hdr, timeout, 2 << 20, proxy), pool.submit(self._ensure_bili_session, base_hdr, timeout, proxy)
+            fv, fs = pool.submit(c.json, f"{self.bili_api}/x/web-interface/view?{qp}", base_hdr), pool.submit(self._bili_session, base_hdr, c)
             view, (mk, gck) = fv.result(), fs.result()
         d = view.get("data") or {}
         if view.get("code") != 0 or not (d.get("title") or "").strip(): raise UpstreamError(f"bilibili view code={view.get('code')}")
-        hdr = base_hdr | ({"Cookie": m} if (m := merge_bili_cookie(user_ck, gck)) else {})
-        pages, cid, dur, part = d.get("pages") or [], int(d.get("cid") or 0), int(d.get("duration") or 0), ""
-        if 1 < page <= len(pages):
-            p = pages[page - 1]; cid, dur, part = int(p.get("cid") or cid), int(p.get("duration") or dur), (p.get("part") or "").strip()
+        hdr, pages = c.hdr(base_hdr, ck=merge_bili_cookie(c.ck("bilibili"), gck)), d.get("pages") or []
+        cid, dur, part = int(d.get("cid") or 0), int(d.get("duration") or 0), ""
+        if 1 < page <= len(pages): p = pages[page - 1]; cid, dur, part = int(p.get("cid") or cid), int(p.get("duration") or dur), (p.get("part") or "").strip()
         elif not cid and pages: cid = int(pages[0].get("cid") or 0)
         rbvid, raid = d.get("bvid") or bvid, int(d.get("aid") or 0)
         canon = (f"https://www.bilibili.com/video/{rbvid}" if rbvid else f"https://www.bilibili.com/video/av{raid}") + (f"?p={page}" if page > 1 else "")
         staff = [s["name"].strip() for s in (d.get("staff") or [])[:4] if (s.get("name") or "").strip()]
         author = (" / ".join(staff) + (f" 等{len(d['staff'])}人" if len(d.get("staff") or []) > 4 else "")) if len(staff) > 1 else (dig(d, "owner", "name") or "").strip()
-        st, pub, sub_t = d.get("stat") or {}, ts_date(d.get("pubdate")), min(timeout, 8.0 if deep else 3.2)
+        st, pub, sub_t = d.get("stat") or {}, ts_date(d.get("pubdate")), 8.0 if deep else 3.2
         stats = fmt_stats([(st.get("view"), "播放"), (st.get("danmaku"), "弹幕"), (st.get("like"), "赞"), (st.get("coin"), "币"), (st.get("favorite"), "藏")], d.get("tname", ""), f"时长 {fmt_dur(dur)}")
         with cf.ThreadPoolExecutor(max_workers=3) as pool:
-            fai = pool.submit(self._bili_ai, rbvid, cid, int(dig(d, "owner", "mid") or 0), mk, hdr, sub_t, proxy) if cid and rbvid and mk else None
-            fsub = pool.submit(self._bili_subtitles, rbvid, cid, mk, hdr, sub_t, proxy) if cid and rbvid else None
-            frep = pool.submit(self._bili_replies, raid, 5 if deep else 3, mk, hdr, sub_t, proxy) if raid else None
+            fai = pool.submit(self._bili_ai, rbvid, cid, int(dig(d, "owner", "mid") or 0), mk, hdr, c, sub_t) if cid and rbvid and mk else None
+            fsub = pool.submit(self._bili_subtitles, rbvid, cid, mk, hdr, c, sub_t) if cid and rbvid else None
+            frep = pool.submit(self._bili_replies, raid, 5 if deep else 3, mk, hdr, c, sub_t) if raid else None
             ai_sum, ai_out = fai.result() if fai else ("", "")
             vps, sub_plain, sub_ts, sub_lang = fsub.result() if fsub else ([], "", "", "")
             pinned, top_short, top_raw = frep.result() if frep else ("", [], [])
@@ -310,47 +267,39 @@ class Extractor:
         page_lines = "\n".join(f"  P{p['page']} ({fmt_dur(p.get('duration', 0))}): {p.get('part', '')}{' [CURRENT]' if p['page'] == page else ''}" for p in pages[:15])
         raw_text = raw_doc(
             f"Bilibili {rbvid}\nTitle: {title}\nUP: {author} | {stats}" + (f" | Published: {pub}" if pub else ""),
-            f"Collection: {dig(d, 'ugc_season', 'title').strip()}" if dig(d, "ugc_season", "title") else "",
-            f"Official Notice: {argue}" if argue else "", f"Description: {desc}" if desc else "", f"Author Note: {dyn}" if dyn else "",
-            f"Pages:\n{page_lines}" if len(pages) > 1 else "", ("Chapters:\n" + "\n".join(f"  - {v}" for v in vps)) if vps else "",
-            ("\nAI Summary:\n" + (f"  {ai_sum}\n" if ai_sum else "") + ai_out) if (ai_sum or ai_out) else "",
+            f"Collection: {dig(d, 'ugc_season', 'title').strip()}" if dig(d, "ugc_season", "title") else "", f"Official Notice: {argue}" if argue else "",
+            f"Description: {desc}" if desc else "", f"Author Note: {dyn}" if dyn else "", f"Pages:\n{page_lines}" if len(pages) > 1 else "",
+            ("Chapters:\n" + "\n".join(f"  - {v}" for v in vps)) if vps else "", ("\nAI Summary:\n" + (f"  {ai_sum}\n" if ai_sum else "") + ai_out) if (ai_sum or ai_out) else "",
             f"\nUP Pinned Comment:\n  {pinned}" if pinned else "", ("\nTop Comments:\n" + "\n".join(f"  - {x}" for x in top_raw)) if top_raw else "",
             f"\nSubtitles{f' ({sub_lang})' if sub_lang else ''}:\n{clip(sub_ts, 24000)}" if sub_ts else "",
         )
         extra = [x for x in [f"字幕摘录: {clip(sub_plain, 260)}" if not ai_sum and sub_plain else "", f"UP置顶: {clip(pinned, 140)}" if pinned else ""] + top_short[:2] if x]
         summary = clip(ai_sum, 240) if ai_sum else " | ".join(x for x in [clip(desc or dyn, 220), collapse(clip(" ".join(extra), 240))] if x)
         if start > 0:
-            tag, win = fmt_dur(start), self._transcript_window(sub_ts, start)
-            note = f"[空降定位 {tag}] {clip(win, 240)}" if win else f"[空降定位 {tag}]"
-            summary = f"{note} | {summary}" if summary else note
+            ts_pairs = [(int(m.group(1)) * (3600 if m.group(3) else 60) + int(m.group(2)) * (60 if m.group(3) else 1) + int(m.group(3) or 0), ln.strip()) for ln in sub_ts.splitlines() if (m := RE_TS_LINE.search(ln))]
+            near = [s for sec, s in ts_pairs if max(0, start - 20) <= sec <= start + 90]
+            closest = min(ts_pairs, key=lambda p: abs(p[0] - start)) if ts_pairs else (1 << 30, "")
+            tag, win = fmt_dur(start), " ".join(near) if near else (closest[1] if abs(closest[0] - start) <= 120 else "")
+            summary = f"[空降定位 {tag}]{f' {clip(win, 240)}' if win else ''}" + (f" | {summary}" if summary else "")
             if win: raw_text = f"Requested Timestamp Focus ({tag}):\n  {clip(win, 900)}\n\n{raw_text}"
-        return make_result(
-            "bilibili", orig, canonical_url=canon, title=title, author=author, summary=summary, raw_text=raw_text, stats=stats,
-            published_at=pub, duration_sec=dur, cover_url=norm_https(d.get("pic", ""), True), cover_headers=BILI_REF, bvid=rbvid, cid=cid,
-            has_subtitles=bool(sub_ts or ai_sum), ai_summary=ai_sum, pinned_comment=pinned, top_comments="\n".join(top_short), argue_msg=argue,
-        )
-
-    def _bili_ai(self, bvid: str, cid: int, up_mid: int, mk: str, hdr: dict[str, str], timeout: float, proxy: str) -> tuple[str, str]:
+        return make_result("bilibili", orig, canonical_url=canon, title=title, author=author, summary=summary, raw_text=raw_text, stats=stats, published_at=pub, duration_sec=dur, cover_url=norm_https(d.get("pic", ""), True), cover_headers=BILI_REF, bvid=rbvid, cid=cid, has_subtitles=bool(sub_ts or ai_sum), ai_summary=ai_sum, pinned_comment=pinned, top_comments="\n".join(top_short), argue_msg=argue)
+    def _bili_ai(self, bvid: str, cid: int, up_mid: int, mk: str, hdr: dict[str, str], c: _Ctx, to: float) -> tuple[str, str]:
         try:
-            p = {"bvid": bvid, "cid": cid} | ({"up_mid": up_mid} if up_mid > 0 else {})
-            j = fetch_json(f"{self.bili_api}/x/web-interface/view/conclusion/get?{sign_wbi_params(p, mk)}", hdr, timeout, 512 << 10, proxy)
+            j = c.json(f"{self.bili_api}/x/web-interface/view/conclusion/get?{sign_wbi_params({'bvid': bvid, 'cid': cid} | ({'up_mid': up_mid} if up_mid > 0 else {}), mk)}", hdr, to, 512 << 10)
             if j.get("code") != 0 or dig(j, "data", "code") != 0: return "", ""
             mr, out = dig(j, "data", "model_result") or {}, []
             for sec in (mr.get("outline") or [])[:12]:
                 if t := collapse(sec.get("title", "")): out.append(f"  [{fmt_dur(sec.get('timestamp', 0))}] {t}")
-                out.extend(f"    - [{fmt_dur(pt.get('timestamp', 0))}] {c}" for pt in (sec.get("part_outline") or [])[:6] if (c := collapse(pt.get("content", ""))))
+                out.extend(f"    - [{fmt_dur(pt.get('timestamp', 0))}] {x}" for pt in (sec.get("part_outline") or [])[:6] if (x := collapse(pt.get("content", ""))))
             return collapse(mr.get("summary", "")), "\n".join(out)
         except Exception: return "", ""
-
-    def _bili_subtitles(self, bvid: str, cid: int, mk: str, hdr: dict[str, str], timeout: float, proxy: str) -> tuple[list[str], str, str, str]:
-        pl = self._bili_wbi_data("/x/player/wbi/v2", f"{self.bili_api}/x/player/v2?bvid={up.quote(bvid)}&cid={cid}", {"bvid": bvid, "cid": cid}, mk, hdr, timeout, proxy)
-        if not pl: return [], "", "", ""
-        vps = [f"[{fmt_dur(v.get('from', 0))}] {c}" for v in (pl.get("view_points") or [])[:12] if (c := collapse(v.get("content", "")))]
-        subs = [s for s in (dig(pl, "subtitle", "subtitles") or []) if (s.get("subtitle_url") or "").strip()]
-        if not subs: return vps, "", "", ""
+    def _bili_subtitles(self, bvid: str, cid: int, mk: str, hdr: dict[str, str], c: _Ctx, to: float) -> tuple[list[str], str, str, str]:
+        if not (pl := self._bili_wbi("/x/player/wbi/v2", f"{self.bili_api}/x/player/v2?bvid={up.quote(bvid)}&cid={cid}", {"bvid": bvid, "cid": cid}, mk, hdr, c, to)): return [], "", "", ""
+        vps = [f"[{fmt_dur(v.get('from', 0))}] {x}" for v in (pl.get("view_points") or [])[:12] if (x := collapse(v.get("content", "")))]
+        if not (subs := [s for s in (dig(pl, "subtitle", "subtitles") or []) if (s.get("subtitle_url") or "").strip()]): return vps, "", "", ""
         pm = {"zh-cn": 100, "zh-hans": 100, "ai-zh": 90, "zh-hk": 80, "zh-tw": 80, "zh-hant": 80, "en-us": 50, "en": 50}
         chosen = max(subs, key=lambda s: pm.get(l := (s.get("lan") or "").lower(), 75 if l.startswith("zh") or "中文" in (s.get("lan_doc") or "").lower() else (40 if l.startswith("en") or l == "ai-en" else 10)))
-        try: segs = fetch_json(norm_https(chosen["subtitle_url"], True), None, timeout, 3 << 20, proxy).get("body") or []
+        try: segs = c.json(norm_https(chosen["subtitle_url"], True), None, to, 3 << 20).get("body") or []
         except Exception: return vps, "", "", ""
         plain, ts_lines, last_m = [], [], -999
         for seg in segs:
@@ -359,41 +308,23 @@ class Extractor:
             if last_m < 0 or cur - last_m >= 45: ts_lines.append(f"[{fmt_dur(cur)}] {txt}"); last_m = cur
             else: ts_lines[-1] += " " + txt
         return vps, " ".join(plain), "\n".join(ts_lines), first(chosen.get("lan_doc"), chosen.get("lan"))
-
-    def _bili_replies(self, aid: int, limit: int, mk: str, hdr: dict[str, str], timeout: float, proxy: str) -> tuple[str, list[str], list[str]]:
+    def _bili_replies(self, aid: int, limit: int, mk: str, hdr: dict[str, str], c: _Ctx, to: float) -> tuple[str, list[str], list[str]]:
         p = {"type": 1, "oid": aid, "mode": 3, "pagination_str": '{"offset":""}', "plat": 1, "web_location": 1315875}
-        if not (data := self._bili_wbi_data("/x/v2/reply/wbi/main", f"{self.bili_api}/x/v2/reply?type=1&oid={aid}&sort=2&ps={limit + 3}", p, mk, hdr, timeout, proxy)):
-            return "", [], []
-        pinned = collapse(dig(dig(data, "top", "upper") or dig(data, "upper", "top"), "content", "message") or "")
-        short, raw = [], []
+        if not (data := self._bili_wbi("/x/v2/reply/wbi/main", f"{self.bili_api}/x/v2/reply?type=1&oid={aid}&sort=2&ps={limit + 3}", p, mk, hdr, c, to)): return "", [], []
+        pinned, short, raw = collapse(dig(dig(data, "top", "upper") or dig(data, "upper", "top"), "content", "message") or ""), [], []
         for r in data.get("replies") or []:
             msg = collapse(dig(r, "content", "message") or ""); no_em = RE_EMOTE.sub("", msg).strip()
             if len(no_em) <= 1 or (len(no_em) <= 6 and no_em.lower() in LOW_REPLIES) or (pinned and msg == pinned): continue
-            un = dig(r, "member", "uname") or ""
-            raw.append(f"{un} (♥{int(r.get('like') or 0)}): {msg}"); short.append(f"热评({un}): {clip(msg, 95)}")
+            un = dig(r, "member", "uname") or ""; raw.append(f"{un} (♥{int(r.get('like') or 0)}): {msg}"); short.append(f"热评({un}): {clip(msg, 95)}")
             if len(raw) >= limit: break
         return pinned, short, raw
-
-    @staticmethod
-    def _transcript_window(sub_ts: str, target: int) -> str:
-        matched, closest, best = [], "", 1 << 30
-        for line in (sub_ts or "").splitlines():
-            if not (m := RE_TS_LINE.search(line)): continue
-            a, b, c = int(m.group(1)), int(m.group(2)), m.group(3)
-            sec = a * 3600 + b * 60 + int(c) if c else a * 60 + b
-            if abs(sec - target) < best: best, closest = abs(sec - target), line.strip()
-            if max(0, target - 20) <= sec <= target + 90: matched.append(line.strip())
-        return " ".join(matched) if matched else (closest if best <= 120 else "")
-
-    def _bili_opus(self, orig: str, oid: str, base_hdr: dict[str, str], user_ck: str, timeout: float, proxy: str) -> dict[str, Any]:
-        mk, gck = self._ensure_bili_session(base_hdr, timeout, proxy)
-        hdr = base_hdr | ({"Cookie": m} if (m := merge_bili_cookie(user_ck, gck)) else {})
-        p = {"id": oid, "features": "itemOpusStyle", "web_location": "333.1368"}
-        data = self._bili_wbi_data("/x/polymer/web-dynamic/v1/detail", f"{self.bili_api}/x/polymer/web-dynamic/v1/detail?id={oid}&features=itemOpusStyle", p, mk, hdr, timeout, proxy)
-        author = title = full = cover = rep_a = rep_t = ""
-        images, ms = [], {}
+    def _bili_opus(self, orig: str, oid: str, base_hdr: dict[str, str], c: _Ctx) -> dict[str, Any]:
+        mk, gck = self._bili_session(base_hdr, c)
+        hdr = c.hdr(base_hdr, ck=merge_bili_cookie(c.ck("bilibili"), gck))
+        data = self._bili_wbi("/x/polymer/web-dynamic/v1/detail", f"{self.bili_api}/x/polymer/web-dynamic/v1/detail?id={oid}&features=itemOpusStyle", {"id": oid, "features": "itemOpusStyle", "web_location": "333.1368"}, mk, hdr, c)
+        author = title = full = cover = rep_a = rep_t = ""; images, ms = [], {}
         if data and (item := data.get("item")):
-            _pics = lambda maj: [img_obj(u, BILI_REF, x.get("width"), x.get("height")) for x in (dig(maj, "opus", "pics") or [{"url": d.get("src"), "width": d.get("width", 0), "height": d.get("height", 0)} for d in (dig(maj, "draw", "items") or [])])[:9] if (u := norm_https(x.get("url", ""), True))]
+            _pics = lambda maj: collect_imgs(dig(maj, "opus", "pics") or dig(maj, "draw", "items"), lambda x: (x.get("url") or x.get("src", ""), x.get("width"), x.get("height")), BILI_REF, True)
             mods = item.get("modules") or {}; md, ms = mods.get("module_dynamic") or {}, mods.get("module_stat") or {}; maj = md.get("major") or {}
             author, title, text = (dig(mods, "module_author", "name") or "").strip(), (dig(maj, "opus", "title") or "").strip(), first(dig(maj, "opus", "summary", "text"), dig(md, "desc", "text"))
             images, cover = _pics(maj), norm_https(dig(maj, "archive", "cover") or "", True)
@@ -402,46 +333,34 @@ class Extractor:
                 rep_a, o_arch = (dig(om, "module_author", "name") or "").strip(), dig(omaj, "archive", "title") or ""
                 rep_t = first(dig(omaj, "opus", "summary", "text"), dig(omd, "desc", "text"), f"[视频] {o_arch}" if o_arch else "")
                 images, cover = images or _pics(omaj), cover or norm_https(dig(omaj, "archive", "cover") or "", True)
-            cover = images[0]["url"] if images else cover
-            full = (text + (f"\n转发自 @{rep_a}: {collapse(rep_t)}" if rep_t else "")).strip()
-            title = title or dig(maj, "archive", "title") or clip(collapse(full), 48)
+            full, title = (text + (f"\n转发自 @{rep_a}: {collapse(rep_t)}" if rep_t else "")).strip(), title or dig(maj, "archive", "title") or clip(collapse(text or rep_t), 48)
         else:
-            if not (st := extract_js_json(fetch_html(f"{self.bili_web}/opus/{oid}", hdr, timeout, 4 << 20, proxy), "window.__INITIAL_STATE__")):
-                raise UpstreamError("bilibili opus blocked")
-            lines, seen = [], set()
-            for m in dig(st, "detail", "modules") or []:
-                mt = m.get("module_type")
-                if mt == "MODULE_TYPE_AUTHOR": author = (dig(m, "module_author", "name") or "").strip()
-                elif mt == "MODULE_TYPE_TITLE": title = (dig(m, "module_title", "text") or "").strip()
-                elif mt == "MODULE_TYPE_STAT": ms = m.get("module_stat") or {}
-                elif mt in {"MODULE_TYPE_TOP", "MODULE_TYPE_CONTENT"}:
-                    pics = list(dig(m, "module_top", "display", "album", "pics") or [])
-                    for para in dig(m, "module_content", "paragraphs") or []:
-                        if w := "".join(dig(nd, "word", "words") or "" for nd in (dig(para, "text", "nodes") or [])).strip(): lines.append(w)
-                        pics.extend(dig(para, "pic", "pics") or [])
-                    for pic in pics:
-                        if (u := norm_https(pic.get("url", ""), True)) and u not in seen and len(images) < 9:
-                            seen.add(u); images.append(img_obj(u, BILI_REF, pic.get("width"), pic.get("height")))
-            full, cover, title = "\n".join(lines).strip(), images[0]["url"] if images else "", title or clip(collapse("\n".join(lines)), 48) or f"B站动态 {oid}"
+            if not (st := extract_js_json(c.html(f"{self.bili_web}/opus/{oid}", hdr), "window.__INITIAL_STATE__")): raise UpstreamError("bilibili opus blocked")
+            mods_s = dig(st, "detail", "modules") or []
+            by_t = {m.get("module_type"): m for m in mods_s}
+            author, title, ms = (dig(by_t.get("MODULE_TYPE_AUTHOR"), "module_author", "name") or "").strip(), (dig(by_t.get("MODULE_TYPE_TITLE"), "module_title", "text") or "").strip(), dig(by_t.get("MODULE_TYPE_STAT"), "module_stat") or {}
+            lines, raw_pics = [], [p for m in mods_s for p in (dig(m, "module_top", "display", "album", "pics") or [])]
+            for para in (p for m in mods_s for p in (dig(m, "module_content", "paragraphs") or [])):
+                if w := "".join(dig(nd, "word", "words") or "" for nd in (dig(para, "text", "nodes") or [])).strip(): lines.append(w)
+                raw_pics.extend(dig(para, "pic", "pics") or [])
+            images, full = collect_imgs(raw_pics, lambda x: (x.get("url", ""), x.get("width"), x.get("height")), BILI_REF, True), "\n".join(lines).strip()
+            title = title or clip(collapse(full), 48) or f"B站动态 {oid}"
         if not title and not full and not images: raise UnsupportedError("empty bilibili opus")
         stats = fmt_stats([(dig(ms, "like", "count"), "赞"), (dig(ms, "comment", "count"), "评"), (dig(ms, "forward", "count"), "转发")], f"含{len(images)}张图" if images else "")
-        return make_result("bilibili", orig, canonical_url=f"https://www.bilibili.com/opus/{oid}", title=title, author=author, stats=stats, summary=clip(collapse(full), 280), raw_text=f"Bilibili Dynamic {oid}\nAuthor: {author}\nTitle: {title}\nStats: {stats}\nContent:\n{clip(full, 6000)}", cover_url=cover, cover_headers=BILI_REF, images=images, repost_author=rep_a, repost_text=collapse(rep_t))
-
-    def _bili_article(self, orig: str, cvid: str, hdr: dict[str, str], timeout: float, proxy: str) -> dict[str, Any]:
-        j = fetch_json(f"{self.bili_api}/x/article/viewinfo?id={cvid}", hdr, timeout, 1 << 20, proxy); d = j.get("data") or {}
+        return make_result("bilibili", orig, canonical_url=f"https://www.bilibili.com/opus/{oid}", title=title, author=author, stats=stats, summary=clip(collapse(full), 280), raw_text=f"Bilibili Dynamic {oid}\nAuthor: {author}\nTitle: {title}\nStats: {stats}\nContent:\n{clip(full, 6000)}", cover_url=images[0]["url"] if images else cover, cover_headers=BILI_REF, images=images, repost_author=rep_a, repost_text=collapse(rep_t))
+    def _bili_article(self, orig: str, cvid: str, hdr: dict[str, str], c: _Ctx) -> dict[str, Any]:
+        j = c.json(f"{self.bili_api}/x/article/viewinfo?id={cvid}", hdr, mb=1 << 20); d = j.get("data") or {}
         if j.get("code") != 0 or not (d.get("title") or "").strip(): raise UnsupportedError("empty bilibili article")
         body_txt = ""
         try:
-            meta, _, body_txt = parse_html(fetch_html(f"{self.bili_web}/read/cv{cvid}", hdr, min(timeout, 5.0), 2 << 20, proxy), {"article-content"}, {"article-holder", "opus-module-content", "read-article-holder"})
+            meta, _, body_txt = parse_html(c.html(f"{self.bili_web}/read/cv{cvid}", hdr, 5.0, 2 << 20), {"article-content"}, {"article-holder", "opus-module-content", "read-article-holder"})
             body_txt = body_txt or collapse(first(meta.get("description"), meta.get("og:description")))
         except Exception: pass
-        st = d.get("stats") or {}
-        stats = fmt_stats([(st.get("view"), "阅读"), (st.get("like"), "赞"), (st.get("coin"), "币"), (st.get("favorite"), "藏")], "专栏")
+        st = d.get("stats") or {}; stats = fmt_stats([(st.get("view"), "阅读"), (st.get("like"), "赞"), (st.get("coin"), "币"), (st.get("favorite"), "藏")], "专栏")
         raw = raw_doc(f"Bilibili Article cv{cvid}\nTitle: {d['title']}\nAuthor: {d.get('author_name', '')}\nStats: {stats}", f"\nContent:\n{clip(body_txt, 7500)}" if body_txt else "")
         return make_result("bilibili", orig, canonical_url=f"https://www.bilibili.com/read/cv{cvid}", title=d["title"].strip(), author=(d.get("author_name") or "").strip(), stats=stats, summary=clip(body_txt, 280), raw_text=raw, cover_url=norm_https(first(d.get("banner_url"), (d.get("image_urls") or [""])[0]), True), cover_headers=BILI_REF)
-
-    def _bili_bangumi(self, orig: str, kind: str, bid: str, hdr: dict[str, str], timeout: float, proxy: str) -> dict[str, Any]:
-        j = fetch_json(f"{self.bili_api}/pgc/view/web/season?{'ep_id' if kind == 'ep' else 'season_id'}={bid}", hdr, timeout, 2 << 20, proxy); r = j.get("result") or {}
+    def _bili_bangumi(self, orig: str, kind: str, bid: str, hdr: dict[str, str], c: _Ctx) -> dict[str, Any]:
+        j = c.json(f"{self.bili_api}/pgc/view/web/season?{'ep_id' if kind == 'ep' else 'season_id'}={bid}", hdr); r = j.get("result") or {}
         if j.get("code") != 0 or not (r.get("title") or "").strip(): raise UnsupportedError("empty bilibili bangumi")
         title, cover = r["title"].strip(), norm_https(r.get("cover", ""), True)
         if kind == "ep" and (ep := next((e for e in (r.get("episodes") or []) if str(e.get("id")) == bid), None)):
@@ -450,13 +369,12 @@ class Extractor:
         st, score, ev = r.get("stat") or {}, dig(r, "rating", "score") or 0, collapse(r.get("evaluate", ""))
         stats = fmt_stats([(st.get("views"), "播放"), (st.get("favorites"), "追番")], f"评分 {score:.1f}" if score > 0 else "", (dig(r, "new_ep", "desc") or "").strip())
         return make_result("bilibili", orig, canonical_url=f"https://www.bilibili.com/bangumi/play/{kind}{bid}", title=title, stats=stats, summary=clip(ev, 280), raw_text=f"Bilibili Bangumi {kind}{bid}\nTitle: {title}\nStats: {stats}\nSynopsis:\n{ev}", cover_url=cover, cover_headers=BILI_REF)
-
-    def _bili_live(self, orig: str, room_id: str, hdr: dict[str, str], timeout: float, proxy: str) -> dict[str, Any]:
-        j = fetch_json(f"{self.bili_live_api}/room/v1/Room/get_info?room_id={room_id}", hdr, timeout, 1 << 20, proxy); d = j.get("data") or {}
+    def _bili_live(self, orig: str, room_id: str, hdr: dict[str, str], c: _Ctx) -> dict[str, Any]:
+        j = c.json(f"{self.bili_live_api}/room/v1/Room/get_info?room_id={room_id}", hdr, mb=1 << 20); d = j.get("data") or {}
         if j.get("code") != 0 or not (d.get("title") or "").strip(): raise UnsupportedError("empty bilibili live")
         anchor = ""
         if d.get("uid"):
-            try: anchor = (dig(fetch_json(f"{self.bili_live_api}/live_user/v1/Master/info?uid={d['uid']}", hdr, min(timeout, 2.5), 256 << 10, proxy), "data", "info", "uname") or "").strip()
+            try: anchor = (dig(c.json(f"{self.bili_live_api}/live_user/v1/Master/info?uid={d['uid']}", hdr, 2.5, 256 << 10), "data", "info", "uname") or "").strip()
             except Exception: pass
         ls, area, parea = int(d.get("live_status") or 0), d.get("area_name") or "", d.get("parent_area_name") or ""
         stats = fmt_stats([(d.get("online") if ls == 1 else 0, "人气"), (d.get("attention"), "粉丝")], {1: "直播中", 2: "轮播中"}.get(ls, "未开播"), f"{parea}/{area}" if parea and area and parea != area else area)
@@ -464,34 +382,29 @@ class Extractor:
         return make_result("bilibili", orig, canonical_url=f"https://live.bilibili.com/{cid}", title=d["title"].strip(), author=anchor, published_at=lt if ls == 1 and not lt.startswith("0000") else "", stats=stats, summary=clip(desc, 220), raw_text=f"Bilibili Live Room {cid}\nTitle: {d['title']}\nStreamer: {anchor}\nStatus: {stats}\nDescription: {desc}", cover_url=norm_https(first(d.get("keyframe"), d.get("user_cover")), True), cover_headers=BILI_REF)
 
     # --- Douyin, Xiaohongshu, Weibo, Kuaishou, Netease, Twitter ---
-
-    def _extract_douyin(self, orig: str, target: str, ck: str, timeout: float, proxy: str) -> dict[str, Any]:
+    def _extract_douyin(self, orig: str, target: str, c: _Ctx, _: dict[str, Any]) -> dict[str, Any]:
         u = up.urlparse(target); is_note = "/note/" in u.path.lower() or "/slides/" in u.path.lower()
         aid = m.group(1) if (m := re.search(r"/(?:video|note|slides|share/video|share/note)/(\d{10,25})", u.path)) else first((up.parse_qs(u.query).get("modal_id") or [""])[0])
         if not aid.isdigit(): raise UnsupportedError("douyin aweme_id not found")
         base, path = self.douyin_share.rstrip("/"), f"/share/{'slides' if is_note else 'video'}/{aid}/"
-        hdr = {"User-Agent": MOBILE_UA, "Referer": base + "/"} | ({"Cookie": ck.strip()} if ck.strip() else {})
-        try: html_str = fetch_html(base + path, hdr, timeout, 4 << 20, proxy)
+        hdr = c.hdr({"User-Agent": MOBILE_UA, "Referer": base + "/"}, "douyin")
+        try: html_str = c.html(base + path, hdr)
         except UpstreamError:
             if not is_note: raise
-            html_str = fetch_html(f"{base}/share/video/{aid}/", hdr, timeout, 4 << 20, proxy)
+            html_str = c.html(f"{base}/share/video/{aid}/", hdr)
         loader = (extract_js_json(html_str, "window._ROUTER_DATA") or {}).get("loaderData") or {}
-        item = next((items[0] for k, v in loader.items() if any(t in k.lower() for t in ("video", "note", "slides")) and (items := dig(v, "videoInfoRes", "item_list"))), None)
-        if not item:
-            meta, pg_t, _ = parse_html(fetch_html(base + path, {"User-Agent": BOT_UA}, timeout, 4 << 20, proxy))
+        if not (item := next((items[0] for k, v in loader.items() if any(t in k.lower() for t in ("video", "note", "slides")) and (items := dig(v, "videoInfoRes", "item_list"))), None)):
+            meta, pg_t, _ = parse_html(c.html(base + path, {"User-Agent": BOT_UA}))
             title = re.sub(r"\s*-\s*抖音$", "", first(meta.get("lark:url:video_title"), meta.get("og:title"), pg_t)).strip()
             if not title or title.startswith(("在抖音记录美好生活", "抖音-记录美好生活")) or any(b in title.lower() for b in BLOCKED_TITLES): raise UpstreamError("douyin blocked")
             desc, author, pub, like_s = first(meta.get("description"), meta.get("og:description")), "", "", ""
             if m := re.search(r"-\s*([^-]+?)于(\d{8})发布在抖音(?:，已经收获了([^个，。]+?)个喜欢)?", desc):
-                author, d8 = m.group(1).strip(), m.group(2)
-                pub, like_s = f"{d8[:4]}-{d8[4:6]}-{d8[6:8]}", f"{m.group(3).strip()}赞" if m.group(3) and m.group(3).strip() else ""
+                author, d8 = m.group(1).strip(), m.group(2); pub, like_s = f"{d8[:4]}-{d8[4:6]}-{d8[6:8]}", f"{m.group(3).strip()}赞" if m.group(3) and m.group(3).strip() else ""
             return make_result("douyin", orig, canonical_url=f"https://www.douyin.com/{'note' if is_note else 'video'}/{aid}", title=clip(title, 60), author=author, published_at=pub, stats=like_s, summary=clip(desc.split(" - ")[0] if " - " in desc else title, 300), raw_text=f"Douyin {aid}\nTitle: {title}\nAuthor: {author}\nPublished: {pub}\n\n{desc}".strip(), cover_url=norm_https(first(meta.get("lark:url:video_cover_image_url"), meta.get("og:image"))), cover_headers={"User-Agent": BROWSER_UA, "Referer": "https://www.douyin.com/"})
         desc, author, dur = collapse(item.get("desc", "")), (dig(item, "author", "nickname") or "").strip(), int((item.get("duration") or dig(item, "video", "duration") or 0) // 1000)
         mhdr = {"User-Agent": MOBILE_UA, "Referer": "https://www.iesdouyin.com/"}
-        images = [img_obj(us, mhdr, im.get("width"), im.get("height")) for im in (item.get("images") or [])[:9] if (us := pick_img(im.get("url_list") or []))]
-        video = audio = None
-        if images and (m_urls := dig(item, "music", "play_url", "url_list")) and (au := (m_urls[0] or "").strip()):
-            audio = {"url": au, "headers": dict(mhdr)}
+        images, video, audio = collect_imgs(item.get("images"), lambda im: (pick_img(im.get("url_list") or []), im.get("width"), im.get("height")), mhdr), None, None
+        if images and (m_urls := dig(item, "music", "play_url", "url_list")) and (au := (m_urls[0] or "").strip()): audio = {"url": au, "headers": dict(mhdr)}
         elif not images and (p_urls := dig(item, "video", "play_addr", "url_list")) and (vu := p_urls[0].strip().replace("/playwm/", "/play/", 1).replace("playwm", "play", 1)):
             vo = item.get("video") or {}; video = vid_obj(vu, mhdr, dur, vo.get("width"), vo.get("height"))
         cover, st = images[0]["url"] if images else norm_https(first(*(dig(item, "video", "cover", "url_list") or []))), item.get("statistics") or {}
@@ -499,56 +412,45 @@ class Extractor:
         pub, music = ts_date(item.get("create_time")), (dig(item, "music", "title") or "").strip()
         raw = raw_doc(f"Douyin {aid}\nAuthor: {author}\nStats: {stats}", f"Published: {pub}" if pub else "", f"Music: {music}" if music else "", f"\nContent:\n{desc}" if desc else "")
         return make_result("douyin", orig, canonical_url=f"https://www.douyin.com/{'note' if images else 'video'}/{aid}", title=clip(desc, 60) or (f"{author} 的抖音作品" if author else f"抖音作品 {aid}"), author=author, summary=clip(desc, 300), raw_text=raw, stats=stats, published_at=pub, duration_sec=dur, cover_url=cover, cover_headers=mhdr, images=images, video=video, audio=audio)
-
-    def _extract_xiaohongshu(self, orig: str, target: str, ck: str, timeout: float, proxy: str) -> dict[str, Any]:
+    def _extract_xiaohongshu(self, orig: str, target: str, c: _Ctx, _: dict[str, Any]) -> dict[str, Any]:
         nid_hint = m.group(1) if (m := re.search(r"/(?:explore|discovery/item|user/profile/[^/]+)/([0-9a-zA-Z]{16,32})", up.urlparse(target).path)) else ""
-        mhdr = {"User-Agent": MOBILE_UA, "Referer": "https://www.xiaohongshu.com/"}
-        hdr, html_str = mhdr | ({"Cookie": ck.strip()} if ck.strip() else {}), ""
-        for ua in (MOBILE_UA, *([BROWSER_UA] if ck.strip() else [])):
-            try: html_str = fetch_html(target, hdr | {"User-Agent": ua}, timeout, 5 << 20, proxy)
+        mhdr, html_str = {"User-Agent": MOBILE_UA, "Referer": "https://www.xiaohongshu.com/"}, ""; hdr = c.hdr(mhdr, "xiaohongshu")
+        for ua in (MOBILE_UA, *([BROWSER_UA] if c.ck("xiaohongshu") else [])):
+            try: html_str = c.html(target, hdr | {"User-Agent": ua}, mb=5 << 20)
             except Exception:
                 if ua == MOBILE_UA: raise
                 continue
-            if (st := extract_js_json(html_str, "window.__INITIAL_STATE__")) and (res := self._parse_xhs_state(orig, st, nid_hint, mhdr)): return res
+            if st := extract_js_json(html_str, "window.__INITIAL_STATE__"):
+                nd = dig(st, "note", "noteDetailMap") or {}
+                cands = [dig(st, "noteData", "data", "noteData"), dig(st, "noteData", "noteData"), dig(nd, nid_hint, "note"), *[dig(v, "note") for v in nd.values()], dig(st, "note", "note")]
+                if note := next((n for n in cands if isinstance(n, dict) and any((n.get("title"), n.get("desc"), n.get("imageList"), dig(n, "video", "consumer", "originVideoKey"), dig(n, "video", "media", "stream", "h264"), dig(n, "video", "media", "stream", "h265")))), None):
+                    nid, title, desc = first(note.get("noteId"), nid_hint), collapse(RE_XHS_TOPIC.sub(" ", note.get("title") or "")), collapse(RE_XHS_TOPIC.sub(" ", note.get("desc") or ""))
+                    author, stream = first(dig(note, "user", "nickName"), dig(note, "user", "nickname")), dig(note, "video", "media", "stream") or {}
+                    s0 = (stream.get("h264") or stream.get("h265") or [None])[0]
+                    dur = int(dig(note, "video", "capa", "duration") or dig(note, "video", "media", "video", "duration") or ((s0.get("videoDuration", 0) // 1000) if s0 else 0))
+                    images = collect_imgs(note.get("imageList"), lambda im: (first(im.get("urlDefault"), im.get("urlPre"), im.get("url")), im.get("width"), im.get("height")), mhdr)
+                    cover, key = norm_https(first(dig(note, "cover", "urlDefault"), dig(note, "cover", "urlPre"), dig(note, "cover", "url"))) or (images[0]["url"] if images else ""), (dig(note, "video", "consumer", "originVideoKey") or "").strip()
+                    vurl = norm_https(s0["masterUrl"]) if s0 and s0.get("masterUrl") else (f"https://sns-video-bd.xhscdn.com/{key.lstrip('/')}" if key else "")
+                    info, ktag = note.get("interactInfo") or {}, (f"视频 {fmt_dur(dur)}" if dur else "视频") if note.get("type") == "video" else (f"图文 {len(images)}张" if images else "")
+                    stats = fmt_stats([(info.get("likedCount"), "赞"), (info.get("collectedCount"), "藏"), (info.get("commentCount"), "评")], ktag, f"IP:{note['ipLocation']}" if note.get("ipLocation") else "")
+                    pub, tags, title = ts_date(note.get("time")), [f"#{t['name'].strip()}" for t in (note.get("tagList") or [])[:6] if (t.get("name") or "").strip()], title or clip(desc, 50)
+                    raw = raw_doc(f"Xiaohongshu Note {nid}\nTitle: {title}\nAuthor: {author}\nStats: {stats}", f"Published: {pub}" if pub else "", f"Tags: {' '.join(tags)}" if tags else "", f"\nContent:\n{clip(desc, 6000)}" if desc else "")
+                    return make_result("xiaohongshu", orig, canonical_url=f"https://www.xiaohongshu.com/explore/{nid}" if nid else orig, title=title, author=author, published_at=pub, stats=stats, summary=clip(desc, 300), raw_text=raw, cover_url=cover, cover_headers=mhdr, images=images, video=vid_obj(vurl, mhdr, dur, (s0 or {}).get("width"), (s0 or {}).get("height")) if vurl else None, duration_sec=dur)
         meta, _, _ = parse_html(html_str)
         title, desc = re.sub(r"\s*-\s*小红书$", "", meta.get("og:title", "")).strip(), first(meta.get("og:description"), meta.get("description"))
         if (not title and not desc) or any(b in title.lower() for b in BLOCKED_TITLES): raise UpstreamError("xiaohongshu blocked")
         cover = norm_https(meta.get("og:image", ""))
         return make_result("xiaohongshu", orig, canonical_url=f"https://www.xiaohongshu.com/explore/{nid_hint}" if nid_hint else target, title=clip(title, 90), summary=clip(desc, 300), raw_text=f"Xiaohongshu Note {nid_hint}\nTitle: {title}\n\n{desc}", cover_url=cover, cover_headers=mhdr, images=[img_obj(cover, mhdr)] if cover else [])
-
-    @staticmethod
-    def _parse_xhs_state(orig: str, st: dict[str, Any], hint_id: str, mhdr: dict[str, str]) -> dict[str, Any] | None:
-        nd = dig(st, "note", "noteDetailMap") or {}
-        cands = [dig(st, "noteData", "data", "noteData"), dig(st, "noteData", "noteData"), dig(nd, hint_id, "note"), *[dig(v, "note") for v in nd.values()], dig(st, "note", "note")]
-        note = next((n for n in cands if isinstance(n, dict) and any((n.get("title"), n.get("desc"), n.get("imageList"), dig(n, "video", "consumer", "originVideoKey"), dig(n, "video", "media", "stream", "h264"), dig(n, "video", "media", "stream", "h265")))), None)
-        if not note: return None
-        nid, title, desc = first(note.get("noteId"), hint_id), collapse(RE_XHS_TOPIC.sub(" ", note.get("title") or "")), collapse(RE_XHS_TOPIC.sub(" ", note.get("desc") or ""))
-        author, stream = first(dig(note, "user", "nickName"), dig(note, "user", "nickname")), dig(note, "video", "media", "stream") or {}
-        s0 = (stream.get("h264") or stream.get("h265") or [None])[0]
-        dur = int(dig(note, "video", "capa", "duration") or dig(note, "video", "media", "video", "duration") or ((s0.get("videoDuration", 0) // 1000) if s0 else 0))
-        images = [img_obj(us, mhdr, im.get("width"), im.get("height")) for im in (note.get("imageList") or [])[:9] if (us := norm_https(first(im.get("urlDefault"), im.get("urlPre"), im.get("url"))))]
-        cover = norm_https(first(dig(note, "cover", "urlDefault"), dig(note, "cover", "urlPre"), dig(note, "cover", "url"))) or (images[0]["url"] if images else "")
-        key = (dig(note, "video", "consumer", "originVideoKey") or "").strip()
-        vurl = norm_https(s0["masterUrl"]) if s0 and s0.get("masterUrl") else (f"https://sns-video-bd.xhscdn.com/{key.lstrip('/')}" if key else "")
-        info = note.get("interactInfo") or {}
-        ktag = (f"视频 {fmt_dur(dur)}" if dur else "视频") if note.get("type") == "video" else (f"图文 {len(images)}张" if images else "")
-        stats = fmt_stats([(info.get("likedCount"), "赞"), (info.get("collectedCount"), "藏"), (info.get("commentCount"), "评")], ktag, f"IP:{note['ipLocation']}" if note.get("ipLocation") else "")
-        pub, tags, title = ts_date(note.get("time")), [f"#{t['name'].strip()}" for t in (note.get("tagList") or [])[:6] if (t.get("name") or "").strip()], title or clip(desc, 50)
-        raw = raw_doc(f"Xiaohongshu Note {nid}\nTitle: {title}\nAuthor: {author}\nStats: {stats}", f"Published: {pub}" if pub else "", f"Tags: {' '.join(tags)}" if tags else "", f"\nContent:\n{clip(desc, 6000)}" if desc else "")
-        return make_result("xiaohongshu", orig, canonical_url=f"https://www.xiaohongshu.com/explore/{nid}" if nid else orig, title=title, author=author, published_at=pub, stats=stats, summary=clip(desc, 300), raw_text=raw, cover_url=cover, cover_headers=mhdr, images=images, video=vid_obj(vurl, mhdr, dur, (s0 or {}).get("width"), (s0 or {}).get("height")) if vurl else None, duration_sec=dur)
-
-    def _extract_weibo(self, orig: str, target: str, ck: str, timeout: float, proxy: str) -> dict[str, Any]:
+    def _extract_weibo(self, orig: str, target: str, c: _Ctx, _: dict[str, Any]) -> dict[str, Any]:
         path = up.urlparse(target).path
         wid = m.group(1) if (m := re.match(r"^/(?:\d+/)?(?:detail|status|statuses)/([0-9A-Za-z]+)", path)) else (m.group(1) if (m := re.match(r"^/\d+/([0-9A-Za-z]{6,20})(?:/|$)", path)) and m.group(1).lower() not in {"detail", "status", "statuses", "profile", "home"} else "")
         if not wid: raise UnsupportedError("weibo status id not found")
         base, mhdr = self.weibo_mobile.rstrip("/"), {"User-Agent": MOBILE_UA, "Referer": "https://m.weibo.cn/"}
-        hdr = {"User-Agent": MOBILE_UA, "Accept": "application/json, text/plain, */*", "Referer": f"{base}/detail/{wid}", "X-Requested-With": "XMLHttpRequest", "MWeibo-Pwa": "1"} | ({"Cookie": ck.strip()} if ck.strip() else {})
-        j = fetch_json(f"{base}/statuses/show?id={up.quote(wid)}", hdr, timeout, 3 << 20, proxy)
+        j = c.json(f"{base}/statuses/show?id={up.quote(wid)}", c.hdr({"User-Agent": MOBILE_UA, "Accept": "application/json, text/plain, */*", "Referer": f"{base}/detail/{wid}", "X-Requested-With": "XMLHttpRequest", "MWeibo-Pwa": "1"}, "weibo"), mb=3 << 20)
         if j.get("ok") != 1 or not isinstance(j.get("data"), dict): raise UpstreamError("weibo blocked")
         def _parse(st: dict[str, Any], depth: int = 0) -> dict[str, Any]:
             clean, author = strip_html(first(dig(st, "longText", "longTextContent"), st.get("text"))), (dig(st, "user", "screen_name") or "").strip()
-            images = [img_obj(us, mhdr) for pic in (st.get("pics") or [])[:9] if (us := norm_https(first(dig(pic, "large", "url"), pic.get("url"))))]
-            mi = dig(st, "page_info", "media_info") or {}
+            images, mi = collect_imgs(st.get("pics"), lambda p: (first(dig(p, "large", "url"), p.get("url")), 0, 0), mhdr), dig(st, "page_info", "media_info") or {}
             vurl = norm_https(first(*(mi.get(k) for k in ("mp4_720p_mp4", "stream_url_hd", "mp4_hd_url", "stream_url", "mp4_sd_url"))))
             dur, video = int(mi.get("duration") or 0) if vurl else 0, vid_obj(vurl, mhdr, int(mi.get("duration") or 0)) if vurl else None
             cover, rep_a, rep_t, full = images[0]["url"] if images else norm_https(dig(st, "page_info", "page_pic", "url") or ""), "", "", clean
@@ -566,54 +468,68 @@ class Extractor:
         res = _parse(j["data"])
         if not res["summary"] and not res["images"] and not res["video"]: raise UnsupportedError("empty weibo status")
         return res
-
-    def _extract_kuaishou(self, orig: str, target: str, ck: str, timeout: float, proxy: str) -> dict[str, Any]:
+    def _extract_kuaishou(self, orig: str, target: str, c: _Ctx, _: dict[str, Any]) -> dict[str, Any]:
         mhdr = {"User-Agent": MOBILE_UA, "Referer": "https://www.kuaishou.com/"}
-        html_str = fetch_html(target, mhdr | ({"Cookie": ck.strip()} if ck.strip() else {}), timeout, 4 << 20, proxy)
-        if not (photo := self._find_ks_photo(extract_js_json(html_str, "window.INIT_STATE") or extract_js_json(html_str, "window.__APOLLO_STATE__"))):
-            raise UpstreamError("kuaishou photo not found")
+        html_str = c.html(target, c.hdr(mhdr, "kuaishou"))
+        def _find(n: Any, d: int = 0) -> dict[str, Any] | None:
+            if d > 6 or n is None: return None
+            if isinstance(n, dict): return n if ("caption" in n and any(k in n for k in ("mainMvUrls", "photoUrl", "ext_params"))) else next((f for v in n.values() if (f := _find(v, d + 1))), None)
+            return next((f for v in n if (f := _find(v, d + 1))), None) if isinstance(n, list) else None
+        if not (photo := _find(extract_js_json(html_str, "window.INIT_STATE") or extract_js_json(html_str, "window.__APOLLO_STATE__"))): raise UpstreamError("kuaishou photo not found")
         caption, author = collapse(str(photo.get("caption") or "")), first(photo.get("userName"), dig(photo, "user", "name"))
         pid = first(str(photo.get("photoId") or ""), str(photo.get("id") or ""), m.group(1) if (m := re.search(r"/(?:short-video|photo|fw/photo)/([0-9A-Za-z_-]+)", up.urlparse(target).path)) else "")
         dur, atlas = int(float(photo.get("duration") or 0) // 1000), dig(photo, "ext_params", "atlas") or {}
         cdn = first(*(atlas.get("cdn") or []), "tx2.a.kwimgs.com")
-        images = [img_obj(f"https://{cdn}/{p.strip().lstrip('/')}", mhdr) for p in (atlas.get("list") or [])[:9] if isinstance(p, str) and p.strip()]
+        images = collect_imgs(atlas.get("list"), lambda p: (f"https://{cdn}/{p.strip().lstrip('/')}" if isinstance(p, str) and p.strip() else "", 0, 0), mhdr)
         vurl = "" if images else norm_https(first(photo.get("photoUrl"), ((photo.get("mainMvUrls") or [{}])[0] or {}).get("url")))
         video = vid_obj(vurl, mhdr, dur) if vurl else None
         if not caption and not video and not images: raise UnsupportedError("empty kuaishou content")
         cover = norm_https(first(photo.get("coverUrl"), photo.get("headUrl"), ((photo.get("coverUrls") or [{}])[0] or {}).get("url"))) or (images[0]["url"] if images else "")
         stats = fmt_stats([(float(photo.get("viewCount") or 0), "播放"), (float(photo.get("likeCount") or 0), "赞")], f"图集 {len(images)}张" if images else (f"时长 {fmt_dur(dur)}" if dur else ""))
         return make_result("kuaishou", orig, canonical_url=f"https://www.kuaishou.com/short-video/{pid}" if pid else target, title=clip(caption, 60) or f"{author} 的快手作品", author=author, stats=stats, summary=clip(caption, 300), raw_text=f"Kuaishou {pid}\nAuthor: {author} | {stats}\n\n{caption}", cover_url=cover, cover_headers=mhdr, images=images, video=video, duration_sec=dur)
-
-    @classmethod
-    def _find_ks_photo(cls, node: Any, depth: int = 0) -> dict[str, Any] | None:
-        if depth > 6 or node is None: return None
-        if isinstance(node, dict):
-            return node if ("caption" in node and any(k in node for k in ("mainMvUrls", "photoUrl", "ext_params"))) else next((f for v in node.values() if (f := cls._find_ks_photo(v, depth + 1))), None)
-        return next((f for v in node if (f := cls._find_ks_photo(v, depth + 1))), None) if isinstance(node, list) else None
-
-    def _extract_netease(self, orig: str, target: str, timeout: float, proxy: str) -> dict[str, Any]:
+    def _extract_netease(self, orig: str, target: str, c: _Ctx, _: dict[str, Any]) -> dict[str, Any]:
         u = up.urlparse(target); frag_id = (up.parse_qs(u.fragment.split("?", 1)[-1]).get("id") or [""])[0] if "id=" in u.fragment else ""
         sid = first((up.parse_qs(u.query).get("id") or [""])[0], m.group(1) if (m := re.search(r"/song/(\d+)", u.path)) else "", frag_id)
         if not sid.isdigit(): raise UnsupportedError("netease song id not found")
-        songs = fetch_json(f"{self.netease_api.rstrip('/')}/api/song/detail/?ids=[{sid}]", {"Referer": "https://music.163.com/"}, timeout, 1 << 20, proxy).get("songs") or []
+        songs = c.json(f"{self.netease_api.rstrip('/')}/api/song/detail/?ids=[{sid}]", {"Referer": "https://music.163.com/"}, mb=1 << 20).get("songs") or []
         if not songs or not (songs[0].get("name") or "").strip(): raise UnsupportedError("netease song not found")
         sg, alb = songs[0], songs[0].get("album") or {}
-        author, dur, cover = " / ".join(a["name"].strip() for a in (sg.get("artists") or []) if (a.get("name") or "").strip()), int((sg.get("duration") or 0) // 1000), norm_https(alb.get("picUrl", ""))
+        title, author, dur, cover = sg["name"].strip(), " / ".join(a["name"].strip() for a in (sg.get("artists") or []) if (a.get("name") or "").strip()), int((sg.get("duration") or 0) // 1000), norm_https(alb.get("picUrl", ""))
         stats = fmt_stats([], f"专辑: {alb['name'].strip()}" if alb.get("name") else "", f"时长 {fmt_dur(dur)}" if dur else "")
-        return make_result("netease", orig, canonical_url=f"https://music.163.com/song?id={sid}", title=sg["name"].strip(), author=author, stats=stats, summary=f"{sg['name'].strip()} - {author} ({stats})" if stats else f"{sg['name'].strip()} - {author}", raw_text=f"Netease Cloud Music Song {sid}\nTitle: {sg['name']}\nArtist: {author}\n{stats}", cover_url=cover, images=[img_obj(cover)] if cover else [], duration_sec=dur)
-
-    def _extract_twitter(self, orig: str, target: str, api_base: str, timeout: float, proxy: str) -> dict[str, Any]:
+        return make_result("netease", orig, canonical_url=f"https://music.163.com/song?id={sid}", title=title, author=author, stats=stats, summary=f"{title} - {author} ({stats})" if stats else f"{title} - {author}", raw_text=f"Netease Cloud Music Song {sid}\nTitle: {title}\nArtist: {author}\n{stats}", cover_url=cover, images=[img_obj(cover)] if cover else [], duration_sec=dur)
+    def _extract_twitter(self, orig: str, target: str, c: _Ctx, req: dict[str, Any]) -> dict[str, Any]:
+        api_base = (req.get("twitter_api_base") or "").strip() or self.twitter_api
         if not (m := re.match(r"^/([^/]+)/status/(\d+)", up.urlparse(target).path)): raise UnsupportedError("invalid tweet url")
         user, tid, qpath = m.group(1), m.group(2), f"/{up.quote(m.group(1))}/status/{up.quote(m.group(2))}"
+        tw_author = lambda nm, sn: f"{nm.strip()} (@{sn})" if nm and sn else (f"@{sn}" if sn else nm.strip())
         try:
-            if not isinstance(tw := fetch_json(api_base.rstrip("/") + qpath, {"Accept": "application/json"}, timeout, 2 << 20, proxy).get("tweet"), dict): raise UnsupportedError("empty fxtwitter response")
-            return self._parse_fxtwitter(orig, user, tid, tw)
+            if not isinstance(tw := c.json(api_base.rstrip("/") + qpath, {"Accept": "application/json"}).get("tweet"), dict): raise UnsupportedError("empty fxtwitter response")
+            au, text, art, quote, media = tw.get("author") or {}, (tw.get("text") or "").strip(), tw.get("article"), tw.get("quote") or {}, tw.get("media") or {}
+            sn = (au.get("screen_name") or "").strip(); author = tw_author(au.get("name") or "", sn)
+            raw_imgs = [(ph.get("url", ""), ph.get("width"), ph.get("height")) for ph in (media.get("photos") or dig(quote, "media", "photos") or [])]
+            video, cover, dur, art_title = None, "", 0, ""
+            if vids := media.get("videos") or []:
+                v0 = vids[0]; cover = norm_https(v0.get("thumbnail_url", ""))
+                if v0.get("url"): dur, video = int(v0.get("duration") or 0), vid_obj(v0["url"].strip(), None, v0.get("duration"), v0.get("width"), v0.get("height"))
+            if isinstance(art, dict) and (art.get("title") or art.get("preview_text") or dig(art, "content", "blocks")):
+                art_title = collapse(art.get("title") or "")
+                if ab := "\n".join(b["text"].strip() for b in (dig(art, "content", "blocks") or []) if (b.get("text") or "").strip()) or (art.get("preview_text") or "").strip():
+                    text = ab if (not text or text.lower().startswith(("https://x.com/i/article/", "https://twitter.com/i/article/", "https://t.co/"))) else f"{text}\n\n{ab}"
+                raw_imgs.extend((first(mi.get("original_img_url"), mi.get("url")), mi.get("original_img_width"), mi.get("original_img_height")) for me in ([art.get("cover_media")] if art.get("cover_media") else []) + (art.get("media_entities") or []) if (mi := (me or {}).get("media_info") or {}))
+            images = collect_imgs(raw_imgs, lambda t: t)
+            if not text and not images and not video: raise UnsupportedError("empty tweet")
+            qa, rep_t = quote.get("author") or {}, (quote.get("text") or "").strip()
+            rep_a = (f"{qa.get('name', '')}(@{qa['screen_name']})" if qa.get("screen_name") else (qa.get("name") or "")) if rep_t else ""
+            full = f"{text}\n[引用 {rep_a}]: {rep_t}".strip() if rep_t else text
+            stats = " · ".join(x for x in ["长文" if art_title else "", *(f"{p}{fmt_num(tw[k], False)}{s}" for k, p, s in (("likes", "♥", ""), ("retweets", "RT ", ""), ("replies", "💬", ""), ("views", "", " views")) if tw.get(k, 0) > 0), f"附{len(images)}图" if images else ""] if x)
+            title = art_title or f"{author} 的推文"
+            return make_result("twitter", orig, canonical_url=f"https://x.com/{sn or user}/status/{tid}", title=title, author=author, published_at=tw.get("created_at") or "", stats=stats, summary=clip(collapse(full), 360), raw_text=f"X/Twitter Post by {author}\nTitle: {title}\nStats: {stats}\nDate: {tw.get('created_at', '')}\n\n{clip(full, 6500)}", cover_url=images[0]["url"] if images else cover, images=images, video=video, duration_sec=dur, repost_author=rep_a, repost_text=collapse(rep_t))
         except Exception as err:
             if (fb := self.twitter_fallback.rstrip("/")) and fb != api_base.rstrip("/"):
                 try:
-                    tw = fetch_json(fb + qpath, {"Accept": "application/json"}, timeout, 2 << 20, proxy)
+                    tw = c.json(fb + qpath, {"Accept": "application/json"})
                     if (tw.get("text") or "").strip() or (tw.get("mediaURLs") or []):
-                        sn = tw.get("user_screen_name") or user; author = f"{tw.get('user_name', '')} (@{sn})" if tw.get("user_name") else f"@{sn}"
+                        sn = tw.get("user_screen_name") or user; author = tw_author(tw.get("user_name") or "", sn)
                         is_vid = lambda u: ".mp4" in u.lower() or "video.twimg.com" in u.lower()
                         imgs, vurl = [img_obj(mu) for mu in (tw.get("mediaURLs") or []) if not is_vid(mu)], next((mu for mu in (tw.get("mediaURLs") or []) if is_vid(mu)), "")
                         stats = f"♥{fmt_num(tw.get('likes', 0), False)} · RT {fmt_num(tw.get('retweets', 0), False)} · 💬{fmt_num(tw.get('replies', 0), False)}"
@@ -621,126 +537,79 @@ class Extractor:
                 except Exception: pass
             raise err
 
-    @staticmethod
-    def _parse_fxtwitter(orig: str, user: str, tid: str, tw: dict[str, Any]) -> dict[str, Any]:
-        au = tw.get("author") or {}; sn = (au.get("screen_name") or "").strip()
-        author = f"{au.get('name', '').strip()} (@{sn})" if au.get("name") and sn else (f"@{sn}" if sn else (au.get("name") or "").strip())
-        text, art, quote, media = (tw.get("text") or "").strip(), tw.get("article"), tw.get("quote") or {}, tw.get("media") or {}
-        images, seen, video, cover, dur, art_title = [], set(), None, "", 0, ""
-        def _add(raw: str, w: Any = 0, h: Any = 0) -> None:
-            nonlocal cover
-            if (us := norm_https(raw)) and us not in seen and len(images) < 9: seen.add(us); cover = cover or us; images.append(img_obj(us, None, w, h))
-        for ph in media.get("photos") or []: _add(ph.get("url", ""), ph.get("width"), ph.get("height"))
-        if vids := media.get("videos") or []:
-            v0 = vids[0]
-            if v0.get("url"): dur, video = int(v0.get("duration") or 0), vid_obj(v0["url"].strip(), None, v0.get("duration"), v0.get("width"), v0.get("height"))
-            cover = cover or norm_https(v0.get("thumbnail_url", ""))
-        if not images:
-            for ph in dig(quote, "media", "photos") or []: _add(ph.get("url", ""), ph.get("width"), ph.get("height"))
-        if isinstance(art, dict) and (art.get("title") or art.get("preview_text") or dig(art, "content", "blocks")):
-            art_title = collapse(art.get("title") or "")
-            if ab := "\n".join(b["text"].strip() for b in (dig(art, "content", "blocks") or []) if (b.get("text") or "").strip()) or (art.get("preview_text") or "").strip():
-                text = ab if (not text or text.lower().startswith(("https://x.com/i/article/", "https://twitter.com/i/article/", "https://t.co/"))) else f"{text}\n\n{ab}"
-            for me in ([art.get("cover_media")] if art.get("cover_media") else []) + (art.get("media_entities") or []):
-                mi = (me or {}).get("media_info") or {}; _add(first(mi.get("original_img_url"), mi.get("url")), mi.get("original_img_width"), mi.get("original_img_height"))
-        if not text and not images and not video: raise UnsupportedError("empty tweet")
-        qa, rep_t = quote.get("author") or {}, (quote.get("text") or "").strip()
-        rep_a = (f"{qa.get('name', '')}(@{qa['screen_name']})" if qa.get("screen_name") else (qa.get("name") or "")) if rep_t else ""
-        full = f"{text}\n[引用 {rep_a}]: {rep_t}".strip() if rep_t else text
-        segs = [x for x in ["长文" if art_title else "", f"♥{fmt_num(tw['likes'], False)}" if tw.get("likes", 0) > 0 else "", f"RT {fmt_num(tw['retweets'], False)}" if tw.get("retweets", 0) > 0 else "", f"💬{fmt_num(tw['replies'], False)}" if tw.get("replies", 0) > 0 else "", f"{fmt_num(tw['views'], False)} views" if tw.get("views", 0) > 0 else "", f"附{len(images)}图" if images else ""] if x]
-        stats, title = " · ".join(segs), art_title or f"{author} 的推文"
-        return make_result("twitter", orig, canonical_url=f"https://x.com/{sn or user}/status/{tid}", title=title, author=author, published_at=tw.get("created_at") or "", stats=stats, summary=clip(collapse(full), 360), raw_text=f"X/Twitter Post by {author}\nTitle: {title}\nStats: {stats}\nDate: {tw.get('created_at', '')}\n\n{clip(full, 6500)}", cover_url=cover, images=images, video=video, duration_sec=dur, repost_author=rep_a, repost_text=collapse(rep_t))
-
     # --- yt-dlp Fallback & Bounded Media ---
-
     @staticmethod
     def _ytdlp_info(target: str, proxy: str, ck: str, timeout: float, fmt: str = "") -> dict[str, Any]:
-        opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True, "socket_timeout": timeout}
-        if fmt: opts["format"] = fmt
-        if proxy: opts["proxy"] = proxy
-        if ck: opts["http_headers"] = {"Cookie": ck}
+        opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True, "socket_timeout": timeout} | ({"format": fmt} if fmt else {}) | ({"proxy": proxy} if proxy else {}) | ({"http_headers": {"Cookie": ck}} if ck else {})
         with yt_dlp.YoutubeDL(opts) as ydl: info = ydl.extract_info(target, download=False)
         if not isinstance(info, dict): raise UnsupportedError("yt_dlp returned no info")
         return info
-
-    def _extract_ytdlp(self, orig: str, target: str, plat: str, ck: str, timeout: float, proxy: str) -> dict[str, Any]:
-        info = self._ytdlp_info(target, proxy, ck, timeout)
+    def _extract_ytdlp(self, orig: str, target: str, plat: str, c: _Ctx) -> dict[str, Any]:
+        info = self._ytdlp_info(target, c.proxy, c.ck(plat), c.to)
         title, author, desc, dur = (info.get("title") or "").strip(), first(info.get("uploader"), info.get("channel")), collapse(info.get("description") or ""), int(info.get("duration") or 0)
-        vurl = info.get("url") or next((f["url"] for f in reversed(info.get("formats") or []) if f.get("url") and f.get("vcodec") != "none"), "")
-        ud = str(info.get("upload_date") or "")
+        vurl, ud = info.get("url") or next((f["url"] for f in reversed(info.get("formats") or []) if f.get("url") and f.get("vcodec") != "none"), ""), str(info.get("upload_date") or "")
         return make_result(plat, orig, canonical_url=info.get("webpage_url") or target, title=title, author=author, published_at=f"{ud[:4]}-{ud[4:6]}-{ud[6:8]}" if len(ud) == 8 else "", duration_sec=dur, summary=clip(desc or title, 300), raw_text=f"{plat} {title}\nAuthor: {author}\n\n{clip(desc, 6000)}", cover_url=norm_https(info.get("thumbnail") or ""), video=vid_obj(vurl, info.get("http_headers"), dur, info.get("width"), info.get("height")) if vurl else None)
-
     def fetch_media(self, req: dict[str, Any]) -> tuple[bytes, str, str]:
-        kind = (req.get("kind") or "video").strip().lower()
-        max_b = mb if (mb := int(req.get("max_bytes") or DEFAULT_MAX_MEDIA_BYTES)) > 0 else DEFAULT_MAX_MEDIA_BYTES
-        proxy, cookies = (req.get("proxy_url") or "").strip(), req.get("cookies") if isinstance(req.get("cookies"), dict) else {}
+        kind, max_b = (req.get("kind") or "video").strip().lower(), mb if (mb := int(req.get("max_bytes") or DEFAULT_MAX_MEDIA_BYTES)) > 0 else DEFAULT_MAX_MEDIA_BYTES
+        c = _Ctx(12.0, (req.get("proxy_url") or "").strip(), req.get("cookies") if isinstance(req.get("cookies"), dict) else {})
         bvid, cid, url = (req.get("bvid") or "").strip(), int(req.get("cid") or 0), (req.get("url") or "").strip()
-        if bvid: return self._fetch_bili_media(kind, bvid, cid, max_b, cookies.get("bilibili", ""), proxy)
+        if bvid: return self._fetch_bili_media(kind, bvid, cid, max_b, c)
         if not url: raise UnsupportedError("missing url or bvid+cid")
         try:
-            data, rh, _ = http_fetch(url, dict(req.get("headers") or {}), 45.0, max_b, proxy, binary=True)
-            ct = rh.get("content-type", "").split(";")[0].strip().lower()
-            out_ct, base = ct if ct.startswith(("video/", "audio/")) else ("audio/mp4" if kind == "audio" else "video/mp4"), up.urlparse(url).path.rsplit("/", 1)[-1]
-            return data, out_ct, re.sub(r"[^A-Za-z0-9._-]", "_", base)[:64] if "." in base else f"media.{'m4a' if kind == 'audio' else 'mp4'}"
+            data, rh, _ = http_fetch(url, dict(req.get("headers") or {}), 45.0, max_b, c.proxy, binary=True)
+            ct, base = rh.get("content-type", "").split(";")[0].strip().lower(), up.urlparse(url).path.rsplit("/", 1)[-1]
+            return data, ct if ct.startswith(("video/", "audio/")) else ("audio/mp4" if kind == "audio" else "video/mp4"), re.sub(r"[^A-Za-z0-9._-]", "_", base)[:64] if "." in base else f"media.{'m4a' if kind == 'audio' else 'mp4'}"
         except MediaTooLargeError: raise
         except Exception:
-            if yt_dlp is not None: return self._fetch_ytdlp_media(kind, url, max_b, proxy, cookies.get(detect_platform(url), ""))
+            if yt_dlp is not None: return self._fetch_ytdlp_media(kind, url, max_b, c, c.ck(detect_platform(url)))
             raise
-
-    def _fetch_bili_media(self, kind: str, bvid: str, cid: int, max_b: int, ck: str, proxy: str) -> tuple[bytes, str, str]:
-        base_hdr = {"Referer": f"https://www.bilibili.com/video/{bvid}/", "Origin": "https://www.bilibili.com"} | ({"Cookie": ck.strip()} if ck.strip() else {})
-        if cid <= 0 and (cid := int(dig(fetch_json(f"{self.bili_api}/x/web-interface/view?bvid={up.quote(bvid)}", base_hdr, 8.0, 2 << 20, proxy), "data", "cid") or 0)) <= 0:
-            raise UnsupportedError("bilibili cid not found")
-        mk, gck = self._ensure_bili_session(base_hdr, 6.0, proxy)
-        hdr, cdn_hdr = base_hdr | ({"Cookie": m} if (m := merge_bili_cookie(ck, gck)) else {}), BILI_REF | {"Origin": "https://www.bilibili.com", "User-Agent": BROWSER_UA}
+    def _fetch_bili_media(self, kind: str, bvid: str, cid: int, max_b: int, c: _Ctx) -> tuple[bytes, str, str]:
+        base_hdr = c.hdr({"Referer": f"https://www.bilibili.com/video/{bvid}/", "Origin": "https://www.bilibili.com"}, "bilibili")
+        if cid <= 0 and (cid := int(dig(c.json(f"{self.bili_api}/x/web-interface/view?bvid={up.quote(bvid)}", base_hdr, 8.0), "data", "cid") or 0)) <= 0: raise UnsupportedError("bilibili cid not found")
+        mk, gck = self._bili_session(base_hdr, c)
+        hdr, cdn_hdr = c.hdr(base_hdr, ck=merge_bili_cookie(c.ck("bilibili"), gck)), BILI_REF | {"Origin": "https://www.bilibili.com", "User-Agent": BROWSER_UA}
         play = lambda p: f"{self.bili_api}/x/player/wbi/playurl?{sign_wbi_params(p, mk)}" if mk else f"{self.bili_api}/x/player/playurl?{up.urlencode(p)}"
-        safe_bv = re.sub(r"[^A-Za-z0-9_-]", "", bvid)
-        def _dl_first(cands: list[str], stop_large: bool) -> tuple[bytes | None, bool, Exception | None]:
+        safe_bv, clean_urls = re.sub(r"[^A-Za-z0-9_-]", "", bvid), lambda xs: [x.strip() for x in xs if isinstance(x, str) and x.strip()]
+        def _dl(cands: list[str], stop_large: bool) -> tuple[bytes | None, bool, Exception | None]:
             last_err: Exception | None = None
-            for c in cands:
-                try: return http_fetch(c, cdn_hdr, 45.0, max_b, proxy, binary=True)[0], False, None
+            for u in cands:
+                try: return http_fetch(u, cdn_hdr, 45.0, max_b, c.proxy, binary=True)[0], False, None
                 except MediaTooLargeError:
                     if stop_large: raise
                     return None, True, None
                 except Exception as exc: last_err = exc
             return None, False, last_err
         if kind == "audio":
-            auds = dig(fetch_json(play({"bvid": bvid, "cid": cid, "fnval": 16, "fnver": 0, "fourk": 0, "try_look": 1}), hdr, 12.0, 2 << 20, proxy), "data", "dash", "audio") or []
-            if not auds:
-                if yt_dlp is not None: return self._fetch_ytdlp_media("audio", f"https://www.bilibili.com/video/{bvid}", max_b, proxy, ck)
-                raise UpstreamError("no bilibili audio stream")
-            auds.sort(key=lambda a: int(a.get("bandwidth") or (1 << 30)))
-            cands = [x.strip() for x in [auds[0].get("baseUrl"), auds[0].get("base_url")] + (auds[0].get("backupUrl") or []) if isinstance(x, str) and x.strip()]
-            data, _, err = _dl_first(cands, True)
-            if data is not None: return data, "audio/mp4", f"{safe_bv or 'audio'}.m4a"
-            raise err or UpstreamError("no audio url")
-        saw_large, seen, last = False, set(), UpstreamError("no bilibili mp4 stream")
-        for plat, qn, hq in (("html5", 64, 1), ("html5", 32, 0), ("html5", 16, 0), ("pc", 32, 0), ("pc", 16, 0)):
-            try: durl = dig(fetch_json(play({"bvid": bvid, "cid": cid, "qn": qn, "fnval": 1, "fnver": 0, "fourk": 0, "platform": plat} | ({"high_quality": 1} if hq else {})), hdr, 12.0, 1 << 20, proxy), "data", "durl") or []
-            except Exception as exc: last = exc; continue
-            if not durl or (int(durl[0].get("size") or 0) > max_b and (saw_large := True)): continue
-            cands = [x.strip() for x in [durl[0].get("url")] + (durl[0].get("backup_url") or []) if isinstance(x, str) and x.strip()]
-            if not cands or cands[0] in seen: continue
-            seen.add(cands[0])
-            data, too_big, err = _dl_first(cands, False)
-            if data is not None: return data, "video/mp4", f"{safe_bv or 'video'}.mp4"
-            saw_large, last = saw_large or too_big, err or last
-        if saw_large: raise MediaTooLargeError("media exceeds max_bytes")
-        if yt_dlp is not None: return self._fetch_ytdlp_media("video", f"https://www.bilibili.com/video/{bvid}", max_b, proxy, ck)
+            if auds := dig(c.json(play({"bvid": bvid, "cid": cid, "fnval": 16, "fnver": 0, "fourk": 0, "try_look": 1}), hdr), "data", "dash", "audio") or []:
+                auds.sort(key=lambda a: int(a.get("bandwidth") or (1 << 30)))
+                data, _, err = _dl(clean_urls([auds[0].get("baseUrl"), auds[0].get("base_url")] + (auds[0].get("backupUrl") or [])), True)
+                if data is not None: return data, "audio/mp4", f"{safe_bv or 'audio'}.m4a"
+                raise err or UpstreamError("no audio url")
+            last: Exception = UpstreamError("no bilibili audio stream")
+        else:
+            saw_large, seen, last = False, set(), UpstreamError("no bilibili mp4 stream")
+            for plat, qn, hq in (("html5", 64, 1), ("html5", 32, 0), ("html5", 16, 0), ("pc", 32, 0), ("pc", 16, 0)):
+                try: durl = dig(c.json(play({"bvid": bvid, "cid": cid, "qn": qn, "fnval": 1, "fnver": 0, "fourk": 0, "platform": plat} | ({"high_quality": 1} if hq else {})), hdr, mb=1 << 20), "data", "durl") or []
+                except Exception as exc: last = exc; continue
+                if not durl or (int(durl[0].get("size") or 0) > max_b and (saw_large := True)): continue
+                cands = clean_urls([durl[0].get("url")] + (durl[0].get("backup_url") or []))
+                if not cands or cands[0] in seen: continue
+                seen.add(cands[0]); data, too_big, err = _dl(cands, False)
+                if data is not None: return data, "video/mp4", f"{safe_bv or 'video'}.mp4"
+                saw_large, last = saw_large or too_big, err or last
+            if saw_large: raise MediaTooLargeError("media exceeds max_bytes")
+        if yt_dlp is not None: return self._fetch_ytdlp_media(kind, f"https://www.bilibili.com/video/{bvid}", max_b, c, c.ck("bilibili"))
         raise last
-
-    def _fetch_ytdlp_media(self, kind: str, url: str, max_b: int, proxy: str, ck: str) -> tuple[bytes, str, str]:
-        info = self._ytdlp_info(url, proxy, ck, 15.0, "worstaudio[ext=m4a]/worstaudio/bestaudio" if kind == "audio" else "best[ext=mp4]/best")
+    def _fetch_ytdlp_media(self, kind: str, url: str, max_b: int, c: _Ctx, ck: str) -> tuple[bytes, str, str]:
+        info = self._ytdlp_info(url, c.proxy, ck, 15.0, "worstaudio[ext=m4a]/worstaudio/bestaudio" if kind == "audio" else "best[ext=mp4]/best")
         if not info.get("url"): raise UpstreamError("yt_dlp resolved no media url")
-        return http_fetch(info["url"], dict(info.get("http_headers") or {}), 45.0, max_b, proxy, binary=True)[0], ("audio/mp4" if kind == "audio" else "video/mp4"), f"media.{'m4a' if kind == 'audio' else 'mp4'}"
+        return http_fetch(info["url"], dict(info.get("http_headers") or {}), 45.0, max_b, c.proxy, binary=True)[0], ("audio/mp4" if kind == "audio" else "video/mp4"), f"media.{'m4a' if kind == 'audio' else 'mp4'}"
 
 
 class SidecarHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address, daemon_threads = True, True
     def __init__(self, addr: tuple[str, int], extractor: Extractor | None = None, quiet: bool = False):
-        self.extractor, self.quiet_logs = extractor or Extractor(), quiet
-        super().__init__(addr, SidecarHandler)
-
+        self.extractor, self.quiet_logs = extractor or Extractor(), quiet; super().__init__(addr, SidecarHandler)
 
 class SidecarHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
@@ -749,29 +618,25 @@ class SidecarHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type", ct); self.send_header("Content-Length", str(len(data)))
         for k, v in (extra or {}).items(): self.send_header(k, v)
         self.end_headers(); self.wfile.write(data)
-    def _send_json(self, code: int, payload: dict[str, Any]) -> None:
-        self._send(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
-    def do_GET(self) -> None:
-        self._send_json(200, {"ok": True, "yt_dlp": yt_dlp is not None}) if up.urlparse(self.path).path == "/healthz" else self._send_json(404, {"error": "not found"})
+    def _json(self, code: int, payload: dict[str, Any]) -> None: self._send(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+    def do_GET(self) -> None: self._json(200, {"ok": True, "yt_dlp": yt_dlp is not None}) if up.urlparse(self.path).path == "/healthz" else self._json(404, {"error": "not found"})
     def do_POST(self) -> None:
         path = up.urlparse(self.path).path
-        if path not in {"/extract", "/media"}: return self._send_json(404, {"error": "not found"})
+        if path not in {"/extract", "/media"}: return self._json(404, {"error": "not found"})
         try: cl = int(self.headers.get("Content-Length") or "0"); req = json.loads(self.rfile.read(cl)) if 0 < cl <= (1 << 20) else None
         except Exception: req = None
-        if not isinstance(req, dict): return self._send_json(400, {"error": "invalid json body"})
+        if not isinstance(req, dict): return self._json(400, {"error": "invalid json body"})
         ext: Extractor = self.server.extractor  # type: ignore[attr-defined]
         try:
-            if path == "/extract": self._send_json(200, ext.extract(req))
+            if path == "/extract": self._json(200, ext.extract(req))
             else: data, ct, fname = ext.fetch_media(req); self._send(200, data, ct, {"X-Filename": fname})
-        except MediaTooLargeError: self._send_json(413, {"error": "media exceeds max_bytes"})
-        except UnsupportedError as exc: self._send_json(422, {"error": str(exc), "unsupported": True})
-        except Exception as exc: self._send_json(502, {"error": str(exc)})
-
+        except MediaTooLargeError: self._json(413, {"error": "media exceeds max_bytes"})
+        except UnsupportedError as exc: self._json(422, {"error": str(exc), "unsupported": True})
+        except Exception as exc: self._json(502, {"error": str(exc)})
 
 def main() -> None:
     srv = SidecarHTTPServer((os.environ.get("HOST", "0.0.0.0"), int(os.environ.get("PORT", "6186"))))
     try: srv.serve_forever()
     except KeyboardInterrupt: pass
     finally: srv.server_close()
-
 if __name__ == "__main__": main()

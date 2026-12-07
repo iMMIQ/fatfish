@@ -13,8 +13,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/svgrender"
 )
 
-// ChartRenderer renders publication-grade PNG charts, tables, cards, and structural diagrams
-// via SVG + Graphviz DOT with CJK font support and zero CGO.
+// ChartRenderer renders PNG charts, tables, cards, and structural diagrams via SVG + Graphviz DOT.
 type ChartRenderer struct{ fontPath string }
 
 func NewChartRenderer(fontPath string) *ChartRenderer { return &ChartRenderer{fontPath: fontPath} }
@@ -38,12 +37,34 @@ func (c *ChartRenderer) renderSVG(b *svgrender.Builder) ([]byte, error) {
 	}
 	return b.PNG(context.Background(), c.fontPath)
 }
-
 func (c *ChartRenderer) headerSVG(w, h int, bg, title, subtitle string) (*svgrender.Builder, int) {
 	b := svgrender.New(w, h, bg)
 	hdrH := b.Header("#0F172A", svgrender.FirstLine(title, float64(w-48), 22), svgrender.FirstLine(subtitle, float64(w-48), 13))
 	b.Rect(0, float64(hdrH-4), float64(w), 4, "#2563EB", "", 0, 0)
 	return b, hdrH
+}
+func (c *ChartRenderer) wrapTracked(s string, maxW float64, fs, maxL int, trunc *bool) []string {
+	lines, t := svgrender.WrapText(c.sanitizeText(s), maxW, fs, maxL)
+	*trunc = *trunc || t
+	return lines
+}
+func capSlice[T any](s []T, n int, trunc *bool) []T {
+	if len(s) > n {
+		*trunc = true
+		return s[:n]
+	}
+	return s
+}
+func clampHeight(h, minH, maxH int, trunc *bool) int {
+	if h > maxH {
+		*trunc = true
+		return maxH
+	}
+	return max(minH, h)
+}
+func drawAccentCard(b *svgrender.Builder, x, y, w, h, barW float64, col string) {
+	b.Rect(x, y, w, h, "#FFFFFF", "#E2E8F0", 1.2, 8)
+	b.Rect(x, y+6, barW, h-12, col, "", 0, 2)
 }
 
 var (
@@ -54,47 +75,48 @@ var (
 	chartColors = []string{"#2563EB", "#DC2626", "#059669", "#D97706", "#7C3AED", "#0E7490"}
 )
 
-// sanitizeText maps common indicator emojis to NotoSansSC symbols and drops tofu-causing emojis/joiners.
 func (c *ChartRenderer) sanitizeText(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	lastSpace := false
-	for _, r := range emojiRepl.Replace(s) {
-		switch {
-		case r == '\uFE0E' || r == '\uFE0F' || r == '\u200D' || r == '\u200B' || r == '\r' ||
-			(r >= 0x1F000 && r <= 0x1FAFF) || (r >= 0x2300 && r <= 0x23FF):
-		case r == ' ' || r == '\t':
-			if !lastSpace {
-				b.WriteByte(' ')
-				lastSpace = true
-			}
-		default:
-			b.WriteRune(r)
-			lastSpace = false
+	clean := strings.Map(func(r rune) rune {
+		if r == '\uFE0E' || r == '\uFE0F' || r == '\u200D' || r == '\u200B' || r == '\r' ||
+			(r >= 0x1F000 && r <= 0x1FAFF) || (r >= 0x2300 && r <= 0x23FF) {
+			return -1
 		}
+		return pick(r == '\t', ' ', r)
+	}, emojiRepl.Replace(s))
+	for strings.Contains(clean, "  ") {
+		clean = strings.ReplaceAll(clean, "  ", " ")
 	}
-	return strings.TrimSpace(b.String())
+	return strings.TrimSpace(clean)
 }
 
-type Series struct {
-	Name   string
-	Values []float64
-}
-
-type Candle struct {
-	Label                          string
-	Open, High, Low, Close, Volume float64
-}
+type (
+	Series struct {
+		Name   string
+		Values []float64
+	}
+	Candle struct {
+		Label                          string
+		Open, High, Low, Close, Volume float64
+	}
+	xyFrame struct {
+		b                          *svgrender.Builder
+		x0, y0, pw, ph, minY, maxY float64
+		maxN                       int
+	}
+)
 
 func allFinite(vals ...float64) bool {
 	return !slices.ContainsFunc(vals, func(v float64) bool { return math.IsNaN(v) || math.IsInf(v, 0) })
 }
-
-type xyFrame struct {
-	b              *svgrender.Builder
-	x0, y0, pw, ph float64
-	minY, maxY     float64
-	maxN           int
+func padBounds(minY, maxY, ratio float64, floorZero bool) (float64, float64) {
+	if floorZero {
+		minY, maxY = min(minY, 0), max(maxY, 0)
+	}
+	if maxY == minY {
+		minY, maxY = minY-1, maxY+1
+	}
+	pad := (maxY - minY) * ratio
+	return pick(floorZero, minY, minY-pad), maxY + pad
 }
 
 func (f *xyFrame) yPx(v float64) float64 { return f.y0 + f.ph - (v-f.minY)/(f.maxY-f.minY)*f.ph }
@@ -106,8 +128,7 @@ func (f *xyFrame) xPx(i int, centered bool) float64 {
 }
 func (f *xyFrame) drawBox(y0, ph float64) {
 	f.b.Rect(f.x0, y0, f.pw, ph, "#F8FAFC", "", 0, 0)
-	f.b.Line(f.x0, y0, f.x0, y0+ph, "#9CA3AF", 1.2, "")
-	f.b.Line(f.x0, y0+ph, f.x0+f.pw, y0+ph, "#9CA3AF", 1.2, "")
+	f.b.Path(fmt.Sprintf("M%.1f %.1fV%.1fH%.1f", f.x0, y0, y0+ph, f.x0+f.pw), "", "#9CA3AF", 1.2)
 }
 func (f *xyFrame) drawGrid(fmtY func(float64) string) {
 	f.drawBox(f.y0, f.ph)
@@ -135,12 +156,11 @@ func (f *xyFrame) polyline(vals []float64, centered bool, stroke string, sw floa
 	pts := make([][2]float64, 0, len(vals))
 	var d strings.Builder
 	for i, v := range vals {
-		if math.IsNaN(v) {
-			continue
+		if !math.IsNaN(v) {
+			x, y := f.xPx(i, centered), f.yPx(v)
+			fmt.Fprintf(&d, "%s%.1f %.1f", pick(len(pts) == 0, "M ", " L "), x, y)
+			pts = append(pts, [2]float64{x, y})
 		}
-		x, y := f.xPx(i, centered), f.yPx(v)
-		fmt.Fprintf(&d, "%s%.1f %.1f", pick(len(pts) == 0, "M ", " L "), x, y)
-		pts = append(pts, [2]float64{x, y})
 	}
 	if sw > 0 && len(pts) > 1 {
 		f.b.Path(d.String(), "", stroke, sw)
@@ -150,68 +170,54 @@ func (f *xyFrame) polyline(vals []float64, centered bool, stroke string, sw floa
 
 // RenderLineOrBar renders a multi-series line, bar, or scatter chart as PNG bytes.
 func (c *ChartRenderer) RenderLineOrBar(kind, title string, labels []string, series []Series) ([]byte, error) {
-	return c.renderXY(kind, title, labels, series, false)
+	return c.renderXY(kind, title, labels, series)
 }
 
 // RenderCompare renders a normalized % return comparison chart reusing the shared XY frame.
 func (c *ChartRenderer) RenderCompare(title string, labels []string, series []Series) ([]byte, error) {
-	if len(series) == 0 || len(series[0].Values) == 0 {
-		return nil, errors.New("chart: empty comparison series")
-	}
-	norm := make([]Series, 0, len(series))
-	for _, s := range series {
-		if !allFinite(s.Values...) {
-			return nil, errors.New("chart: non-finite (NaN/Inf) value is not supported")
-		}
-		idx := slices.IndexFunc(s.Values, func(v float64) bool { return v != 0 })
-		if idx < 0 {
-			continue
-		}
-		base, pcts := s.Values[idx], make([]float64, len(s.Values))
-		for i, v := range s.Values {
-			pcts[i] = (v/base - 1.0) * 100.0
-		}
-		norm = append(norm, Series{Name: s.Name, Values: pcts})
-	}
-	if len(norm) == 0 {
-		return nil, errors.New("chart: no valid non-zero series to compare")
-	}
-	return c.renderXY("line", title, labels, norm, true)
+	return c.renderXY("compare", title, labels, series)
 }
 
-func (c *ChartRenderer) renderXY(kind, title string, labels []string, series []Series, compare bool) ([]byte, error) {
+func (c *ChartRenderer) renderXY(kind, title string, labels []string, series []Series) ([]byte, error) {
+	compare := kind == "compare"
 	if len(series) == 0 || len(series[0].Values) == 0 {
 		return nil, errors.New("chart: empty data series")
 	}
 	minY, maxY, maxN := pick(compare, 0.0, math.Inf(1)), pick(compare, 0.0, math.Inf(-1)), 0
+	var active []Series
 	for _, s := range series {
 		if !allFinite(s.Values...) {
 			return nil, errors.New("chart: non-finite (NaN/Inf) value is not supported")
 		}
-		if len(s.Values) > 0 {
-			maxN, minY, maxY = max(maxN, len(s.Values)), min(minY, slices.Min(s.Values)), max(maxY, slices.Max(s.Values))
+		vals := s.Values
+		if compare {
+			idx := slices.IndexFunc(vals, func(v float64) bool { return v != 0 })
+			if idx < 0 {
+				continue
+			}
+			base, pcts := vals[idx], make([]float64, len(vals))
+			for i, v := range vals {
+				pcts[i] = (v/base - 1) * 100
+			}
+			vals = pcts
+		}
+		if len(vals) > 0 {
+			maxN, minY, maxY = max(maxN, len(vals)), min(minY, slices.Min(vals)), max(maxY, slices.Max(vals))
+			active = append(active, Series{s.Name, vals})
 		}
 	}
-	if maxN == 0 {
+	if len(active) == 0 || maxN == 0 {
 		return nil, errors.New("chart: empty series values")
 	}
-	if kind == "bar" {
-		minY, maxY = min(minY, 0), max(maxY, 0)
-	}
-	if maxY == minY {
-		minY, maxY = minY-1, maxY+1
-	}
-	margin := (maxY - minY) * pick(compare, 0.10, 0.08)
-	minY, maxY = pick(kind == "bar", minY, minY-margin), maxY+margin
+	minY, maxY = padBounds(minY, maxY, pick(compare, 0.10, 0.08), kind == "bar")
 
 	W, H := pick(compare, 960, 900), pick(compare, 560, 540)
 	padL, padR, padT, padB := 78, pick(compare, 92, 36), pick(compare, 78, 72), pick(compare, 68, 76)
 	b := svgrender.New(W, H, "#FFFFFF")
 	b.Text(float64(padL), 36, 20, "#111827", "", "700", c.sanitizeText(title))
-
-	lx := float64(padL)
-	for i, s := range series {
-		col, nm := chartColors[i%len(chartColors)], cmp.Or(c.sanitizeText(s.Name), fmt.Sprintf("Series %d", i+1))
+	for i, lx := 0, float64(padL); i < len(active); i++ {
+		s, col := active[i], chartColors[i%len(chartColors)]
+		nm := cmp.Or(c.sanitizeText(s.Name), fmt.Sprintf("Series %d", i+1))
 		if compare {
 			nm = fmt.Sprintf("%s (%+.1f%%)", nm, s.Values[len(s.Values)-1])
 		}
@@ -220,24 +226,22 @@ func (c *ChartRenderer) renderXY(kind, title string, labels []string, series []S
 		lx += 34 + svgrender.TextWidth(nm, 12)
 	}
 
-	f := &xyFrame{b: b, x0: float64(padL), y0: float64(padT), pw: float64(W - padL - padR), ph: float64(H - padT - padB), minY: minY, maxY: maxY, maxN: maxN}
+	f := &xyFrame{b, float64(padL), float64(padT), float64(W - padL - padR), float64(H - padT - padB), minY, maxY, maxN}
 	f.drawGrid(pick(compare, func(v float64) string { return fmt.Sprintf("%+.1f%%", v) }, formatNum))
 	if compare {
 		b.Line(f.x0, f.yPx(0), f.x0+f.pw, f.yPx(0), "#9CA3AF", 1.2, "6,4")
 	}
-
 	if kind == "bar" {
 		groupW, zeroY := f.pw/float64(maxN), f.yPx(0)
-		barW := max(4.0, (groupW*0.76)/float64(len(series)))
-		for si, s := range series {
-			col := chartColors[si%len(chartColors)]
+		barW := max(4.0, (groupW*0.76)/float64(len(active)))
+		for si, s := range active {
 			for i, v := range s.Values {
 				py := f.yPx(v)
-				b.Rect(f.x0+float64(i)*groupW+groupW*0.12+float64(si)*barW, min(py, zeroY), max(2.0, barW-2), max(1.5, math.Abs(py-zeroY)), col, "", 0, 2)
+				b.Rect(f.x0+float64(i)*groupW+groupW*0.12+float64(si)*barW, min(py, zeroY), max(2.0, barW-2), max(1.5, math.Abs(py-zeroY)), chartColors[si%len(chartColors)], "", 0, 2)
 			}
 		}
 	} else {
-		for si, s := range series {
+		for si, s := range active {
 			col := chartColors[si%len(chartColors)]
 			pts := f.polyline(s.Values, false, col, pick(kind != "scatter", 2.5, 0))
 			if compare && len(pts) > 0 {
@@ -258,11 +262,8 @@ func (c *ChartRenderer) renderXY(kind, title string, labels []string, series []S
 
 // RenderPie renders a pie chart with right-side percentage legend.
 func (c *ChartRenderer) RenderPie(title string, labels []string, values []float64) ([]byte, error) {
-	if len(values) == 0 {
-		return nil, errors.New("chart: empty pie data")
-	}
-	if !allFinite(values...) {
-		return nil, errors.New("chart: non-finite (NaN/Inf) pie value is not supported")
+	if len(values) == 0 || !allFinite(values...) {
+		return nil, errors.New(pick(len(values) == 0, "chart: empty pie data", "chart: non-finite (NaN/Inf) pie value is not supported"))
 	}
 	total, active := 0.0, 0
 	for _, v := range values {
@@ -286,9 +287,8 @@ func (c *ChartRenderer) RenderPie(title string, labels []string, values []float6
 			b.Circle(cx, cy, r, col, "#FFFFFF", 1.8)
 		} else {
 			a1 := ang + sweep
-			d := fmt.Sprintf("M %.1f %.1f L %.1f %.1f A %.1f %.1f 0 %d 1 %.1f %.1f Z",
-				cx, cy, cx+r*math.Cos(ang), cy+r*math.Sin(ang), r, r, pick(sweep > math.Pi, 1, 0), cx+r*math.Cos(a1), cy+r*math.Sin(a1))
-			b.Path(d, col, "#FFFFFF", 1.8)
+			b.Path(fmt.Sprintf("M %.1f %.1f L %.1f %.1f A %.1f %.1f 0 %d 1 %.1f %.1f Z",
+				cx, cy, cx+r*math.Cos(ang), cy+r*math.Sin(ang), r, r, pick(sweep > math.Pi, 1, 0), cx+r*math.Cos(a1), cy+r*math.Sin(a1)), col, "#FFFFFF", 1.8)
 			ang = a1
 		}
 		name := fmt.Sprintf("Item %d", i+1)
@@ -307,13 +307,13 @@ func (c *ChartRenderer) RenderKlineWithSubtitle(title, subtitle string, candles 
 	if len(candles) == 0 {
 		return nil, errors.New("chart: empty kline candles")
 	}
-	closes, xLabels := make([]float64, len(candles)), make([]string, len(candles))
+	xLabels := make([]string, len(candles))
 	minY, maxY, maxVol, highIdx, lowIdx := math.Inf(1), math.Inf(-1), 0.0, 0, 0
 	for i, cd := range candles {
 		if !allFinite(cd.Open, cd.High, cd.Low, cd.Close, cd.Volume) {
 			return nil, errors.New("chart: non-finite (NaN/Inf) candle value is not supported")
 		}
-		closes[i], xLabels[i], maxVol = cd.Close, cd.Label, max(maxVol, cd.Volume)
+		xLabels[i], maxVol = cd.Label, max(maxVol, cd.Volume)
 		if cd.Low < minY {
 			minY, lowIdx = cd.Low, i
 		}
@@ -322,23 +322,23 @@ func (c *ChartRenderer) RenderKlineWithSubtitle(title, subtitle string, candles 
 		}
 	}
 	hasVol, rawMaxY, rawMinY := maxVol > 0, maxY, minY
-	maDefs := [3]struct {
-		w   int
-		col string
-	}{{5, "#F59E0B"}, {10, "#2563EB"}, {20, "#9333EA"}}
-	maSeries := [3][]float64{rollingMA(closes, 5), rollingMA(closes, 10), rollingMA(closes, 20)}
-	for _, ms := range maSeries {
-		for _, v := range ms {
-			if !math.IsNaN(v) {
-				minY, maxY = min(minY, v), max(maxY, v)
+	maWins, maCols := [3]int{5, 10, 20}, [3]string{"#F59E0B", "#2563EB", "#9333EA"}
+	var maSeries [3][]float64
+	for mi, w := range maWins {
+		ms, sum := make([]float64, len(candles)), 0.0
+		for i, cd := range candles {
+			sum += cd.Close
+			if i >= w {
+				sum -= candles[i-w].Close
+			}
+			ms[i] = pick(i+1 >= w, sum/float64(w), math.NaN())
+			if !math.IsNaN(ms[i]) {
+				minY, maxY = min(minY, ms[i]), max(maxY, ms[i])
 			}
 		}
+		maSeries[mi] = ms
 	}
-	if maxY == minY {
-		maxY = minY + 1
-	}
-	pad := (maxY - minY) * 0.10
-	minY, maxY = minY-pad, maxY+pad
+	minY, maxY = padBounds(minY, maxY, 0.10, false)
 
 	const W, padL, padR, padT, padB, upCol, downCol = 960, 82, 74, 82, 54, "#DC2626", "#059669"
 	H := pick(hasVol, 660, 560)
@@ -347,13 +347,12 @@ func (c *ChartRenderer) RenderKlineWithSubtitle(title, subtitle string, candles 
 	if sub := c.sanitizeText(subtitle); sub != "" {
 		b.Text(float64(padL), 54, 12, "#4B5563", "", "", sub)
 	}
-	lx := float64(padL)
-	for mi, md := range maDefs {
-		if len(candles) >= md.w {
+	for mi, lx := 0, float64(padL); mi < 3; mi++ {
+		if w := maWins[mi]; len(candles) >= w {
 			last := maSeries[mi][len(candles)-1]
-			lbl := pick(math.IsNaN(last), fmt.Sprintf("MA%d", md.w), fmt.Sprintf("MA%d:%s", md.w, formatNum(last)))
-			b.Rect(lx, 64, 12, 4, md.col, "", 0, 1)
-			b.Text(lx+16, 70, 11, md.col, "", "700", lbl)
+			lbl := pick(math.IsNaN(last), fmt.Sprintf("MA%d", w), fmt.Sprintf("MA%d:%s", w, formatNum(last)))
+			b.Rect(lx, 64, 12, 4, maCols[mi], "", 0, 1)
+			b.Text(lx+16, 70, 11, maCols[mi], "", "700", lbl)
 			lx += 30 + svgrender.TextWidth(lbl, 11)
 		}
 	}
@@ -361,7 +360,7 @@ func (c *ChartRenderer) RenderKlineWithSubtitle(title, subtitle string, candles 
 	plotW, totalH := float64(W-padL-padR), H-padT-padB
 	priceH := pick(hasVol, int(float64(totalH)*0.72), totalH)
 	volTop, volH := padT+priceH+20, H-padB-(padT+priceH+20)
-	pf := &xyFrame{b: b, x0: float64(padL), y0: float64(padT), pw: plotW, ph: float64(priceH), minY: minY, maxY: maxY, maxN: len(candles)}
+	pf := &xyFrame{b, float64(padL), float64(padT), plotW, float64(priceH), minY, maxY, len(candles)}
 	pf.drawGrid(formatNum)
 	if hasVol {
 		maxVol = max(maxVol, 1)
@@ -382,7 +381,7 @@ func (c *ChartRenderer) RenderKlineWithSubtitle(title, subtitle string, candles 
 		}
 	}
 	for mi, ms := range maSeries {
-		pf.polyline(ms, true, maDefs[mi].col, 1.6)
+		pf.polyline(ms, true, maCols[mi], 1.6)
 	}
 	if len(candles) >= 3 {
 		clampX := func(x, w float64) float64 { return max(pf.x0+w/2+2, min(pf.x0+plotW-w/2-2, x)) }
@@ -399,18 +398,6 @@ func (c *ChartRenderer) RenderKlineWithSubtitle(title, subtitle string, candles 
 	return c.renderSVG(b)
 }
 
-func rollingMA(vals []float64, window int) []float64 {
-	out, sum := make([]float64, len(vals)), 0.0
-	for i, v := range vals {
-		sum += v
-		if i >= window {
-			sum -= vals[i-window]
-		}
-		out[i] = pick(i+1 >= window, sum/float64(window), math.NaN())
-	}
-	return out
-}
-
 func formatCompactVol(v float64) string {
 	if av := math.Abs(v); av >= 1e8 {
 		return fmt.Sprintf("%.1f亿", v/1e8)
@@ -421,9 +408,6 @@ func formatCompactVol(v float64) string {
 }
 
 func formatNum(v float64) string {
-	if v == 0 {
-		return "0"
-	}
 	av := math.Abs(v)
 	for _, r := range [4]struct {
 		lim, div float64
@@ -433,8 +417,8 @@ func formatNum(v float64) string {
 			return fmt.Sprintf(r.f, v/r.div)
 		}
 	}
-	if av >= 10 {
-		return fmt.Sprintf(pick(av == math.Trunc(av), "%.0f", "%.2f"), v)
+	if v == 0 {
+		return "0"
 	}
-	return fmt.Sprintf(pick(av < 0.01, "%.5f", pick(av < 1, "%.4f", "%.3f")), v)
+	return fmt.Sprintf(pick(av >= 10, pick(av == math.Trunc(av), "%.0f", "%.2f"), pick(av < 0.01, "%.5f", pick(av < 1, "%.4f", "%.3f"))), v)
 }
