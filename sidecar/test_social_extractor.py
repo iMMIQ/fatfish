@@ -29,7 +29,7 @@ class _MockServer:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.server.daemon_threads = True
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.thread.start()
         self.url = f"http://127.0.0.1:{self.server.server_port}"
 
@@ -60,7 +60,7 @@ class SidecarTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.extractor = se.Extractor()
         self.sidecar = se.SidecarHTTPServer(("127.0.0.1", 0), extractor=self.extractor, quiet=True)
-        self.sidecar_thread = threading.Thread(target=self.sidecar.serve_forever, daemon=True)
+        self.sidecar_thread = threading.Thread(target=self.sidecar.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.sidecar_thread.start()
         self.base = f"http://127.0.0.1:{self.sidecar.server_port}"
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -85,7 +85,10 @@ class SidecarTestCase(unittest.TestCase):
             with self.opener.open(req, timeout=10) as resp:
                 return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
         except urllib.error.HTTPError as exc:
-            return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+            try:
+                return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+            finally:
+                exc.close()
 
     def test_wbi_signing_and_helpers(self) -> None:
         img_key = "7cd084941338484aae1ad9425b84077c"
@@ -223,6 +226,10 @@ class SidecarTestCase(unittest.TestCase):
         self.assertTrue(res["has_subtitles"])
         self.assertEqual(res["cover_url"], "https://i0.hdslb.com/bfs/archive/cover.jpg")
         self.assertIn("220W", res["summary"])
+        self.assertIn("220W", res["ai_summary"])
+        self.assertIn("勘误", res["pinned_comment"])
+        self.assertIn("课代表", res["top_comments"])
+        self.assertEqual(res["argue_msg"], "测试样本为工程样卡")
         self.assertIn("空降定位 02:05", res["summary"])
         self.assertIn("勘误", res["raw_text"])
         self.assertIn("课代表", res["raw_text"])
@@ -407,6 +414,28 @@ class SidecarTestCase(unittest.TestCase):
         self.assertIn("1.5万藏", res["stats"])
         self.assertNotIn("[话题]", res["raw_text"])
 
+    def test_xiaohongshu_mobile_ssr_video_schema(self) -> None:
+        def handle(h: http.server.BaseHTTPRequestHandler) -> None:
+            _send_html(h, (
+                '<script>window.__INITIAL_STATE__={"noteData":{"data":{"noteData":{'
+                '"noteId":"66b2c3d4e5f6070809101122","type":"video","title":"移动SSR视频",'
+                '"desc":"实测视频笔记","time":1730000000,"user":{"nickName":"手机博主"},'
+                '"video":{"media":{"stream":{"h264":[{"masterUrl":"http://sns-video.xhscdn.com/v.mp4",'
+                '"width":720,"height":1280,"videoDuration":35000}]}}}'
+                '}}}};</script>'
+            ))
+
+        mock = self.start_mock(handle)
+        code, _, raw = self.http_call("POST", "/extract", {
+            "url": f"{mock.url}/discovery/item/66b2c3d4e5f6070809101122",
+            "platform": "xiaohongshu",
+        })
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["author"], "手机博主")
+        self.assertEqual(res["duration_sec"], 35)
+        self.assertEqual(res["video"]["url"], "https://sns-video.xhscdn.com/v.mp4")
+
     def test_weibo_mobile_api_with_repost(self) -> None:
         def handle(h: http.server.BaseHTTPRequestHandler) -> None:
             u = urllib.parse.urlparse(h.path)
@@ -525,6 +554,47 @@ class SidecarTestCase(unittest.TestCase):
         self.assertEqual(code, 200)
         res = json.loads(raw)
         self.assertIn("Vx fallback tweet", res["summary"])
+
+    def test_twitter_x_article_and_upstream_502(self) -> None:
+        def handle(h: http.server.BaseHTTPRequestHandler) -> None:
+            if h.path == "/writer/status/555":
+                _send_json(h, {"code": 200, "tweet": {
+                    "text": "https://x.com/i/article/555", "created_at": "2026-12-01",
+                    "likes": 88, "author": {"name": "Writer", "screen_name": "writer"},
+                    "article": {
+                        "title": "Deep Dive into Systems",
+                        "cover_media": {"media_info": {"original_img_url": "https://pbs.twimg.com/art_cover.jpg", "original_img_width": 1600, "original_img_height": 900}},
+                        "content": {"blocks": [{"text": "First paragraph."}, {"text": "Second paragraph."}]},
+                    },
+                }})
+            else:
+                _send_json(h, {"error": "boom"}, 500)
+
+        mock = self.start_mock(handle)
+        self.extractor.twitter_fallback = ""
+        code, _, raw = self.http_call("POST", "/extract", {
+            "url": "https://x.com/writer/status/555",
+            "platform": "twitter",
+            "twitter_api_base": mock.url,
+        })
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["title"], "Deep Dive into Systems")
+        self.assertIn("First paragraph.", res["raw_text"])
+        self.assertEqual(res["cover_url"], "https://pbs.twimg.com/art_cover.jpg")
+
+        orig_yt = se.yt_dlp
+        se.yt_dlp = None
+        try:
+            code, _, raw = self.http_call("POST", "/extract", {
+                "url": "https://x.com/writer/status/404",
+                "platform": "twitter",
+                "twitter_api_base": mock.url,
+            })
+            self.assertEqual(code, 502)
+            self.assertIn("error", json.loads(raw))
+        finally:
+            se.yt_dlp = orig_yt
 
     def test_media_direct_bili_and_413_max_bytes(self) -> None:
         def handle(h: http.server.BaseHTTPRequestHandler) -> None:

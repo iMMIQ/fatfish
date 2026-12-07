@@ -16,7 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	readability "codeberg.org/readeck/go-readability/v2"
 	"github.com/PuerkitoBio/goquery"
 	"github.com/tidwall/gjson"
 	"github.com/xuri/excelize/v2"
@@ -42,18 +41,16 @@ type SpecializedWebSearchArgs struct {
 	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max results to return (default 5, max 10)"`
 }
 
-type SpecializedWebSearchTool struct{ base *WebSearchTool }
+type SpecializedWebSearchTool struct{ *WebSearchTool }
 
 func NewSpecializedWebSearchTool(base *WebSearchTool) *SpecializedWebSearchTool {
-	return &SpecializedWebSearchTool{base: base}
+	return &SpecializedWebSearchTool{WebSearchTool: base}
 }
-func (t *SpecializedWebSearchTool) Name() string   { return "web_search" }
-func (t *SpecializedWebSearchTool) ReadOnly() bool { return true }
 func (t *SpecializedWebSearchTool) Description() string {
 	return "Specialized search ONLY for GitHub repositories (github), HuggingFace models (hf_mirror), and academic papers (arxiv). For all general web, news, travel, restaurant, or local queries, use mcp_web_search_prime_web_search_prime instead."
 }
 func (t *SpecializedWebSearchTool) Execute(ctx context.Context, tc ToolContext, args SpecializedWebSearchArgs) (ToolResult, error) {
-	return t.base.Execute(ctx, tc, WebSearchArgs{Query: args.Query, Engine: cmp.Or(strings.TrimSpace(args.Engine), "github"), Limit: args.Limit})
+	return t.WebSearchTool.Execute(ctx, tc, WebSearchArgs{Query: args.Query, Engine: cmp.Or(strings.TrimSpace(args.Engine), "github"), Limit: args.Limit})
 }
 
 type WebSearchTool struct{ httpBox *netutil.ClientBox }
@@ -68,16 +65,19 @@ func (t *WebSearchTool) Description() string {
 	return "Specialized search for github/hf_mirror/arxiv, or emergency fallback (bing/baidu) ONLY when mcp_web_search_prime_web_search_prime fails or errors. Do NOT call bing/baidu alongside web_search_prime for normal web, news, hotel, or travel queries."
 }
 
-type htmlSearchSpec struct {
-	urlTpl, itemSel, linkSel, snipSel string
-	snipLimit                         int
-	headers                           map[string]string
-	requireHref                       bool
+type searchSpec struct {
+	urlTpl, empty, itemSel, linkSel, snipSel string
+	snipLimit                                int
+	requireHref                              bool
+	headers                                  map[string]string
 }
 
-var htmlSearchSpecs = map[string]htmlSearchSpec{
-	"bing":  {"https://www.bing.com/search?q=%s", "li.b_algo", "h2 a", "p", 300, map[string]string{"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}, true},
-	"baidu": {"https://www.baidu.com/s?wd=%s", "div.result, div.c-container", "h3 a", "", 220, nil, false},
+var searchSpecs = map[string]searchSpec{
+	"bing":      {"https://www.bing.com/search?q=%s", "(no results)", "li.b_algo", "h2 a", "p", 300, true, map[string]string{"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}},
+	"baidu":     {"https://www.baidu.com/s?wd=%s", "(no results)", "div.result, div.c-container", "h3 a", "", 220, false, nil},
+	"github":    {"https://api.github.com/search/repositories?q=%s&per_page=%d", "(no repositories found)", "", "", "", 0, false, map[string]string{"Accept": "application/vnd.github+json"}},
+	"hf_mirror": {"https://hf-mirror.com/api/models?search=%s&limit=%d", "(no models found)", "", "", "", 0, false, nil},
+	"arxiv":     {"https://export.arxiv.org/api/query?search_query=all:%s&start=0&max_results=%d", "(no papers found)", "", "", "", 0, false, nil},
 }
 
 func (t *WebSearchTool) Execute(ctx context.Context, _ ToolContext, args WebSearchArgs) (ToolResult, error) {
@@ -85,101 +85,64 @@ func (t *WebSearchTool) Execute(ctx context.Context, _ ToolContext, args WebSear
 	if q == "" {
 		return ToolResult{}, errors.New("web_search: query is required")
 	}
-	limit := args.Limit
-	if limit <= 0 || limit > 10 {
-		limit = 5
+	limit, eng := pick(args.Limit > 0 && args.Limit <= 10, args.Limit, 5), cmp.Or(strings.ToLower(strings.TrimSpace(args.Engine)), "bing")
+	spec, ok := searchSpecs[eng]
+	if !ok {
+		eng, spec = "bing", searchSpecs["bing"]
 	}
-	eng := cmp.Or(strings.ToLower(strings.TrimSpace(args.Engine)), "bing")
-	var out string
-	var err error
-	switch eng {
-	case "github":
-		out, err = t.searchGitHub(ctx, q, limit)
-	case "hf_mirror":
-		out, err = t.searchHFMirror(ctx, q, limit)
-	case "arxiv":
-		out, err = t.searchArxiv(ctx, q, limit)
-	case "baidu":
-		out, err = t.searchHTML(ctx, htmlSearchSpecs["baidu"], q, limit)
-	default:
-		out, err = t.searchHTML(ctx, htmlSearchSpecs["bing"], q, limit)
+	var reqURL string
+	if strings.Contains(spec.urlTpl, "%d") {
+		reqURL = fmt.Sprintf(spec.urlTpl, url.QueryEscape(q), limit)
+	} else {
+		reqURL = fmt.Sprintf(spec.urlTpl, url.QueryEscape(q))
 	}
+	body, _, _, err := netutil.FetchLimited(ctx, t.httpBox.Get(), reqURL, 2<<20, spec.headers)
 	if err != nil {
 		return ToolResult{}, err
 	}
-	return ToolResult{TextForLLM: netutil.WrapExternalData("web_search:"+eng, clipRunes(out, 6000))}, nil
-}
-
-func (t *WebSearchTool) searchHTML(ctx context.Context, spec htmlSearchSpec, q string, limit int) (string, error) {
-	body, _, _, err := netutil.FetchLimited(ctx, t.httpBox.Get(), fmt.Sprintf(spec.urlTpl, url.QueryEscape(q)), 2<<20, spec.headers)
-	if err != nil {
-		return "", err
-	}
-	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
 	var lines []string
-	doc.Find(spec.itemSel).EachWithBreak(func(_ int, s *goquery.Selection) bool {
-		a := s.Find(spec.linkSel).First()
-		title, href := util.ClipRunes(a.Text(), 160), util.ClipRunes(a.AttrOr("href", ""), 300)
-		snip := s.Text()
-		if spec.snipSel != "" {
-			snip = s.Find(spec.snipSel).First().Text()
+	switch eng {
+	case "github":
+		for _, it := range gjson.GetBytes(body, "items").Array() {
+			lines = append(lines, fmt.Sprintf("- %s [%s ★%d] %s\n  %s", it.Get("full_name").String(), it.Get("language").String(), it.Get("stargazers_count").Int(), util.ClipRunes(it.Get("html_url").String(), 260), util.ClipRunes(it.Get("description").String(), 260)))
 		}
-		if title != "" && (!spec.requireHref || href != "") {
-			lines = append(lines, fmt.Sprintf("- %s\n  URL: %s\n  %s", title, href, util.ClipRunes(snip, spec.snipLimit)))
+	case "hf_mirror":
+		for _, it := range gjson.ParseBytes(body).Array() {
+			id := it.Get("id").String()
+			lines = append(lines, fmt.Sprintf("- %s [%s, dl=%d, likes=%d] https://hf-mirror.com/%s", id, it.Get("pipeline_tag").String(), it.Get("downloads").Int(), it.Get("likes").Int(), id))
 		}
-		return len(lines) < limit
-	})
-	return cmp.Or(strings.Join(lines, "\n"), "(no results)"), nil
-}
-
-func (t *WebSearchTool) searchGitHub(ctx context.Context, q string, limit int) (string, error) {
-	body, _, _, err := netutil.FetchLimited(ctx, t.httpBox.Get(), fmt.Sprintf("https://api.github.com/search/repositories?q=%s&per_page=%d", url.QueryEscape(q), limit), 2<<20, map[string]string{"Accept": "application/vnd.github+json"})
-	if err != nil {
-		return "", err
+	case "arxiv":
+		var feed struct {
+			Entries []struct {
+				ID      string `xml:"id"`
+				Title   string `xml:"title"`
+				Summary string `xml:"summary"`
+			} `xml:"entry"`
+		}
+		if err := xml.Unmarshal(body, &feed); err != nil {
+			return ToolResult{}, err
+		}
+		for _, e := range feed.Entries {
+			lines = append(lines, fmt.Sprintf("- %s\n  %s\n  %s", strings.Join(strings.Fields(e.Title), " "), strings.TrimSpace(e.ID), util.ClipSingleLine(e.Summary, 220)))
+		}
+	default:
+		doc, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
+		if err != nil {
+			return ToolResult{}, err
+		}
+		doc.Find(spec.itemSel).EachWithBreak(func(_ int, s *goquery.Selection) bool {
+			a := s.Find(spec.linkSel).First()
+			title, href, snip := util.ClipRunes(a.Text(), 160), util.ClipRunes(a.AttrOr("href", ""), 300), s.Text()
+			if spec.snipSel != "" {
+				snip = s.Find(spec.snipSel).First().Text()
+			}
+			if title != "" && (!spec.requireHref || href != "") {
+				lines = append(lines, fmt.Sprintf("- %s\n  URL: %s\n  %s", title, href, util.ClipRunes(snip, spec.snipLimit)))
+			}
+			return len(lines) < limit
+		})
 	}
-	var lines []string
-	for _, it := range gjson.GetBytes(body, "items").Array() {
-		lines = append(lines, fmt.Sprintf("- %s [%s ★%d] %s\n  %s", it.Get("full_name").String(), it.Get("language").String(), it.Get("stargazers_count").Int(), util.ClipRunes(it.Get("html_url").String(), 260), util.ClipRunes(it.Get("description").String(), 260)))
-	}
-	return cmp.Or(strings.Join(lines, "\n"), "(no repositories found)"), nil
-}
-
-func (t *WebSearchTool) searchHFMirror(ctx context.Context, q string, limit int) (string, error) {
-	body, _, _, err := netutil.FetchLimited(ctx, t.httpBox.Get(), fmt.Sprintf("https://hf-mirror.com/api/models?search=%s&limit=%d", url.QueryEscape(q), limit), 2<<20, nil)
-	if err != nil {
-		return "", err
-	}
-	var lines []string
-	for _, it := range gjson.ParseBytes(body).Array() {
-		id := it.Get("id").String()
-		lines = append(lines, fmt.Sprintf("- %s [%s, dl=%d, likes=%d] https://hf-mirror.com/%s", id, it.Get("pipeline_tag").String(), it.Get("downloads").Int(), it.Get("likes").Int(), id))
-	}
-	return cmp.Or(strings.Join(lines, "\n"), "(no models found)"), nil
-}
-
-func (t *WebSearchTool) searchArxiv(ctx context.Context, q string, limit int) (string, error) {
-	body, _, _, err := netutil.FetchLimited(ctx, t.httpBox.Get(), fmt.Sprintf("https://export.arxiv.org/api/query?search_query=all:%s&start=0&max_results=%d", url.QueryEscape(q), limit), 2<<20, nil)
-	if err != nil {
-		return "", err
-	}
-	var feed struct {
-		Entries []struct {
-			ID      string `xml:"id"`
-			Title   string `xml:"title"`
-			Summary string `xml:"summary"`
-		} `xml:"entry"`
-	}
-	if err := xml.Unmarshal(body, &feed); err != nil {
-		return "", err
-	}
-	var lines []string
-	for _, e := range feed.Entries {
-		lines = append(lines, fmt.Sprintf("- %s\n  %s\n  %s", strings.Join(strings.Fields(e.Title), " "), strings.TrimSpace(e.ID), util.ClipSingleLine(e.Summary, 220)))
-	}
-	return cmp.Or(strings.Join(lines, "\n"), "(no papers found)"), nil
+	return ToolResult{TextForLLM: netutil.WrapExternalData("web_search:"+eng, clipRunes(cmp.Or(strings.Join(lines, "\n"), spec.empty), 6000))}, nil
 }
 
 // --- 4. read_source ---
@@ -203,14 +166,12 @@ func NewReadSourceTool(hub *infer.Hub, allowHosts []string) *ReadSourceTool {
 	t.parser.Store(parser.NewService(parser.Options{AllowHosts: allowHosts, Timeout: 15 * time.Second}))
 	return t
 }
-
 func (t *ReadSourceTool) SetParser(p *parser.Service) {
 	if p != nil {
 		t.parser.Store(p)
 		t.sharedParser.Store(true)
 	}
 }
-
 func (t *ReadSourceTool) UpdateAllowHosts(allowHosts []string) {
 	t.httpBox.UpdateAllowHosts(allowHosts)
 	if !t.sharedParser.Load() {
@@ -219,7 +180,6 @@ func (t *ReadSourceTool) UpdateAllowHosts(allowHosts []string) {
 		}
 	}
 }
-
 func (t *ReadSourceTool) Name() string   { return "read_source" }
 func (t *ReadSourceTool) ReadOnly() bool { return true }
 func (t *ReadSourceTool) Description() string {
@@ -234,31 +194,29 @@ func (t *ReadSourceTool) Execute(ctx context.Context, _ ToolContext, args ReadSo
 	u, _ := url.Parse(rawURL)
 	host, lowPath := strings.ToLower(u.Hostname()), strings.ToLower(u.Path)
 	firstPage, lastPage := parsePageRange(args.Pages)
-	isDoc := firstPage > 0 || lastPage > 0 || strings.HasSuffix(lowPath, ".xlsx") || strings.HasSuffix(lowPath, ".docx") || (strings.HasSuffix(lowPath, ".pdf") && !strings.Contains(host, "arxiv.org"))
-
+	psvc := t.parser.Load()
+	needDoc := psvc == nil || firstPage > 0 || lastPage > 0 || strings.HasSuffix(lowPath, ".xlsx") || strings.HasSuffix(lowPath, ".docx") || (strings.HasSuffix(lowPath, ".pdf") && !strings.Contains(host, "arxiv.org"))
 	var content string
-	var err error
-	if psvc := t.parser.Load(); !isDoc && psvc != nil {
-		res, perr := psvc.Parse(ctx, rawURL, parser.ParseOptions{Deep: true})
-		switch {
-		case perr == nil && res != nil:
+	if !needDoc {
+		if res, err := psvc.Parse(ctx, rawURL, parser.ParseOptions{Deep: true}); err == nil && res != nil {
 			if !res.HasTranscript && t.hub != nil {
 				t.tryVideoASRFallback(ctx, psvc, res)
 			}
 			content = res.FormatForReadSource()
-		case errors.Is(perr, parser.ErrUnsupportedContent):
-			content, err = t.readGenericOrDoc(ctx, rawURL, firstPage, lastPage)
-		default:
-			err = perr
+		} else if errors.Is(err, parser.ErrUnsupportedContent) {
+			needDoc = true
+		} else {
+			return ToolResult{}, err
 		}
-	} else {
-		content, err = t.readGenericOrDoc(ctx, rawURL, firstPage, lastPage)
 	}
-	if err != nil {
-		return ToolResult{}, err
+	if needDoc {
+		var err error
+		if content, err = t.readGenericOrDoc(ctx, rawURL, lowPath, firstPage, lastPage); err != nil {
+			return ToolResult{}, err
+		}
 	}
 	if q := strings.TrimSpace(args.Query); q != "" && len([]rune(content)) > 5000 {
-		content = t.selectRelevantChunks(ctx, content, q, 6, 7500)
+		content = selectRelevantChunksWithHub(ctx, t.hub, content, q, 6, 7500)
 	} else if len([]rune(content)) > 8000 && strings.Contains(content, "\nSubtitles") {
 		content = clipBilibiliTranscriptBalanced(content, 8000)
 	}
@@ -294,9 +252,9 @@ func (t *ReadSourceTool) tryVideoASRFallback(ctx context.Context, psvc *parser.S
 	if err != nil || len(media) == 0 {
 		return
 	}
-	if transcript, err := t.hub.TranscribeWithTimeout(asrCtx, fname, media, 20*time.Second); err == nil && strings.TrimSpace(transcript) != "" {
+	if tr, err := t.hub.TranscribeWithTimeout(asrCtx, fname, media, 20*time.Second); err == nil && strings.TrimSpace(tr) != "" {
 		res.HasTranscript = true
-		res.RawText = strings.TrimSpace(res.RawText) + "\n\nSubtitles (Local ASR):\n" + clipRunes(strings.TrimSpace(transcript), 16000)
+		res.RawText = strings.TrimSpace(res.RawText) + "\n\nSubtitles (Local ASR):\n" + clipRunes(strings.TrimSpace(tr), 16000)
 		psvc.CacheDeepResult(res)
 	}
 }
@@ -306,36 +264,28 @@ func clipBilibiliTranscriptBalanced(content string, maxRunes int) string {
 	if idx < 0 {
 		return clipRunes(content, maxRunes)
 	}
-	nl := strings.IndexByte(content[idx+1:], '\n')
-	if nl < 0 {
+	head, body, ok := strings.Cut(content[idx+1:], "\n")
+	prefix := content[:idx+1] + head + "\n"
+	avail, bodyRunes := maxRunes-len([]rune(prefix))-64, []rune(strings.TrimSpace(body))
+	if !ok || avail < 600 {
 		return clipRunes(content, maxRunes)
 	}
-	prefix := content[:idx+nl+2]
-	avail := maxRunes - len([]rune(prefix)) - 64
-	if avail < 600 {
-		return clipRunes(content, maxRunes)
-	}
-	bodyRunes := []rune(strings.TrimSpace(content[idx+nl+2:]))
 	if len(bodyRunes) <= avail {
 		return content
 	}
-	headLen, midLen := avail*30/100, avail*35/100
-	tailLen, midStart := avail-headLen-midLen, (len(bodyRunes)-midLen)/2
-	return prefix + strings.TrimSpace(string(bodyRunes[:headLen])) + "\n...(middle excerpt)...\n" +
-		strings.TrimSpace(string(bodyRunes[midStart:midStart+midLen])) + "\n...(ending excerpt)...\n" +
-		strings.TrimSpace(string(bodyRunes[len(bodyRunes)-tailLen:]))
+	h, m := avail*30/100, avail*35/100
+	t, ms := avail-h-m, (len(bodyRunes)-m)/2
+	return prefix + strings.TrimSpace(string(bodyRunes[:h])) + "\n...(middle excerpt)...\n" +
+		strings.TrimSpace(string(bodyRunes[ms:ms+m])) + "\n...(ending excerpt)...\n" +
+		strings.TrimSpace(string(bodyRunes[len(bodyRunes)-t:]))
 }
 
-func (t *ReadSourceTool) readGenericOrDoc(ctx context.Context, rawURL string, firstPage, lastPage int) (string, error) {
+func (t *ReadSourceTool) readGenericOrDoc(ctx context.Context, rawURL, lowPath string, firstPage, lastPage int) (string, error) {
 	data, ct, code, err := netutil.FetchLimited(ctx, t.httpBox.Get(), rawURL, 10<<20, nil)
 	if err != nil || code >= 400 {
 		return "", cmp.Or(err, fmt.Errorf("HTTP %d", code))
 	}
-	lowPath, lowCT := strings.ToLower(rawURL), strings.ToLower(ct)
-	parsed, perr := url.Parse(rawURL)
-	if perr == nil && parsed.Path != "" {
-		lowPath = strings.ToLower(parsed.Path)
-	}
+	lowCT := strings.ToLower(ct)
 	switch {
 	case strings.Contains(lowCT, "application/pdf") || strings.HasSuffix(lowPath, ".pdf"):
 		return parser.ExtractPDFPages(ctx, data, firstPage, lastPage)
@@ -344,48 +294,29 @@ func (t *ReadSourceTool) readGenericOrDoc(ctx context.Context, rawURL string, fi
 	case strings.Contains(lowCT, "wordprocessingml") || strings.HasSuffix(lowPath, ".docx"):
 		return extractDOCXText(data)
 	case strings.Contains(lowCT, "text/html"):
-		if art, rerr := readability.FromReader(bytes.NewReader(data), parsed); rerr == nil && art.Node != nil {
-			var tb bytes.Buffer
-			if art.RenderText(&tb) == nil {
-				if body := strings.Join(strings.Fields(tb.String()), " "); body != "" {
-					if title := strings.TrimSpace(art.Title()); title != "" {
-						return "Title: " + title + "\n" + body, nil
-					}
-					return body, nil
-				}
-			}
-		}
-		doc, derr := goquery.NewDocumentFromReader(bytes.NewReader(data))
-		if derr != nil {
+		doc, err := goquery.NewDocumentFromReader(bytes.NewReader(data))
+		if err != nil {
 			return string(data), nil
 		}
 		doc.Find("script, style, noscript, svg, nav, footer").Remove()
-		body := strings.Join(strings.Fields(doc.Find("body").Text()), " ")
-		if title := strings.TrimSpace(doc.Find("title").First().Text()); title != "" {
-			return "Title: " + title + "\n" + body, nil
-		}
-		return body, nil
+		body, title := strings.Join(strings.Fields(doc.Find("body").Text()), " "), strings.TrimSpace(doc.Find("title").First().Text())
+		return pick(title != "", "Title: "+title+"\n"+body, body), nil
 	default:
 		return string(data), nil
 	}
 }
 
 func parsePageRange(spec string) (int, int) {
-	spec = strings.TrimSpace(spec)
-	if aStr, bStr, ok := strings.Cut(spec, "-"); ok {
-		a, _ := strconv.Atoi(strings.TrimSpace(aStr))
-		b, _ := strconv.Atoi(strings.TrimSpace(bStr))
-		if a > 0 {
-			if b >= a {
-				return a, b
-			}
-			return a, a + 5
-		}
+	aStr, bStr, hasDash := strings.Cut(strings.TrimSpace(spec), "-")
+	a, err := strconv.Atoi(strings.TrimSpace(aStr))
+	if err != nil || a <= 0 {
+		return 0, 0
 	}
-	if p, err := strconv.Atoi(spec); err == nil && p > 0 {
-		return p, p
+	if !hasDash {
+		return a, a
 	}
-	return 0, 0
+	b, _ := strconv.Atoi(strings.TrimSpace(bStr))
+	return a, pick(b >= a, b, a+5)
 }
 
 func (t *ReadSourceTool) selectRelevantChunks(ctx context.Context, content, query string, topK, maxRunes int) string {
@@ -393,7 +324,15 @@ func (t *ReadSourceTool) selectRelevantChunks(ctx context.Context, content, quer
 }
 
 func selectRelevantChunksWithHub(ctx context.Context, hub *infer.Hub, content, query string, topK, maxRunes int) string {
-	chunks := splitOverlappingChunks(content, 1000, 150, 64)
+	r := []rune(strings.TrimSpace(content))
+	var chunks []string
+	for start := 0; start < len(r) && len(chunks) < 64; start += 850 {
+		end := min(start+1000, len(r))
+		chunks = append(chunks, strings.TrimSpace(string(r[start:end])))
+		if end == len(r) {
+			break
+		}
+	}
 	if len(chunks) <= topK {
 		return clipRunes(content, maxRunes)
 	}
@@ -407,9 +346,9 @@ func selectRelevantChunksWithHub(ctx context.Context, hub *infer.Hub, content, q
 	}
 	if hub != nil {
 		if rres, err := hub.Rerank(ctx, query, chunks); err == nil && len(rres) > 0 {
-			for _, r := range rres {
-				if r.Index >= 0 && r.Index < len(scores) {
-					scores[r.Index].score = r.Score*0.85 + scores[r.Index].score*0.15
+			for _, rr := range rres {
+				if rr.Index >= 0 && rr.Index < len(scores) {
+					scores[rr.Index].score = rr.Score*0.85 + scores[rr.Index].score*0.15
 				}
 			}
 		} else if embs, err := hub.Embed(ctx, append([]string{query}, chunks...)); err == nil && len(embs) == len(chunks)+1 {
@@ -435,41 +374,24 @@ func selectRelevantChunksWithHub(ctx context.Context, hub *infer.Hub, content, q
 	return clipRunes(strings.TrimSpace(b.String()), maxRunes)
 }
 
-func splitOverlappingChunks(s string, chunkRunes, overlap, maxChunks int) []string {
-	r := []rune(strings.TrimSpace(s))
-	if len(r) == 0 {
-		return nil
-	}
-	var out []string
-	for start, step := 0, max(chunkRunes-overlap, 100); start < len(r) && len(out) < maxChunks; start += step {
-		end := min(start+chunkRunes, len(r))
-		out = append(out, strings.TrimSpace(string(r[start:end])))
-		if end == len(r) {
-			break
-		}
-	}
-	return out
-}
-
 func lexicalOverlapScore(chunk, query string) float64 {
 	cLow, qLow := strings.ToLower(chunk), strings.ToLower(strings.TrimSpace(query))
 	if qLow == "" {
 		return 0
 	}
-	terms := make(map[string]struct{})
-	for _, tok := range strings.Fields(qLow) {
-		rs := []rune(tok)
-		if len(rs) >= 2 {
+	terms := map[string]struct{}{}
+	for tok := range strings.FieldsSeq(qLow) {
+		if rs := []rune(tok); len(rs) >= 2 {
 			terms[tok] = struct{}{}
-		}
-		for i := 0; i+1 < len(rs); i++ {
-			if rs[i] > 127 && rs[i+1] > 127 {
-				terms[string(rs[i:i+2])] = struct{}{}
+			for i := 0; i+1 < len(rs); i++ {
+				if rs[i] > 127 && rs[i+1] > 127 {
+					terms[string(rs[i:i+2])] = struct{}{}
+				}
 			}
 		}
 	}
 	if len(terms) == 0 {
-		return map[bool]float64{true: 1.0}[strings.Contains(cLow, qLow)]
+		return pick(strings.Contains(cLow, qLow), 1.0, 0.0)
 	}
 	hits := 0
 	for term := range terms {
@@ -515,41 +437,36 @@ func extractDOCXText(docxBytes []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, f := range zr.File {
-		if f.Name != "word/document.xml" {
-			continue
-		}
-		if f.UncompressedSize64 > maxDocXMLBytes {
-			return "", fmt.Errorf("docx: word/document.xml exceeds %d MiB limit", maxDocXMLBytes>>20)
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return "", err
-		}
-		defer rc.Close()
-		dec := xml.NewDecoder(io.LimitReader(rc, maxDocXMLBytes))
-		var out strings.Builder
-		for {
-			tok, err := dec.Token()
-			if errors.Is(err, io.EOF) || err != nil {
-				break
-			}
-			switch x := tok.(type) {
-			case xml.CharData:
-				out.Write(x)
-			case xml.EndElement:
-				if x.Name.Local == "p" {
-					out.WriteByte('\n')
-				}
-			}
-			if out.Len() >= maxDocOutputBytes {
-				out.WriteString("\n...(truncated)")
-				break
-			}
-		}
-		return strings.TrimSpace(out.String()), nil
+	idx := slices.IndexFunc(zr.File, func(f *zip.File) bool { return f.Name == "word/document.xml" })
+	if idx < 0 {
+		return "", errors.New("docx: word/document.xml not found")
 	}
-	return "", errors.New("docx: word/document.xml not found")
+	f := zr.File[idx]
+	if f.UncompressedSize64 > maxDocXMLBytes {
+		return "", fmt.Errorf("docx: word/document.xml exceeds %d MiB limit", maxDocXMLBytes>>20)
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	dec := xml.NewDecoder(io.LimitReader(rc, maxDocXMLBytes))
+	var out strings.Builder
+	for tok, err := dec.Token(); err == nil; tok, err = dec.Token() {
+		switch x := tok.(type) {
+		case xml.CharData:
+			out.Write(x)
+		case xml.EndElement:
+			if x.Name.Local == "p" {
+				out.WriteByte('\n')
+			}
+		}
+		if out.Len() >= maxDocOutputBytes {
+			out.WriteString("\n...(truncated)")
+			break
+		}
+	}
+	return strings.TrimSpace(out.String()), nil
 }
 
 func isAllDigits(s string) bool {

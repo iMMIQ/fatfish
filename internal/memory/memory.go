@@ -35,78 +35,64 @@ type Service struct {
 	epIndices     map[model.ChannelID]*vec.FlatF16Index
 	epLoadedCnt   int
 	epLoadedMaxID int64
-	ignoredBots   atomic.Pointer[map[string]struct{}]
-	profileShards [64]sync.Mutex // Striped per-(channel,member) locks for L2 profile RMW
+	ignoredBots   atomic.Pointer[map[string]bool]
+	profileShards [64]sync.Mutex
+}
+
+func NewService(st *store.Store, hub *infer.Hub, dim int, logger *slog.Logger) *Service {
+	return &Service{store: st, hub: hub, log: cmp.Or(logger, slog.Default()), dim: cmp.Or(max(dim, 0), 2048), epIndices: make(map[model.ChannelID]*vec.FlatF16Index)}
 }
 
 func (s *Service) profileLock(ch model.ChannelID, memberID string) *sync.Mutex {
-	var h uint64 = 14695981039346656037
-	for i := range len(ch) {
-		h = (h ^ uint64(ch[i])) * 1099511628211
-	}
-	h = (h ^ 0xff) * 1099511628211
-	for i := range len(memberID) {
-		h = (h ^ uint64(memberID[i])) * 1099511628211
+	h := uint64(14695981039346656037)
+	for _, part := range [3]string{string(ch), "\xff", memberID} {
+		for i := range len(part) {
+			h = (h ^ uint64(part[i])) * 1099511628211
+		}
 	}
 	return &s.profileShards[h%uint64(len(s.profileShards))]
 }
 
-func NewService(st *store.Store, hub *infer.Hub, dim int, logger *slog.Logger) *Service {
-	return &Service{
-		store: st, hub: hub, log: cmp.Or(logger, slog.Default()),
-		dim: cmp.Or(max(dim, 0), 2048), epIndices: make(map[model.ChannelID]*vec.FlatF16Index),
-	}
-}
-
-// SetIgnoredBots configures external bot sender IDs excluded from L2 profile/lore distillation.
 func (s *Service) SetIgnoredBots(ids []string) {
-	m := make(map[string]struct{}, len(ids))
+	m := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		if t := strings.TrimSpace(id); t != "" {
-			m[t] = struct{}{}
+			m[t] = true
 		}
 	}
 	s.ignoredBots.Store(&m)
 }
 
-func (s *Service) ignoredBotsSet() map[string]struct{} {
+func (s *Service) ignoredBotsSet() map[string]bool {
 	if p := s.ignoredBots.Load(); p != nil {
 		return *p
 	}
 	return nil
 }
 
-func (s *Service) upsertEpisodeVecLocked(ch model.ChannelID, id int64, rawVec []float32) {
-	idx := s.epIndices[ch]
-	if idx == nil {
-		idx = vec.NewFlatF16Index(s.dim, 0.0)
-		s.epIndices[ch] = idx
+func getOrNewIndex(m map[model.ChannelID]*vec.FlatF16Index, ch model.ChannelID, dim int) *vec.FlatF16Index {
+	if idx := m[ch]; idx != nil {
+		return idx
 	}
-	idx.Upsert(episodeKey(id), rawVec)
+	idx := vec.NewFlatF16Index(dim, 0)
+	m[ch] = idx
+	return idx
+}
+
+func (s *Service) upsertEpisodeVecLocked(ch model.ChannelID, id int64, rawVec []float32) {
+	getOrNewIndex(s.epIndices, ch, s.dim).Upsert(episodeKey(id), rawVec)
 	s.epLoadedCnt++
 	s.epLoadedMaxID = max(s.epLoadedMaxID, id)
 }
 
-// LoadIndex streams float16 episode vectors from SQLite into per-channel RAM indices outside the write lock,
-// then swaps pointers in O(1) so concurrent Recall queries never stall.
+// LoadIndex streams float16 episode vectors from SQLite into RAM outside the write lock and swaps in O(1).
 func (s *Service) LoadIndex(ctx context.Context) (int, error) {
-	newIndices := make(map[model.ChannelID]*vec.FlatF16Index)
-	loaded, maxID := 0, int64(0)
-	_, err := s.store.StreamEpisodeEmbeds(ctx, func(id int64, ch model.ChannelID, blob []byte) {
-		if len(blob) != s.dim*2 {
-			return
+	newIndices, loaded, maxID := make(map[model.ChannelID]*vec.FlatF16Index), 0, int64(0)
+	if _, err := s.store.StreamEpisodeEmbeds(ctx, func(id int64, ch model.ChannelID, blob []byte) {
+		if len(blob) == s.dim*2 && getOrNewIndex(newIndices, ch, s.dim).UpsertPreencoded(episodeKey(id), blob) {
+			loaded, maxID = loaded+1, max(maxID, id)
 		}
-		idx := newIndices[ch]
-		if idx == nil {
-			idx = vec.NewFlatF16Index(s.dim, 0.0)
-			newIndices[ch] = idx
-		}
-		if idx.UpsertPreencoded(episodeKey(id), blob) {
-			loaded++
-			maxID = max(maxID, id)
-		}
-	})
-	if err != nil {
+	}); err != nil {
 		return 0, err
 	}
 	s.mu.Lock()
@@ -115,29 +101,28 @@ func (s *Service) LoadIndex(ctx context.Context) (int, error) {
 	return loaded, nil
 }
 
-// BuildSnapshotWithTime constructs a channel-scoped SnapshotInput frozen ONCE at segment creation,
-// including a human-readable local time anchor and recent 48h highlights without breaking KV cache.
-func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID, activeMemberIDs []string, now time.Time, loc *time.Location) (model.SnapshotInput, error) {
-	if loc == nil {
-		loc = time.UTC
+func fmtLines[T any](items []T, fn func(T) string) []string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		if line := fn(it); line != "" {
+			out = append(out, line)
+		}
 	}
+	return out
+}
+
+// BuildSnapshotWithTime constructs a channel-scoped SnapshotInput frozen ONCE at segment creation.
+func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID, activeMemberIDs []string, now time.Time, loc *time.Location) (model.SnapshotInput, error) {
+	loc = cmp.Or(loc, time.UTC)
 	if now.IsZero() {
 		now = time.Now()
 	}
-
-	ignored := s.ignoredBotsSet()
-	memberSet := make(map[string]struct{}, len(activeMemberIDs))
-	var activeFiltered []string
+	ignored, memberSet, activeFiltered := s.ignoredBotsSet(), make(map[string]bool, len(activeMemberIDs)), make([]string, 0, len(activeMemberIDs))
 	for _, raw := range activeMemberIDs {
-		id := strings.TrimSpace(raw)
-		if _, skip := ignored[id]; id != "" && !skip {
-			if _, dup := memberSet[id]; !dup {
-				memberSet[id] = struct{}{}
-				activeFiltered = append(activeFiltered, id)
-			}
+		if id := strings.TrimSpace(raw); id != "" && !ignored[id] && !memberSet[id] {
+			memberSet[id], activeFiltered = true, append(activeFiltered, id)
 		}
 	}
-
 	var (
 		rawLore  []model.LoreEntry
 		notes    []model.Note
@@ -160,119 +145,81 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 		func() {
 			if eps, err := s.store.RecentEpisodesSince(ctx, ch, now.Add(-48*time.Hour), 3); err == nil && len(eps) > 0 {
 				recentEp = eps
-			} else if ds, err := s.store.ListDailyDigests(ctx, ch, 1); err == nil {
-				digests = ds
+			} else {
+				digests, _ = s.store.ListDailyDigests(ctx, ch, 1)
 			}
 		},
 	)
-
-	var lore, fallbackLore []model.LoreEntry
+	var lore []model.LoreEntry
 	for _, l := range rawLore {
-		if !isValidLoreTerm(l.Term) || isLowQualityProfileNoise(l.Term+" "+l.Meaning) {
+		if !isValidLoreTerm(l.Term) || isLowQualityProfileNoise(l.Term+" "+l.Meaning) || l.Confidence < 0.45 {
 			continue
 		}
-		if l.Confidence >= 0.60 {
-			lore = append(lore, l)
-		} else if l.Confidence >= 0.45 {
-			fallbackLore = append(fallbackLore, l)
+		if l.Confidence < 0.60 && (len(lore) >= 5 || (len(lore) >= 3 && lore[2].Confidence >= 0.60)) {
+			break
+		}
+		if lore = append(lore, l); len(lore) == 15 {
+			break
 		}
 	}
-	if len(lore) < 3 && len(fallbackLore) > 0 {
-		lore = append(lore, fallbackLore[:min(len(fallbackLore), 5-len(lore))]...)
+	profiles = slices.DeleteFunc(profiles, func(p model.MemberProfile) bool {
+		return ignored[p.MemberID] || (len(memberSet) > 0 && !memberSet[p.MemberID])
+	})
+	actCounts, _ := s.store.MemberActivityCounts(ctx, ch, fmtLines(profiles, func(p model.MemberProfile) string { return p.MemberID }), now.AddDate(0, 0, -30))
+	cards := fmtLines(profiles, func(p model.MemberProfile) string {
+		return FormatMemberCardWithFamiliarity(p, names[p.MemberID], familiarityLabel(actCounts[p.MemberID]))
+	})
+	highlights := fmtLines(recentEp, func(ep model.Episode) string {
+		return fmt.Sprintf("- [%s] %s: %s", ep.EndTS.In(loc).Format("01-02 15:04"), ep.Topic, util.ClipRunes(ep.Summary, 90))
+	})
+	if len(highlights) == 0 && len(digests) > 0 && now.Sub(digests[0].CreatedAt) <= 72*time.Hour && strings.TrimSpace(digests[0].Report) != "" {
+		highlights = []string{fmt.Sprintf("- [%s 群日报] %s", digests[0].DayKey, util.ClipRunes(digests[0].Report, 140))}
 	}
-	lore = lore[:min(len(lore), 15)]
-
-	eligible, actIDs := make([]model.MemberProfile, 0, len(profiles)), make([]string, 0, len(profiles))
-	for _, p := range profiles {
-		_, skip := ignored[p.MemberID]
-		_, inSet := memberSet[p.MemberID]
-		if !skip && (len(memberSet) == 0 || inSet) {
-			eligible = append(eligible, p)
-			actIDs = append(actIDs, p.MemberID)
-		}
-	}
-	actCounts, _ := s.store.MemberActivityCounts(ctx, ch, actIDs, now.AddDate(0, 0, -30))
-	var cards []string
-	for _, p := range eligible {
-		if card := FormatMemberCardWithFamiliarity(p, names[p.MemberID], familiarityLabel(actCounts[p.MemberID])); card != "" {
-			cards = append(cards, card)
-		}
-	}
-
-	var highlights []string
-	for _, ep := range recentEp {
-		highlights = append(highlights, fmt.Sprintf("- [%s] %s: %s", ep.EndTS.In(loc).Format("01-02 15:04"), ep.Topic, util.ClipRunes(ep.Summary, 90)))
-	}
-	if len(highlights) == 0 && len(digests) > 0 {
-		if d := digests[0]; now.Sub(d.CreatedAt) <= 72*time.Hour && strings.TrimSpace(d.Report) != "" {
-			highlights = append(highlights, fmt.Sprintf("- [%s 群日报] %s", d.DayKey, util.ClipRunes(d.Report, 140)))
-		}
-	}
+	t := now.In(loc)
 	return model.SnapshotInput{
-		SessionTime: formatSessionTime(now.In(loc)), Lore: lore, PinnedNotes: notes, RecentHighlights: highlights, MemberCards: cards,
+		SessionTime: fmt.Sprintf("%s %s %s %s", t.Format("2006-01-02"), weekdaysZH[t.Weekday()], dayPeriods[t.Hour()], t.Format("15:04")),
+		Lore:        lore, PinnedNotes: notes, RecentHighlights: highlights, MemberCards: cards,
 	}, nil
 }
 
-var dayPeriods = [24]string{
-	"凌晨", "凌晨", "凌晨", "凌晨", "凌晨", "早上", "早上", "早上",
-	"上午", "上午", "上午", "中午", "中午", "下午", "下午", "下午",
-	"下午", "傍晚", "傍晚", "晚上", "晚上", "晚上", "晚上", "深夜",
-}
+var (
+	dayPeriods = [24]string{"凌晨", "凌晨", "凌晨", "凌晨", "凌晨", "早上", "早上", "早上", "上午", "上午", "上午", "中午", "中午", "下午", "下午", "下午", "下午", "傍晚", "傍晚", "晚上", "晚上", "晚上", "晚上", "深夜"}
+	weekdaysZH = [7]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+)
 
-func formatSessionTime(t time.Time) string {
-	weekdays := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
-	return fmt.Sprintf("%s %s %s %s", t.Format("2006-01-02"), weekdays[t.Weekday()], dayPeriods[t.Hour()], t.Format("15:04"))
-}
-
-// FormatMemberCard formats corroborated facts, interaction style note, and recent jokes for prompt injection.
 func FormatMemberCard(p model.MemberProfile, displayName string) string {
 	return FormatMemberCardWithFamiliarity(p, displayName, "")
 }
 
-// FormatMemberCardWithFamiliarity extends FormatMemberCard with an optional activity-based familiarity tag.
+// FormatMemberCardWithFamiliarity formats corroborated facts, style note, jokes, and optional familiarity tag.
 func FormatMemberCardWithFamiliarity(p model.MemberProfile, displayName, familiarity string) string {
 	nowMs := time.Now().UnixMilli()
-	type scoredFact struct {
-		text  string
-		score float64
-	}
-	var ranked []scoredFact
-	for _, f := range p.Facts {
-		if !f.Tentative && f.Confidence >= 0.5 && isValidProfileFact(f.Text) {
-			ranked = append(ranked, scoredFact{strings.TrimSpace(f.Text), decayedFactScore(f, nowMs)})
-		}
-	}
-	slices.SortFunc(ranked, func(a, b scoredFact) int { return cmp.Compare(b.score, a.score) })
-	facts := make([]string, min(len(ranked), 5))
-	for i := range facts {
-		facts[i] = ranked[i].text
-	}
-
-	style := strings.TrimSpace(p.StyleNote)
-	if isEnglishMetaJoke(style) {
-		style = ""
-	}
+	valid := slices.DeleteFunc(slices.Clone(p.Facts), func(f model.ProfileFact) bool {
+		return f.Tentative || f.Confidence < 0.5 || !isValidProfileFact(f.Text)
+	})
+	slices.SortFunc(valid, func(a, b model.ProfileFact) int {
+		return cmp.Compare(decayedFactScore(b, nowMs), decayedFactScore(a, nowMs))
+	})
+	facts := fmtLines(valid[:min(len(valid), 5)], func(f model.ProfileFact) string { return strings.TrimSpace(f.Text) })
 	var jokes []string
 	for i := len(p.Jokes) - 1; i >= 0 && len(jokes) < 2; i-- {
-		if t := strings.TrimSpace(p.Jokes[i].Text); t != "" && !isEnglishMetaJoke(t) && !isLowQualityProfileNoise(t) {
+		if t := strings.TrimSpace(p.Jokes[i].Text); !isBadJokeOrStyle(t) {
 			jokes = append(jokes, t)
 		}
 	}
 	slices.Reverse(jokes)
-
-	parts := make([]string, 0, 4)
-	if fam := strings.TrimSpace(familiarity); fam != "" {
-		parts = append(parts, fam)
+	var parts []string
+	add := func(pfx, v string) {
+		if v != "" {
+			parts = append(parts, pfx+v)
+		}
 	}
-	if style != "" {
-		parts = append(parts, "互动风格: "+style)
+	add("", strings.TrimSpace(familiarity))
+	if st := strings.TrimSpace(p.StyleNote); !isEnglishMetaJoke(st) {
+		add("互动风格: ", st)
 	}
-	if len(facts) > 0 {
-		parts = append(parts, strings.Join(facts, "; "))
-	}
-	if len(jokes) > 0 {
-		parts = append(parts, "梗: "+strings.Join(jokes, " / "))
-	}
+	add("", strings.Join(facts, "; "))
+	add("梗: ", strings.Join(jokes, " / "))
 	if len(parts) == 0 {
 		return ""
 	}
@@ -283,22 +230,20 @@ func FormatMemberCardWithFamiliarity(p model.MemberProfile, displayName, familia
 	return fmt.Sprintf("- %s: %s", label, strings.Join(parts, " | "))
 }
 
-func familiarityLabel(msgCount30d int) string {
+func familiarityLabel(n int) string {
 	switch {
-	case msgCount30d >= 80:
+	case n >= 80:
 		return "熟人常客"
-	case msgCount30d >= 20:
+	case n >= 20:
 		return "活跃群友"
-	case msgCount30d > 0 && msgCount30d <= 3:
+	case n > 0 && n <= 3:
 		return "新面孔"
-	default:
-		return ""
 	}
+	return ""
 }
 
-// MemberCardDelta returns a compact one-time context line for a newly appearing mid-segment member.
 func (s *Service) MemberCardDelta(ctx context.Context, ch model.ChannelID, memberID, displayName string) string {
-	if _, skip := s.ignoredBotsSet()[memberID]; skip {
+	if s.ignoredBotsSet()[memberID] {
 		return ""
 	}
 	p, err := s.store.GetProfile(ctx, ch, memberID)
@@ -309,7 +254,6 @@ func (s *Service) MemberCardDelta(ctx context.Context, ch model.ChannelID, membe
 	return FormatMemberCardWithFamiliarity(*p, displayName, familiarityLabel(counts[memberID]))
 }
 
-// RecallOptions configures channel-scoped memory search.
 type RecallOptions struct {
 	ChannelID        model.ChannelID
 	Mode             string // "recent" | "raw" | "memory"
@@ -318,7 +262,6 @@ type RecallOptions struct {
 	Limit            int
 }
 
-// RecallResult returns formatted channel-scoped historical evidence.
 type RecallResult struct{ Summary string }
 
 func (s *Service) resolveSenders(ctx context.Context, ch model.ChannelID, sender string) []string {
@@ -337,24 +280,15 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallResult,
 	switch strings.ToLower(strings.TrimSpace(opts.Mode)) {
 	case "recent", "":
 		msgs, err := s.store.RecentMessages(ctx, opts.ChannelID, opts.Limit)
-		if err != nil {
-			return RecallResult{}, err
-		}
-		return RecallResult{Summary: formatMessages(msgs)}, nil
-
+		return RecallResult{Summary: formatMessages(msgs)}, err
 	case "raw":
 		msgs, err := s.store.SearchMessagesFTS(ctx, opts.ChannelID, opts.Query, s.resolveSenders(ctx, opts.ChannelID, opts.Sender), opts.SinceMs, opts.UntilMs, opts.Limit)
-		if err != nil {
-			return RecallResult{}, err
-		}
-		if len(msgs) == 0 {
-			return RecallResult{Summary: "(no matching raw messages in this channel)"}, nil
+		if err != nil || len(msgs) == 0 {
+			return RecallResult{Summary: "(no matching raw messages in this channel)"}, err
 		}
 		return RecallResult{Summary: formatMessages(msgs)}, nil
-
 	case "memory":
 		return s.recallHybridMemory(ctx, opts)
-
 	default:
 		return RecallResult{}, fmt.Errorf("memory: unsupported recall mode %q (use recent|raw|memory)", opts.Mode)
 	}
@@ -374,37 +308,31 @@ func (s *Service) recallHybridMemory(ctx context.Context, opts RecallOptions) (R
 	hasEpVecs := chIdx != nil && chIdx.Len() > 0
 	s.mu.RUnlock()
 
-	var vecFn, senderFn func()
-	if s.hub != nil && strings.TrimSpace(opts.Query) != "" && hasEpVecs {
-		vecFn = func() {
-			if embs, err := s.hub.Embed(ctx, []string{opts.Query}); err == nil && len(embs) == 1 && len(embs[0]) == s.dim {
-				s.mu.RLock()
-				idx := s.epIndices[opts.ChannelID]
-				s.mu.RUnlock()
-				if idx != nil {
-					vecHits = idx.Search(embs[0], 20, nil)
-				}
-			}
-		}
-	}
-	if strings.TrimSpace(opts.Sender) != "" {
-		senderFn = func() {
-			names, _ := s.store.GetMemberNames(ctx, opts.ChannelID)
-			for _, id := range s.resolveSenders(ctx, opts.ChannelID, opts.Sender) {
-				if p, err := s.store.GetProfile(ctx, opts.ChannelID, id); err == nil && p != nil {
-					if card := FormatMemberCard(*p, names[id]); card != "" {
-						profileLines = append(profileLines, card)
-					}
-				}
-			}
-		}
-	}
+	qTrim := strings.TrimSpace(opts.Query)
 	util.RunParallel(
 		func() { ftsEps, _ = s.store.SearchEpisodesFTS(ctx, opts.ChannelID, opts.Query, 20) },
 		func() { lore, _ = s.store.ListLore(ctx, opts.ChannelID, 10) },
 		func() { notes, _ = s.store.ListNotes(ctx, opts.ChannelID, false) },
 		func() { digests, _ = s.store.ListDailyDigests(ctx, opts.ChannelID, 3) },
-		vecFn, senderFn,
+		func() {
+			if s.hub == nil || qTrim == "" || !hasEpVecs {
+				return
+			}
+			if embs, err := s.hub.Embed(ctx, []string{opts.Query}); err == nil && len(embs) == 1 && len(embs[0]) == s.dim {
+				s.mu.RLock()
+				if idx := s.epIndices[opts.ChannelID]; idx != nil {
+					vecHits = idx.Search(embs[0], 20, nil)
+				}
+				s.mu.RUnlock()
+			}
+		},
+		func() {
+			if ids := s.resolveSenders(ctx, opts.ChannelID, opts.Sender); len(ids) > 0 {
+				names, _ := s.store.GetMemberNames(ctx, opts.ChannelID)
+				profs, _ := s.store.GetProfilesByIDs(ctx, opts.ChannelID, ids)
+				profileLines = fmtLines(profs, func(p model.MemberProfile) string { return FormatMemberCard(p, names[p.MemberID]) })
+			}
+		},
 	)
 
 	ftsIDs, epMap := make([]string, len(ftsEps)), make(map[string]model.Episode, len(ftsEps))
@@ -412,21 +340,18 @@ func (s *Service) recallHybridMemory(ctx context.Context, opts RecallOptions) (R
 		k := episodeKey(ep.ID)
 		epMap[k], ftsIDs[i] = ep, k
 	}
-	fused := vec.WeightedRRF([][]vec.Hit{vec.RankedHits(ftsIDs, 20), vecHits}, []float32{1.0, 1.0}, 60, 15)
-
-	var missingIDs []int64
+	fused := vec.WeightedRRF([][]vec.Hit{vec.RankedHits(ftsIDs, 20), vecHits}, []float32{1, 1}, 60, 15)
+	var missing []int64
 	for _, h := range fused {
 		if _, ok := epMap[h.ID]; !ok {
 			if id, err := parseEpisodeKey(h.ID); err == nil {
-				missingIDs = append(missingIDs, id)
+				missing = append(missing, id)
 			}
 		}
 	}
-	if len(missingIDs) > 0 {
-		if fetched, err := s.store.GetEpisodesByIDs(ctx, opts.ChannelID, missingIDs); err == nil {
-			for id, ep := range fetched {
-				epMap[episodeKey(id)] = ep
-			}
+	if fetched, err := s.store.GetEpisodesByIDs(ctx, opts.ChannelID, missing); err == nil {
+		for id, ep := range fetched {
+			epMap[episodeKey(id)] = ep
 		}
 	}
 
@@ -436,71 +361,59 @@ func (s *Service) recallHybridMemory(ctx context.Context, opts RecallOptions) (R
 			candidates = append(candidates, ep)
 		}
 	}
-	if s.hub != nil && len(candidates) > 1 && strings.TrimSpace(opts.Query) != "" {
-		docs := make([]string, len(candidates))
-		for i, ep := range candidates {
-			docs[i] = ep.Topic + ": " + ep.Summary
-		}
-		if rr, err := s.hub.Rerank(ctx, opts.Query, docs); err == nil && len(rr) > 0 {
+	if s.hub != nil && len(candidates) > 1 && qTrim != "" {
+		if rr, err := s.hub.Rerank(ctx, opts.Query, fmtLines(candidates, func(ep model.Episode) string { return ep.Topic + ": " + ep.Summary })); err == nil && len(rr) > 0 {
 			candidates = vec.RerankItems(candidates, rr, func(r infer.RerankResult) (int, float64) { return r.Index, r.Score }, nil)
 		}
 	}
 	candidates = candidates[:min(len(candidates), opts.Limit)]
 
-	var sections []string
-	addSection := func(title string, lines []string) {
-		if len(lines) > 0 {
-			sections = append(sections, "["+title+"]\n"+strings.Join(lines, "\n"))
+	qLow := strings.ToLower(opts.Query)
+	sections := fmtLines([]struct {
+		t string
+		l []string
+	}{
+		{"Episodes", fmtLines(candidates, func(ep model.Episode) string {
+			return fmt.Sprintf("- [%s] %s: %s", ep.StartTS.Format("2006-01-02 15:04"), ep.Topic, ep.Summary)
+		})},
+		{"Member Profiles", profileLines},
+		{"Lore", fmtLines(lore, func(l model.LoreEntry) string {
+			if qLow != "" && !strings.Contains(strings.ToLower(l.Term+l.Meaning), qLow) {
+				return ""
+			}
+			return fmt.Sprintf("- %s: %s", l.Term, l.Meaning)
+		})},
+		{"Notes", fmtLines(notes, func(n model.Note) string { return fmt.Sprintf("- %s: %s", n.Key, n.Content) })},
+		{"Recent Daily Digests", fmtLines(digests, func(d model.DailyDigest) string {
+			return fmt.Sprintf("- [%s] %s", d.DayKey, util.ClipRunes(d.Report, 200))
+		})},
+	}, func(s struct {
+		t string
+		l []string
+	}) string {
+		if len(s.l) == 0 {
+			return ""
 		}
-	}
-	epLines := make([]string, len(candidates))
-	for i, ep := range candidates {
-		epLines[i] = fmt.Sprintf("- [%s] %s: %s", ep.StartTS.Format("2006-01-02 15:04"), ep.Topic, ep.Summary)
-	}
-	addSection("Episodes", epLines)
-	addSection("Member Profiles", profileLines)
-
-	var loreLines []string
-	for _, l := range lore {
-		if qLow := strings.ToLower(opts.Query); qLow == "" || strings.Contains(strings.ToLower(l.Term+l.Meaning), qLow) {
-			loreLines = append(loreLines, fmt.Sprintf("- %s: %s", l.Term, l.Meaning))
-		}
-	}
-	addSection("Lore", loreLines)
-
-	noteLines := make([]string, len(notes))
-	for i, n := range notes {
-		noteLines[i] = fmt.Sprintf("- %s: %s", n.Key, n.Content)
-	}
-	addSection("Notes", noteLines)
-
-	digestLines := make([]string, len(digests))
-	for i, d := range digests {
-		digestLines[i] = fmt.Sprintf("- [%s] %s", d.DayKey, util.ClipRunes(d.Report, 200))
-	}
-	addSection("Recent Daily Digests", digestLines)
+		return "[" + s.t + "]\n" + strings.Join(s.l, "\n")
+	})
 	if len(sections) > 0 {
 		return RecallResult{Summary: strings.Join(sections, "\n\n")}, nil
 	}
-
 	// Cold-start fallback: surface recent L0 raw messages when L1/L2 memory is empty.
-	senderIDs, fbLimit := s.resolveSenders(ctx, opts.ChannelID, opts.Sender), min(opts.Limit, 10)
-	var rawMsgs []model.Message
-	if strings.TrimSpace(opts.Query) != "" || len(senderIDs) > 0 {
-		rawMsgs, _ = s.store.SearchMessagesFTS(ctx, opts.ChannelID, opts.Query, senderIDs, opts.SinceMs, opts.UntilMs, fbLimit)
-		if len(rawMsgs) == 0 && len(senderIDs) > 0 && strings.TrimSpace(opts.Query) != "" {
+	if senderIDs, fbLimit := s.resolveSenders(ctx, opts.ChannelID, opts.Sender), min(opts.Limit, 10); qTrim != "" || len(senderIDs) > 0 {
+		rawMsgs, _ := s.store.SearchMessagesFTS(ctx, opts.ChannelID, opts.Query, senderIDs, opts.SinceMs, opts.UntilMs, fbLimit)
+		if len(rawMsgs) == 0 && len(senderIDs) > 0 && qTrim != "" {
 			rawMsgs, _ = s.store.SearchMessagesFTS(ctx, opts.ChannelID, "", senderIDs, opts.SinceMs, opts.UntilMs, fbLimit)
 		}
-	}
-	if len(rawMsgs) > 0 {
-		return RecallResult{Summary: "[Raw Message Fallback]\n" + formatMessages(rawMsgs)}, nil
+		if len(rawMsgs) > 0 {
+			return RecallResult{Summary: "[Raw Message Fallback]\n" + formatMessages(rawMsgs)}, nil
+		}
 	}
 	return RecallResult{Summary: "(no memory records found for this channel)"}, nil
 }
 
 // --- L0 -> L1/L2 Distillation with Anti-Sarcasm Corroboration ---
 
-// EpisodeExtraction is the structured JSON emitted by the distill model.
 type EpisodeExtraction struct {
 	Topic          string                     `json:"topic"`
 	Summary        string                     `json:"summary"`
@@ -528,27 +441,19 @@ type EpisodeExtraction struct {
 const (
 	maxDistillMsgRunes        = 500
 	maxDistillTranscriptRunes = 14000
-	distillSysPrompt          = `Extract a concise structured JSON summary of this chat episode STRICTLY in Simplified Chinese (keep English only for proper acronyms/tickers).
+	distillSysPrompt          = `Extract a concise JSON summary of this chat episode STRICTLY in Simplified Chinese (English only for acronyms/tickers).
 Rules:
-1. Key every participant strictly by their immutable member_id shown in parentheses, NEVER by nickname.
-2. candidate_facts: ONLY enduring personal traits of THAT member expressed as short canonical Chinese tags (<=15 chars, e.g. "常驻杭州", "从事后端开发", "持有希尔顿钻卡", "患有痛风", "喜欢日料/摄影"). STRICTLY FORBIDDEN: ephemeral single-day or relative-time states ("今日需加班", "明天出门", "今晚吃火锅", "昨晚熬夜"), mistaking future travel/event plans for current location (NEVER write "当前在XX旅行" when someone is only planning a future trip), third-party news headlines, company/model/product commentary, one-off opinions, stock/crypto prices, single trades, bot commands, or sarcasm/jokes. If a message only comments on external news or tech models, output an empty candidate_facts array.
-3. In summary: when members discuss trips, hotels, restaurants, airlines, visas, or tax-refund pitfalls, keep concrete destination names, specific hotel/shop names, approximate prices, and real pros/cons or pitfall warnings so future travel recall can reuse them.
-4. Separate recurring group jokes/memes into candidate_jokes or candidate_lore (STRICTLY concise Simplified Chinese <=16 chars, NEVER English commentary, raw @mentions, "[Face]" tags, or generic filler exclamations like "好家伙/666/太强了", and NEVER one-off low-value banter/vulgar jokes); NEVER record sarcasm as candidate_facts.
-5. Never extract candidate_facts, candidate_jokes, or member_styles for the bot itself or other bots.
-6. candidate_lore: ONLY genuine group-specific slang, inside jokes, or member nicknames (at most 3 items). NEVER record standalone numbers/prices, ordinary dictionary words, universal internet memes/slang (like "V我50", "赤石", "大的要来了", "沪爷", "补药", "二游", "同担", "Oncall", "复读机", "亏麻了"), third-party bot command keywords (like "老师"), the bot's own nicknames, or generic product/library names.
-7. For member_styles, capture brief interaction vibe with the group/bot in Simplified Chinese when clear (e.g. "爱互怼的熟人", "爱聊技术的老哥", "话少但爱发图"), at most 12 chars.
-8. Keep arrays compact (at most 5 items each) so the JSON stays concise and valid.
-9. Keep all summaries, facts, jokes, and lore strictly SFW and neutral: if chat contains explicit sexual, vulgar, or politically sensitive details, OMIT them from candidate_facts/candidate_jokes/candidate_lore completely and abstract neutrally in summary if needed.
-10. Output ONLY valid compact JSON matching:
-{"topic":"...","summary":"...","participants":[{"id":"...","role_in_topic":"..."}],"notable_quotes":["..."],"candidate_facts":[{"member_id":"...","fact":"...","serious":true}],"candidate_jokes":[{"member_id":"...","joke":"..."}],"member_styles":[{"member_id":"...","style":"..."}],"candidate_lore":[{"term":"...","meaning":"..."}]}`
+1. Key every participant by immutable member_id in parentheses, NEVER nickname. Never extract facts/jokes/styles for bots.
+2. candidate_facts: ONLY enduring traits as short Chinese tags (<=15 chars, e.g. "常驻杭州", "从事后端开发", "持有希尔顿钻卡"). FORBIDDEN: ephemeral single-day/relative-time states ("今日需加班/明天出门/今晚吃火锅/昨晚熬夜"), mistaking future travel plans for current location, external news/model commentary, one-off opinions, prices/trades, bot commands, or sarcasm/jokes.
+3. summary: for travel/hotel/food/airline/visa/tax-refund chats, retain destinations, hotel/shop names, approximate prices, and pros/cons or pitfall warnings.
+4. candidate_jokes & candidate_lore: concise Simplified Chinese (<=16 chars), NO English commentary, @mentions, "[Face]", fillers ("好家伙/666/太强了"), or one-off banter. candidate_lore (<=3): ONLY group-specific slang/inside jokes/nicknames; NO numbers, ordinary words, universal memes ("V我50/赤石/大的要来了/沪爷/补药/二游/同担/Oncall/复读机/亏麻了"), bot command words ("老师"), bot nicknames, or generic products.
+5. member_styles: brief Chinese vibe (<=12 chars). Arrays <=5 items. Strictly SFW/neutral (omit explicit/vulgar/political details).
+6. Output ONLY valid compact JSON: {"topic":"...","summary":"...","participants":[{"id":"...","role_in_topic":"..."}],"notable_quotes":["..."],"candidate_facts":[{"member_id":"...","fact":"...","serious":true}],"candidate_jokes":[{"member_id":"...","joke":"..."}],"member_styles":[{"member_id":"...","style":"..."}],"candidate_lore":[{"term":"...","meaning":"..."}]}`
 )
 
-// PartitionWindows groups messages into meaningful conversational episodes separated by >maxGap silence,
-// >=maxMsgs valid messages, or transcript length exceeding maxDistillTranscriptRunes.
 func PartitionWindows(msgs []model.Message, maxGap time.Duration, maxMsgs, minMsgs int) [][]model.Message {
 	maxGap, maxMsgs, minMsgs = cmp.Or(max(maxGap, 0), 30*time.Minute), cmp.Or(max(maxMsgs, 0), 100), cmp.Or(max(minMsgs, 0), 8)
 	minTextMsgs := min(minMsgs/2+1, 5)
-
 	var windows [][]model.Message
 	var cur []model.Message
 	curText, curRunes := 0, 0
@@ -564,12 +469,10 @@ func PartitionWindows(msgs []model.Message, maxGap time.Duration, maxMsgs, minMs
 			continue
 		}
 		msgRunes := min(len([]rune(txt)), maxDistillMsgRunes) + 32
-		if len(cur) > 0 && (m.CreatedAt.Sub(cur[len(cur)-1].CreatedAt) > maxGap ||
-			len(cur) >= maxMsgs || (len(cur) >= minMsgs && curRunes+msgRunes > maxDistillTranscriptRunes)) {
+		if len(cur) > 0 && (m.CreatedAt.Sub(cur[len(cur)-1].CreatedAt) > maxGap || len(cur) >= maxMsgs || (len(cur) >= minMsgs && curRunes+msgRunes > maxDistillTranscriptRunes)) {
 			flush()
 		}
-		cur = append(cur, m)
-		curRunes += msgRunes
+		cur, curRunes = append(cur, m), curRunes+msgRunes
 		if slices.ContainsFunc(m.Parts, func(p model.Part) bool {
 			return (p.Kind == model.PartText && len([]rune(strings.TrimSpace(p.Text))) > 1) ||
 				(p.Kind == model.PartAudio && len([]rune(strings.TrimSpace(p.Transcript))) > 1) ||
@@ -582,7 +485,6 @@ func PartitionWindows(msgs []model.Message, maxGap time.Duration, maxMsgs, minMs
 	return windows
 }
 
-// DistillOptions configures offline L0 -> L1/L2 memory distillation.
 type DistillOptions struct {
 	ChannelID                model.ChannelID
 	MaxEpisodes, Concurrency int
@@ -590,7 +492,6 @@ type DistillOptions struct {
 	SinceDays                int
 }
 
-// DistillChannel performs resumable offline distillation for one channel up to opts.MaxEpisodes.
 func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int, error) {
 	ch, role := opts.ChannelID, cmp.Or(opts.Role, "distill")
 	afterSeq, err := s.store.GetDistillCheckpoint(ctx, ch)
@@ -612,13 +513,10 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 	if len(windows) == 0 {
 		return 0, nil
 	}
-
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(max(opts.Concurrency, 1))
 	var mu sync.Mutex
-	created, doneWins, contiguousIdx := 0, 0, 0
-	winDone, contiguousSeq := make([]bool, len(windows)), afterSeq
-
+	created, doneWins, contiguousIdx, contiguousSeq, winDone := 0, 0, 0, afterSeq, make([]bool, len(windows))
 	for idx, win := range windows {
 		winNo := idx + 1
 		g.Go(func() error {
@@ -635,9 +533,8 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 			}
 			mu.Lock()
 			created, doneWins, winDone[idx] = created+nCreated, doneWins+1, true
-			for contiguousIdx < len(windows) && winDone[contiguousIdx] {
+			for ; contiguousIdx < len(windows) && winDone[contiguousIdx]; contiguousIdx++ {
 				contiguousSeq = max(contiguousSeq, windows[contiguousIdx][len(windows[contiguousIdx])-1].Seq)
-				contiguousIdx++
 			}
 			if doneWins%10 == 0 || winNo == len(windows) {
 				if contiguousSeq > afterSeq {
@@ -656,7 +553,6 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 	return created, waitErr
 }
 
-// distillWindowAdaptive retries transient errors once and halves oversized windows on device memory exhaustion.
 func (s *Service) distillWindowAdaptive(ctx context.Context, ch model.ChannelID, win []model.Message, role string, depth int) (int, error) {
 	for attempt := range 2 {
 		ep, err := s.DistillWindow(ctx, ch, win, role)
@@ -694,8 +590,6 @@ func (s *Service) distillWindowAdaptive(ctx context.Context, ch model.ChannelID,
 	return 0, nil
 }
 
-// DistillWindow summarizes a single message window into an L1 Episode and updates L2 profiles/lore
-// using anti-sarcasm corroboration (>=2 distinct episodes before promoting tentative facts).
 func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []model.Message, role string) (*model.Episode, error) {
 	if len(win) == 0 {
 		return nil, fmt.Errorf("memory: empty window")
@@ -706,34 +600,26 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 			return nil, nil
 		}
 	}
-
 	botIDs := maps.Clone(s.ignoredBotsSet())
 	if botIDs == nil {
-		botIDs = make(map[string]struct{})
+		botIDs = make(map[string]bool)
 	}
 	if _, botID, _, _, ok := model.ParseChannelID(ch); ok && botID != "" {
-		botIDs[botID] = struct{}{}
+		botIDs[botID] = true
 	}
 	for _, m := range win {
 		if m.FromBot && m.SenderID != "" {
-			botIDs[m.SenderID] = struct{}{}
+			botIDs[m.SenderID] = true
 		}
 	}
 	distillMsgs := win
 	if len(botIDs) > 0 {
-		if filtered := slices.DeleteFunc(slices.Clone(win), func(m model.Message) bool {
-			_, ignored := botIDs[m.SenderID]
-			return !m.FromBot && ignored
-		}); len(filtered) >= 3 {
+		if filtered := slices.DeleteFunc(slices.Clone(win), func(m model.Message) bool { return !m.FromBot && botIDs[m.SenderID] }); len(filtered) >= 3 {
 			distillMsgs = filtered
 		}
 	}
-
 	ext, err := infer.ChatJSON[EpisodeExtraction](ctx, s.hub, role, infer.ChatRequest{
-		Messages: []infer.ChatMessage{
-			{Role: "system", Content: distillSysPrompt},
-			{Role: "user", Content: util.ClipRunes(formatMessages(distillMsgs), maxDistillTranscriptRunes+2000)},
-		},
+		Messages:           []infer.ChatMessage{{Role: "system", Content: distillSysPrompt}, {Role: "user", Content: util.ClipRunes(formatMessages(distillMsgs), maxDistillTranscriptRunes+2000)}},
 		MaxTokens:          2048,
 		ChatTemplateKwargs: map[string]any{"enable_thinking": false},
 	})
@@ -742,10 +628,8 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 	}
 	ep := &model.Episode{
 		ChannelID: ch, StartSeq: startSeq, EndSeq: endSeq, StartTS: win[0].CreatedAt, EndTS: win[len(win)-1].CreatedAt,
-		Topic: cmp.Or(ext.Topic, "Conversation"), Summary: ext.Summary,
-		Participants: ext.Participants, Notable: ext.NotableQuotes, CreatedAt: time.Now(),
+		Topic: cmp.Or(ext.Topic, "Conversation"), Summary: ext.Summary, Participants: ext.Participants, Notable: ext.NotableQuotes, CreatedAt: time.Now(),
 	}
-
 	var embedBlob []byte
 	var rawVec []float32
 	if s.hub != nil {
@@ -765,20 +649,19 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 		s.upsertEpisodeVecLocked(ch, ep.ID, rawVec)
 		s.mu.Unlock()
 	}
-
-	isBot := func(id string) bool { _, ok := botIDs[id]; return id == "" || ok }
+	okMember := func(id, txt string) bool { return id != "" && !botIDs[id] && strings.TrimSpace(txt) != "" }
 	for _, cf := range ext.CandidateFacts {
-		if !isBot(cf.MemberID) && strings.TrimSpace(cf.Fact) != "" {
+		if okMember(cf.MemberID, cf.Fact) {
 			_ = s.MergeCandidateFact(ctx, ch, cf.MemberID, cf.Fact, ep.ID, cf.Serious)
 		}
 	}
 	for _, cj := range ext.CandidateJokes {
-		if !isBot(cj.MemberID) && strings.TrimSpace(cj.Joke) != "" {
+		if okMember(cj.MemberID, cj.Joke) {
 			_ = s.AddProfileJoke(ctx, ch, cj.MemberID, cj.Joke, ep.ID)
 		}
 	}
 	for _, ms := range ext.MemberStyles {
-		if !isBot(ms.MemberID) && strings.TrimSpace(ms.Style) != "" {
+		if okMember(ms.MemberID, ms.Style) {
 			_ = s.UpdateProfileStyle(ctx, ch, ms.MemberID, ms.Style)
 		}
 	}
@@ -790,62 +673,54 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 	return ep, nil
 }
 
-// MergeCandidateFact enforces SPEC 8 anti-sarcasm corroboration (>=2 distinct episodes),
-// running any remote Embed lookup outside the per-(channel, member) shard lock.
+// MergeCandidateFact enforces anti-sarcasm corroboration (>=2 distinct episodes),
+// running remote Embed lookups outside the per-(channel, member) shard lock.
 func (s *Service) MergeCandidateFact(ctx context.Context, ch model.ChannelID, memberID, factText string, episodeID int64, serious bool) error {
 	if !isValidProfileFact(factText) {
 		return nil
 	}
 	lk, trimmed := s.profileLock(ch, memberID), strings.TrimSpace(factText)
 	norm := strings.ToLower(trimmed)
-	findLexical := func(facts []model.ProfileFact) int {
+	findLex := func(facts []model.ProfileFact) int {
 		return slices.IndexFunc(facts, func(f model.ProfileFact) bool {
 			ex := strings.ToLower(strings.TrimSpace(f.Text))
 			return ex == norm || strings.Contains(ex, norm) || strings.Contains(norm, ex) || factBigramDice(ex, norm) >= 0.45
 		})
 	}
-
 	lk.Lock()
 	p, err := s.store.GetProfile(ctx, ch, memberID)
 	if err != nil {
 		lk.Unlock()
 		return err
 	}
-	matchIdx := findLexical(p.Facts)
+	matchIdx := findLex(p.Facts)
 	if matchIdx < 0 && s.hub != nil && len(p.Facts) > 0 {
-		snapTexts := make([]string, len(p.Facts))
-		for i, f := range p.Facts {
-			snapTexts[i] = strings.TrimSpace(f.Text)
-		}
+		snap := fmtLines(p.Facts, func(f model.ProfileFact) string { return strings.TrimSpace(f.Text) })
 		lk.Unlock()
-
-		var semanticMatch string
-		texts := append([]string{trimmed}, snapTexts...)
+		var sem string
 		embCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		embs, eerr := s.hub.Embed(embCtx, texts)
+		embs, eerr := s.hub.Embed(embCtx, append([]string{trimmed}, snap...))
 		cancel()
-		if eerr == nil && len(embs) == len(texts) && vec.NormalizeInPlace(embs[0]) {
-			bestSim := float32(0.72)
-			for i, txt := range snapTexts {
+		if eerr == nil && len(embs) == len(snap)+1 && vec.NormalizeInPlace(embs[0]) {
+			best := float32(0.72)
+			for i, txt := range snap {
 				if vec.NormalizeInPlace(embs[i+1]) {
-					if sim := vec.Dot(embs[0], embs[i+1]); sim >= bestSim {
-						bestSim, semanticMatch = sim, txt
+					if sim := vec.Dot(embs[0], embs[i+1]); sim >= best {
+						best, sem = sim, txt
 					}
 				}
 			}
 		}
-
 		lk.Lock()
 		if p, err = s.store.GetProfile(ctx, ch, memberID); err != nil {
 			lk.Unlock()
 			return err
 		}
-		if matchIdx = findLexical(p.Facts); matchIdx < 0 && semanticMatch != "" {
-			matchIdx = slices.IndexFunc(p.Facts, func(f model.ProfileFact) bool { return strings.TrimSpace(f.Text) == semanticMatch })
+		if matchIdx = findLex(p.Facts); matchIdx < 0 && sem != "" {
+			matchIdx = slices.IndexFunc(p.Facts, func(f model.ProfileFact) bool { return strings.TrimSpace(f.Text) == sem })
 		}
 	}
 	defer lk.Unlock()
-
 	now := time.Now().UnixMilli()
 	if matchIdx >= 0 {
 		f := &p.Facts[matchIdx]
@@ -861,9 +736,7 @@ func (s *Service) MergeCandidateFact(ctx context.Context, ch model.ChannelID, me
 		if serious {
 			conf = 0.45
 		}
-		p.Facts = append(p.Facts, model.ProfileFact{
-			Text: trimmed, Confidence: conf, EvidenceEpisodes: []int64{episodeID}, Tentative: true, UpdatedAt: now,
-		})
+		p.Facts = append(p.Facts, model.ProfileFact{Text: trimmed, Confidence: conf, EvidenceEpisodes: []int64{episodeID}, Tentative: true, UpdatedAt: now})
 	}
 	p.Facts = CompactProfileFacts(p.Facts, now)
 	return s.store.SaveProfile(ctx, p)
@@ -883,7 +756,6 @@ func decayedFactScore(f model.ProfileFact, nowMs int64) float64 {
 	return f.Confidence * math.Exp(-math.Ln2*float64(nowMs-f.UpdatedAt)/(24*3600*1000*factDecayHalfLifeDays))
 }
 
-// CompactProfileFacts applies time decay, expires >60d tentative claims, and caps confirmed/tentative facts.
 func CompactProfileFacts(facts []model.ProfileFact, nowMs int64) []model.ProfileFact {
 	var confirmed, tentative []model.ProfileFact
 	for _, f := range facts {
@@ -903,12 +775,10 @@ func CompactProfileFacts(facts []model.ProfileFact, nowMs int64) []model.Profile
 	return append(slices.Clip(confirmed[:min(len(confirmed), maxConfirmedProfileFacts)]), tentative[:min(len(tentative), maxTentativeProfileFacts)]...)
 }
 
-// DistillIncremental runs bounded incremental distillation (<=5 episodes, last 30d) for one channel.
 func (s *Service) DistillIncremental(ctx context.Context, ch model.ChannelID) (int, error) {
 	return s.DistillChannel(ctx, DistillOptions{ChannelID: ch, MaxEpisodes: 5, Concurrency: 1, Role: "distill", SinceDays: 30})
 }
 
-// ReloadIndex refreshes the RAM float16 episode index when SQLite episode count or max ID changed.
 func (s *Service) ReloadIndex(ctx context.Context) (int, error) {
 	if cnt, maxID, err := s.store.EpisodeEmbedStats(ctx); err == nil {
 		s.mu.RLock()
@@ -922,30 +792,12 @@ func (s *Service) ReloadIndex(ctx context.Context) (int, error) {
 }
 
 var (
-	genericLoreStopTerms = map[string]struct{}{
-		"v我50": {}, "v50": {}, "赤石": {}, "大的要来了": {},
-		"ai": {}, "bot": {}, "机器人": {}, "群友": {}, "群主": {}, "管理员": {},
-		"沪爷": {}, "京爷": {}, "补药": {}, "oncall": {}, "二游": {}, "男娘": {},
-		"同担": {}, "复读机": {}, "亏麻了": {}, "老师": {}, "赛博养鱼": {},
-		"宛平南路600号": {}, "破防": {}, "难绷": {},
-	}
-	factRejectPrefixes = []string{
-		"指出", "转发", "分享了", "提到了", "评论了", "讨论了", "询问了", "发了一张", "发送了", "贴了",
-		"今日", "今天", "明天", "明日", "昨晚", "昨天", "今晚", "刚才", "刚刚", "正在加班", "准备睡觉",
-	}
-	factEphemeralCues = []string{"今日需", "今天要", "今天吃", "今天买", "明天要", "今晚要", "昨晚没", "刚睡醒", "刚下班"}
-	englishMetaCues   = []string{
-		"is likely bait", "bait or shitpost", "exaggerated lore", "is a joke about",
-		"repeatedly posting", "constantly posting", "joked about", "joking about",
-		"frequently asks", "claiming to be", "pretending to be", "mocking ", "trolling ",
-	}
-	noiseFillers = []string{"好家伙", "666", "666666", "太强了", "哈哈", "哈哈哈", "笑死", "草", "确实", "收到", "好的"}
-	noiseBadCues = []string{
-		"[face]", "[表情", "好家伙 / 666", "666666 /",
-		"黄段子", "开车段子", "成人玩笑", "色情", "约炮", "口交", "自慰", "嫖娼", "草逼", "操逼", "牛子", "鸡巴", "jb",
-		"性爱", "高空性爱", "睾丸", "生殖器", "裸照", "鸭王", "草死你", "处男", "飞机杯", "发黄图", "清水健",
-		"免费的杯子", "免费杯子", "肉棒", "做爱", "私密幻想", "亲密互动", "nsfw", "explicit sexual", "vulgar", "shitpost",
-	}
+	genericLoreStopTerms = []string{"v我50", "v50", "赤石", "大的要来了", "ai", "bot", "机器人", "群友", "群主", "管理员", "沪爷", "京爷", "补药", "oncall", "二游", "男娘", "同担", "复读机", "亏麻了", "老师", "赛博养鱼", "宛平南路600号", "破防", "难绷"}
+	factRejectPrefixes   = []string{"指出", "转发", "分享了", "提到了", "评论了", "讨论了", "询问了", "发了一张", "发送了", "贴了", "今日", "今天", "明天", "明日", "昨晚", "昨天", "今晚", "刚才", "刚刚", "正在加班", "准备睡觉"}
+	factEphemeralCues    = []string{"今日需", "今天要", "今天吃", "今天买", "明天要", "今晚要", "昨晚没", "刚睡醒", "刚下班"}
+	englishMetaCues      = []string{"is likely bait", "bait or shitpost", "exaggerated lore", "is a joke about", "repeatedly posting", "constantly posting", "joked about", "joking about", "frequently asks", "claiming to be", "pretending to be", "mocking ", "trolling "}
+	noiseFillers         = []string{"好家伙", "666", "666666", "太强了", "哈哈", "哈哈哈", "笑死", "草", "确实", "收到", "好的"}
+	noiseBadCues         = []string{"[face]", "[表情", "好家伙 / 666", "666666 /", "黄段子", "开车段子", "成人玩笑", "色情", "约炮", "口交", "自慰", "嫖娼", "草逼", "操逼", "牛子", "鸡巴", "jb", "性爱", "高空性爱", "睾丸", "生殖器", "裸照", "鸭王", "草死你", "处男", "飞机杯", "发黄图", "清水健", "免费的杯子", "免费杯子", "肉棒", "做爱", "私密幻想", "亲密互动", "nsfw", "explicit sexual", "vulgar", "shitpost"}
 )
 
 func countScriptRunes(s string) (han, ascii int) {
@@ -958,27 +810,21 @@ func countScriptRunes(s string) (han, ascii int) {
 	}
 	return han, ascii
 }
-
 func isValidProfileFact(fact string) bool {
 	s := strings.TrimSpace(fact)
 	nRunes := len([]rune(s))
-	if nRunes < 2 || nRunes > 32 || isLowQualityProfileNoise(s) ||
-		util.ContainsAny(strings.ToLower(s), "http://", "https://", "www.") ||
-		util.ContainsAny(s, factEphemeralCues...) ||
-		slices.ContainsFunc(factRejectPrefixes, func(p string) bool { return strings.HasPrefix(s, p) }) {
+	if nRunes < 2 || nRunes > 32 || isLowQualityProfileNoise(s) || util.ContainsAny(strings.ToLower(s), "http://", "https://", "www.") ||
+		util.ContainsAny(s, factEphemeralCues...) || slices.ContainsFunc(factRejectPrefixes, func(p string) bool { return strings.HasPrefix(s, p) }) {
 		return false
 	}
 	_, ascii := countScriptRunes(s)
 	return float64(ascii)/float64(nRunes) <= 0.60 || len(strings.Fields(s)) < 6
 }
-
 func isValidLoreTerm(term string) bool {
 	trimmed := strings.TrimSpace(term)
 	r := []rune(trimmed)
-	_, blocked := genericLoreStopTerms[strings.ToLower(trimmed)]
-	return len(r) >= 2 && len(r) <= 24 && !blocked && slices.ContainsFunc(r, unicode.IsLetter)
+	return len(r) >= 2 && len(r) <= 24 && !slices.Contains(genericLoreStopTerms, strings.ToLower(trimmed)) && slices.ContainsFunc(r, unicode.IsLetter)
 }
-
 func isEnglishMetaJoke(s string) bool {
 	low := strings.ToLower(strings.TrimSpace(s))
 	if low == "" || util.ContainsAny(low, englishMetaCues...) {
@@ -987,12 +833,11 @@ func isEnglishMetaJoke(s string) bool {
 	han, ascii := countScriptRunes(low)
 	return han == 0 && (ascii >= 30 || (ascii >= 16 && len(strings.Fields(low)) >= 4))
 }
-
 func isLowQualityProfileNoise(s string) bool {
 	low := strings.ToLower(strings.TrimSpace(s))
-	return low == "" || len([]rune(low)) > 48 || strings.HasPrefix(low, "@") ||
-		slices.Contains(noiseFillers, low) || util.ContainsAny(low, noiseBadCues...)
+	return low == "" || len([]rune(low)) > 48 || strings.HasPrefix(low, "@") || slices.Contains(noiseFillers, low) || util.ContainsAny(low, noiseBadCues...)
 }
+func isBadJokeOrStyle(s string) bool { return isEnglishMetaJoke(s) || isLowQualityProfileNoise(s) }
 
 func (s *Service) mutateProfile(ctx context.Context, ch model.ChannelID, memberID string, fn func(*model.MemberProfile)) error {
 	lk := s.profileLock(ch, memberID)
@@ -1005,48 +850,37 @@ func (s *Service) mutateProfile(ctx context.Context, ch model.ChannelID, memberI
 	fn(p)
 	return s.store.SaveProfile(ctx, p)
 }
-
 func (s *Service) AddProfileJoke(ctx context.Context, ch model.ChannelID, memberID, jokeText string, episodeID int64) error {
-	trimmed := strings.TrimSpace(jokeText)
-	if isEnglishMetaJoke(trimmed) || isLowQualityProfileNoise(trimmed) {
-		return nil
+	if trimmed := strings.TrimSpace(jokeText); !isBadJokeOrStyle(trimmed) {
+		return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
+			p.Jokes = append(p.Jokes, model.ProfileJoke{Text: trimmed, EpisodeID: episodeID, UpdatedAt: time.Now().UnixMilli()})
+			if len(p.Jokes) > 12 {
+				p.Jokes = p.Jokes[len(p.Jokes)-12:]
+			}
+		})
 	}
-	return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
-		p.Jokes = append(p.Jokes, model.ProfileJoke{Text: trimmed, EpisodeID: episodeID, UpdatedAt: time.Now().UnixMilli()})
-		if len(p.Jokes) > 12 {
-			p.Jokes = p.Jokes[len(p.Jokes)-12:]
-		}
-	})
+	return nil
 }
-
-// UpdateProfileStyle updates the concise interaction vibe note for a channel member.
 func (s *Service) UpdateProfileStyle(ctx context.Context, ch model.ChannelID, memberID, style string) error {
-	trimmed := strings.TrimSpace(style)
-	if isEnglishMetaJoke(trimmed) || isLowQualityProfileNoise(trimmed) {
-		return nil
+	if trimmed := strings.TrimSpace(style); !isBadJokeOrStyle(trimmed) {
+		return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) { p.StyleNote = util.ClipRunes(trimmed, 24) })
 	}
-	return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) { p.StyleNote = util.ClipRunes(trimmed, 24) })
+	return nil
 }
 
-// ReindexEmbeddings embeds all episodes lacking float16 embeddings and reloads RAM index.
 func (s *Service) ReindexEmbeddings(ctx context.Context) (int, error) {
 	if s.hub == nil {
 		return 0, fmt.Errorf("memory: inference hub not configured")
 	}
-	for {
-		n, err := s.BackfillMissingEmbeddings(ctx, 128)
-		if err != nil {
+	for n := 1; n > 0; {
+		var err error
+		if n, err = s.BackfillMissingEmbeddings(ctx, 128); err != nil {
 			return 0, err
-		}
-		if n == 0 {
-			break
 		}
 	}
 	return s.LoadIndex(ctx)
 }
 
-// BackfillMissingEmbeddings embeds up to limit episodes lacking valid float16 embeddings
-// and upserts them directly into live per-channel RAM indices.
 func (s *Service) BackfillMissingEmbeddings(ctx context.Context, limit int) (int, error) {
 	if s.hub == nil || s.store == nil {
 		return 0, nil
@@ -1055,11 +889,7 @@ func (s *Service) BackfillMissingEmbeddings(ctx context.Context, limit int) (int
 	if err != nil || len(missing) == 0 {
 		return 0, err
 	}
-	texts := make([]string, len(missing))
-	for i, ep := range missing {
-		texts[i] = ep.Topic + "\n" + ep.Summary
-	}
-	embs, err := s.hub.Embed(ctx, texts)
+	embs, err := s.hub.Embed(ctx, fmtLines(missing, func(ep model.Episode) string { return ep.Topic + "\n" + ep.Summary }))
 	if err != nil {
 		return 0, err
 	}
@@ -1082,23 +912,20 @@ func episodeKey(id int64) string { return "ep:" + strconv.FormatInt(id, 10) }
 func parseEpisodeKey(k string) (int64, error) {
 	return strconv.ParseInt(strings.TrimPrefix(k, "ep:"), 10, 64)
 }
-
 func formatMessages(msgs []model.Message) string {
-	lines := make([]string, 0, len(msgs))
-	for _, m := range msgs {
+	return strings.Join(fmtLines(msgs, func(m model.Message) string {
 		if txt := strings.TrimSpace(m.PlainText()); txt != "" {
-			lines = append(lines, fmt.Sprintf("[%s] %s(%s): %s", m.CreatedAt.Format("2006-01-02 15:04"), m.SenderName, m.SenderID, util.ClipRunes(txt, maxDistillMsgRunes)))
+			return fmt.Sprintf("[%s] %s(%s): %s", m.CreatedAt.Format("2006-01-02 15:04"), m.SenderName, m.SenderID, util.ClipRunes(txt, maxDistillMsgRunes))
 		}
-	}
-	return strings.Join(lines, "\n")
+		return ""
+	}), "\n")
 }
 
 func factBigramDice(a, b string) float64 {
-	toSet := func(s string) map[string]struct{} {
-		toks := strings.Fields(store.TokenizeCJK(s))
-		m := make(map[string]struct{}, len(toks))
-		for _, t := range toks {
-			m[t] = struct{}{}
+	toSet := func(s string) map[string]bool {
+		m := make(map[string]bool)
+		for _, t := range strings.Fields(store.TokenizeCJK(s)) {
+			m[t] = true
 		}
 		return m
 	}
@@ -1108,7 +935,7 @@ func factBigramDice(a, b string) float64 {
 	}
 	inter := 0
 	for k := range ba {
-		if _, ok := bb[k]; ok {
+		if bb[k] {
 			inter++
 		}
 	}

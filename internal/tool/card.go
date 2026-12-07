@@ -21,13 +21,6 @@ type RenderStats struct {
 	Truncated                   bool
 }
 
-func firstLine(s string, maxPx float64, fs int) string {
-	if ls, _ := svgrender.WrapText(s, maxPx, fs, 1); len(ls) > 0 {
-		return ls[0]
-	}
-	return ""
-}
-
 // RenderTableWithStats renders a comparison table PNG via SVG and returns rendering statistics.
 func (c *ChartRenderer) RenderTableWithStats(title, subtitle string, headers []string, rows [][]string, highlightCol int) ([]byte, RenderStats, error) {
 	var stats RenderStats
@@ -49,9 +42,7 @@ func (c *ChartRenderer) RenderTableWithStats(title, subtitle string, headers []s
 	nCols := len(headers)
 	stats.Cols = nCols
 	tableW := pick(nCols >= 5, 980, 880)
-	W := tableW + outerPad*2
-
-	colW := make([]int, nCols)
+	W, colW := tableW+outerPad*2, make([]int, nCols)
 	switch nCols {
 	case 1:
 		colW[0] = tableW
@@ -66,11 +57,15 @@ func (c *ChartRenderer) RenderTableWithStats(title, subtitle string, headers []s
 		colW[nCols-1] += rem % (nCols - 1)
 	}
 
+	wrapCell := func(s string, ci, fs, maxL int) []string {
+		lines, trunc := svgrender.WrapText(c.sanitizeText(s), float64(colW[ci]-cellPadX*2), fs, maxL)
+		stats.Truncated = stats.Truncated || trunc
+		return lines
+	}
 	wHead, maxHead := make([][]string, nCols), 1
 	for ci, h := range headers {
-		lines, trunc := svgrender.WrapText(c.sanitizeText(h), float64(colW[ci]-cellPadX*2), 14, 2)
-		stats.Truncated = stats.Truncated || trunc
-		wHead[ci], maxHead = lines, max(maxHead, len(lines))
+		wHead[ci] = wrapCell(h, ci, 14, 2)
+		maxHead = max(maxHead, len(wHead[ci]))
 	}
 	headH := max(42, maxHead*lineH+cellPadY*2)
 
@@ -79,38 +74,25 @@ func (c *ChartRenderer) RenderTableWithStats(title, subtitle string, headers []s
 		wRows[ri] = make([][]string, nCols)
 		maxL := 1
 		for ci := range nCols {
-			cell := ""
 			if ci < len(r) {
-				cell = c.sanitizeText(r[ci])
+				wRows[ri][ci] = wrapCell(r[ci], ci, 13, 6)
 			}
-			lines, trunc := svgrender.WrapText(cell, float64(colW[ci]-cellPadX*2), 13, 6)
-			stats.Truncated = stats.Truncated || trunc
-			if len(lines) == 0 {
-				lines = []string{""}
-			}
-			wRows[ri][ci], maxL = lines, max(maxL, len(lines))
+			maxL = max(maxL, len(wRows[ri][ci]))
 		}
 		rowH[ri] = max(38, maxL*lineH+cellPadY*2)
 		totalRowsH += rowH[ri]
 	}
 
-	hdrH := pick(subtitle != "", 84, 64)
-	H := hdrH + 24 + headH + totalRowsH + outerPad
+	H := svgrender.HeaderHeight(subtitle) + 24 + headH + totalRowsH + outerPad
 	if H > 3000 {
 		H, stats.Truncated = 3000, true
 	}
-
-	b := c.newSVG(W, H, "#F8FAFC")
-	hdrH = b.Header("#0F172A", firstLine(title, float64(W-48), 22), firstLine(subtitle, float64(W-48), 13))
-	b.Rect(0, float64(hdrH-4), float64(W), 4, "#2563EB", "", 0, 0)
-
+	b, hdrH := c.headerSVG(W, H, "#F8FAFC", title, subtitle)
 	tableTop := hdrH + 20
 	curY, curX := tableTop, outerPad
 	for ci := range nCols {
 		b.Rect(float64(curX), float64(curY), float64(colW[ci]), float64(headH), pick(ci == highlightCol, "#1D4ED8", "#1E293B"), "", 0, 0)
-		for li, ln := range wHead[ci] {
-			b.Text(float64(curX+cellPadX), float64(curY+cellPadY+15+li*lineH), 14, "#FFFFFF", "", "700", ln)
-		}
+		b.TextLines(float64(curX+cellPadX), float64(curY+cellPadY+15), 14, lineH, "#FFFFFF", "700", wHead[ci])
 		curX += colW[ci]
 	}
 	curY += headH
@@ -125,9 +107,7 @@ func (c *ChartRenderer) RenderTableWithStats(title, subtitle string, headers []s
 		for ci := range nCols {
 			bg := pick(ci == highlightCol, pick(ri%2 == 1, "#DBEAFE", "#EFF6FF"), pick(ri%2 == 1, "#F8FAFC", "#FFFFFF"))
 			b.Rect(float64(curX), float64(curY), float64(colW[ci]), float64(rh), bg, "", 0, 0)
-			for li, ln := range wRows[ri][ci] {
-				b.Text(float64(curX+cellPadX), float64(curY+cellPadY+15+li*lineH), 13, pick(ci == 0, "#1E293B", "#0F172A"), "", pick(ci == 0, "700", ""), ln)
-			}
+			b.TextLines(float64(curX+cellPadX), float64(curY+cellPadY+15), 13, lineH, pick(ci == 0, "#1E293B", "#0F172A"), pick(ci == 0, "700", ""), wRows[ri][ci])
 			if ci > 0 {
 				b.Line(float64(curX), float64(curY), float64(curX), float64(curY+rh), "#E2E8F0", 1, "")
 			}
@@ -176,8 +156,7 @@ func (c *ChartRenderer) RenderCardWithStats(title, subtitle string, sections []C
 			}
 			wrapped, trunc := svgrender.WrapText("• "+it, contentW-12, 14, 8)
 			stats.Truncated = stats.Truncated || trunc
-			ls.items = append(ls.items, wrapped)
-			h += len(wrapped)*lineH + 6
+			ls.items, h = append(ls.items, wrapped), h+len(wrapped)*lineH+6
 		}
 		ls.h = h
 		laid, totalSecH = append(laid, ls), totalSecH+h+12
@@ -187,15 +166,11 @@ func (c *ChartRenderer) RenderCardWithStats(title, subtitle string, sections []C
 	stats.Truncated = stats.Truncated || fTrunc
 	footerH := pick(len(footerLines) > 0, len(footerLines)*20+24, 0)
 
-	hdrH := pick(subtitle != "", 84, 64)
-	H := hdrH + 20 + totalSecH + footerH + outerPad
+	H := svgrender.HeaderHeight(subtitle) + 20 + totalSecH + footerH + outerPad
 	if H > 3600 {
 		H, stats.Truncated = 3600, true
 	}
-
-	b := c.newSVG(W, H, "#F1F5F9")
-	hdrH = b.Header("#0F172A", firstLine(title, float64(W-48), 22), firstLine(subtitle, float64(W-48), 13))
-	b.Rect(0, float64(hdrH-4), float64(W), 4, "#2563EB", "", 0, 0)
+	b, hdrH := c.headerSVG(W, H, "#F1F5F9", title, subtitle)
 
 	curY := hdrH + 20
 	for si, ls := range laid {
@@ -210,15 +185,13 @@ func (c *ChartRenderer) RenderCardWithStats(title, subtitle string, sections []C
 		y := curY + 28
 		if ls.heading != "" {
 			tag := pick(hasLeadingOrdinalOrTag(ls.heading), ls.heading, fmt.Sprintf("%d. %s", si+1, ls.heading))
-			b.Text(float64(outerPad+innerPad), float64(y), 16, "#0F172A", "", "700", firstLine(tag, contentW, 16))
+			b.Text(float64(outerPad+innerPad), float64(y), 16, "#0F172A", "", "700", svgrender.FirstLine(tag, contentW, 16))
 			y += 28
 		}
 		for _, wrapped := range ls.items {
-			for li, ln := range wrapped {
-				b.Text(float64(outerPad+innerPad+4+pick(li > 0, 12, 0)), float64(y), 14, "#334155", "", "", ln)
-				y += lineH
-			}
-			y += 6
+			b.Text(float64(outerPad+innerPad+4), float64(y), 14, "#334155", "", "", wrapped[0])
+			b.TextLines(float64(outerPad+innerPad+16), float64(y+lineH), 14, lineH, "#334155", "", wrapped[1:])
+			y += len(wrapped)*lineH + 6
 		}
 		curY += ls.h + 12
 	}
@@ -226,9 +199,7 @@ func (c *ChartRenderer) RenderCardWithStats(title, subtitle string, sections []C
 	if len(footerLines) > 0 {
 		if curY+footerH <= H-outerPad+8 {
 			b.Rect(float64(outerPad), float64(curY), float64(W-outerPad*2), float64(footerH), "#FEF9C3", "#FACC15", 1.2, 8)
-			for i, fl := range footerLines {
-				b.Text(float64(outerPad+innerPad), float64(curY+24+i*20), 13, "#854D0E", "", "", fl)
-			}
+			b.TextLines(float64(outerPad+innerPad), float64(curY+24), 13, 20, "#854D0E", "", footerLines)
 		} else {
 			stats.Truncated = true
 		}
@@ -239,10 +210,7 @@ func (c *ChartRenderer) RenderCardWithStats(title, subtitle string, sections []C
 
 func hasLeadingOrdinalOrTag(heading string) bool {
 	h := strings.TrimSpace(heading)
-	if h == "" {
-		return false
-	}
 	low := strings.ToLower(h)
-	return strings.HasPrefix(low, "day") || strings.HasPrefix(h, "【") || strings.HasPrefix(h, "[") || strings.HasPrefix(h, "第") ||
-		(len(low) >= 2 && low[0] == 'd' && low[1] >= '0' && low[1] <= '9') || (h[0] >= '0' && h[0] <= '9')
+	return h != "" && (strings.HasPrefix(low, "day") || strings.HasPrefix(h, "【") || strings.HasPrefix(h, "[") ||
+		strings.HasPrefix(h, "第") || (len(low) >= 2 && low[0] == 'd' && low[1] >= '0' && low[1] <= '9') || (h[0] >= '0' && h[0] <= '9'))
 }

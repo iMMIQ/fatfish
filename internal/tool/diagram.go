@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -39,11 +40,9 @@ type DiagramStats struct {
 }
 
 var (
-	flowGroupTints = []struct{ fill, border, text string }{
-		{"#EFF6FF", "#93C5FD", "#1E40AF"},
-		{"#ECFDF5", "#6EE7B7", "#065F46"},
-		{"#FFFBEB", "#FCD34D", "#92400E"},
-		{"#F5F3FF", "#C4B5FD", "#5B21B6"},
+	flowGroupTints = [4][3]string{
+		{"#EFF6FF", "#93C5FD", "#1E40AF"}, {"#ECFDF5", "#6EE7B7", "#065F46"},
+		{"#FFFBEB", "#FCD34D", "#92400E"}, {"#F5F3FF", "#C4B5FD", "#5B21B6"},
 	}
 	flowShapeAttrs = map[string]string{
 		"diamond": `shape=diamond, style="filled", fillcolor="#FFFBEB", color="#D97706", penwidth=1.5`,
@@ -52,8 +51,13 @@ var (
 		"rect":    `shape=box, style="filled", fillcolor="#FFFFFF", color="#64748B", penwidth=1.4`,
 		"rounded": `shape=box, style="rounded,filled", fillcolor="#FFFFFF", color="#94A3B8", penwidth=1.4`,
 	}
+	flowEdgeStyles = map[string]string{
+		"dashed": `style="dashed"`,
+		"thick":  `style="bold", penwidth=2.2, color="#2563EB"`,
+	}
 	dotQuoteRepl  = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 	dotRecordRepl = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "{", `\{`, "}", `\}`, "|", `\|`, "<", `\<`, ">", `\>`, "\n", `\n`)
+	nodeBrRepl    = strings.NewReplacer("<br/>", "\n", "<br />", "\n", "<br>", "\n", `\n`, "\n")
 )
 
 func dotQuote(s string) string { return `"` + dotQuoteRepl.Replace(s) + `"` }
@@ -76,82 +80,79 @@ func dotHTMLLabel(label, sub, subColor string, maxW float64) (string, bool) {
 	return b.String(), lTrunc || sTrunc
 }
 
+func (c *ChartRenderer) renderDOT(title, subtitle, rankdir, defaults, body string, minH int) ([]byte, error) {
+	if err := c.VerifyFont(); err != nil {
+		return nil, err
+	}
+	dot := fmt.Sprintf("digraph G {\n  graph [rankdir=%s, bgcolor=\"transparent\", fontname=\"Noto Sans SC\", pad=0.2];\n"+
+		"  node [fontname=\"Noto Sans SC\", fontsize=12, fontcolor=\"#0F172A\", margin=\"0.18,0.11\"];\n"+
+		"  edge [fontname=\"Noto Sans SC\", fontsize=10, fontcolor=\"#334155\", arrowsize=0.72];\n  %s\n%s}\n",
+		rankdir, defaults, body)
+	return svgrender.RenderDOTWithHeader(context.Background(), c.sanitizeText(title), c.sanitizeText(subtitle), dot, c.fontPath, 840, minH)
+}
+
 // RenderTreeWithStats renders a top-down hierarchical org chart / tree via Graphviz DOT.
 func (c *ChartRenderer) RenderTreeWithStats(title, subtitle string, root *TreeNode) ([]byte, DiagramStats, error) {
 	var stats DiagramStats
 	if root == nil || strings.TrimSpace(root.Label) == "" {
 		return nil, stats, errors.New("chart.tree: root node with non-empty label is required")
 	}
-	if err := c.VerifyFont(); err != nil {
-		return nil, stats, err
-	}
-
-	type tNode struct {
-		id, label, sub string
-		depth, br      int
-		children       []*tNode
-	}
-	nodeCount := 0
-	var prune func(n *TreeNode, depth, br int) *tNode
-	prune = func(n *TreeNode, depth, br int) *tNode {
-		if n == nil || depth >= 6 || nodeCount >= 64 {
-			stats.Truncated = stats.Truncated || n != nil
-			return nil
-		}
-		tn := &tNode{id: fmt.Sprintf("n%d", nodeCount), label: cmp.Or(c.sanitizeText(n.Label), "(未命名)"), sub: c.sanitizeText(n.Sub), depth: depth, br: br}
-		nodeCount++
-		stats.Depth = max(stats.Depth, depth+1)
-		for ci, ch := range n.Children {
-			if built := prune(ch, depth+1, pick(depth == 0, ci, br)); built != nil {
-				tn.children = append(tn.children, built)
-			}
-		}
-		return tn
-	}
-	tr := prune(root, 0, 0)
-	stats.Nodes, stats.Edges = nodeCount, max(0, nodeCount-1)
-
 	var dot strings.Builder
-	dot.WriteString("digraph Tree {\n" +
-		`  graph [rankdir=TB, bgcolor="transparent", fontname="Noto Sans SC", nodesep=0.35, ranksep=0.55, pad=0.2];` + "\n" +
-		`  node [shape=box, style="rounded,filled", fillcolor="#FFFFFF", color="#CBD5E1", fontname="Noto Sans SC", fontsize=12, fontcolor="#0F172A", margin="0.18,0.11"];` + "\n" +
-		`  edge [color="#94A3B8", penwidth=1.4, arrowsize=0.65];` + "\n")
-
-	var emit func(n *tNode)
-	emit = func(n *tNode) {
-		col := chartColors[n.br%len(chartColors)]
-		hl, trc := dotHTMLLabel(n.label, n.sub, pick(n.depth == 0, "#CBD5E1", "#64748B"), pick(n.depth == 0, 240.0, 180.0))
-		stats.Truncated = stats.Truncated || trc
-		if n.depth == 0 {
-			fmt.Fprintf(&dot, `  %s [label=%s, fillcolor="#0F172A", fontcolor="#FFFFFF", color="#2563EB", penwidth=1.8];`+"\n", n.id, hl)
-		} else {
-			fmt.Fprintf(&dot, `  %s [label=%s, color=%q, penwidth=1.5];`+"\n", n.id, hl, col)
+	var walk func(n *TreeNode, depth, br int) string
+	walk = func(n *TreeNode, depth, br int) string {
+		if n == nil || depth >= 6 || stats.Nodes >= 64 {
+			stats.Truncated = stats.Truncated || n != nil
+			return ""
 		}
-		allLeaves := len(n.children) >= 5
-		for _, ch := range n.children {
-			if len(ch.children) > 0 {
-				allLeaves = false
-				break
+		id, col := fmt.Sprintf("n%d", stats.Nodes), chartColors[br%len(chartColors)]
+		stats.Nodes, stats.Depth = stats.Nodes+1, max(stats.Depth, depth+1)
+		hl, trc := dotHTMLLabel(cmp.Or(c.sanitizeText(n.Label), "(未命名)"), c.sanitizeText(n.Sub), pick(depth == 0, "#CBD5E1", "#64748B"), pick(depth == 0, 240.0, 180.0))
+		stats.Truncated = stats.Truncated || trc
+		style := pick(depth == 0, `fillcolor="#0F172A", fontcolor="#FFFFFF", color="#2563EB", penwidth=1.8`, fmt.Sprintf(`color=%q, penwidth=1.5`, col))
+		fmt.Fprintf(&dot, "  %s [label=%s, %s];\n", id, hl, style)
+
+		var kids []*TreeNode
+		allLeaves := depth+1 < 6
+		for _, ch := range n.Children {
+			if ch == nil {
+				continue
+			}
+			if depth+1 >= 6 || stats.Nodes+len(kids) >= 64 {
+				stats.Truncated = true
+				continue
+			}
+			kids = append(kids, ch)
+			if hasGrand := slices.ContainsFunc(ch.Children, func(gc *TreeNode) bool { return gc != nil }); hasGrand {
+				if depth+2 < 6 {
+					allLeaves = false
+				} else {
+					stats.Truncated = true
+				}
 			}
 		}
-		if allLeaves {
-			parts := make([]string, len(n.children))
-			for i, ch := range n.children {
-				parts[i] = dotRecordRepl.Replace(pick(ch.sub != "", ch.label+" · "+ch.sub, ch.label))
+		if allLeaves && len(kids) >= 5 {
+			stats.Nodes, stats.Depth = stats.Nodes+len(kids), max(stats.Depth, depth+2)
+			parts := make([]string, len(kids))
+			for i, ch := range kids {
+				lbl, sub := cmp.Or(c.sanitizeText(ch.Label), "(未命名)"), c.sanitizeText(ch.Sub)
+				parts[i] = dotRecordRepl.Replace(pick(sub != "", lbl+" · "+sub, lbl))
 			}
 			fmt.Fprintf(&dot, `  %s_l [shape=record, style="rounded,filled", fillcolor="#FFFFFF", color=%q, penwidth=1.3, label="{%s}"];`+"\n  %s -> %s_l;\n",
-				n.id, col, strings.Join(parts, "|"), n.id, n.id)
-			return
+				id, col, strings.Join(parts, "|"), id, id)
+			return id
 		}
-		for _, ch := range n.children {
-			emit(ch)
-			fmt.Fprintf(&dot, "  %s -> %s;\n", n.id, ch.id)
+		for ci, ch := range n.Children {
+			if cid := walk(ch, depth+1, pick(depth == 0, ci, br)); cid != "" {
+				fmt.Fprintf(&dot, "  %s -> %s;\n", id, cid)
+			}
 		}
+		return id
 	}
-	emit(tr)
-	dot.WriteString("}\n")
-
-	pngBytes, err := svgrender.RenderDOTWithHeader(context.Background(), c.sanitizeText(title), c.sanitizeText(subtitle), dot.String(), c.fontPath, 840, 380)
+	walk(root, 0, 0)
+	stats.Edges = max(0, stats.Nodes-1)
+	pngBytes, err := c.renderDOT(title, subtitle, "TB",
+		`graph [nodesep=0.35, ranksep=0.55]; node [shape=box, style="rounded,filled", fillcolor="#FFFFFF", color="#CBD5E1"]; edge [color="#94A3B8", penwidth=1.4, arrowsize=0.65];`,
+		dot.String(), 380)
 	return pngBytes, stats, err
 }
 
@@ -163,6 +164,10 @@ func (c *ChartRenderer) RenderFlowWithStats(title, subtitle, direction string, n
 	addNode := func(n FlowNode) {
 		n.ID = strings.TrimSpace(n.ID)
 		if _, ok := nodeMap[n.ID]; n.ID == "" || ok {
+			return
+		}
+		if len(cleanNodes) >= 48 {
+			stats.Truncated = true
 			return
 		}
 		n.Label, n.Shape = cmp.Or(strings.TrimSpace(n.Label), n.ID), cmp.Or(n.Shape, "rounded")
@@ -179,100 +184,71 @@ func (c *ChartRenderer) RenderFlowWithStats(title, subtitle, direction string, n
 		}
 		addNode(FlowNode{ID: e.From})
 		addNode(FlowNode{ID: e.To})
-		e.Style = cmp.Or(e.Style, "solid")
-		cleanEdges = append(cleanEdges, e)
+		if _, ok1 := nodeMap[e.From]; ok1 {
+			if _, ok2 := nodeMap[e.To]; ok2 {
+				e.Style = cmp.Or(e.Style, "solid")
+				cleanEdges = append(cleanEdges, e)
+			}
+		}
 	}
 	if len(cleanNodes) == 0 {
 		return nil, stats, errors.New("chart.flow: at least one node or edge is required")
 	}
-	if err := c.VerifyFont(); err != nil {
-		return nil, stats, err
-	}
-	if len(cleanNodes) > 48 {
-		cleanNodes, stats.Truncated = cleanNodes[:48], true
-		nodeMap = make(map[string]int, len(cleanNodes))
-		for i, n := range cleanNodes {
-			nodeMap[n.ID] = i
-		}
-		kept := cleanEdges[:0]
-		for _, e := range cleanEdges {
-			if _, ok1 := nodeMap[e.From]; ok1 {
-				if _, ok2 := nodeMap[e.To]; ok2 {
-					kept = append(kept, e)
-				}
-			}
-		}
-		cleanEdges = kept
-	}
 
-	rankdir := "TB"
-	if d := strings.ToUpper(strings.TrimSpace(direction)); d == "LR" || d == "RL" || d == "BT" {
-		rankdir = d
-	}
 	var dot strings.Builder
-	fmt.Fprintf(&dot, "digraph Flow {\n  graph [rankdir=%s, bgcolor=\"transparent\", fontname=\"Noto Sans SC\", nodesep=0.45, ranksep=0.6, pad=0.2];\n"+
-		"  node [fontname=\"Noto Sans SC\", fontsize=12, fontcolor=\"#0F172A\", margin=\"0.18,0.11\"];\n"+
-		"  edge [fontname=\"Noto Sans SC\", fontsize=10, fontcolor=\"#334155\", color=\"#64748B\", arrowsize=0.75];\n", rankdir)
-
 	emitNode := func(indent string, idx int, n FlowNode) {
 		hl, trc := dotHTMLLabel(cmp.Or(c.sanitizeText(n.Label), n.ID), c.sanitizeText(n.Sub), "#64748B", 180)
 		stats.Truncated = stats.Truncated || trc
 		fmt.Fprintf(&dot, "%sn%d [label=%s, %s];\n", indent, idx, hl, cmp.Or(flowShapeAttrs[n.Shape], flowShapeAttrs["rounded"]))
 	}
-
-	groups := make(map[string][]int)
+	groups := map[string][]int{}
 	var groupOrder []string
-	var ungrouped []int
 	for i, n := range cleanNodes {
-		if g := c.sanitizeText(n.Group); g != "" {
-			if _, ok := groups[g]; !ok {
-				groupOrder = append(groupOrder, g)
-			}
-			groups[g] = append(groups[g], i)
-		} else {
-			ungrouped = append(ungrouped, i)
+		g := c.sanitizeText(n.Group)
+		if _, ok := groups[g]; !ok && g != "" {
+			groupOrder = append(groupOrder, g)
 		}
+		groups[g] = append(groups[g], i)
 	}
 	for gi, g := range groupOrder {
 		t := flowGroupTints[gi%len(flowGroupTints)]
 		fmt.Fprintf(&dot, "  subgraph cluster_%d {\n    label=%s; style=\"rounded,filled\"; fillcolor=%q; color=%q; fontcolor=%q; fontname=\"Noto Sans SC\"; fontsize=11; margin=14;\n",
-			gi, dotQuote(g), t.fill, t.border, t.text)
+			gi, dotQuote(g), t[0], t[1], t[2])
 		for _, idx := range groups[g] {
 			emitNode("    ", idx, cleanNodes[idx])
 		}
 		dot.WriteString("  }\n")
 	}
-	for _, idx := range ungrouped {
+	for _, idx := range groups[""] {
 		emitNode("  ", idx, cleanNodes[idx])
 	}
 	for _, e := range cleanEdges {
 		var attrs []string
-		switch e.Style {
-		case "dashed":
-			attrs = append(attrs, `style="dashed"`)
-		case "thick":
-			attrs = append(attrs, `style="bold"`, `penwidth=2.2`, `color="#2563EB"`)
+		if st := flowEdgeStyles[e.Style]; st != "" {
+			attrs = append(attrs, st)
 		}
 		if lbl := c.sanitizeText(e.Label); lbl != "" {
 			attrs = append(attrs, "label="+dotQuote(" "+lbl+" "))
 		}
 		fmt.Fprintf(&dot, "  n%d -> n%d [%s];\n", nodeMap[e.From], nodeMap[e.To], strings.Join(attrs, ", "))
 	}
-	dot.WriteString("}\n")
 
+	rankdir := "TB"
+	if d := strings.ToUpper(strings.TrimSpace(direction)); d == "LR" || d == "RL" || d == "BT" {
+		rankdir = d
+	}
 	stats.Nodes, stats.Edges, stats.Depth = len(cleanNodes), len(cleanEdges), flowGraphDepth(len(cleanNodes), cleanEdges, nodeMap)
-	pngBytes, err := svgrender.RenderDOTWithHeader(context.Background(), c.sanitizeText(title), c.sanitizeText(subtitle), dot.String(), c.fontPath, 840, 360)
+	pngBytes, err := c.renderDOT(title, subtitle, rankdir, `graph [nodesep=0.45, ranksep=0.6]; edge [color="#64748B", arrowsize=0.75];`, dot.String(), 360)
 	return pngBytes, stats, err
 }
 
 func flowGraphDepth(n int, edges []FlowEdge, nodeMap map[string]int) int {
-	adj, inDeg := make([][]int, n), make([]int, n)
+	adj, inDeg, dist, vis := make([][]int, n), make([]int, n), make([]int, n), make([]bool, n)
 	for _, e := range edges {
 		if u, v := nodeMap[e.From], nodeMap[e.To]; u != v {
 			adj[u], inDeg[v] = append(adj[u], v), inDeg[v]+1
 		}
 	}
-	dist, vis, maxD := make([]int, n), make([]bool, n), 0
 	var q []int
 	for i, d := range inDeg {
 		if d == 0 {
@@ -282,9 +258,9 @@ func flowGraphDepth(n int, edges []FlowEdge, nodeMap map[string]int) int {
 	if len(q) == 0 && n > 0 {
 		q = []int{0}
 	}
-	for len(q) > 0 {
+	maxD := 0
+	for ; len(q) > 0; q = q[1:] {
 		u := q[0]
-		q = q[1:]
 		if vis[u] {
 			continue
 		}
@@ -341,33 +317,26 @@ func (c *ChartRenderer) RenderTimelineWithStats(title, subtitle string, events [
 		return nil, stats, errors.New("chart.timeline: no valid non-empty events")
 	}
 
-	hdrH := pick(subtitle != "", 84, 64)
-	H := max(360, hdrH+24+totalH+outerPad)
+	H := max(360, svgrender.HeaderHeight(subtitle)+24+totalH+outerPad)
 	if H > 3400 {
 		H, stats.Truncated = 3400, true
 	}
-
-	b := c.newSVG(W, H, "#F8FAFC")
-	hdrH = b.Header("#0F172A", firstLine(title, float64(W-48), 22), firstLine(subtitle, float64(W-48), 13))
-	b.Rect(0, float64(hdrH-4), float64(W), 4, "#2563EB", "", 0, 0)
+	b, hdrH := c.headerSVG(W, H, "#F8FAFC", title, subtitle)
 
 	startY := hdrH + 24
-	curY, firstDotY, lastDotY, visible := startY, startY+26, startY+26, 0
-	for _, ev := range laid {
-		if curY+ev.h > H-outerPad {
-			stats.Truncated = true
-			break
-		}
-		lastDotY, curY, visible = curY+26, curY+ev.h+14, visible+1
+	visible, lastDotY := 0, startY+26
+	for curY := startY; visible < len(laid) && curY+laid[visible].h <= H-outerPad; visible++ {
+		lastDotY, curY = curY+26, curY+laid[visible].h+14
 	}
+	stats.Truncated = stats.Truncated || visible < len(laid)
 	if visible > 1 {
-		b.Line(float64(spineX), float64(firstDotY), float64(spineX), float64(lastDotY), "#CBD5E1", 2.5, "")
+		b.Line(float64(spineX), float64(startY+26), float64(spineX), float64(lastDotY), "#CBD5E1", 2.5, "")
 	}
 
-	curY = startY
+	curY := startY
 	for i := range visible {
 		ev, col, dotY := laid[i], chartColors[i%len(chartColors)], curY+26
-		if dt := firstLine(ev.date, float64(dateColW-14), 13); dt != "" {
+		if dt := svgrender.FirstLine(ev.date, float64(dateColW-14), 13); dt != "" {
 			pw := svgrender.TextWidth(dt, 13) + 18
 			px0 := float64(spineX-18) - pw
 			b.Rect(px0, float64(dotY-13), pw, 26, "#FFFFFF", col, 1.3, 12)
@@ -377,14 +346,8 @@ func (c *ChartRenderer) RenderTimelineWithStats(title, subtitle string, events [
 		b.Circle(float64(spineX), float64(dotY), 5.8, col, "", 0)
 		b.Rect(float64(cardX0), float64(curY), float64(cardX1-cardX0), float64(ev.h), "#FFFFFF", "#E2E8F0", 1.2, 8)
 		b.Rect(float64(cardX0), float64(curY+6), 4.5, float64(ev.h-12), col, "", 0, 2)
-		ty := curY + 28
-		for _, ln := range ev.tLines {
-			b.Text(float64(cardX0+cardInner), float64(ty), 15, "#0F172A", "", "700", ln)
-			ty += 22
-		}
-		for li, ln := range ev.dLines {
-			b.Text(float64(cardX0+cardInner), float64(ty+3+li*lineH), 13, "#334155", "", "", ln)
-		}
+		b.TextLines(float64(cardX0+cardInner), float64(curY+28), 15, 22, "#0F172A", "700", ev.tLines)
+		b.TextLines(float64(cardX0+cardInner), float64(curY+31+len(ev.tLines)*22), 13, lineH, "#334155", "", ev.dLines)
 		curY += ev.h + 14
 	}
 	stats.Events = visible
@@ -412,9 +375,7 @@ var (
 func ParseMermaid(src string) (*parsedMermaid, error) {
 	var lines []string
 	for _, ln := range strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n") {
-		if idx := strings.Index(ln, "%%"); idx >= 0 {
-			ln = ln[:idx]
-		}
+		ln, _, _ = strings.Cut(ln, "%%")
 		if ln = strings.TrimSpace(ln); ln != "" {
 			lines = append(lines, ln)
 		}
@@ -424,14 +385,13 @@ func ParseMermaid(src string) (*parsedMermaid, error) {
 	}
 	var frontTitle string
 	if lines[0] == "---" {
-		for i := 1; i < len(lines); i++ {
-			if lines[i] == "---" {
-				lines = lines[i+1:]
-				break
+		if end := slices.Index(lines[1:], "---"); end >= 0 {
+			for _, fl := range lines[1 : end+1] {
+				if strings.HasPrefix(strings.ToLower(fl), "title:") {
+					frontTitle = strings.Trim(strings.TrimSpace(fl[6:]), `"'`)
+				}
 			}
-			if strings.HasPrefix(strings.ToLower(lines[i]), "title:") {
-				frontTitle = strings.Trim(strings.TrimSpace(lines[i][6:]), `"'`)
-			}
+			lines = lines[end+2:]
 		}
 	}
 	if len(lines) == 0 {
@@ -459,8 +419,7 @@ func ParseMermaid(src string) (*parsedMermaid, error) {
 	case strings.HasPrefix(headLow, "timeline"):
 		pm := &parsedMermaid{kind: "timeline", title: frontTitle}
 		for _, ln := range lines[1:] {
-			low := strings.ToLower(ln)
-			if strings.HasPrefix(low, "title ") {
+			if low := strings.ToLower(ln); strings.HasPrefix(low, "title ") {
 				pm.title = strings.TrimSpace(ln[6:])
 			} else if !strings.HasPrefix(low, "section ") {
 				if p := strings.Split(ln, ":"); len(p) >= 2 {
@@ -481,13 +440,12 @@ func ParseMermaid(src string) (*parsedMermaid, error) {
 
 func parseMermaidFlow(lines []string, frontTitle string) (*parsedMermaid, error) {
 	pm := &parsedMermaid{kind: "flow", direction: "TB", title: frontTitle}
-	if fields := strings.Fields(lines[0]); len(fields) >= 2 {
-		switch d := strings.ToUpper(strings.TrimSuffix(fields[1], ";")); d {
-		case "TD", "TB", "LR", "RL", "BT":
+	if f := strings.Fields(lines[0]); len(f) >= 2 {
+		if d := strings.ToUpper(strings.TrimSuffix(f[1], ";")); slices.Contains([]string{"TD", "TB", "LR", "RL", "BT"}, d) {
 			pm.direction = d
 		}
 	}
-	nodeIdx := make(map[string]int)
+	nodeIdx := map[string]int{}
 	var grpStack []string
 	upsert := func(n FlowNode) {
 		if n.ID == "" {
@@ -513,33 +471,29 @@ func parseMermaidFlow(lines []string, frontTitle string) (*parsedMermaid, error)
 	}
 	for _, rawLn := range lines[1:] {
 		for _, stmt := range strings.Split(rawLn, ";") {
-			stmt = strings.TrimSpace(stmt)
-			low := strings.ToLower(stmt)
-			if stmt == "" || strings.HasPrefix(low, "classdef ") || strings.HasPrefix(low, "class ") ||
-				strings.HasPrefix(low, "style ") || strings.HasPrefix(low, "linkstyle ") ||
-				strings.HasPrefix(low, "click ") || strings.HasPrefix(low, "direction ") {
+			if stmt = strings.TrimSpace(stmt); stmt == "" {
 				continue
 			}
-			if strings.HasPrefix(low, "subgraph ") {
-				g := strings.TrimSpace(stmt[9:])
-				if lb := strings.IndexByte(g, '['); lb >= 0 && strings.HasSuffix(g, "]") {
-					g = strings.TrimSpace(g[lb+1 : len(g)-1])
+			kw, rest, hasArg := strings.Cut(stmt, " ")
+			switch strings.ToLower(kw) {
+			case "classdef", "class", "style", "linkstyle", "click", "direction":
+				if hasArg {
+					continue
 				}
-				grpStack = append(grpStack, strings.Trim(g, `"'`))
-				continue
-			}
-			if low == "end" {
-				if len(grpStack) > 0 {
-					grpStack = grpStack[:len(grpStack)-1]
+			case "subgraph":
+				if hasArg {
+					g := strings.TrimSpace(rest)
+					if _, after, ok := strings.Cut(g, "["); ok && strings.HasSuffix(after, "]") {
+						g = strings.TrimSpace(after[:len(after)-1])
+					}
+					grpStack = append(grpStack, strings.Trim(g, `"'`))
+					continue
 				}
-				continue
-			}
-			locs := reMermaidEdgeOp.FindAllStringIndex(stmt, -1)
-			if len(locs) == 0 {
-				if n, ok := parseMermaidNodeExpr(stmt); ok {
-					upsert(n)
+			case "end":
+				if !hasArg {
+					grpStack = grpStack[:max(0, len(grpStack)-1)]
+					continue
 				}
-				continue
 			}
 			var prev FlowNode
 			var pendingOp string
@@ -547,8 +501,8 @@ func parseMermaidFlow(lines []string, frontTitle string) (*parsedMermaid, error)
 			emitSeg := func(chunk string, hasPrev bool) {
 				var edgeLbl string
 				if hasPrev && strings.HasPrefix(chunk, "|") {
-					if end := strings.IndexByte(chunk[1:], '|'); end >= 0 {
-						edgeLbl, chunk = strings.TrimSpace(chunk[1:end+1]), strings.TrimSpace(chunk[end+2:])
+					if lbl, tail, ok := strings.Cut(chunk[1:], "|"); ok {
+						edgeLbl, chunk = strings.TrimSpace(lbl), strings.TrimSpace(tail)
 					}
 				}
 				if cur, ok := parseMermaidNodeExpr(chunk); ok {
@@ -560,11 +514,12 @@ func parseMermaidFlow(lines []string, frontTitle string) (*parsedMermaid, error)
 					prev = cur
 				}
 			}
+			locs := reMermaidEdgeOp.FindAllStringIndex(stmt, -1)
 			for li, loc := range locs {
 				emitSeg(strings.TrimSpace(stmt[pos:loc[0]]), li > 0)
 				pendingOp, pos = stmt[loc[0]:loc[1]], loc[1]
 			}
-			emitSeg(strings.TrimSpace(stmt[pos:]), true)
+			emitSeg(strings.TrimSpace(stmt[pos:]), len(locs) > 0)
 		}
 	}
 	if len(pm.nodes) == 0 {
@@ -573,27 +528,22 @@ func parseMermaidFlow(lines []string, frontTitle string) (*parsedMermaid, error)
 	return pm, nil
 }
 
-func parseMermaidOp(op string) (style, inlineLabel string) {
+func parseMermaidOp(op string) (string, string) {
 	op = strings.TrimSpace(op)
-	for _, spec := range []struct{ pre, suf, style string }{
-		{"-.", ".->", "dashed"}, {"==", "==>", "thick"}, {"--", "-->", "solid"},
-	} {
-		if strings.HasPrefix(op, spec.pre) {
-			if strings.HasSuffix(op, spec.suf) && len(op) > len(spec.pre)+len(spec.suf) {
-				return spec.style, strings.Trim(strings.TrimSpace(op[len(spec.pre):len(op)-len(spec.suf)]), `"' `)
+	for _, s := range [3][3]string{{"-.", ".->", "dashed"}, {"==", "==>", "thick"}, {"--", "-->", "solid"}} {
+		if strings.HasPrefix(op, s[0]) {
+			if strings.HasSuffix(op, s[1]) && len(op) > len(s[0])+len(s[1]) {
+				return s[2], strings.Trim(strings.TrimSpace(op[len(s[0]):len(op)-len(s[1])]), `"' `)
 			}
-			return spec.style, ""
+			return s[2], ""
 		}
 	}
 	return "solid", ""
 }
 
 func parseMermaidNodeExpr(expr string) (FlowNode, bool) {
-	expr = strings.TrimSpace(expr)
-	if ci := strings.Index(expr, ":::"); ci > 0 {
-		expr = strings.TrimSpace(expr[:ci])
-	}
-	if expr == "" {
+	expr, _, _ = strings.Cut(expr, ":::")
+	if expr = strings.TrimSpace(expr); expr == "" {
 		return FlowNode{}, false
 	}
 	delimIdx := strings.IndexAny(expr, "[({")
@@ -606,19 +556,19 @@ func parseMermaidNodeExpr(expr string) (FlowNode, bool) {
 		return FlowNode{}, false
 	}
 	shape, inner := "rounded", rest
-	for _, p := range []struct{ o, c, s string }{
+	for _, p := range [6][3]string{
 		{"([", "])", "pill"}, {"((", "))", "circle"}, {"[[", "]]", "rect"},
 		{"[", "]", "rect"}, {"{", "}", "diamond"}, {"(", ")", "rounded"},
 	} {
-		if strings.HasPrefix(rest, p.o) && strings.HasSuffix(rest, p.c) && len(rest) >= len(p.o)+len(p.c) {
-			shape, inner = p.s, rest[len(p.o):len(rest)-len(p.c)]
+		if strings.HasPrefix(rest, p[0]) && strings.HasSuffix(rest, p[1]) && len(rest) >= len(p[0])+len(p[1]) {
+			shape, inner = p[2], rest[len(p[0]):len(rest)-len(p[1])]
 			break
 		}
 	}
-	inner = strings.NewReplacer("<br/>", "\n", "<br />", "\n", "<br>", "\n", `\n`, "\n").Replace(strings.Trim(strings.TrimSpace(inner), `"'`))
-	lbl, sub := inner, ""
-	if nl := strings.IndexByte(inner, '\n'); nl >= 0 {
-		lbl, sub = strings.TrimSpace(inner[:nl]), strings.TrimSpace(strings.ReplaceAll(inner[nl+1:], "\n", " · "))
+	inner = nodeBrRepl.Replace(strings.Trim(strings.TrimSpace(inner), `"'`))
+	lbl, sub, hasNL := strings.Cut(inner, "\n")
+	if hasNL {
+		lbl, sub = strings.TrimSpace(lbl), strings.TrimSpace(strings.ReplaceAll(sub, "\n", " · "))
 	}
 	return FlowNode{ID: id, Label: cmp.Or(lbl, id), Sub: sub, Shape: shape}, true
 }

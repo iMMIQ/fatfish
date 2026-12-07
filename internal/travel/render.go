@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -117,20 +118,21 @@ func (s *Service) RenderMapPNG(ctx context.Context) ([]byte, error) {
 		}
 		lx := max(mapX+4, x)
 		bx := [4]float64{lx, y - 12, lx + tw + 4, y + 3}
-		for _, p := range placed {
-			if bx[0] < p[2] && bx[2] > p[0] && bx[1] < p[3] && bx[3] > p[1] {
-				return
-			}
+		if slices.ContainsFunc(placed, func(p [4]float64) bool { return bx[0] < p[2] && bx[2] > p[0] && bx[1] < p[3] && bx[3] > p[1] }) {
+			return
 		}
 		placed = append(placed, bx)
 		b.Text(lx, y, 11, col, "", weight, text)
+	}
+	pulse := func(x, y float64, fill, stroke string) {
+		b.Raw(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="14" fill="%s" fill-opacity="0.18"/><circle cx="%.1f" cy="%.1f" r="9" fill="%s" fill-opacity="0.33"/>`, x, y, fill, x, y, fill))
+		b.Circle(x, y, 5, fill, stroke, 1.4)
 	}
 
 	headerRight := fmt.Sprintf("当前: %s·%s  当地时间 %s", curCity.CountryZH, curCity.NameZH, now.In(loadCityLocation(curCity.Timezone)).Format("15:04"))
 	cx, cy := proj(curCity.Lat, curCity.Lon)
 	nc, inTransit := CityByID(st.NextCityID)
-	inTransit = inTransit && st.Status == "in_transit" && st.NextCityID != ""
-	if inTransit {
+	if inTransit = inTransit && st.Status == "in_transit" && st.NextCityID != ""; inTransit {
 		headerRight = fmt.Sprintf("移动中: %s → %s (%s)", curCity.NameZH, nc.NameZH, transportModeZH(st.TransportMode))
 		b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#F59E0B" stroke-width="2.2" stroke-dasharray="6,4" stroke-linecap="round"/>`, arcPath(curCity.Lat, curCity.Lon, nc.Lat, nc.Lon, proj)))
 		prog := 0.5
@@ -141,27 +143,25 @@ func (s *Service) RenderMapPNG(ctx context.Context) ([]byte, error) {
 		nx, ny := proj(nc.Lat, nc.Lon)
 		b.Circle(nx, ny, 4.5, "#F59E0B", "#0F1A36", 1)
 		tryLabel(nc.NameZH, nx+8, ny+4, "#FBBF24", "700")
-		drawPulseDot(b, lx, ly, "#F59E0B", "#FEF3C7")
+		pulse(lx, ly, "#F59E0B", "#FEF3C7")
 		b.Circle(cx, cy, 4, "#38BDF8", "", 0)
 	} else {
-		drawPulseDot(b, cx, cy, "#22C55E", "#FFFFFF")
+		pulse(cx, cy, "#22C55E", "#FFFFFF")
 		tryLabel(curCity.NameZH, cx+10, cy+4, "#4ADE80", "700")
 	}
 	for i := len(visits) - 1; i >= 0; i-- {
-		v := visits[i]
-		if v.CityID == curCity.ID && !inTransit {
-			continue
+		if v := visits[i]; v.CityID != curCity.ID || inTransit {
+			vx, vy := proj(v.Lat, v.Lon)
+			b.Circle(vx, vy, 3.8, "#38BDF8", "#0F1A36", 1)
+			b.Circle(vx, vy, 1.5, "#E0F2FE", "", 0)
+			tryLabel(v.CityName, vx+7, vy+4, "#E2E8F0", "")
 		}
-		vx, vy := proj(v.Lat, v.Lon)
-		b.Circle(vx, vy, 3.8, "#38BDF8", "#0F1A36", 1)
-		b.Circle(vx, vy, 1.5, "#E0F2FE", "", 0)
-		tryLabel(v.CityName, vx+7, vy+4, "#E2E8F0", "")
 	}
 
 	b.Text(mapX, 37, 19, "#38BDF8", "", "700", "环球旅行足迹图 · WORLD JOURNEY")
 	b.Text(mapX+mapW, 37, 13, "#E2E8F0", "end", "", headerRight)
-	days := max(1, int(now.Sub(st.StartedAt).Hours()/24)+1)
-	b.Text(mapX, 514, 13, "#E2E8F0", "", "", fmt.Sprintf("已旅行 %d 天  |  足迹 %d 城 / %d 国  |  累计里程 %.0f km", days, citiesCnt, countriesCnt, st.TotalDistanceKm))
+	b.Text(mapX, 514, 13, "#E2E8F0", "", "", fmt.Sprintf("已旅行 %d 天  |  足迹 %d 城 / %d 国  |  累计里程 %.0f km",
+		max(1, int(now.Sub(st.StartedAt).Hours()/24)+1), citiesCnt, countriesCnt, st.TotalDistanceKm))
 	if st.WeatherSummary != "" && st.Status == "staying" {
 		b.Text(mapX+mapW, 514, 13, "#94A3B8", "end", "", "当地天气: "+st.WeatherSummary)
 	}
@@ -181,11 +181,9 @@ func (s *Service) RenderBoardingPassPNG(ctx context.Context) ([]byte, error) {
 	journal, _ := s.store.ListTravelJournal(ctx, 1)
 
 	from, to := curCity, curCity
-	header, status, mode := "TRAVEL POSTCARD · 在途明信片", "STAYING", "EXPLORING"
-	headerBg, accent, badge := "#0E7490", "#38BDF8", "#22C55E"
+	header, status, mode, headerBg, accent, badge := "TRAVEL POSTCARD · 在途明信片", "STAYING", "EXPLORING", "#0E7490", "#38BDF8", "#22C55E"
 	if nc, ok := CityByID(st.NextCityID); ok && st.Status == "in_transit" && st.NextCityID != "" {
-		to, header, status, mode = nc, "BOARDING PASS · 环球登机牌", "IN TRANSIT", strings.ToUpper(emptyOr(st.TransportMode, "FLIGHT"))
-		headerBg, accent, badge = "#B45309", "#F59E0B", "#F59E0B"
+		to, header, status, mode, headerBg, accent, badge = nc, "BOARDING PASS · 环球登机牌", "IN TRANSIT", strings.ToUpper(emptyOr(st.TransportMode, "FLIGHT")), "#B45309", "#F59E0B", "#F59E0B"
 	} else if len(visits) >= 2 {
 		if prev, ok := CityByID(visits[1].CityID); ok {
 			from, header, accent, mode = prev, "ARRIVAL PASS · 抵达纪念票", "#F59E0B", strings.ToUpper(emptyOr(st.TransportMode, "FLIGHT"))
@@ -198,10 +196,10 @@ func (s *Service) RenderBoardingPassPNG(ctx context.Context) ([]byte, error) {
 	b.Path("M 24,40 A 16,16 0 0 1 40,24 H 860 A 16,16 0 0 1 876,40 V 86 H 24 Z", headerBg, "", 0)
 	b.Line(24, 86, 876, 86, accent, 2, "")
 	b.Line(stubX, 98, stubX, 384, "#334155", 1.5, "6,5")
-	b.Circle(stubX, 24, 11, "#0B132B", "#334155", 1.2)
-	b.Rect(stubX-12, 12, 24, 12, "#0B132B", "", 0, 0)
-	b.Circle(stubX, 396, 11, "#0B132B", "#334155", 1.2)
-	b.Rect(stubX-12, 397, 24, 12, "#0B132B", "", 0, 0)
+	for _, ny := range [2]struct{ cy, ry float64 }{{24, 12}, {396, 397}} {
+		b.Circle(stubX, ny.cy, 11, "#0B132B", "#334155", 1.2)
+		b.Rect(stubX-12, ny.ry, 24, 12, "#0B132B", "", 0, 0)
+	}
 
 	b.Text(48, 62, 18, "#F8FAFC", "", "700", header)
 	b.Text(852, 61, 13, "#FEF3C7", "end", "600", fmt.Sprintf("LEG #%02d  ·  %s", st.LegCount, mode))
@@ -228,32 +226,21 @@ func (s *Service) RenderBoardingPassPNG(ctx context.Context) ([]byte, error) {
 	if len(journal) > 0 && journal[0].Content != "" {
 		quote = "“" + journal[0].Content + "”"
 	}
-	drawWrapped(b, 48, 274, stubX-96, 15, 26, 4, "#F1F5F9", quote)
+	qLines, _ := svgrender.WrapText(quote, stubX-96, 15, 4)
+	b.TextLines(48, 274, 15, 26, "#F1F5F9", "", qLines)
 
-	rx := stubX + 26
+	rx, localNow := stubX+26, now.In(loadCityLocation(curCity.Timezone))
 	b.Rect(rx, 108, 118, 26, badge, "", 0, 13)
 	b.Text(rx+59, 125, 12, "#0B132B", "middle", "700", status)
-	localNow := now.In(loadCityLocation(curCity.Timezone))
 	b.Text(rx, 164, 11, "#94A3B8", "", "600", "LOCAL TIME")
 	b.Text(rx, 196, 26, "#F8FAFC", "", "700", localNow.Format("15:04"))
 	b.Text(rx, 218, 12, "#94A3B8", "", "", localNow.Format("2006-01-02")+" "+periodZH(localNow.Hour()))
 	b.Text(rx, 250, 11, "#94A3B8", "", "600", "WEATHER")
-	drawWrapped(b, rx, 274, 200, 14, 22, 2, "#F8FAFC", emptyOr(st.WeatherSummary, "未同步"))
+	wLines, _ := svgrender.WrapText(emptyOr(st.WeatherSummary, "未同步"), 200, 14, 2)
+	b.TextLines(rx, 274, 14, 22, "#F8FAFC", "", wLines)
 	b.Text(rx, 338, 11, "#94A3B8", "", "600", "TOTAL DISTANCE")
 	b.Text(rx, 366, 18, accent, "", "700", fmt.Sprintf("%.0f km", st.TotalDistanceKm))
 	return b.PNG(ctx, fontPath)
-}
-
-func drawWrapped(b *svgrender.Builder, x, y, maxPx float64, sz, lh, maxLines int, fill, text string) {
-	lines, _ := svgrender.WrapText(text, maxPx, sz, maxLines)
-	for i, ln := range lines {
-		b.Text(x, y+float64(i*lh), sz, fill, "", "", ln)
-	}
-}
-
-func drawPulseDot(b *svgrender.Builder, x, y float64, fill, stroke string) {
-	b.Raw(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="14" fill="%s" fill-opacity="0.18"/><circle cx="%.1f" cy="%.1f" r="9" fill="%s" fill-opacity="0.33"/>`, x, y, fill, x, y, fill))
-	b.Circle(x, y, 5, fill, stroke, 1.4)
 }
 
 func worldLandPath(proj func(float64, float64) (float64, float64)) string {
@@ -294,11 +281,10 @@ func slerpLatLon(lat1, lon1, lat2, lon2, t float64) (float64, float64) {
 	x1, y1, z1 := math.Cos(r1)*math.Cos(l1), math.Cos(r1)*math.Sin(l1), math.Sin(r1)
 	x2, y2, z2 := math.Cos(r2)*math.Cos(l2), math.Cos(r2)*math.Sin(l2), math.Sin(r2)
 	omega := math.Acos(max(-1.0, min(1.0, x1*x2+y1*y2+z1*z2)))
-	sinO := math.Sin(omega)
-	if sinO < 1e-6 {
-		return lat1 + (lat2-lat1)*t, lon1 + (lon2-lon1)*t
+	if sinO := math.Sin(omega); sinO >= 1e-6 {
+		a, b := math.Sin((1-t)*omega)/sinO, math.Sin(t*omega)/sinO
+		x, y, z := a*x1+b*x2, a*y1+b*y2, a*z1+b*z2
+		return math.Atan2(z, math.Hypot(x, y)) * 180 / math.Pi, math.Atan2(y, x) * 180 / math.Pi
 	}
-	a, b := math.Sin((1-t)*omega)/sinO, math.Sin(t*omega)/sinO
-	x, y, z := a*x1+b*x2, a*y1+b*y2, a*z1+b*z2
-	return math.Atan2(z, math.Hypot(x, y)) * 180 / math.Pi, math.Atan2(y, x) * 180 / math.Pi
+	return lat1 + (lat2-lat1)*t, lon1 + (lon2-lon1)*t
 }

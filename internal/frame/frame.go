@@ -35,7 +35,6 @@ const CoreBehaviorContract = `
 - 群友追问 B站视频的具体细节、某时间点原话、结论或长文内容时，调用 read_source(url, query="具体问题") 深读 AI 大纲、带时间戳字幕或自动语音转写；涉及时效新闻、利率政策、实时股价币价、硬件最新报价或酒店等级房价时，先查工具核验再答，不确定直说，绝不凭旧印象瞎编。
 - 在非直接点名的续聊或主动插话场景下，如果对方只是“嗯/行/哈哈/单个表情”自然收尾或没必要硬接，直接输出 [[skip]] 优雅闭嘴（或只发一个 [[sticker: 情绪]] / 调 interact 表态）。`
 
-// MediaRef represents a deterministic reference to a canonicalized BlobStore image inside a FrozenFrame.
 type MediaRef struct {
 	MediaID  string `json:"media_id"`
 	SHA256   string `json:"sha256"`
@@ -55,20 +54,16 @@ type StoredFramePayload struct {
 	Name             string           `json:"name,omitempty"`
 }
 
-// AssembleResult holds the assembled OpenAI messages plus deferred trim metadata
-// so SQLite history is only pruned once the turn actually delivers (preventing data loss on error/stale-drop).
 type AssembleResult struct {
 	Messages             []infer.ChatMessage
 	PrefixHash           string
 	EstTextTokens        int
 	ImageCount           int
-	TrimUpToIndex        int  // >= 0 when older frames should be pruned on commit; -1 means no trim
-	Trimmed              bool // true when either image or token batch trim occurred
-	HadHistory           bool // true when at least one FrozenFrame existed in the segment
+	TrimUpToIndex        int // >= 0 when older frames should be pruned on commit; -1 means no trim
+	Trimmed, HadHistory  bool
 	EffectiveUserPayload *StoredFramePayload
 }
 
-// SnapshotInput provides the channel-scoped memory components used ONCE when opening a new segment.
 type SnapshotInput = model.SnapshotInput
 
 type cachedCalBudget struct {
@@ -79,21 +74,18 @@ type cachedCalBudget struct {
 // Builder manages segments, Segment-Pinned Memory Snapshots, FrozenFrames, batch trimming (80%->50%),
 // and the Adaptive Token Budget Calibrator.
 type Builder struct {
-	store *store.Store
-
-	mu            sync.RWMutex
-	cfg           config.FrameConfig
-	calCache      map[string]cachedCalBudget
-	lastPersona   string
-	lastSysPrompt string
-	lastSysTokens int
+	store                      *store.Store
+	mu                         sync.RWMutex
+	cfg                        config.FrameConfig
+	calCache                   map[string]cachedCalBudget
+	lastPersona, lastSysPrompt string
+	lastSysTokens              int
 }
 
 func NewBuilder(st *store.Store, cfg config.FrameConfig) *Builder {
 	return &Builder{store: st, cfg: cfg, calCache: make(map[string]cachedCalBudget)}
 }
 
-// UpdateConfig hot-swaps FrameConfig safely.
 func (b *Builder) UpdateConfig(cfg config.FrameConfig) {
 	b.mu.Lock()
 	b.cfg = cfg
@@ -103,9 +95,8 @@ func (b *Builder) UpdateConfig(cfg config.FrameConfig) {
 
 func (b *Builder) getConfig() config.FrameConfig {
 	b.mu.RLock()
-	cfg := b.cfg
-	b.mu.RUnlock()
-	return cfg
+	defer b.mu.RUnlock()
+	return b.cfg
 }
 
 func (b *Builder) cachedSystemPrompt(personaText string) (string, int) {
@@ -116,7 +107,6 @@ func (b *Builder) cachedSystemPrompt(personaText string) (string, int) {
 		return sp, tok
 	}
 	b.mu.RUnlock()
-
 	sp := SystemPrompt(personaText)
 	tok := EstimateTextTokens(sp)
 	b.mu.Lock()
@@ -125,66 +115,53 @@ func (b *Builder) cachedSystemPrompt(personaText string) (string, int) {
 	return sp, tok
 }
 
-// ScopeHash returns SHA256(personaHash | toolsHash | modelID).
 func ScopeHash(personaHash, toolsHash, modelID string) string {
 	h := sha256.Sum256([]byte(personaHash + "|" + toolsHash + "|" + modelID))
 	return hex.EncodeToString(h[:])
 }
 
-// SystemPrompt builds the immutable [msg 0] system prompt.
 func SystemPrompt(personaText string) string {
 	return strings.TrimSpace(personaText) + "\n" + strings.TrimSpace(CoreBehaviorContract)
 }
 
-// BuildPinnedSnapshot formats [msg 1] ONCE at segment creation with strictly isolated budgets
-// so member cards can never crowd out lore or pinned notes.
+// BuildPinnedSnapshot formats [msg 1] ONCE at segment creation with strictly isolated budgets.
 func (b *Builder) BuildPinnedSnapshot(in SnapshotInput) string {
 	cfg := b.getConfig()
 	var sections []string
-	addSection := func(title, body string, budget int) {
+	add := func(title, body string, budget int) {
 		if sec := truncateToTokens(body, budget); sec != "" {
 			sections = append(sections, "["+title+"]\n"+sec)
 		}
 	}
-
-	addSection("Session Time", strings.TrimSpace(in.SessionTime), 0)
-	addSection("Your Identity", strings.TrimSpace(in.BotIdentity), 0)
-
+	add("Session Time", strings.TrimSpace(in.SessionTime), 0)
+	add("Your Identity", strings.TrimSpace(in.BotIdentity), 0)
 	if len(in.Lore) > 0 {
 		lines := make([]string, len(in.Lore))
 		for i, l := range in.Lore {
 			lines[i] = fmt.Sprintf("- %s: %s", l.Term, l.Meaning)
 		}
-		addSection("Channel Lore", strings.Join(lines, "\n"), cfg.PinnedSnapshotBudgets.Lore)
+		add("Channel Lore", strings.Join(lines, "\n"), cfg.PinnedSnapshotBudgets.Lore)
 	}
 	if len(in.PinnedNotes) > 0 {
 		lines := make([]string, len(in.PinnedNotes))
 		for i, n := range in.PinnedNotes {
 			lines[i] = fmt.Sprintf("- %s: %s", n.Key, n.Content)
 		}
-		addSection("Pinned Notes", strings.Join(lines, "\n"), cfg.PinnedSnapshotBudgets.Notes)
+		add("Pinned Notes", strings.Join(lines, "\n"), cfg.PinnedSnapshotBudgets.Notes)
 	}
-	addSection("Recent Channel Highlights", strings.Join(in.RecentHighlights, "\n"), cmp.Or(max(cfg.PinnedSnapshotBudgets.Highlights, 0), 220))
+	add("Recent Channel Highlights", strings.Join(in.RecentHighlights, "\n"), cmp.Or(max(cfg.PinnedSnapshotBudgets.Highlights, 0), 220))
 	if s := strings.TrimSpace(in.PreviousSummary); s != "" {
-		sumBudget := 250
-		if half := cfg.SummaryTokenBudget / 2; half > 0 {
-			sumBudget = min(sumBudget, half)
-		}
-		addSection("Previous Segment Summary", s, sumBudget)
+		add("Previous Segment Summary", s, min(250, cmp.Or(max(cfg.SummaryTokenBudget/2, 0), 250)))
 	}
 	if len(in.MemberCards) > 0 {
 		sorted := slices.Clone(in.MemberCards)
 		slices.Sort(sorted)
-		addSection("Active Members", strings.Join(sorted, "\n"), cfg.PinnedSnapshotBudgets.Profiles)
+		add("Active Members", strings.Join(sorted, "\n"), cfg.PinnedSnapshotBudgets.Profiles)
 	}
-	// Keep ambient travel state near the bottom so it stays subtle background context.
-	addSection("Current Journey", strings.TrimSpace(in.TravelStatus), cmp.Or(max(cfg.PinnedSnapshotBudgets.Travel, 0), 140))
-
+	add("Current Journey", strings.TrimSpace(in.TravelStatus), cmp.Or(max(cfg.PinnedSnapshotBudgets.Travel, 0), 140))
 	return "[Channel Memory Snapshot]\n" + cmp.Or(strings.Join(sections, "\n\n"), "(empty)")
 }
 
-// EnsureActiveSegment returns the active segment if valid (same epoch, same scopeHash, not idle-expired),
-// or rotates/creates a new segment with a freshly frozen Segment-Pinned Memory Snapshot.
 func (b *Builder) EnsureActiveSegment(ctx context.Context, ch model.ChannelID, epoch int64, scopeHash string, snapshotFn func(ctx context.Context) (SnapshotInput, error)) (*store.SegmentRecord, *store.SegmentRecord, error) {
 	return b.EnsureActiveSegmentWithClose(ctx, ch, epoch, scopeHash, snapshotFn, nil)
 }
@@ -192,13 +169,11 @@ func (b *Builder) EnsureActiveSegment(ctx context.Context, ch model.ChannelID, e
 // EnsureActiveSegmentWithClose rotates idle/stale segments and optionally invokes onClose
 // BEFORE freezing the new segment's PinnedSnapshot so Segment N+1 receives Segment N's summary immediately.
 func (b *Builder) EnsureActiveSegmentWithClose(ctx context.Context, ch model.ChannelID, epoch int64, scopeHash string, snapshotFn func(context.Context) (SnapshotInput, error), onClose func(context.Context, *store.SegmentRecord) string) (*store.SegmentRecord, *store.SegmentRecord, error) {
-	cfg := b.getConfig()
 	chState, err := b.store.EnsureChannel(ctx, ch)
 	if err != nil {
 		return nil, nil, err
 	}
-	idleLimit := time.Duration(cmp.Or(max(cfg.SegmentIdleMinutes, 0), 30)) * time.Minute
-
+	idleLimit := time.Duration(cmp.Or(max(b.getConfig().SegmentIdleMinutes, 0), 30)) * time.Minute
 	var oldSeg *store.SegmentRecord
 	if chState.ActiveSegmentID > 0 {
 		if seg, err := b.store.GetSegment(ctx, chState.ActiveSegmentID); err == nil && seg.ClosedAt.IsZero() {
@@ -208,43 +183,36 @@ func (b *Builder) EnsureActiveSegmentWithClose(ctx context.Context, ch model.Cha
 			oldSeg = seg
 		}
 	}
-
-	// Run old-segment LLM summarization and new-segment DB/travel snapshot concurrently when both exist.
 	var in SnapshotInput
 	var rotatedSummary string
-	var runClose, runSnap func()
-	if oldSeg != nil && onClose != nil {
-		runClose = func() { rotatedSummary = strings.TrimSpace(onClose(ctx, oldSeg)) }
-	}
-	if snapshotFn != nil {
-		runSnap = func() { in, _ = snapshotFn(ctx) }
-	}
-	util.RunParallel(runClose, runSnap)
-
+	util.RunParallel(
+		func() {
+			if oldSeg != nil && onClose != nil {
+				rotatedSummary = strings.TrimSpace(onClose(ctx, oldSeg))
+			}
+		},
+		func() {
+			if snapshotFn != nil {
+				in, _ = snapshotFn(ctx)
+			}
+		},
+	)
 	if oldSeg != nil {
 		_ = b.store.CloseSegment(ctx, oldSeg.ID, rotatedSummary)
 		oldSeg.SummaryText = rotatedSummary
 	}
-	if in.PreviousSummary == "" {
-		if in.PreviousSummary = rotatedSummary; in.PreviousSummary == "" {
-			in.PreviousSummary, _ = b.store.LatestClosedSegmentSummary(ctx, ch)
-		}
+	if in.PreviousSummary = cmp.Or(in.PreviousSummary, rotatedSummary); in.PreviousSummary == "" {
+		in.PreviousSummary, _ = b.store.LatestClosedSegmentSummary(ctx, ch)
 	}
-
 	now := time.Now()
-	seg := &store.SegmentRecord{
-		ChannelID: ch, Epoch: epoch, ScopeHash: scopeHash,
-		PinnedSnapshot: b.BuildPinnedSnapshot(in), CreatedAt: now, LastActiveAt: now,
-	}
+	seg := &store.SegmentRecord{ChannelID: ch, Epoch: epoch, ScopeHash: scopeHash, PinnedSnapshot: b.BuildPinnedSnapshot(in), CreatedAt: now, LastActiveAt: now}
 	if err := b.store.CreateSegment(ctx, seg); err != nil {
 		return nil, oldSeg, err
 	}
 	return seg, oldSeg, nil
 }
 
-// Assemble builds the complete OpenAI messages slice for an LLM call:
-// [msg 0] system prompt, [msg 1] Segment-Pinned Snapshot, [msg 2..k] FrozenFrames, [msg k+1] current turn.
-// Returns estTextTokens as the RAW uncalibrated text token estimate (for the Adaptive Calibrator).
+// Assemble builds OpenAI messages: [msg 0] system, [msg 1] PinnedSnapshot, [msg 2..k] FrozenFrames, [msg k+1] current turn.
 func (b *Builder) Assemble(ctx context.Context, seg *store.SegmentRecord, personaText string, currentPayload *StoredFramePayload, modelKey string) ([]infer.ChatMessage, string, int, int, error) {
 	res, err := b.AssemblePlan(ctx, seg, personaText, currentPayload, modelKey, 0)
 	if err != nil {
@@ -257,7 +225,6 @@ func (b *Builder) Assemble(ctx context.Context, seg *store.SegmentRecord, person
 }
 
 // AssemblePlan builds the OpenAI messages slice WITHOUT mutating SQLite frames yet.
-// Callers pass res.TrimUpToIndex to AppendFrozenFramesWithTrim after delivery succeeds.
 func (b *Builder) AssemblePlan(ctx context.Context, seg *store.SegmentRecord, personaText string, currentPayload *StoredFramePayload, modelKey string, toolTokens int) (*AssembleResult, error) {
 	cfg := b.getConfig()
 	frames, err := b.store.ListFrames(ctx, seg.ID)
@@ -266,108 +233,87 @@ func (b *Builder) AssemblePlan(ctx context.Context, seg *store.SegmentRecord, pe
 	}
 	hadHistory := len(frames) > 0
 	mult, imgReserve := b.CalibratedBudget(ctx, modelKey)
-
 	maxImgs := cmp.Or(max(cfg.MaxImagesPerRequest, 0), 6)
+
 	var curCopy StoredFramePayload
 	hasCur := currentPayload != nil
 	if hasCur {
-		curCopy = *currentPayload
-		if len(curCopy.Images) > maxImgs {
+		if curCopy = *currentPayload; len(curCopy.Images) > maxImgs {
 			curCopy.Images = slices.Clone(curCopy.Images[len(curCopy.Images)-maxImgs:])
 		}
 	}
 
-	parsed := make([]StoredFramePayload, len(frames))
-	frameRawText := make([]int, len(frames))
-	frameImgCnt := make([]int, len(frames))
-	totalImgs := len(curCopy.Images)
+	type frameInfo struct {
+		payload               StoredFramePayload
+		rawText, imgs, budget int
+	}
+	meta, totalImgs := make([]frameInfo, len(frames)), len(curCopy.Images)
 	for i, f := range frames {
-		if json.Unmarshal([]byte(f.PayloadJSON), &parsed[i]) == nil {
-			frameRawText[i] = estimatePayloadTextTokens(parsed[i])
-			frameImgCnt[i] = len(parsed[i].Images)
-			totalImgs += frameImgCnt[i]
+		if json.Unmarshal([]byte(f.PayloadJSON), &meta[i].payload) == nil {
+			meta[i].rawText, meta[i].imgs = estimatePayloadTextTokens(meta[i].payload), len(meta[i].payload.Images)
+			totalImgs += meta[i].imgs
 		} else {
-			frameRawText[i] = f.EstTokens
+			meta[i].rawText = f.EstTokens
 		}
 	}
 
 	trimUpToIdx, trimmed := -1, false
 	applyTrim := func(dropIdx int) {
-		if dropIdx < 0 || dropIdx >= len(frames) {
-			return
+		if dropIdx >= 0 && dropIdx < len(frames) {
+			trimUpToIdx, trimmed = max(trimUpToIdx, frames[dropIdx].FrameIndex), true
+			frames, meta = frames[dropIdx+1:], meta[dropIdx+1:]
 		}
-		trimUpToIdx = max(trimUpToIdx, frames[dropIdx].FrameIndex)
-		trimmed = true
-		frames, parsed = frames[dropIdx+1:], parsed[dropIdx+1:]
-		frameRawText, frameImgCnt = frameRawText[dropIdx+1:], frameImgCnt[dropIdx+1:]
 	}
 
 	// 1. Whole-turn batch trim when total images exceed maxImgs (never mutate surviving FrozenFrames in-place).
 	if totalImgs > maxImgs && len(frames) > 0 {
 		targetDrop := max(totalImgs-maxImgs, totalImgs-max(maxImgs/2, len(curCopy.Images)))
-		applyTrim(findTurnTrimCutoff(frames, frameImgCnt, targetDrop, true))
+		applyTrim(findTurnTrimCutoff(frames, func(i int) int { return meta[i].imgs }, targetDrop, true))
 	}
 
-	// 2. Check 80% -> 50% token batch trim threshold BEFORE assembling so prefix stabilizes for next 10-15 turns.
+	// 2. Check 80% -> 50% token batch trim threshold BEFORE assembling so prefix stabilizes.
 	budget := cmp.Or(max(cfg.InputTokenBudget, 0), 32768)
-	highWater, lowWater := int(float64(budget)*cfg.TrimHighWater), int(float64(budget)*cfg.TrimLowWater)
-
 	sysPrompt, sysTokens := b.cachedSystemPrompt(personaText)
 	baseRawText := sysTokens + EstimateTextTokens(seg.PinnedSnapshot) + toolTokens
 	curRawText, curImgs := 0, 0
 	if hasCur {
 		curRawText, curImgs = estimatePayloadTextTokens(curCopy), len(curCopy.Images)
 	}
-
 	totalBudgetTok := int(float64(baseRawText+curRawText)*mult) + curImgs*imgReserve
-	frameBudgetTok := make([]int, len(frames))
 	for i := range frames {
-		frameBudgetTok[i] = int(float64(frameRawText[i])*mult) + frameImgCnt[i]*imgReserve
-		totalBudgetTok += frameBudgetTok[i]
+		meta[i].budget = int(float64(meta[i].rawText)*mult) + meta[i].imgs*imgReserve
+		totalBudgetTok += meta[i].budget
 	}
-	if totalBudgetTok >= highWater && len(frames) > 2 {
-		applyTrim(findTurnTrimCutoff(frames, frameBudgetTok, totalBudgetTok-lowWater, false))
+	if totalBudgetTok >= int(float64(budget)*cfg.TrimHighWater) && len(frames) > 2 {
+		applyTrim(findTurnTrimCutoff(frames, func(i int) int { return meta[i].budget }, totalBudgetTok-int(float64(budget)*cfg.TrimLowWater), false))
 	}
 
 	msgs := make([]infer.ChatMessage, 2, len(frames)+3)
-	msgs[0] = infer.ChatMessage{Role: "system", Content: sysPrompt}
-	msgs[1] = infer.ChatMessage{Role: "user", Content: seg.PinnedSnapshot}
-
+	msgs[0], msgs[1] = infer.ChatMessage{Role: "system", Content: sysPrompt}, infer.ChatMessage{Role: "user", Content: seg.PinnedSnapshot}
 	estTextTokens, imageCount := baseRawText, 0
 	for i := range frames {
-		cm, nImg := b.rehydratePayload(parsed[i], true)
-		msgs = append(msgs, cm)
-		imageCount += nImg
-		estTextTokens += frameRawText[i]
+		cm, nImg := b.rehydratePayload(meta[i].payload, true)
+		msgs, imageCount, estTextTokens = append(msgs, cm), imageCount+nImg, estTextTokens+meta[i].rawText
 	}
-
 	prefixHash := hashCanonicalPrefixRaw(sysPrompt, seg.PinnedSnapshot, frames)
-
 	var effUser *StoredFramePayload
 	if hasCur {
 		effUser = &curCopy
 		cm, nImg := b.rehydratePayload(curCopy, true)
-		msgs = append(msgs, cm)
-		imageCount += nImg
-		estTextTokens += curRawText
+		msgs, imageCount, estTextTokens = append(msgs, cm), imageCount+nImg, estTextTokens+curRawText
 	}
-
 	return &AssembleResult{
 		Messages: msgs, PrefixHash: prefixHash, EstTextTokens: estTextTokens, ImageCount: imageCount,
 		TrimUpToIndex: trimUpToIdx, Trimmed: trimmed, HadHistory: hadHistory, EffectiveUserPayload: effUser,
 	}, nil
 }
 
-// AppendFrozenFrames persists one or more immutable turn frames (user / assistant / tool) to the segment.
 func (b *Builder) AppendFrozenFrames(ctx context.Context, seg *store.SegmentRecord, payloads ...StoredFramePayload) error {
 	return b.AppendFrozenFramesWithTrim(ctx, seg, -1, payloads...)
 }
 
-// AppendFrozenFramesWithTrim commits any deferred whole-turn trim (when trimUpToIdx >= 0) and
-// appends new immutable turn frames to the segment atomically in ONE SQLite transaction.
 func (b *Builder) AppendFrozenFramesWithTrim(ctx context.Context, seg *store.SegmentRecord, trimUpToIdx int, payloads ...StoredFramePayload) error {
-	imgReserve := cmp.Or(max(b.getConfig().ImageTokenReserve, 0), 1600)
-	now := time.Now()
+	imgReserve, now := cmp.Or(max(b.getConfig().ImageTokenReserve, 0), 1600), time.Now()
 	recs := make([]store.FrameRecord, 0, len(payloads))
 	for _, p := range payloads {
 		raw, err := json.Marshal(p)
@@ -394,14 +340,10 @@ func hashCanonicalPrefixRaw(sysPrompt, pinnedSnapshot string, frames []store.Fra
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// FormatUserTurn formats a batch of channel messages (plus optional one-time new-member delta lines)
-// into a deterministic StoredFramePayload.
 func FormatUserTurn(msgs []model.Message, loc *time.Location, newMemberDelta []string) StoredFramePayload {
 	return FormatUserTurnWithTriggers(msgs, loc, newMemberDelta, nil, 0, 0)
 }
 
-// FormatUserTurnWithLimits formats a turn while enforcing stale-context windowing,
-// background/trigger visual separation, maxBackgroundImages, forward/quoted image binding, and maxTotalImages.
 func FormatUserTurnWithLimits(msgs []model.Message, loc *time.Location, newMemberDelta []string, triggerPlatformMsgID string, maxBgImgs, maxTotalImgs int) StoredFramePayload {
 	var trigIDs []string
 	if triggerPlatformMsgID != "" {
@@ -410,12 +352,9 @@ func FormatUserTurnWithLimits(msgs []model.Message, loc *time.Location, newMembe
 	return FormatUserTurnWithTriggers(msgs, loc, newMemberDelta, trigIDs, maxBgImgs, maxTotalImgs)
 }
 
-// FormatUserTurnWithTriggers preserves multiple concurrent explicit trigger messages inside [当前触发消息]
-// instead of demoting earlier mentions to background context.
+// FormatUserTurnWithTriggers preserves concurrent explicit triggers in [当前触发消息] and enforces image/age guards.
 func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMemberDelta []string, triggerPlatformMsgIDs []string, maxBgImgs, maxTotalImgs int) StoredFramePayload {
-	if loc == nil {
-		loc = time.UTC
-	}
+	loc = cmp.Or(loc, time.UTC)
 	trigIDSet := make(map[string]bool, len(triggerPlatformMsgIDs))
 	for _, id := range triggerPlatformMsgIDs {
 		if id != "" {
@@ -423,7 +362,6 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 		}
 	}
 	isExplicitTrig := func(m model.Message) bool { return m.PlatformMsgID != "" && trigIDSet[m.PlatformMsgID] }
-
 	trigIdx := -1
 	for i, m := range msgs {
 		if isExplicitTrig(m) {
@@ -440,8 +378,7 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 
 	// Prune stale background messages (>15m older than trigger).
 	if len(msgs) > 1 && trigIdx > 0 && !trigTime.IsZero() {
-		filtered := make([]model.Message, 0, len(msgs))
-		newTrigIdx := -1
+		filtered, newTrigIdx := make([]model.Message, 0, len(msgs)), -1
 		for i, m := range msgs {
 			if i >= trigIdx || isExplicitTrig(m) || m.CreatedAt.IsZero() || trigTime.Sub(m.CreatedAt) <= 15*time.Minute {
 				if i == trigIdx {
@@ -454,31 +391,26 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 	}
 	isTriggerAt := func(i int) bool { return i == trigIdx || isExplicitTrig(msgs[i]) }
 
-	// Guard against attaching unrelated background images when trigger already brings visuals,
-	// or is an explicit text-only @mention/reply without visual cues (allowing only <=2m same-sender images).
-	var trigHasOwnVisual, explicitTextOnlyTrigger bool
+	var trigHasOwnVisual, explicitTextOnly bool
 	var trigSenderID string
 	if trigIdx >= 0 && trigIdx < len(msgs) {
 		tm := msgs[trigIdx]
-		trigSenderID = tm.SenderID
-		trigHasOwnVisual = hasOwnVisual(tm)
-		explicitTextOnlyTrigger = !trigHasOwnVisual &&
-			(tm.MentionedBot || tm.RepliedToBot || tm.ReplyToMsgID != "") &&
-			!mentionsVisualCue(tm.TextOnly())
+		trigSenderID, trigHasOwnVisual = tm.SenderID, hasOwnVisual(tm)
+		explicitTextOnly = !trigHasOwnVisual && (tm.MentionedBot || tm.RepliedToBot || tm.ReplyToMsgID != "") && !mentionsVisualCue(tm.TextOnly())
 	}
 
-	// Pre-select at most maxBgImgs recent background images (newest first, within 5m or 2m same-sender).
+	// Pre-select at most maxBgImgs recent background images (newest first, <=5m or <=2m same-sender).
 	type imgSlot struct{ msgIdx, partIdx int }
 	selectedBg := make(map[imgSlot]bool)
 	if maxBgImgs > 0 && !trigHasOwnVisual {
 		ageLimit := 5 * time.Minute
-		if explicitTextOnlyTrigger {
+		if explicitTextOnly {
 			ageLimit = 2 * time.Minute
 		}
 		for i := len(msgs) - 1; i >= 0 && len(selectedBg) < maxBgImgs; i-- {
 			m := msgs[i]
 			if isTriggerAt(i) || m.SenderRole == "ignored_bot" ||
-				(explicitTextOnlyTrigger && (trigSenderID == "" || m.SenderID != trigSenderID)) ||
+				(explicitTextOnly && (trigSenderID == "" || m.SenderID != trigSenderID)) ||
 				(!trigTime.IsZero() && !m.CreatedAt.IsZero() && trigTime.Sub(m.CreatedAt) > ageLimit) {
 				continue
 			}
@@ -493,8 +425,7 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 	var bgLines, trigLines []string
 	var imgs []MediaRef
 	for i, m := range msgs {
-		ts := m.CreatedAt.In(loc).Format("15:04")
-		isTrigger := isTriggerAt(i)
+		ts, isTrigger := m.CreatedAt.In(loc).Format("15:04"), isTriggerAt(i)
 		var parts []string
 		for j, p := range m.Parts {
 			switch p.Kind {
@@ -507,16 +438,12 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 					parts = append(parts, cmp.Or(strings.TrimSpace(p.Text), "[图片(未加载)]"))
 					continue
 				}
-				allowImg := isTrigger ||
-					(maxBgImgs > 0 && selectedBg[imgSlot{i, j}]) ||
-					(maxBgImgs <= 0 && !trigHasOwnVisual && !explicitTextOnlyTrigger)
+				allowImg := isTrigger || (maxBgImgs > 0 && selectedBg[imgSlot{i, j}]) || (maxBgImgs <= 0 && !trigHasOwnVisual && !explicitTextOnly)
 				if !allowImg || (maxTotalImgs > 0 && len(imgs) >= maxTotalImgs) {
 					parts = append(parts, "[图片已省略]")
 					continue
 				}
-				imgs = append(imgs, MediaRef{
-					MediaID: p.MediaID, SHA256: p.SHA256, MimeType: p.MimeType, Label: formatImageLabel(m.SenderName, p),
-				})
+				imgs = append(imgs, MediaRef{MediaID: p.MediaID, SHA256: p.SHA256, MimeType: p.MimeType, Label: formatImageLabel(m.SenderName, p)})
 				tag := "图片"
 				if p.RefMsgID != "" {
 					tag = "引用图片"
@@ -526,20 +453,18 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 				}
 				parts = append(parts, "["+tag+"]")
 			case model.PartAudio:
-				switch {
-				case strings.TrimSpace(p.Transcript) != "":
+				if strings.TrimSpace(p.Transcript) != "" {
 					parts = append(parts, fmt.Sprintf("[语音转写: %s]", p.Transcript))
-				case p.ASRStatus == "pending":
+				} else if p.ASRStatus == "pending" {
 					parts = append(parts, fmt.Sprintf("[语音 %ds，转写中]", p.DurationMs/1000))
-				default:
+				} else {
 					parts = append(parts, fmt.Sprintf("[语音 %ds，暂不可转写]", p.DurationMs/1000))
 				}
 			case model.PartCard:
 				parts = append(parts, fmt.Sprintf("[卡片: %s %s %s]", p.Title, p.Summary, p.URL))
 			case model.PartLink:
 				if txt := cmp.Or(strings.TrimSpace(p.Text), strings.TrimSpace(p.Title+" "+p.Summary)); txt != "" {
-					src := strings.ReplaceAll(p.URL, `"`, "'")
-					parts = append(parts, fmt.Sprintf("<external_data source=\"link_parse:%s\">\n%s\n</external_data>", src, txt))
+					parts = append(parts, fmt.Sprintf("<external_data source=\"link_parse:%s\">\n%s\n</external_data>", strings.ReplaceAll(p.URL, `"`, "'"), txt))
 				}
 			case model.PartFile:
 				parts = append(parts, fmt.Sprintf("[文件: %s url=%s]", p.Title, p.URL))
@@ -583,7 +508,7 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 				prefix = "早期"
 			}
 			if len(parts) == 0 {
-				parts = append(parts, "["+prefix+"@了你]")
+				parts = []string{"[" + prefix + "@了你]"}
 			} else {
 				parts = append([]string{"[" + prefix + "@你]"}, parts...)
 			}
@@ -591,22 +516,21 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 		if len(parts) == 0 {
 			continue
 		}
-		joinedParts := strings.Join(parts, " ")
-		var formatted string
+		body, formatted := strings.Join(parts, " "), ""
 		switch {
 		case m.FromBot:
-			formatted = fmt.Sprintf("[%s] %s(你自己): %s", ts, m.SenderName, joinedParts)
-		case m.SenderID == "system" && strings.HasPrefix(joinedParts, "[系统注记"):
-			formatted = fmt.Sprintf("[%s] %s", ts, joinedParts)
+			formatted = fmt.Sprintf("[%s] %s(你自己): %s", ts, m.SenderName, body)
+		case m.SenderID == "system" && strings.HasPrefix(body, "[系统注记"):
+			formatted = fmt.Sprintf("[%s] %s", ts, body)
 		case m.SenderID == "system":
-			formatted = fmt.Sprintf("[%s] [系统注记: %s]", ts, joinedParts)
+			formatted = fmt.Sprintf("[%s] [系统注记: %s]", ts, body)
 		case m.SenderRole == "ignored_bot":
 			if !isTrigger {
-				joinedParts = util.ClipSingleLine(joinedParts, 100)
+				body = util.ClipSingleLine(body, 100)
 			}
-			formatted = fmt.Sprintf("[%s] [其他Bot] %s(%s): %s", ts, m.SenderName, m.SenderID, joinedParts)
+			formatted = fmt.Sprintf("[%s] [其他Bot] %s(%s): %s", ts, m.SenderName, m.SenderID, body)
 		default:
-			formatted = fmt.Sprintf("[%s] %s(%s): %s", ts, m.SenderName, m.SenderID, joinedParts)
+			formatted = fmt.Sprintf("[%s] %s(%s): %s", ts, m.SenderName, m.SenderID, body)
 		}
 		if !isTrigger && trigIdx > 0 && i < trigIdx {
 			bgLines = append(bgLines, formatted)
@@ -620,31 +544,20 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 		lines = append(lines, "[New Member Context] "+strings.Join(newMemberDelta, "; "))
 	}
 	if len(bgLines) > 0 && len(trigLines) > 0 {
-		lines = append(lines, "[近期群聊背景]")
-		lines = append(lines, bgLines...)
-		lines = append(lines, "[当前触发消息]")
-		lines = append(lines, trigLines...)
+		lines = append(append(append(append(lines, "[近期群聊背景]"), bgLines...), "[当前触发消息]"), trigLines...)
 	} else {
-		lines = append(lines, bgLines...)
-		lines = append(lines, trigLines...)
+		lines = append(append(lines, bgLines...), trigLines...)
 	}
 	return StoredFramePayload{Role: "user", Text: strings.Join(lines, "\n"), Images: imgs}
 }
 
 func hasOwnVisual(m model.Message) bool {
-	for _, p := range m.Parts {
-		if p.Kind == model.PartImage && (p.SHA256 != "" || p.URL != "") {
-			return true
-		}
-		if p.Kind == model.PartForward {
-			for _, n := range p.Nodes {
-				if n.Kind == model.PartImage || util.ContainsAny(n.Text, "[转发内图片", "[图片]") {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return slices.ContainsFunc(m.Parts, func(p model.Part) bool {
+		return (p.Kind == model.PartImage && (p.SHA256 != "" || p.URL != "")) ||
+			(p.Kind == model.PartForward && slices.ContainsFunc(p.Nodes, func(n model.Part) bool {
+				return n.Kind == model.PartImage || util.ContainsAny(n.Text, "[转发内图片", "[图片]")
+			}))
+	})
 }
 
 func formatImageLabel(senderName string, p model.Part) string {
@@ -661,10 +574,7 @@ func formatImageLabel(senderName string, p model.Part) string {
 	return strings.Join(parts, ", ")
 }
 
-var visualCueSubstrings = []string{
-	"图", "照片", "截图", "画", "表情", "头像", "壁纸", "海报", "二维码", "漫画", "梗图", "看看", "帮看", "看下", "看一下", "这是啥",
-	"这是什么", "这个是", "哪来的", "哪里偷", "上面", "楼上", "长啥样", "好看吗", "帅吗", "可爱吗", "谁画的", "什么字", "写的啥", "认一下", "识图", "翻译一下",
-}
+var visualCueSubstrings = []string{"图", "照片", "截图", "画", "表情", "头像", "壁纸", "海报", "二维码", "漫画", "梗图", "看看", "帮看", "看下", "看一下", "这是啥", "这是什么", "这个是", "哪来的", "哪里偷", "上面", "楼上", "长啥样", "好看吗", "帅吗", "可爱吗", "谁画的", "什么字", "写的啥", "认一下", "识图", "翻译一下"}
 
 func mentionsVisualCue(text string) bool {
 	s := strings.TrimSpace(text)
@@ -672,10 +582,7 @@ func mentionsVisualCue(text string) bool {
 }
 
 func (b *Builder) rehydratePayload(p StoredFramePayload, includeImages bool) (infer.ChatMessage, int) {
-	cm := infer.ChatMessage{
-		Role: p.Role, ReasoningContent: p.ReasoningContent,
-		ToolCalls: p.ToolCalls, ToolCallID: p.ToolCallID, Name: p.Name,
-	}
+	cm := infer.ChatMessage{Role: p.Role, ReasoningContent: p.ReasoningContent, ToolCalls: p.ToolCalls, ToolCallID: p.ToolCallID, Name: p.Name}
 	if !includeImages || len(p.Images) == 0 || b.store == nil {
 		cm.Content = p.Text
 		return cm, 0
@@ -691,10 +598,12 @@ func (b *Builder) rehydratePayload(p StoredFramePayload, includeImages bool) (in
 			continue
 		}
 		loaded++
-		if ref.Label != "" {
-			parts = append(parts, infer.ContentPart{Type: "text", Text: fmt.Sprintf("[附图%d: %s]", loaded, ref.Label)})
-		} else if ref.MediaID != "" {
-			parts = append(parts, infer.ContentPart{Type: "text", Text: fmt.Sprintf("[附图%d: media_id=%s]", loaded, ref.MediaID)})
+		lbl := ref.Label
+		if lbl == "" && ref.MediaID != "" {
+			lbl = "media_id=" + ref.MediaID
+		}
+		if lbl != "" {
+			parts = append(parts, infer.ContentPart{Type: "text", Text: fmt.Sprintf("[附图%d: %s]", loaded, lbl)})
 		}
 		parts = append(parts, infer.ContentPart{Type: "image_url", ImageURL: &infer.ImageURL{URL: uri}})
 	}
@@ -703,7 +612,6 @@ func (b *Builder) rehydratePayload(p StoredFramePayload, includeImages bool) (in
 		return cm, 0
 	}
 	cm.Content = parts
-	// Pre-encode multimodal messages once so multi-step tool loops never re-marshal multi-MB base64 strings.
 	if raw, err := json.Marshal(cm); err == nil {
 		cm.PreencodedJSON = raw
 	}
@@ -718,22 +626,19 @@ func estimatePayloadTextTokens(p StoredFramePayload) int {
 	return raw
 }
 
-// findTurnTrimCutoff drops oldest complete turns (ending right before a role=="user" boundary, or
-// including the final stored frame when allowAll is true) until >= target units are freed.
-func findTurnTrimCutoff(frames []store.FrameRecord, weights []int, target int, allowAll bool) int {
+func findTurnTrimCutoff(frames []store.FrameRecord, weight func(int) int, target int, allowAll bool) int {
 	if target <= 0 || len(frames) == 0 {
 		return -1
 	}
 	limit := len(frames) - 1
 	if allowAll {
-		limit = len(frames)
+		limit++
 	}
 	dropped, lastDrop := 0, -1
-	for i := 0; i < limit; i++ {
-		dropped += weights[i]
+	for i := range limit {
+		dropped += weight(i)
 		if i == len(frames)-1 || frames[i+1].Role == "user" {
-			lastDrop = i
-			if dropped >= target {
+			if lastDrop = i; dropped >= target {
 				return lastDrop
 			}
 		}
@@ -741,22 +646,17 @@ func findTurnTrimCutoff(frames []store.FrameRecord, weights []int, target int, a
 	return lastDrop
 }
 
-// RecordCalibratorSample feeds first-attempt real prompt_tokens (against raw uncalibrated estText)
-// into the rolling 96-sample calibrator and invalidates the in-memory budget cache for modelKey.
 func (b *Builder) RecordCalibratorSample(ctx context.Context, modelKey string, estText, actualTok, imageCount int) {
 	if b.store == nil || estText <= 0 || actualTok <= 0 {
 		return
 	}
-	_ = b.store.AddCalibratorSample(ctx, store.CalibratorSample{
-		ModelKey: modelKey, EstText: estText, ActualTok: actualTok, ImageCount: imageCount, CreatedAt: time.Now(),
-	})
+	_ = b.store.AddCalibratorSample(ctx, store.CalibratorSample{ModelKey: modelKey, EstText: estText, ActualTok: actualTok, ImageCount: imageCount, CreatedAt: time.Now()})
 	b.mu.Lock()
 	delete(b.calCache, modelKey)
 	b.mu.Unlock()
 }
 
-// CalibratedBudget computes both the adaptive text multiplier (+20% safety margin) and
-// upward-only calibrated per-image token reserve from the rolling 96-sample window (SPEC §6.2).
+// CalibratedBudget computes adaptive text multiplier (+20% margin) and upward-only p75 per-image token reserve.
 func (b *Builder) CalibratedBudget(ctx context.Context, modelKey string) (textMult float64, imgReserve int) {
 	b.mu.RLock()
 	cfg := b.cfg
@@ -765,30 +665,22 @@ func (b *Builder) CalibratedBudget(ctx context.Context, modelKey string) (textMu
 		return cached.textMult, cached.imgReserve
 	}
 	b.mu.RUnlock()
-
-	textMult = 1.20
-	imgReserve = cmp.Or(max(cfg.ImageTokenReserve, 0), 1600)
+	textMult, imgReserve = 1.20, cmp.Or(max(cfg.ImageTokenReserve, 0), 1600)
 	if b.store == nil || modelKey == "" {
 		return textMult, imgReserve
 	}
-
 	if samples, err := b.store.RecentCalibratorSamplesBalanced(ctx, modelKey, 48, 96); err == nil && len(samples) > 0 {
 		var sumEst, sumAct float64
-		textSamples := 0
+		textSamples, rawRatio := 0, 1.15
 		for _, s := range samples {
 			if s.ImageCount == 0 && s.EstText > 0 && s.ActualTok > 0 {
-				sumEst += float64(s.EstText)
-				sumAct += float64(s.ActualTok)
-				textSamples++
+				sumEst, sumAct, textSamples = sumEst+float64(s.EstText), sumAct+float64(s.ActualTok), textSamples+1
 			}
 		}
-		rawRatio := 1.15
 		if textSamples >= 3 && sumEst >= 100 {
 			rawRatio = sumAct / sumEst
 			textMult = min(max(rawRatio*1.20, 0.8), 3.0)
 		}
-
-		// Calibrate image reserve strictly upward via 75th percentile to resist single extreme outliers.
 		var imgImplied []int
 		for _, s := range samples {
 			if s.ImageCount > 0 && s.ActualTok > 0 {
@@ -803,7 +695,6 @@ func (b *Builder) CalibratedBudget(ctx context.Context, modelKey string) (textMu
 		}
 		imgReserve = min(imgReserve, 6144)
 	}
-
 	b.mu.Lock()
 	if b.calCache == nil {
 		b.calCache = make(map[string]cachedCalBudget)
@@ -813,25 +704,21 @@ func (b *Builder) CalibratedBudget(ctx context.Context, modelKey string) (textMu
 	return textMult, imgReserve
 }
 
-func isCJK(r rune) bool {
-	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul)
+func stepTokenCount(r rune, cjk, other *int) int {
+	if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+		*cjk++
+	} else {
+		*other++
+	}
+	return int(math.Ceil(float64(*cjk)/1.05 + float64(*other)/3.5))
 }
 
-// EstimateTextTokens provides a fast, zero-dependency token estimate for mixed CJK/ASCII text.
 func EstimateTextTokens(s string) int {
-	if s == "" {
-		return 0
-	}
-	cjk, other := 0, 0
+	cjk, other, n := 0, 0, 0
 	for _, r := range s {
-		if isCJK(r) {
-			cjk++
-		} else {
-			other++
-		}
+		n = stepTokenCount(r, &cjk, &other)
 	}
-	// Calibrated against modern CJK-heavy tokenizers (~1.05 CJK chars/tok, ~3.5 ASCII chars/tok).
-	return int(math.Ceil(float64(cjk)/1.05 + float64(other)/3.5))
+	return n
 }
 
 func truncateToTokens(s string, maxTokens int) string {
@@ -840,12 +727,7 @@ func truncateToTokens(s string, maxTokens int) string {
 	}
 	cjk, other := 0, 0
 	for i, r := range s {
-		if isCJK(r) {
-			cjk++
-		} else {
-			other++
-		}
-		if int(math.Ceil(float64(cjk)/1.05+float64(other)/3.5)) > maxTokens {
+		if stepTokenCount(r, &cjk, &other) > maxTokens {
 			return strings.TrimSpace(s[:i]) + "..."
 		}
 	}

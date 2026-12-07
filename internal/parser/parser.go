@@ -67,7 +67,6 @@ type ExtractedLink struct {
 	URL      string
 	FromCard bool
 }
-
 type MediaKind string
 
 const (
@@ -112,6 +111,26 @@ type Result struct {
 	FetchedAt     time.Time         `json:"fetched_at"`
 }
 
+func pick[T any](cond bool, a, b T) T {
+	if cond {
+		return a
+	}
+	return b
+}
+func hasKey[K comparable, V any](m map[K]V, k K) bool { _, ok := m[k]; return ok }
+func atoi(s string) int                               { n, _ := strconv.Atoi(strings.TrimSpace(s)); return n }
+func prefixed(pfx, val string) string                 { return pick(val == "", "", pfx+val) }
+func joinNonEmpty(sep string, parts ...string) string {
+	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return strings.TrimSpace(s) == "" }), sep)
+}
+func markSeen(seen map[string]struct{}, k string) bool {
+	if _, dup := seen[k]; dup {
+		return false
+	}
+	seen[k] = struct{}{}
+	return true
+}
+
 func cloneAsset(a *MediaAsset) *MediaAsset {
 	if a == nil {
 		return nil
@@ -127,44 +146,26 @@ func cloneResult(r *Result) *Result {
 	}
 	cp := *r
 	cp.CoverHeaders, cp.Video, cp.Audio, cp.Repost = maps.Clone(r.CoverHeaders), cloneAsset(r.Video), cloneAsset(r.Audio), cloneResult(r.Repost)
-	if len(r.Images) > 0 {
-		cp.Images = make([]MediaAsset, len(r.Images))
-		for i := range r.Images {
-			cp.Images[i] = *cloneAsset(&r.Images[i])
-		}
+	cp.Images = slices.Clone(r.Images)
+	for i := range cp.Images {
+		cp.Images[i].Headers = maps.Clone(cp.Images[i].Headers)
 	}
 	return &cp
 }
 
-func joinNonEmpty(sep string, parts ...string) string {
-	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return strings.TrimSpace(s) == "" }), sep)
-}
-
-func prefixed(pfx, val string) string {
-	if val == "" {
-		return ""
-	}
-	return pfx + val
-}
+var groupAuthorPfx = map[string]string{"bilibili": "UP: ", "weixin": "公众号: "}
 
 // CompactForContext formats a bounded plain-text summary for L0 persistence, FTS5, and LLM context.
 func (r *Result) CompactForContext(maxRunes int) string {
 	if r == nil {
 		return ""
 	}
-	authorPfx := map[bool]string{true: "UP: ", false: "作者: "}[r.Platform == "bilibili"]
-	head := joinNonEmpty(" | ", r.Title, prefixed(authorPfx, r.Author), r.Stats, r.PublishedAt)
+	head := joinNonEmpty(" | ", r.Title, prefixed(pick(r.Platform == "bilibili", "UP: ", "作者: "), r.Author), r.Stats, r.PublishedAt)
 	if r.Platform != "" && r.Platform != "generic" {
 		head = "[" + r.Platform + "] " + head
 	}
-	body := prefixed("AI总结: ", r.AISummary)
-	if body == "" && strings.TrimSpace(r.Summary) != "" {
-		body = strings.TrimSpace(r.Summary)
-		if head != "" {
-			body = "摘要: " + body
-		}
-	}
-	out := joinNonEmpty("\n", head, prefixed("官方提示: ", r.ArgueMsg), body)
+	out := joinNonEmpty("\n", head, prefixed("官方提示: ", r.ArgueMsg),
+		cmp.Or(prefixed("AI总结: ", r.AISummary), prefixed(pick(head != "", "摘要: ", ""), strings.TrimSpace(r.Summary))))
 	if r.PinnedComment != "" && !strings.Contains(out, "UP置顶:") {
 		out = joinNonEmpty("\n", out, "UP置顶: "+util.ClipRunes(r.PinnedComment, 140))
 	}
@@ -179,7 +180,8 @@ func (r *Result) FormatForGroupText() string {
 	if r == nil {
 		return ""
 	}
-	tag := platformLabel(r.Platform)
+	badge, _ := platformThemeOf(r.Platform)
+	tag := "【" + strings.TrimSuffix(badge, "音乐") + "】"
 	if r.Platform == "twitter" {
 		head, meta := strings.TrimSpace(tag+" "+cmp.Or(r.Author, r.Title)), r.Stats
 		if r.Title != "" && !strings.HasSuffix(r.Title, " 的推文") {
@@ -187,27 +189,20 @@ func (r *Result) FormatForGroupText() string {
 		}
 		return joinNonEmpty("\n", head, meta, util.ClipRunes(r.Summary, 220))
 	}
-	author, pub := r.Author, r.PublishedAt
-	switch r.Platform {
-	case "bilibili":
-		author = prefixed("UP: ", author)
-	case "weixin":
-		author = prefixed("公众号: ", author)
-	case "github":
-		pub = ""
+	head := strings.TrimSpace(tag + " " + util.ClipRunes(r.Title, 90))
+	meta := joinNonEmpty(" | ", prefixed(groupAuthorPfx[r.Platform], r.Author), r.Stats, pick(r.Platform == "github", "", r.PublishedAt))
+	if r.Platform != "bilibili" {
+		return joinNonEmpty("\n", head, meta, util.ClipRunes(r.Summary, 200))
 	}
-	lines := []string{strings.TrimSpace(tag + " " + util.ClipRunes(r.Title, 90)), joinNonEmpty(" | ", author, r.Stats, pub)}
-	if r.Platform == "bilibili" {
-		lines = append(lines, prefixed("提示: ", util.ClipRunes(r.ArgueMsg, 120)), cmp.Or(prefixed("要点: ", util.ClipRunes(r.AISummary, 200)), util.ClipRunes(r.Summary, 200)))
-		if r.PinnedComment != "" && !strings.Contains(strings.Join(lines, "\n"), "UP置顶:") {
-			lines = append(lines, "UP置顶: "+util.ClipRunes(r.PinnedComment, 110))
-		} else if r.TopComments != "" && r.AISummary != "" {
-			first, _, _ := strings.Cut(r.TopComments, "\n")
-			lines = append(lines, util.ClipRunes(first, 110))
-		}
-		return joinNonEmpty("\n", lines...)
+	out := joinNonEmpty("\n", head, meta, prefixed("提示: ", util.ClipRunes(r.ArgueMsg, 120)),
+		cmp.Or(prefixed("要点: ", util.ClipRunes(r.AISummary, 200)), util.ClipRunes(r.Summary, 200)))
+	if r.PinnedComment != "" && !strings.Contains(out, "UP置顶:") {
+		return joinNonEmpty("\n", out, "UP置顶: "+util.ClipRunes(r.PinnedComment, 110))
 	}
-	return joinNonEmpty("\n", append(lines, util.ClipRunes(r.Summary, 200))...)
+	if first, _, _ := strings.Cut(r.TopComments, "\n"); first != "" && r.AISummary != "" {
+		return joinNonEmpty("\n", out, util.ClipRunes(first, 110))
+	}
+	return out
 }
 
 // FormatForReadSource returns the detailed text view used by the read_source agent tool.
@@ -218,97 +213,57 @@ func (r *Result) FormatForReadSource() string {
 	if s := strings.TrimSpace(r.RawText); s != "" {
 		return s
 	}
-	return joinNonEmpty("\n",
-		prefixed("Platform: ", r.Platform), prefixed("URL: ", r.CanonicalURL), prefixed("Title: ", r.Title),
-		prefixed("Author: ", r.Author), prefixed("Published: ", r.PublishedAt), prefixed("Stats: ", r.Stats),
-		prefixed("Summary:\n", r.Summary), prefixed("\n", r.Extra))
+	return joinNonEmpty("\n", prefixed("Platform: ", r.Platform), prefixed("URL: ", r.CanonicalURL),
+		prefixed("Title: ", r.Title), prefixed("Author: ", r.Author), prefixed("Published: ", r.PublishedAt),
+		prefixed("Stats: ", r.Stats), prefixed("Summary:\n", r.Summary), prefixed("\n", r.Extra))
 }
 
 // --- Declarative Platform Registry ---
 
 type platformSpec struct {
-	name, label string
-	sidecar     bool
-	match       func(host, p string) bool
-	extract     func(s *Service, ctx context.Context, cli *http.Client, u *url.URL, targetURL string, deep bool, opts Options) (*Result, error)
+	name, badge, accent string
+	sidecar             bool
+	match               func(h, p string) bool
 }
-
-var (
-	biliLiveRe      = regexp.MustCompile(`^/(?:blanc/|h5/)?(\d+)(?:/|$)`)
-	douyinIDRe      = regexp.MustCompile(`/(?:video|note|slides|share/video|share/note)/(\d{10,25})`)
-	xhsNoteIDRe     = regexp.MustCompile(`/(?:explore|discovery/item|user/profile/[^/]+)/([0-9a-zA-Z]{16,32})`)
-	weiboStatusRe   = regexp.MustCompile(`^/(?:\d+/)?(?:detail|status|statuses)/([0-9A-Za-z]+)`)
-	weiboUserBidRe  = regexp.MustCompile(`^/\d+/([0-9A-Za-z]{6,20})(?:/|$)`)
-	ksPhotoIDRe     = regexp.MustCompile(`/(?:short-video|photo|fw/photo)/([0-9A-Za-z_-]+)`)
-	tweetPathRe     = regexp.MustCompile(`^/([^/]+)/status/(\d+)`)
-	githubSkipSet   = wordSet("search explore topics trending collections events sponsors settings notifications login signup features pricing about orgs marketplace")
-	twitterHostSet  = wordSet("x.com www.x.com mobile.x.com twitter.com www.twitter.com mobile.twitter.com fxtwitter.com www.fxtwitter.com vxtwitter.com www.vxtwitter.com fixupx.com www.fixupx.com")
-	hfHostSet       = wordSet("huggingface.co www.huggingface.co hf-mirror.com www.hf-mirror.com")
-	overseasDomains = strings.Fields("twimg.com x.com twitter.com fxtwitter.com vxtwitter.com googlevideo.com ytimg.com youtube.com tiktokcdn.com tiktok.com")
-)
 
 var platformSpecs = []platformSpec{
-	{"bilibili", "【B站】", true, func(h, p string) bool {
+	{"bilibili", "B站", "#FB7299", true, func(h, p string) bool {
 		return util.ContainsAny(h, "b23.tv", "bili2233.cn") || h == "t.bilibili.com" || (h == "live.bilibili.com" && biliLiveRe.MatchString(p)) ||
 			(hostDomain(h, "bilibili.com") && (util.ContainsAny(strings.ToLower(p), "/video/", "/opus/", "/read/cv", "/bangumi/play/", "/festival/") || bvidRe.MatchString(p) || avidRe.MatchString(p)))
-	}, nil},
-	{"douyin", "【抖音】", true, func(h, p string) bool {
-		return h == "v.douyin.com" || (hostDomain(h, "douyin.com", "iesdouyin.com") && (douyinIDRe.MatchString(p) || util.ContainsAny(p, "/video", "/note", "/user", "/discover")))
-	}, nil},
-	{"xiaohongshu", "【小红书】", true, func(h, p string) bool {
-		return h == "xhslink.com" || h == "xhslink.cn" || (hostDomain(h, "xiaohongshu.com") && xhsNoteIDRe.MatchString(p))
-	}, nil},
-	{"weibo", "【微博】", true, func(h, p string) bool {
-		return hostDomain(h, "weibo.com", "weibo.cn") && (weiboStatusRe.MatchString(p) || weiboUserBidRe.MatchString(p))
-	}, nil},
-	{"kuaishou", "【快手】", true, func(h, p string) bool {
-		return h == "v.kuaishou.com" || (hostDomain(h, "kuaishou.com", "chenzhongtech.com") && (ksPhotoIDRe.MatchString(p) || strings.Contains(p, "photo")))
-	}, nil},
-	{"netease", "【网易云】", true, func(h, p string) bool {
-		return (h == "music.163.com" || h == "y.music.163.com") && util.ContainsAny(p, "/song", "/m/song")
-	}, nil},
-	{"twitter", "【X】", true, func(h, p string) bool { _, ok := twitterHostSet[h]; return ok && tweetPathRe.MatchString(p) }, nil},
-	{"github", "【GitHub】", false, func(h, p string) bool {
-		parts := splitPathParts(p)
-		if (h != "github.com" && h != "www.github.com") || len(parts) < 2 {
-			return false
-		}
-		_, skip := githubSkipSet[strings.ToLower(parts[0])]
-		return !skip
-	}, func(s *Service, ctx context.Context, cli *http.Client, u *url.URL, _ string, deep bool, opts Options) (*Result, error) {
-		return s.extractGitHub(ctx, cli, u, deep, opts.GitHubToken)
 	}},
-	{"arxiv", "【arXiv】", false, func(h, p string) bool { return hostDomain(h, "arxiv.org") && arxivIDRe.MatchString(p) },
-		func(s *Service, ctx context.Context, cli *http.Client, _ *url.URL, targetURL string, deep bool, _ Options) (*Result, error) {
-			return s.extractArxiv(ctx, cli, targetURL, deep)
-		}},
-	{"huggingface", "【HuggingFace】", false, func(h, p string) bool { _, ok := hfHostSet[h]; return ok && len(splitPathParts(p)) >= 2 },
-		func(s *Service, ctx context.Context, cli *http.Client, u *url.URL, _ string, deep bool, _ Options) (*Result, error) {
-			return s.extractHuggingFace(ctx, cli, u, deep)
-		}},
-	{"weixin", "【公众号】", false, func(h, _ string) bool { return h == "mp.weixin.qq.com" },
-		func(s *Service, ctx context.Context, cli *http.Client, _ *url.URL, targetURL string, deep bool, _ Options) (*Result, error) {
-			return s.extractWeixin(ctx, cli, targetURL, deep)
-		}},
+	{"douyin", "抖音", "#161823", true, func(h, p string) bool {
+		return h == "v.douyin.com" || (hostDomain(h, "douyin.com", "iesdouyin.com") && util.ContainsAny(p, "/video", "/note", "/slides/", "/user", "/discover"))
+	}},
+	{"xiaohongshu", "小红书", "#FF2442", true, func(h, p string) bool {
+		return h == "xhslink.com" || h == "xhslink.cn" || (hostDomain(h, "xiaohongshu.com") && xhsNoteIDRe.MatchString(p))
+	}},
+	{"weibo", "微博", "#FF8200", true, func(h, p string) bool { return hostDomain(h, "weibo.com", "weibo.cn") && weiboPathRe.MatchString(p) }},
+	{"kuaishou", "快手", "#FF4906", true, func(h, p string) bool {
+		return h == "v.kuaishou.com" || (hostDomain(h, "kuaishou.com", "chenzhongtech.com") && util.ContainsAny(p, "/short-video/", "photo"))
+	}},
+	{"netease", "网易云音乐", "#C20C0C", true, func(h, p string) bool {
+		return strings.TrimPrefix(h, "y.") == "music.163.com" && util.ContainsAny(p, "/song", "/m/song")
+	}},
+	{"twitter", "X", "#0F1419", true, func(h, p string) bool {
+		return hostDomain(h, "x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com") && tweetPathRe.MatchString(p)
+	}},
+	{"github", "GitHub", "#24292F", false, func(h, p string) bool {
+		parts := splitPathParts(p)
+		return strings.TrimPrefix(h, "www.") == "github.com" && len(parts) >= 2 && !hasKey(githubSkipSet, strings.ToLower(parts[0]))
+	}},
+	{"arxiv", "arXiv", "#B31B1B", false, func(h, p string) bool { return hostDomain(h, "arxiv.org") && arxivIDRe.MatchString(p) }},
+	{"huggingface", "HuggingFace", "#D97706", false, func(h, p string) bool {
+		return (strings.TrimPrefix(h, "www.") == "huggingface.co" || strings.TrimPrefix(h, "www.") == "hf-mirror.com") && len(splitPathParts(p)) >= 2
+	}},
+	{"weixin", "公众号", "#07C160", false, func(h, _ string) bool { return h == "mp.weixin.qq.com" }},
 }
 
-func matchPlatform(host, p string) *platformSpec {
-	for i := range platformSpecs {
-		if platformSpecs[i].match(host, p) {
-			return &platformSpecs[i]
-		}
+func platformThemeOf(name string) (string, string) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if i := slices.IndexFunc(platformSpecs, func(s platformSpec) bool { return s.name == name }); i >= 0 {
+		return platformSpecs[i].badge, platformSpecs[i].accent
 	}
-	return nil
-}
-
-func platformLabel(p string) string {
-	p = strings.ToLower(strings.TrimSpace(p))
-	for i := range platformSpecs {
-		if platformSpecs[i].name == p {
-			return platformSpecs[i].label
-		}
-	}
-	return "【网页】"
+	return "网页", "#2563EB"
 }
 
 func hostDomain(host string, domains ...string) bool {
@@ -321,12 +276,16 @@ type cacheEntry struct {
 	res  *Result
 	deep bool
 }
-
 type svcState struct {
 	opts                                   Options
 	fastClient, deepClient, overseasClient *http.Client
-	ignoreHosts, disabledPlatforms         map[string]struct{}
 	cache                                  *expirable.LRU[string, cacheEntry]
+}
+type Service struct {
+	st            atomic.Pointer[svcState]
+	sidecarClient *http.Client
+	endpoints     sync.Map
+	sf            singleflight.Group
 }
 
 var defaultEndpoints = map[string]string{
@@ -334,37 +293,28 @@ var defaultEndpoints = map[string]string{
 	"hfMirror": "https://hf-mirror.com", "hfOrigin": "https://huggingface.co", "twitter": "https://api.fxtwitter.com",
 }
 
-type Service struct {
-	st            atomic.Pointer[svcState]
-	sidecarClient *http.Client
-	epMu          sync.RWMutex
-	endpoints     map[string]string
-	sf            singleflight.Group
-}
-
 func NewService(opts Options) *Service {
-	s := &Service{sidecarClient: newSidecarHTTPClient(), endpoints: maps.Clone(defaultEndpoints)}
+	s := &Service{sidecarClient: &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{MaxIdleConns: 16, MaxIdleConnsPerHost: 8, IdleConnTimeout: 60 * time.Second}}}
 	s.UpdateOptions(opts)
 	return s
 }
-
 func (s *Service) SetEndpointForTest(name, baseURL string) {
-	s.epMu.Lock()
-	s.endpoints[name] = strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	s.epMu.Unlock()
+	s.endpoints.Store(name, strings.TrimRight(strings.TrimSpace(baseURL), "/"))
 }
-
 func (s *Service) endpoint(name string) string {
-	s.epMu.RLock()
-	defer s.epMu.RUnlock()
-	return s.endpoints[name]
+	if v, ok := s.endpoints.Load(name); ok {
+		return v.(string)
+	}
+	return defaultEndpoints[name]
+}
+func effectiveTimeout(base time.Duration, deep bool) time.Duration {
+	t := cmp.Or(max(base, 0), 12*time.Second)
+	return pick(deep, max(t*2, 25*time.Second), t)
 }
 
 // UpdateOptions hot-reloads HTTP client allowlists, tokens, sidecar URL, timeouts, and ignored domains.
 func (s *Service) UpdateOptions(opts Options) {
-	opts.Timeout = cmp.Or(max(opts.Timeout, 0), 12*time.Second)
-	opts.CacheTTL = cmp.Or(max(opts.CacheTTL, 0), 20*time.Minute)
-	opts.MaxCacheEntries = cmp.Or(max(opts.MaxCacheEntries, 0), 256)
+	opts.Timeout, opts.CacheTTL, opts.MaxCacheEntries = cmp.Or(max(opts.Timeout, 0), 12*time.Second), cmp.Or(max(opts.CacheTTL, 0), 20*time.Minute), cmp.Or(max(opts.MaxCacheEntries, 0), 256)
 	if len(opts.PlatformCookies) > 0 {
 		ck := make(map[string]string, len(opts.PlatformCookies))
 		for k, v := range opts.PlatformCookies {
@@ -375,14 +325,12 @@ func (s *Service) UpdateOptions(opts Options) {
 		opts.PlatformCookies = ck
 	}
 	ns := &svcState{
-		opts:              opts,
-		fastClient:        netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: opts.Timeout, AllowHosts: opts.AllowHosts, RateLimitPerSec: 6, RateBurst: 12}),
-		deepClient:        netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: max(opts.Timeout*2, 25*time.Second), AllowHosts: opts.AllowHosts}),
-		ignoreHosts:       normSet(opts.IgnoreDomains),
-		disabledPlatforms: normSet(opts.DisabledPlatforms),
+		opts:       opts,
+		fastClient: netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: opts.Timeout, AllowHosts: opts.AllowHosts, RateLimitPerSec: 6, RateBurst: 12}),
+		deepClient: netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: effectiveTimeout(opts.Timeout, true), AllowHosts: opts.AllowHosts}),
 	}
-	if proxyRaw := strings.TrimSpace(opts.ProxyURL); proxyRaw != "" {
-		ns.overseasClient = netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: opts.Timeout, AllowHosts: opts.AllowHosts, ProxyURL: proxyRaw, RateLimitPerSec: 6, RateBurst: 12})
+	if p := strings.TrimSpace(opts.ProxyURL); p != "" {
+		ns.overseasClient = netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: opts.Timeout, AllowHosts: opts.AllowHosts, ProxyURL: p, RateLimitPerSec: 6, RateBurst: 12})
 	}
 	if prev := s.st.Load(); prev != nil && prev.cache != nil && prev.opts.CacheTTL == opts.CacheTTL && prev.opts.MaxCacheEntries == opts.MaxCacheEntries {
 		ns.cache = prev.cache
@@ -393,36 +341,27 @@ func (s *Service) UpdateOptions(opts Options) {
 	s.SetEndpointForTest("twitter", cmp.Or(strings.TrimSpace(opts.TwitterAPIBase), defaultEndpoints["twitter"]))
 }
 
-func (s *Service) snapshotConfig() (Options, *http.Client, *http.Client, map[string]struct{}) {
+func (s *Service) snapshotConfig() (Options, *http.Client, *http.Client, []string) {
 	st := s.st.Load()
-	return st.opts, st.fastClient, st.deepClient, st.ignoreHosts
+	return st.opts, st.fastClient, st.deepClient, st.opts.IgnoreDomains
 }
-
 func (s *Service) cacheGet(key string, needDeep bool) (*Result, bool) {
 	if ent, ok := s.st.Load().cache.Get(key); ok && ent.res != nil && (!needDeep || ent.deep) {
 		return cloneResult(ent.res), true
 	}
 	return nil, false
 }
-
-func (s *Service) cachePut(key string, res *Result, deep bool) {
-	if key == "" || res == nil {
-		return
-	}
+func (s *Service) cachePut(res *Result, deep bool, keys ...string) {
 	c := s.st.Load().cache
-	if prev, ok := c.Peek(key); ok && prev.deep && !deep {
-		return
+	for _, key := range keys {
+		if prev, ok := c.Peek(key); res != nil && key != "" && (!ok || !prev.deep || deep) {
+			c.Add(key, cacheEntry{res: cloneResult(res), deep: deep})
+		}
 	}
-	c.Add(key, cacheEntry{res: cloneResult(res), deep: deep})
 }
-
 func (s *Service) CacheDeepResult(res *Result) {
-	if res == nil {
-		return
-	}
-	s.cachePut(res.CanonicalURL, res, true)
-	if orig := CanonicalizeURL(res.OriginalURL); orig != res.CanonicalURL {
-		s.cachePut(orig, res, true)
+	if res != nil {
+		s.cachePut(res, true, res.CanonicalURL, CanonicalizeURL(res.OriginalURL))
 	}
 }
 
@@ -434,31 +373,31 @@ func (s *Service) FetchMedia(ctx context.Context, asset MediaAsset, maxBytes int
 	}
 	maxBytes = min(cmp.Or(max(maxBytes, 0), int64(20<<20)), int64(50<<20))
 	st := s.st.Load()
-	isAV := asset.Kind == MediaVideo || asset.Kind == MediaAudio
-	if isAV && strings.TrimSpace(st.opts.SidecarURL) != "" && util.ContainsAny(strings.ToLower(rawURL), ".m3u8", ".mpd") {
-		data, _, err := s.fetchSidecarMedia(ctx, sidecarMediaReq{Kind: string(asset.Kind), URL: rawURL, MaxBytes: maxBytes, Headers: asset.Headers})
+	canSidecar := (asset.Kind == MediaVideo || asset.Kind == MediaAudio) && strings.TrimSpace(st.opts.SidecarURL) != ""
+	scReq := sidecarMediaReq{Kind: string(asset.Kind), URL: rawURL, MaxBytes: maxBytes, Headers: asset.Headers}
+	if canSidecar && util.ContainsAny(strings.ToLower(rawURL), ".m3u8", ".mpd") {
+		data, _, err := s.fetchSidecarMedia(ctx, scReq)
 		return data, err
 	}
 	cli := st.deepClient
 	if u, err := url.Parse(rawURL); err == nil && hostDomain(strings.ToLower(u.Hostname()), overseasDomains...) {
 		cli = cmp.Or(st.overseasClient, cli)
 	}
-	dlCli := &http.Client{Transport: cli.Transport, Timeout: 45 * time.Second, CheckRedirect: cli.CheckRedirect}
-	headers := map[string]string{"User-Agent": defaultBrowserUA}
+	hdrs := map[string]string{"User-Agent": defaultBrowserUA}
 	for k, v := range asset.Headers {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
-			headers[k] = v
+			hdrs[k] = v
 		}
 	}
-	data, _, code, err := netutil.FetchLimited(ctx, dlCli, rawURL, maxBytes, headers)
+	data, _, code, err := netutil.FetchLimited(ctx, &http.Client{Transport: cli.Transport, Timeout: 45 * time.Second, CheckRedirect: cli.CheckRedirect}, rawURL, maxBytes, hdrs)
 	if errors.Is(err, netutil.ErrResponseTooLarge) {
 		return nil, ErrVideoTooLarge
 	}
 	if err == nil && (code < 200 || code >= 300) {
 		err = fmt.Errorf("media HTTP %d", code)
 	}
-	if err != nil && isAV && strings.TrimSpace(st.opts.SidecarURL) != "" {
-		if sdata, _, serr := s.fetchSidecarMedia(ctx, sidecarMediaReq{Kind: string(asset.Kind), URL: rawURL, MaxBytes: maxBytes, Headers: asset.Headers}); serr == nil {
+	if err != nil && canSidecar {
+		if sdata, _, serr := s.fetchSidecarMedia(ctx, scReq); serr == nil {
 			return sdata, nil
 		}
 	}
@@ -479,7 +418,7 @@ func (s *Service) ParseMessageLinks(ctx context.Context, msg *model.Message, max
 	var wg sync.WaitGroup
 	for i, lk := range links {
 		wg.Go(func() {
-			if res, err := s.Parse(ctx, lk.URL, ParseOptions{}); err == nil && res != nil {
+			if res, err := s.Parse(ctx, lk.URL, ParseOptions{}); err == nil {
 				results[i] = res
 			}
 		})
@@ -487,24 +426,20 @@ func (s *Service) ParseMessageLinks(ctx context.Context, msg *model.Message, max
 	wg.Wait()
 	out, seen := make([]*Result, 0, len(results)), make(map[string]struct{}, len(results))
 	for _, r := range results {
-		if r == nil {
-			continue
-		}
-		if key := cmp.Or(r.CanonicalURL, r.OriginalURL); true {
-			if _, dup := seen[key]; !dup {
-				seen[key] = struct{}{}
-				out = append(out, r)
-			}
+		if r != nil && markSeen(seen, cmp.Or(r.CanonicalURL, r.OriginalURL)) {
+			out = append(out, r)
 		}
 	}
 	return out
 }
 
 func (s *Service) ParseRawURLs(ctx context.Context, rawURLs []string, maxURLs int) []*Result {
-	if len(rawURLs) == 0 {
-		return nil
-	}
 	return s.ParseMessageLinks(ctx, &model.Message{Parts: []model.Part{{Kind: model.PartText, Text: strings.Join(rawURLs, " ")}}}, maxURLs)
+}
+
+type parseVal struct {
+	res      *Result
+	startSec int
 }
 
 // Parse resolves, extracts, and caches structured info for rawURL, coalescing duplicates via singleflight.
@@ -513,22 +448,16 @@ func (s *Service) Parse(ctx context.Context, rawURL string, popts ParseOptions) 
 	if err := netutil.ValidateURL(rawURL); err != nil {
 		return nil, err
 	}
-	st := s.st.Load()
-	normOrig, startSec := CanonicalizeURL(rawURL), parseStartTimeSeconds(rawURL)
+	st, normOrig, startSec := s.st.Load(), CanonicalizeURL(rawURL), parseStartTimeSeconds(rawURL)
 	if cached, ok := s.cacheGet(normOrig, popts.Deep); ok {
 		applyBilibiliTimestampFocus(cached, startSec)
 		return cached, nil
 	}
-	sfKey := normOrig + map[bool]string{true: "|deep"}[popts.Deep]
-	ch := s.sf.DoChan(sfKey, func() (any, error) {
+	ch := s.sf.DoChan(normOrig+pick(popts.Deep, "|deep", ""), func() (any, error) {
 		if cached, ok := s.cacheGet(normOrig, popts.Deep); ok {
-			return cached, nil
+			return parseVal{res: cached}, nil
 		}
-		to := st.opts.Timeout
-		if popts.Deep {
-			to = max(to*2, 25*time.Second)
-		}
-		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cmp.Or(max(to, 0), 12*time.Second))
+		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveTimeout(st.opts.Timeout, popts.Deep))
 		defer cancel()
 		return s.parseUncached(runCtx, rawURL, normOrig, popts, st)
 	})
@@ -536,38 +465,26 @@ func (s *Service) Parse(ctx context.Context, rawURL string, popts ParseOptions) 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case res := <-ch:
-		r, _ := res.Val.(*Result)
-		if res.Err != nil || r == nil {
+		v, _ := res.Val.(parseVal)
+		if res.Err != nil || v.res == nil {
 			return nil, cmp.Or(res.Err, ErrEmptyContent)
 		}
-		cp := cloneResult(r)
-		if startSec <= 0 && cp.OriginalURL != "" && cp.OriginalURL != rawURL {
-			startSec = parseStartTimeSeconds(cp.OriginalURL)
-		}
-		applyBilibiliTimestampFocus(cp, startSec)
+		cp := cloneResult(v.res)
+		applyBilibiliTimestampFocus(cp, cmp.Or(startSec, v.startSec))
 		return cp, nil
 	}
 }
 
-func (s *Service) parseUncached(ctx context.Context, rawURL, normOrig string, popts ParseOptions, st *svcState) (*Result, error) {
-	targetURL := rawURL
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return nil, err
+func (s *Service) parseUncached(ctx context.Context, rawURL, normOrig string, popts ParseOptions, st *svcState) (parseVal, error) {
+	u, _ := url.Parse(rawURL)
+	targetURL, cli, host, expandedStartSec := rawURL, pick(popts.Deep, st.deepClient, st.fastClient), strings.ToLower(u.Hostname()), 0
+	if !popts.Deep && isIgnoredHost(host, st.opts.IgnoreDomains) {
+		return parseVal{}, ErrUnsupportedContent
 	}
-	cli := st.fastClient
-	if popts.Deep {
-		cli = st.deepClient
-	}
-	host := strings.ToLower(u.Hostname())
-	if !popts.Deep && isIgnoredHost(host, st.ignoreHosts) {
-		return nil, ErrUnsupportedContent
-	}
-	expandedStartSec := 0
-	if _, isShort := shortenerHosts[host]; isShort {
-		if expanded, eerr := s.expandShortURL(ctx, cli, rawURL); eerr == nil && expanded != "" {
+	if hasKey(shortenerHosts, host) {
+		if expanded, err := s.expandShortURL(ctx, cli, rawURL); err == nil && expanded != "" {
 			targetURL, expandedStartSec = expanded, parseStartTimeSeconds(expanded)
-			if eu, perr := url.Parse(expanded); perr == nil {
+			if eu, err := url.Parse(expanded); err == nil {
 				u, host = eu, strings.ToLower(eu.Hostname())
 			}
 		}
@@ -575,95 +492,74 @@ func (s *Service) parseUncached(ctx context.Context, rawURL, normOrig string, po
 	canon := CanonicalizeURL(targetURL)
 	if canon != normOrig {
 		if cached, ok := s.cacheGet(canon, popts.Deep); ok {
-			s.cachePut(normOrig, cached, popts.Deep)
-			applyBilibiliTimestampFocus(cached, expandedStartSec)
-			return cached, nil
+			s.cachePut(cached, popts.Deep, normOrig)
+			return parseVal{res: cached, startSec: expandedStartSec}, nil
 		}
 	}
 	var res *Result
-	if spec := matchPlatform(host, u.Path); spec != nil {
-		if _, dis := st.disabledPlatforms[spec.name]; !dis {
-			if spec.sidecar {
-				res, err = s.extractViaSidecarOrFallback(ctx, cli, spec.name, u, targetURL, popts.Deep, st)
-			} else {
-				res, err = spec.extract(s, ctx, cli, u, targetURL, popts.Deep, st.opts)
-			}
-		} else {
-			res, err = s.extractGenericHTML(ctx, cli, targetURL, popts.Deep)
-		}
-	} else {
+	var err error
+	i := slices.IndexFunc(platformSpecs, func(sp platformSpec) bool { return sp.match(host, u.Path) })
+	switch {
+	case i < 0 || slices.ContainsFunc(st.opts.DisabledPlatforms, func(d string) bool { return strings.EqualFold(strings.TrimSpace(d), platformSpecs[i].name) }):
 		res, err = s.extractGenericHTML(ctx, cli, targetURL, popts.Deep)
+	case platformSpecs[i].sidecar && strings.TrimSpace(st.opts.SidecarURL) != "":
+		res, err = s.extractViaSidecar(ctx, st.opts, platformSpecs[i].name, targetURL, popts.Deep)
+	case platformSpecs[i].name == "twitter":
+		res, err = s.extractTwitterFallback(ctx, cmp.Or(st.overseasClient, cli), u)
+	case platformSpecs[i].sidecar:
+		res, err = s.extractGenericHTML(ctx, cli, targetURL, popts.Deep)
+	case platformSpecs[i].name == "github":
+		res, err = s.extractGitHub(ctx, cli, u, popts.Deep, st.opts.GitHubToken)
+	case platformSpecs[i].name == "arxiv":
+		res, err = s.extractArxiv(ctx, cli, targetURL, popts.Deep)
+	case platformSpecs[i].name == "huggingface":
+		res, err = s.extractHuggingFace(ctx, cli, u, popts.Deep)
+	case platformSpecs[i].name == "weixin":
+		res, err = s.extractWeixin(ctx, cli, targetURL, popts.Deep)
 	}
 	if err != nil || res == nil {
-		return nil, cmp.Or(err, ErrEmptyContent)
+		return parseVal{}, cmp.Or(err, ErrEmptyContent)
 	}
 	res.OriginalURL, res.CanonicalURL, res.FetchedAt = rawURL, cmp.Or(res.CanonicalURL, canon), time.Now()
-	s.cachePut(normOrig, res, popts.Deep)
-	if res.CanonicalURL != normOrig {
-		s.cachePut(res.CanonicalURL, res, popts.Deep)
-	}
-	if expandedStartSec > 0 && parseStartTimeSeconds(rawURL) == 0 {
-		cp := cloneResult(res)
-		applyBilibiliTimestampFocus(cp, expandedStartSec)
-		return cp, nil
-	}
-	return res, nil
+	s.cachePut(res, popts.Deep, normOrig, res.CanonicalURL)
+	return parseVal{res: res, startSec: expandedStartSec}, nil
 }
 
 func (s *Service) expandShortURL(ctx context.Context, cli *http.Client, rawURL string) (string, error) {
-	if u, err := url.Parse(rawURL); err == nil {
-		if h := strings.ToLower(u.Hostname()); h == "b23.tv" || h == "bili2233.cn" {
-			if bvid := bvidRe.FindString(u.Path); bvid != "" {
-				keep := url.Values{}
-				for _, k := range []string{"p", "t"} {
-					if v := u.Query().Get(k); v != "" {
-						keep.Set(k, v)
-					}
-				}
-				return "https://www.bilibili.com/video/" + bvid + prefixed("?", keep.Encode()), nil
-			}
+	host := ""
+	if u, _ := url.Parse(rawURL); u != nil {
+		host = strings.ToLower(u.Hostname())
+		if bvid := bvidRe.FindString(u.Path); (host == "b23.tv" || host == "bili2233.cn") && bvid != "" {
+			qs := joinNonEmpty("&", prefixed("p=", url.QueryEscape(u.Query().Get("p"))), prefixed("t=", url.QueryEscape(u.Query().Get("t"))))
+			return "https://www.bilibili.com/video/" + bvid + prefixed("?", qs), nil
 		}
 	}
-	expandCli := &http.Client{
-		Transport: cli.Transport, Timeout: cli.Timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 6 {
-				return errors.New("netutil: too many redirects")
-			}
-			if err := netutil.ValidateURL(req.URL.String()); err != nil {
-				return err
-			}
-			if _, ok := shortenerHosts[strings.ToLower(req.URL.Hostname())]; !ok {
-				return http.ErrUseLastResponse
-			}
-			return nil
-		},
-	}
+	expandCli := &http.Client{Transport: cli.Transport, Timeout: cli.Timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 6 {
+			return errors.New("netutil: too many redirects")
+		}
+		if err := netutil.ValidateURL(req.URL.String()); err != nil {
+			return err
+		}
+		return pick(hasKey(shortenerHosts, strings.ToLower(req.URL.Hostname())), nil, http.ErrUseLastResponse)
+	}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
 	}
-	ua := defaultBrowserUA
-	if u, err := url.Parse(rawURL); err == nil {
-		if _, mob := mobileShortenerHosts[strings.ToLower(u.Hostname())]; mob {
-			ua = defaultMobileUA
-		}
-	}
-	req.Header.Set("User-Agent", ua)
+	req.Header.Set("User-Agent", pick(hasKey(mobileShortenerHosts, host), defaultMobileUA, defaultBrowserUA))
 	resp, err := expandCli.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	finalURL := resp.Request.URL.String()
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
-			if nextU, perr := resp.Request.URL.Parse(loc); perr == nil {
-				finalURL = nextU.String()
-			}
+	if loc := strings.TrimSpace(resp.Header.Get("Location")); resp.StatusCode >= 300 && resp.StatusCode < 400 && loc != "" {
+		if nextU, perr := resp.Request.URL.Parse(loc); perr == nil {
+			finalURL = nextU.String()
 		}
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if err := netutil.ValidateURL(finalURL); err != nil {
 		return "", err
 	}
@@ -673,15 +569,26 @@ func (s *Service) expandShortURL(ctx context.Context, cli *http.Client, rawURL s
 // --- URL extraction, filtering & canonicalization ---
 
 var (
-	rawURLRe             = regexp.MustCompile(`https?://[^\s<>"'\x00-\x1f\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]+`)
-	bareShortLinkRe      = regexp.MustCompile(`(?:^|[^0-9A-Za-z./:@])((?:v\.douyin\.com|xhslink\.com|xhslink\.cn|v\.kuaishou\.com|b23\.tv|t\.cn|163cn\.tv)/[0-9A-Za-z._~/?#=&%-]+)`)
-	bareBVRe             = regexp.MustCompile(`(?:^|[^0-9A-Za-z/])(BV1[0-9A-Za-z]{9})(?:$|[^0-9A-Za-z])`)
-	bareAVRe             = regexp.MustCompile(`(?i)(?:^|[^0-9A-Za-z/])av(\d{5,12})(?:$|[^0-9A-Za-z])`)
-	bvidRe               = regexp.MustCompile(`BV[0-9A-Za-z]{10}`)
-	avidRe               = regexp.MustCompile(`(?i)/(?:video/)?av(\d+)`)
-	arxivIDRe            = regexp.MustCompile(`(\d{4}\.\d{4,5})(v\d+)?`)
-	biliTSLineRe         = regexp.MustCompile(`\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]`)
-	biliHMSTimeRe        = regexp.MustCompile(`(?i)^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$`)
+	rawURLRe         = regexp.MustCompile(`https?://[^\s<>"'\x00-\x1f\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]+`)
+	biliLiveRe       = regexp.MustCompile(`^/(?:blanc/|h5/)?(\d+)(?:/|$)`)
+	xhsNoteIDRe      = regexp.MustCompile(`/(?:explore|discovery/item|user/profile/[^/]+)/([0-9a-zA-Z]{16,32})`)
+	weiboPathRe      = regexp.MustCompile(`^/(?:(?:\d+/)?(?:detail|status|statuses)/[0-9A-Za-z]+|\d+/[0-9A-Za-z]{6,20}(?:/|$))`)
+	tweetPathRe      = regexp.MustCompile(`^/([^/]+)/status/(\d+)`)
+	bvidRe           = regexp.MustCompile(`BV[0-9A-Za-z]{10}`)
+	avidRe           = regexp.MustCompile(`(?i)/(?:video/)?av(\d+)`)
+	arxivIDRe        = regexp.MustCompile(`(\d{4}\.\d{4,5})(v\d+)?`)
+	biliTSLineRe     = regexp.MustCompile(`\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]`)
+	biliHMSTimeRe    = regexp.MustCompile(`(?i)^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$`)
+	bareLinkPatterns = []struct {
+		re  *regexp.Regexp
+		pfx string
+	}{
+		{regexp.MustCompile(`(?:^|[^0-9A-Za-z./:@])((?:v\.douyin\.com|xhslink\.com|xhslink\.cn|v\.kuaishou\.com|b23\.tv|t\.cn|163cn\.tv)/[0-9A-Za-z._~/?#=&%-]+)`), "https://"},
+		{regexp.MustCompile(`(?:^|[^0-9A-Za-z/])(BV1[0-9A-Za-z]{9})(?:$|[^0-9A-Za-z])`), "https://www.bilibili.com/video/"},
+		{regexp.MustCompile(`(?i)(?:^|[^0-9A-Za-z/])av(\d{5,12})(?:$|[^0-9A-Za-z])`), "https://www.bilibili.com/video/av"},
+	}
+	githubSkipSet        = wordSet("search explore topics trending collections events sponsors settings notifications login signup features pricing about orgs marketplace")
+	overseasDomains      = strings.Fields("twimg.com x.com twitter.com fxtwitter.com vxtwitter.com googlevideo.com ytimg.com youtube.com tiktokcdn.com tiktok.com")
 	builtInIgnoreHosts   = wordSet("gchat.qpic.cn multimedia.nt.qq.com.cn c2cpicdw.qpic.cn p.qpic.cn qlogo.cn q1.qlogo.cn q2.qlogo.cn q4.qlogo.cn thirdqq.qlogo.cn vip.qq.com zb.vip.qq.com club.vip.qq.com gxh.vip.qq.com qun.qq.com ti.qq.com qm.qq.com jq.qq.com im.qq.com i0.hdslb.com i1.hdslb.com i2.hdslb.com mmbiz.qpic.cn wx.qlogo.cn pbs.twimg.com avatars.githubusercontent.com")
 	staticFileExts       = wordSet(".jpg .jpeg .png .gif .webp .bmp .ico .svg .avif .mp4 .mov .webm .mkv .avi .flv .m3u8 .mp3 .wav .ogg .flac .amr .silk .m4a .zip .rar .7z .tar .gz .xz .bz2 .apk .exe .msi .dmg .deb .rpm .iso .css .js .woff .woff2 .ttf")
 	shortenerHosts       = wordSet("b23.tv bili2233.cn t.co t.cn bit.ly tinyurl.com u.nu is.gd youtu.be dwz.cn 163cn.tv xhslink.com xhslink.cn v.douyin.com v.kuaishou.com")
@@ -689,29 +596,20 @@ var (
 	trackingQueryParams  = wordSet("spm_id_from vd_source buvid is_story_h5 mid p_id plat_id share_from share_medium share_plat share_session_id share_source share_tag spmid timestamp unique_k up_id bbid ts fbclid gclid si s feature from isappinstalled chksm mpshare scene srcid sharer_shareinfo sharer_shareinfo_first poc_token xsec_token xsec_source")
 )
 
-func wordSet(s string) map[string]struct{} { return normSet(strings.Fields(s)) }
-
-func normSet(list []string) map[string]struct{} {
-	m := make(map[string]struct{}, len(list))
-	for _, s := range list {
-		if v := strings.ToLower(strings.TrimSpace(s)); v != "" {
-			m[v] = struct{}{}
-		}
+func wordSet(s string) map[string]struct{} {
+	m := make(map[string]struct{})
+	for f := range strings.FieldsSeq(s) {
+		m[f] = struct{}{}
 	}
 	return m
 }
 
-func isIgnoredHost(host string, extra map[string]struct{}) bool {
+func isIgnoredHost(host string, extra []string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
-	if _, ok := builtInIgnoreHosts[h]; ok || h == "" {
-		return true
-	}
-	for dom := range extra {
-		if h == dom || strings.HasSuffix(h, "."+dom) {
-			return true
-		}
-	}
-	return false
+	return h == "" || hasKey(builtInIgnoreHosts, h) || slices.ContainsFunc(extra, func(d string) bool {
+		d = strings.ToLower(strings.TrimSpace(d))
+		return d != "" && (h == d || strings.HasSuffix(h, "."+d))
+	})
 }
 
 // ExtractURLs extracts bounded, deduplicated, parsable URLs from msg (cards + text + bare short/BV/AV IDs).
@@ -719,19 +617,15 @@ func ExtractURLs(msg *model.Message, maxURLs int, ignoreDomains, allowHosts []st
 	if msg == nil {
 		return nil
 	}
-	maxURLs = cmp.Or(max(maxURLs, 0), 2)
-	extraIgn, allowSet, seen := normSet(ignoreDomains), normSet(allowHosts), make(map[string]struct{})
+	maxURLs, seen := cmp.Or(max(maxURLs, 0), 2), make(map[string]struct{})
 	var out []ExtractedLink
 	add := func(raw string, fromCard bool) {
-		cleaned := trimURLTrailingPunct(strings.TrimSpace(raw))
-		if len(out) >= maxURLs || cleaned == "" || !isCandidateParsableURL(cleaned, extraIgn, allowSet) {
-			return
+		u := strings.TrimSpace(raw)
+		for len(u) > 0 && (strings.IndexByte(".,;:!?\"'>]}", u[len(u)-1]) >= 0 || (u[len(u)-1] == ')' && strings.Count(u, "(") < strings.Count(u, ")"))) {
+			u = u[:len(u)-1]
 		}
-		if canon := CanonicalizeURL(cleaned); true {
-			if _, dup := seen[canon]; !dup {
-				seen[canon] = struct{}{}
-				out = append(out, ExtractedLink{URL: cleaned, FromCard: fromCard})
-			}
+		if len(out) < maxURLs && u != "" && isCandidateParsableURL(u, ignoreDomains, allowHosts) && markSeen(seen, CanonicalizeURL(u)) {
+			out = append(out, ExtractedLink{URL: u, FromCard: fromCard})
 		}
 	}
 	for _, p := range msg.Parts {
@@ -746,10 +640,7 @@ func ExtractURLs(msg *model.Message, maxURLs int, ignoreDomains, allowHosts []st
 		for _, m := range rawURLRe.FindAllString(p.Text, -1) {
 			add(m, false)
 		}
-		for _, sp := range []struct {
-			re  *regexp.Regexp
-			pfx string
-		}{{bareShortLinkRe, "https://"}, {bareBVRe, "https://www.bilibili.com/video/"}, {bareAVRe, "https://www.bilibili.com/video/av"}} {
+		for _, sp := range bareLinkPatterns {
 			for _, sub := range sp.re.FindAllStringSubmatch(p.Text, -1) {
 				if len(sub) >= 2 && len(out) < maxURLs {
 					add(sp.pfx+sub[1], false)
@@ -760,30 +651,13 @@ func ExtractURLs(msg *model.Message, maxURLs int, ignoreDomains, allowHosts []st
 	return out
 }
 
-func trimURLTrailingPunct(u string) string {
-	for len(u) > 0 {
-		switch u[len(u)-1] {
-		case '.', ',', ';', ':', '!', '?', '"', '\'', '>', ']', '}':
-			u = u[:len(u)-1]
-		case ')':
-			if strings.Count(u, "(") >= strings.Count(u, ")") {
-				return u
-			}
-			u = u[:len(u)-1]
-		default:
-			return u
-		}
-	}
-	return u
-}
-
-func isCandidateParsableURL(raw string, extraIgn, allowSet map[string]struct{}) bool {
+func isCandidateParsableURL(raw string, ignoreDomains, allowHosts []string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || netutil.ValidateURL(raw) != nil {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	if _, ok := allowSet[host]; !ok {
+	if !slices.ContainsFunc(allowHosts, func(a string) bool { return strings.EqualFold(strings.TrimSpace(a), host) }) {
 		if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 			return false
 		}
@@ -791,8 +665,7 @@ func isCandidateParsableURL(raw string, extraIgn, allowSet map[string]struct{}) 
 			return false
 		}
 	}
-	_, badExt := staticFileExts[strings.ToLower(path.Ext(u.Path))]
-	return !isIgnoredHost(host, extraIgn) && !badExt && (strings.Trim(u.Path, "/") != "" || strings.TrimSpace(u.RawQuery) != "")
+	return !isIgnoredHost(host, ignoreDomains) && !hasKey(staticFileExts, strings.ToLower(path.Ext(u.Path))) && (strings.Trim(u.Path, "/") != "" || strings.TrimSpace(u.RawQuery) != "")
 }
 
 // CanonicalizeURL normalizes scheme/host and strips tracking query parameters for caching & dedup.
@@ -804,31 +677,23 @@ func CanonicalizeURL(raw string) string {
 	u.Scheme, u.Host, u.Fragment = strings.ToLower(u.Scheme), strings.ToLower(u.Host), ""
 	host := u.Hostname()
 	if strings.Contains(host, "bilibili.com") {
-		id := bvidRe.FindString(u.Path)
-		if id == "" {
-			if m := avidRe.FindStringSubmatch(u.Path); len(m) >= 2 {
-				id = "av" + m[1]
+		if id := cmp.Or(bvidRe.FindString(u.Path), prefixed("av", findSubmatch(avidRe, u.Path))); id != "" {
+			if p := atoi(u.Query().Get("p")); p > 1 {
+				return fmt.Sprintf("https://www.bilibili.com/video/%s?p=%d", id, p)
 			}
-		}
-		if id != "" {
-			canon := "https://www.bilibili.com/video/" + id
-			if p, err := strconv.Atoi(strings.TrimSpace(u.Query().Get("p"))); err == nil && p > 1 {
-				canon += fmt.Sprintf("?p=%d", p)
-			}
-			return canon
+			return "https://www.bilibili.com/video/" + id
 		}
 	}
 	if strings.Contains(host, "arxiv.org") {
-		if m := arxivIDRe.FindStringSubmatch(u.Path); len(m) >= 2 {
-			return "https://arxiv.org/abs/" + m[1]
+		if id := findSubmatch(arxivIDRe, u.Path); id != "" {
+			return "https://arxiv.org/abs/" + id
 		}
 	}
 	if u.RawQuery != "" {
 		q := u.Query()
 		for k := range q {
 			kl := strings.ToLower(k)
-			_, drop := trackingQueryParams[kl]
-			if strings.HasPrefix(kl, "utm_") || (drop && !(kl == "mid" && strings.Contains(host, "weixin.qq.com"))) {
+			if strings.HasPrefix(kl, "utm_") || (hasKey(trackingQueryParams, kl) && !(kl == "mid" && strings.Contains(host, "weixin.qq.com"))) {
 				q.Del(k)
 			}
 		}
@@ -851,13 +716,10 @@ func parseStartTimeSeconds(rawURL string) int {
 			return int(f)
 		}
 		if m := biliHMSTimeRe.FindStringSubmatch(t); len(m) == 4 && cmp.Or(m[1], m[2], m[3]) != "" {
-			h, _ := strconv.Atoi(m[1])
-			mn, _ := strconv.Atoi(m[2])
-			sc, _ := strconv.Atoi(m[3])
-			return h*3600 + mn*60 + sc
+			return atoi(m[1])*3600 + atoi(m[2])*60 + atoi(m[3])
 		}
 	}
-	if ms, err := strconv.Atoi(strings.TrimSpace(q.Get("start_progress"))); err == nil && ms >= 1000 {
+	if ms := atoi(q.Get("start_progress")); ms >= 1000 {
 		return ms / 1000
 	}
 	return 0
@@ -876,23 +738,21 @@ func applyBilibiliTimestampFocus(res *Result, startSec int) {
 			if len(m) < 3 {
 				continue
 			}
-			a, _ := strconv.Atoi(m[1])
-			b, _ := strconv.Atoi(m[2])
-			sec := a*60 + b
+			sec := atoi(m[1])*60 + atoi(m[2])
 			if m[3] != "" {
-				c, _ := strconv.Atoi(m[3])
-				sec = a*3600 + b*60 + c
+				sec = sec*60 + atoi(m[3])
 			}
+			line = strings.TrimSpace(line)
 			if diff := max(sec-startSec, startSec-sec); diff < closestDiff {
-				closestDiff, closest = diff, strings.TrimSpace(line)
+				closestDiff, closest = diff, line
 			}
 			if sec >= lo && sec <= hi {
-				matched = append(matched, strings.TrimSpace(line))
+				matched = append(matched, line)
 			}
 		}
 		if len(matched) > 0 {
 			excerpt = strings.Join(matched, " ")
-		} else if closest != "" && closestDiff <= 180 {
+		} else if closestDiff <= 180 {
 			excerpt = closest
 		}
 	}
