@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
@@ -18,53 +19,28 @@ type KBSearchArgs struct {
 }
 
 // KBSearchTool queries the optional local read-only curated knowledge base (SQLite FTS5 + Rerank, zero RAM vectors).
-type KBSearchTool struct {
-	svc        *kb.Service
-	defaultMax int
-}
+type KBSearchTool struct{ funcTool[KBSearchArgs] }
 
 func NewKBSearchTool(svc *kb.Service, defaultMax int) *KBSearchTool {
-	if defaultMax <= 0 {
-		defaultMax = 4
-	}
-	return &KBSearchTool{svc: svc, defaultMax: defaultMax}
-}
-
-func (t *KBSearchTool) Name() string   { return "kb_search" }
-func (t *KBSearchTool) ReadOnly() bool { return true }
-func (t *KBSearchTool) Description() string {
-	return "Search the local read-only curated reference knowledge base (structured destination guides, regional route skeletons, neighborhood layouts, transport logic, cultural background, and custom notes). Ideal alongside web_search_prime: use kb_search for route structure/neighborhood vibe/cultural depth, and verify live prices, hours, bookings, and policies via web search."
-}
-
-func (t *KBSearchTool) Execute(ctx context.Context, _ ToolContext, args KBSearchArgs) (ToolResult, error) {
-	if t.svc == nil || !t.svc.Enabled() {
-		return ToolResult{TextForLLM: "Local reference knowledge base is not currently configured or available."}, nil
-	}
-	q := strings.TrimSpace(args.Query)
-	ent := strings.TrimSpace(args.Entity)
-	if q == "" && ent == "" {
-		return ToolResult{}, errors.New("kb_search: query is required")
-	}
-	limit := args.Limit
-	if limit <= 0 {
-		limit = t.defaultMax
-	}
-	if limit > 6 {
-		limit = 6
-	}
-
-	chunks, err := t.svc.Search(ctx, kb.SearchOptions{
-		Query:    q,
-		Entity:   ent,
-		Category: args.Category,
-		Limit:    limit,
-	})
-	if err != nil {
-		return ToolResult{TextForLLM: "Local knowledge base lookup failed: " + err.Error(), SoftError: err.Error()}, nil
-	}
-	src := "kb_search"
-	if ent != "" {
-		src += ":" + ent
-	}
-	return ToolResult{TextForLLM: netutil.WrapExternalData(src, kb.FormatResults(chunks))}, nil
+	defaultMax = cmp.Or(max(defaultMax, 0), 4)
+	return &KBSearchTool{newTool("kb_search",
+		"Search the local read-only curated reference knowledge base (structured destination guides, regional route skeletons, neighborhood layouts, transport logic, cultural background, and custom notes). Ideal alongside web_search_prime: use kb_search for route structure/neighborhood vibe/cultural depth, and verify live prices, hours, bookings, and policies via web search.",
+		true,
+		func(ctx context.Context, _ ToolContext, args KBSearchArgs) (ToolResult, error) {
+			if svc == nil || !svc.Enabled() {
+				return ToolResult{TextForLLM: "Local reference knowledge base is not currently configured or available."}, nil
+			}
+			q, ent := strings.TrimSpace(args.Query), strings.TrimSpace(args.Entity)
+			if q == "" && ent == "" {
+				return ToolResult{}, errors.New("kb_search: query is required")
+			}
+			chunks, err := svc.Search(ctx, kb.SearchOptions{
+				Query: q, Entity: ent, Category: args.Category, Limit: min(cmp.Or(max(args.Limit, 0), defaultMax), 6),
+			})
+			if err != nil {
+				return ToolResult{TextForLLM: "Local knowledge base lookup failed: " + err.Error(), SoftError: err.Error()}, nil
+			}
+			return ToolResult{TextForLLM: netutil.WrapExternalData("kb_search"+optPrefixed(ent, ":"), kb.FormatResults(chunks))}, nil
+		},
+	)}
 }

@@ -1,12 +1,12 @@
 package onebot
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -20,7 +20,14 @@ import (
 
 	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/netutil"
 	"github.com/iMMIQ/fatfish/internal/transport"
+	"github.com/iMMIQ/fatfish/internal/util"
+)
+
+const (
+	wsPingInterval = 30 * time.Second
+	wsPongTimeout  = 90 * time.Second
 )
 
 // Client implements transport.Transport over OneBot v11 WebSocket (NapCat compatible).
@@ -54,18 +61,29 @@ type apiResponse struct {
 	Echo    string          `json:"echo"`
 }
 
+// flexStr unmarshals a JSON string, number, boolean, or null into a string without float64 precision loss.
+type flexStr string
+
+func (f *flexStr) UnmarshalJSON(b []byte) error {
+	if len(b) == 0 || string(b) == "null" {
+		*f = ""
+		return nil
+	}
+	if b[0] == '"' {
+		return json.Unmarshal(b, (*string)(f))
+	}
+	*f = flexStr(b)
+	return nil
+}
+
 // New creates a OneBot v11 WebSocket transport client.
 func New(cfg config.OneBotConfig, logger *slog.Logger) *Client {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	c := &Client{
 		cfg: cfg,
-		log: logger,
+		log: cmp.Or(logger, slog.Default()),
 		httpCli: &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
-				Proxy:               nil,
 				MaxIdleConns:        16,
 				MaxIdleConnsPerHost: 8,
 				IdleConnTimeout:     60 * time.Second,
@@ -79,10 +97,8 @@ func New(cfg config.OneBotConfig, logger *slog.Logger) *Client {
 }
 
 func (c *Client) SelfID() string {
-	if v, ok := c.selfID.Load().(string); ok {
-		return v
-	}
-	return c.cfg.SelfID
+	s, _ := c.selfID.Load().(string)
+	return cmp.Or(s, c.cfg.SelfID)
 }
 
 // Start runs OneBot v11 WS in Reverse Server mode (when ws_listen is set) or Forward Client mode (ws_url).
@@ -98,15 +114,12 @@ func (c *Client) Start(ctx context.Context, onMessage func(*model.Message)) erro
 }
 
 func (c *Client) startReverseServer(ctx context.Context, onMessage func(*model.Message)) error {
-	upgrader := websocket.Upgrader{
-		CheckOrigin: func(*http.Request) bool { return true },
-	}
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if c.cfg.Token != "" {
 			auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			qTok := r.URL.Query().Get("access_token")
-			if auth != c.cfg.Token && qTok != c.cfg.Token {
+			if auth != c.cfg.Token && r.URL.Query().Get("access_token") != c.cfg.Token {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -119,32 +132,10 @@ func (c *Client) startReverseServer(ctx context.Context, onMessage func(*model.M
 		if sid := r.Header.Get("X-Self-ID"); sid != "" {
 			c.selfID.Store(sid)
 		}
-		c.connMu.Lock()
-		if c.conn != nil {
-			_ = c.conn.Close()
-		}
-		c.conn = conn
-		c.connMu.Unlock()
 		c.log.Info("onebot reverse ws client connected", "remote", r.RemoteAddr, "self_id", c.SelfID())
-
-		c.readLoop(ctx, conn, onMessage)
-
-		c.connMu.Lock()
-		isCurrent := c.conn == conn
-		if isCurrent {
-			c.conn = nil
-		}
-		c.connMu.Unlock()
-		_ = conn.Close()
-		if isCurrent {
-			c.failAllPending()
-		}
+		c.attachAndReadLoop(ctx, conn, onMessage)
 	})
-	srv := &http.Server{
-		Addr:              c.cfg.WSListen,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := &http.Server{Addr: c.cfg.WSListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	c.connMu.Lock()
 	c.revSrv = srv
 	c.connMu.Unlock()
@@ -186,6 +177,15 @@ func (c *Client) Stop() error {
 	return nil
 }
 
+func (c *Client) dialWS(ctx context.Context, handshakeTimeout time.Duration) (*websocket.Conn, error) {
+	headers := http.Header{}
+	if c.cfg.Token != "" {
+		headers.Set("Authorization", "Bearer "+c.cfg.Token)
+	}
+	conn, _, err := (&websocket.Dialer{HandshakeTimeout: handshakeTimeout}).DialContext(ctx, c.cfg.WSURL, headers)
+	return conn, err
+}
+
 // Probe verifies transport configuration / endpoint reachability for `fatfish check`.
 func (c *Client) Probe(ctx context.Context) error {
 	if strings.TrimSpace(c.cfg.WSListen) != "" {
@@ -194,17 +194,9 @@ func (c *Client) Probe(ctx context.Context) error {
 	if strings.TrimSpace(c.cfg.WSURL) == "" {
 		return errors.New("onebot: neither ws_listen nor ws_url is configured")
 	}
-	headers := http.Header{}
-	if c.cfg.Token != "" {
-		headers.Set("Authorization", "Bearer "+c.cfg.Token)
-	}
-	dialer := websocket.Dialer{
-		HandshakeTimeout: 5 * time.Second,
-		Proxy:            nil,
-	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	conn, _, err := dialer.DialContext(probeCtx, c.cfg.WSURL, headers)
+	conn, err := c.dialWS(probeCtx, 5*time.Second)
 	if err != nil {
 		return err
 	}
@@ -213,8 +205,8 @@ func (c *Client) Probe(ctx context.Context) error {
 }
 
 func (c *Client) runLoop(ctx context.Context, onMessage func(*model.Message)) {
-	minBackoff := time.Duration(maxInt(c.cfg.ReconnectMinSec, 1)) * time.Second
-	maxBackoff := time.Duration(maxInt(c.cfg.ReconnectMaxSec, 30)) * time.Second
+	minBackoff := time.Duration(max(c.cfg.ReconnectMinSec, 1)) * time.Second
+	maxBackoff := time.Duration(max(c.cfg.ReconnectMaxSec, 30)) * time.Second
 	backoff := minBackoff
 
 	for {
@@ -225,16 +217,7 @@ func (c *Client) runLoop(ctx context.Context, onMessage func(*model.Message)) {
 			return
 		default:
 		}
-
-		headers := http.Header{}
-		if c.cfg.Token != "" {
-			headers.Set("Authorization", "Bearer "+c.cfg.Token)
-		}
-		dialer := websocket.Dialer{
-			HandshakeTimeout: 10 * time.Second,
-			Proxy:            nil,
-		}
-		conn, _, err := dialer.DialContext(ctx, c.cfg.WSURL, headers)
+		conn, err := c.dialWS(ctx, 10*time.Second)
 		if err != nil {
 			c.log.Warn("onebot ws dial failed", "err", err, "retry_in", backoff)
 			select {
@@ -244,38 +227,44 @@ func (c *Client) runLoop(ctx context.Context, onMessage func(*model.Message)) {
 			case <-c.stopCh:
 				return
 			}
-			backoff *= 2
-			if backoff > maxBackoff {
-				backoff = maxBackoff
-			}
+			backoff = min(backoff*2, maxBackoff)
 			continue
 		}
-
 		backoff = minBackoff
-		c.connMu.Lock()
-		c.conn = conn
-		c.connMu.Unlock()
 		c.log.Info("onebot ws connected", "url", c.cfg.WSURL)
-
-		c.readLoop(ctx, conn, onMessage)
-
-		c.connMu.Lock()
-		isCurrent := c.conn == conn
-		if isCurrent {
-			c.conn = nil
-		}
-		c.connMu.Unlock()
-		_ = conn.Close()
-		if isCurrent {
-			c.failAllPending()
-		}
+		c.attachAndReadLoop(ctx, conn, onMessage)
 	}
 }
 
-const (
-	wsPingInterval = 30 * time.Second
-	wsPongTimeout  = 90 * time.Second
-)
+func (c *Client) attachAndReadLoop(ctx context.Context, conn *websocket.Conn, onMessage func(*model.Message)) {
+	c.connMu.Lock()
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+	c.conn = conn
+	c.connMu.Unlock()
+	defer c.detachConn(conn, nil)
+	c.readLoop(ctx, conn, onMessage)
+}
+
+func (c *Client) detachConn(conn *websocket.Conn, cause error) {
+	if conn == nil {
+		return
+	}
+	c.connMu.Lock()
+	isCurrent := c.conn == conn
+	if isCurrent {
+		c.conn = nil
+	}
+	c.connMu.Unlock()
+	_ = conn.Close()
+	if isCurrent {
+		if cause != nil {
+			c.log.Warn("onebot ws write failed, closed broken connection for reconnect", "err", cause)
+		}
+		c.failAllPending()
+	}
+}
 
 func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, onMessage func(*model.Message)) {
 	_ = conn.SetReadDeadline(time.Now().Add(wsPongTimeout))
@@ -297,7 +286,7 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, onMessage f
 				return
 			case <-ticker.C:
 				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
-					c.closeBrokenConn(conn, err)
+					c.detachConn(conn, err)
 					return
 				}
 			}
@@ -317,6 +306,13 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, onMessage f
 	}
 }
 
+type onebotSender struct {
+	UserID   flexStr `json:"user_id"`
+	Nickname string  `json:"nickname"`
+	Card     string  `json:"card"`
+	Role     string  `json:"role"`
+}
+
 type onebotRawFrame struct {
 	// API response fields
 	Echo    string          `json:"echo"`
@@ -330,84 +326,69 @@ type onebotRawFrame struct {
 	MessageType string          `json:"message_type"`
 	NoticeType  string          `json:"notice_type"`
 	SubType     string          `json:"sub_type"`
-	SelfID      any             `json:"self_id"`
-	GroupID     any             `json:"group_id"`
-	UserID      any             `json:"user_id"`
-	OperatorID  any             `json:"operator_id"`
-	TargetID    any             `json:"target_id"`
-	MessageID   any             `json:"message_id"`
+	SelfID      flexStr         `json:"self_id"`
+	GroupID     flexStr         `json:"group_id"`
+	UserID      flexStr         `json:"user_id"`
+	OperatorID  flexStr         `json:"operator_id"`
+	TargetID    flexStr         `json:"target_id"`
+	MessageID   flexStr         `json:"message_id"`
 	Time        int64           `json:"time"`
 	RawMessage  string          `json:"raw_message"`
 	Message     json.RawMessage `json:"message"`
-	Sender      struct {
-		UserID   any    `json:"user_id"`
-		Nickname string `json:"nickname"`
-		Card     string `json:"card"`
-		Role     string `json:"role"`
-	} `json:"sender"`
+	Sender      onebotSender    `json:"sender"`
 }
 
 type onebotSegment struct {
 	Type string `json:"type"`
 	Data struct {
-		Text     any    `json:"text"`
-		QQ       any    `json:"qq"`
-		ID       any    `json:"id"`
-		Summary  any    `json:"summary"`
-		URL      any    `json:"url"`
-		File     any    `json:"file"`
-		FileID   any    `json:"file_id"`
-		FileSize any    `json:"file_size"`
-		Duration any    `json:"duration"`
-		Time     any    `json:"time"`
-		Data     any    `json:"data"`
+		Text     flexStr `json:"text"`
+		QQ       flexStr `json:"qq"`
+		ID       flexStr `json:"id"`
+		Summary  flexStr `json:"summary"`
+		URL      flexStr `json:"url"`
+		File     flexStr `json:"file"`
+		FileID   flexStr `json:"file_id"`
+		FileSize flexStr `json:"file_size"`
+		Duration flexStr `json:"duration"`
+		Time     flexStr `json:"time"`
+		Data     flexStr `json:"data"`
 		Raw      *struct {
-			FaceText any `json:"faceText"`
+			FaceText flexStr `json:"faceText"`
 		} `json:"raw"`
 	} `json:"data"`
 }
 
 func (c *Client) handleFrame(raw []byte, onMessage func(*model.Message)) {
-	// Single-pass top-level JSON decode handles both API echo responses and inbound events.
 	var frame onebotRawFrame
 	if err := json.Unmarshal(raw, &frame); err != nil {
 		return
 	}
-	if sid := anyToString(frame.SelfID); sid != "" && c.SelfID() == "" {
+	if sid := string(frame.SelfID); sid != "" && c.SelfID() == "" {
 		c.selfID.Store(sid)
 	}
 	if frame.Echo != "" && frame.PostType == "" {
 		var apiMsg string
 		_ = json.Unmarshal(frame.Message, &apiMsg)
-		resp := apiResponse{
-			Status:  frame.Status,
-			RetCode: frame.RetCode,
-			Data:    frame.Data,
-			Message: apiMsg,
-			Wording: frame.RespMsg,
-			Echo:    frame.Echo,
-		}
 		c.pendingMu.Lock()
-		ch := c.pending[resp.Echo]
-		delete(c.pending, resp.Echo)
+		ch := c.pending[frame.Echo]
+		delete(c.pending, frame.Echo)
 		c.pendingMu.Unlock()
 		if ch != nil {
-			ch <- resp
+			ch <- apiResponse{
+				Status: frame.Status, RetCode: frame.RetCode, Data: frame.Data,
+				Message: apiMsg, Wording: frame.RespMsg, Echo: frame.Echo,
+			}
 		}
 		return
 	}
-
-	// Non-blocking event decode & dispatch (skip new inbound events when draining).
-	if c.inboundStopped.Load() {
-		return
-	}
-	if msg := parseEventFrame(&frame, c.SelfID()); msg != nil && onMessage != nil {
-		onMessage(msg)
+	if !c.inboundStopped.Load() && onMessage != nil {
+		if msg := parseEventFrame(&frame, c.SelfID()); msg != nil {
+			onMessage(msg)
+		}
 	}
 }
 
 // ParseEvent decodes a OneBot v11 JSON event into a normalized model.Message.
-// Exported for unit tests.
 func ParseEvent(raw []byte, fallbackSelfID string) *model.Message {
 	var ev onebotRawFrame
 	if err := json.Unmarshal(raw, &ev); err != nil {
@@ -416,202 +397,117 @@ func ParseEvent(raw []byte, fallbackSelfID string) *model.Message {
 	return parseEventFrame(&ev, fallbackSelfID)
 }
 
-func parseEventFrame(ev *onebotRawFrame, fallbackSelfID string) *model.Message {
-	selfID := anyToString(ev.SelfID)
-	if selfID == "" {
-		selfID = fallbackSelfID
+func makeChannelID(selfID, groupID, userID string, forceGroup bool) model.ChannelID {
+	if forceGroup || groupID != "" {
+		return model.MakeChannelID("onebot", selfID, model.ChannelGroup, groupID)
 	}
+	return model.MakeChannelID("onebot", selfID, model.ChannelDM, userID)
+}
+
+func isHTTPURL(s string) bool {
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+}
+
+func parseEventFrame(ev *onebotRawFrame, fallbackSelfID string) *model.Message {
+	selfID := cmp.Or(string(ev.SelfID), fallbackSelfID)
 	ts := time.Now()
 	if ev.Time > 0 {
 		ts = time.Unix(ev.Time, 0)
 	}
+	userID, groupID := string(ev.UserID), string(ev.GroupID)
 
-	// Handle poke notices.
-	if ev.PostType == "notice" && ev.NoticeType == "notify" && ev.SubType == "poke" {
-		userID := anyToString(ev.UserID)
-		targetID := anyToString(ev.TargetID)
+	if ev.PostType == "notice" {
 		if userID == "" || userID == selfID {
 			return nil
 		}
-		groupID := anyToString(ev.GroupID)
-		var ch model.ChannelID
-		if groupID != "" {
-			ch = model.MakeChannelID("onebot", selfID, model.ChannelGroup, groupID)
-		} else {
-			ch = model.MakeChannelID("onebot", selfID, model.ChannelDM, userID)
+		msg := &model.Message{
+			ChannelID: makeChannelID(selfID, groupID, userID, false),
+			SenderID:  userID, SenderName: userID, CreatedAt: ts,
 		}
-		return &model.Message{
-			ChannelID:  ch,
-			SenderID:   userID,
-			SenderName: userID,
-			PokedBot:   targetID == selfID,
-			Parts: []model.Part{{
-				Kind:     model.PartPoke,
-				TargetID: targetID,
-				Text:     "[戳一戳]",
-			}},
-			CreatedAt: ts,
-		}
-	}
-
-	// Handle silent background group notices (recall, member join) so the bot notices room events.
-	if ev.PostType == "notice" && ev.NoticeType == "group_recall" {
-		userID := anyToString(ev.UserID)
-		groupID := anyToString(ev.GroupID)
-		if userID == "" || userID == selfID || groupID == "" {
+		switch {
+		case ev.NoticeType == "notify" && ev.SubType == "poke":
+			targetID := string(ev.TargetID)
+			msg.PokedBot = targetID == selfID
+			msg.Parts = []model.Part{{Kind: model.PartPoke, TargetID: targetID, Text: "[戳一戳]"}}
+		case ev.NoticeType == "group_recall" && groupID != "":
+			msg.SilentNotice = true
+			msg.Parts = []model.Part{{Kind: model.PartNotice, RefMsgID: string(ev.MessageID), TargetID: string(ev.OperatorID), Text: "[撤回了一条消息]"}}
+		case ev.NoticeType == "group_increase" && groupID != "":
+			msg.SilentNotice = true
+			msg.Parts = []model.Part{{Kind: model.PartNotice, Text: "[加入了本群]"}}
+		default:
 			return nil
 		}
-		ch := model.MakeChannelID("onebot", selfID, model.ChannelGroup, groupID)
-		return &model.Message{
-			ChannelID:    ch,
-			SenderID:     userID,
-			SenderName:   userID,
-			SilentNotice: true,
-			Parts: []model.Part{{
-				Kind:     model.PartNotice,
-				RefMsgID: anyToString(ev.MessageID),
-				TargetID: anyToString(ev.OperatorID),
-				Text:     "[撤回了一条消息]",
-			}},
-			CreatedAt: ts,
-		}
-	}
-	if ev.PostType == "notice" && ev.NoticeType == "group_increase" {
-		userID := anyToString(ev.UserID)
-		groupID := anyToString(ev.GroupID)
-		if userID == "" || userID == selfID || groupID == "" {
-			return nil
-		}
-		ch := model.MakeChannelID("onebot", selfID, model.ChannelGroup, groupID)
-		return &model.Message{
-			ChannelID:    ch,
-			SenderID:     userID,
-			SenderName:   userID,
-			SilentNotice: true,
-			Parts: []model.Part{{
-				Kind: model.PartNotice,
-				Text: "[加入了本群]",
-			}},
-			CreatedAt: ts,
-		}
+		return msg
 	}
 
 	if ev.PostType != "message" && ev.PostType != "message_sent" {
 		return nil
 	}
-	userID := anyToString(ev.UserID)
-	groupID := anyToString(ev.GroupID)
-	var ch model.ChannelID
-	if ev.MessageType == "group" || groupID != "" {
-		ch = model.MakeChannelID("onebot", selfID, model.ChannelGroup, groupID)
-	} else {
-		ch = model.MakeChannelID("onebot", selfID, model.ChannelDM, userID)
-	}
-
-	senderName := strings.TrimSpace(ev.Sender.Card)
-	if senderName == "" {
-		senderName = strings.TrimSpace(ev.Sender.Nickname)
-	}
-	if senderName == "" {
-		senderName = userID
-	}
-
 	msg := &model.Message{
-		ChannelID:     ch,
-		PlatformMsgID: anyToString(ev.MessageID),
+		ChannelID:     makeChannelID(selfID, groupID, userID, ev.MessageType == "group"),
+		PlatformMsgID: string(ev.MessageID),
 		SenderID:      userID,
-		SenderName:    senderName,
+		SenderName:    cmp.Or(strings.TrimSpace(ev.Sender.Card), strings.TrimSpace(ev.Sender.Nickname), userID),
 		SenderRole:    strings.TrimSpace(ev.Sender.Role),
 		FromBot:       userID == selfID || ev.PostType == "message_sent",
 		CreatedAt:     ts,
 	}
 
-	// Parse OneBot v11 message segments array using typed structs (avoiding per-segment map[string]any allocs).
 	var segs []onebotSegment
 	if err := json.Unmarshal(ev.Message, &segs); err == nil && len(segs) > 0 {
 		msg.Parts = make([]model.Part, 0, len(segs))
 		for i := range segs {
-			seg := &segs[i]
-			switch seg.Type {
+			s := &segs[i]
+			switch s.Type {
 			case "text":
-				if txt := anyToString(seg.Data.Text); txt != "" {
+				if txt := string(s.Data.Text); txt != "" {
 					msg.Parts = append(msg.Parts, model.Part{Kind: model.PartText, Text: txt})
 				}
 			case "at":
-				qq := anyToString(seg.Data.QQ)
-				if qq == selfID {
+				switch qq := string(s.Data.QQ); qq {
+				case "":
+				case selfID:
 					msg.MentionedBot = true
-				} else if qq == "all" {
+				case "all":
 					msg.Parts = append(msg.Parts, model.Part{Kind: model.PartText, Text: "@全体成员"})
-				} else if qq != "" {
+				default:
 					msg.Parts = append(msg.Parts, model.Part{Kind: model.PartMention, TargetID: qq, Text: "@" + qq})
 				}
 			case "face":
-				faceText := ""
-				if seg.Data.Raw != nil {
-					faceText = anyToString(seg.Data.Raw.FaceText)
+				ft := ""
+				if s.Data.Raw != nil {
+					ft = string(s.Data.Raw.FaceText)
 				}
-				if ftxt := formatQQFace(anyToString(seg.Data.ID), faceText); ftxt != "" {
+				if ftxt := formatQQFace(string(s.Data.ID), ft); ftxt != "" {
 					msg.Parts = append(msg.Parts, model.Part{Kind: model.PartText, Text: ftxt})
 				}
 			case "mface":
-				sum := strings.TrimSpace(anyToString(seg.Data.Summary))
-				if sum == "" {
-					sum = "[大表情]"
-				}
-				msg.Parts = append(msg.Parts, model.Part{Kind: model.PartText, Text: sum})
+				msg.Parts = append(msg.Parts, model.Part{Kind: model.PartText, Text: cmp.Or(strings.TrimSpace(string(s.Data.Summary)), "[大表情]")})
 			case "reply":
-				rid := anyToString(seg.Data.ID)
-				if rid != "" {
+				if rid := string(s.Data.ID); rid != "" {
 					msg.ReplyToMsgID = rid
 					msg.Parts = append(msg.Parts, model.Part{Kind: model.PartQuote, RefMsgID: rid})
 				}
 			case "image":
-				u := anyToString(seg.Data.URL)
-				if u == "" {
-					u = anyToString(seg.Data.File)
-				}
-				msg.Parts = append(msg.Parts, model.Part{
-					Kind:   model.PartImage,
-					URL:    u,
-					FileID: anyToString(seg.Data.File),
-				})
+				msg.Parts = append(msg.Parts, model.Part{Kind: model.PartImage, URL: cmp.Or(string(s.Data.URL), string(s.Data.File)), FileID: string(s.Data.File)})
 			case "record":
-				durSec, _ := strconv.Atoi(anyToString(seg.Data.Duration))
+				durSec, _ := strconv.Atoi(string(s.Data.Duration))
 				if durSec <= 0 {
-					durSec, _ = strconv.Atoi(anyToString(seg.Data.Time))
+					durSec, _ = strconv.Atoi(string(s.Data.Time))
 				}
-				msg.Parts = append(msg.Parts, model.Part{
-					Kind:       model.PartAudio,
-					URL:        anyToString(seg.Data.URL),
-					FileID:     anyToString(seg.Data.File),
-					DurationMs: durSec * 1000,
-					ASRStatus:  "pending",
-				})
+				msg.Parts = append(msg.Parts, model.Part{Kind: model.PartAudio, URL: string(s.Data.URL), FileID: string(s.Data.File), DurationMs: durSec * 1000, ASRStatus: "pending"})
 			case "video":
-				msg.Parts = append(msg.Parts, model.Part{
-					Kind:   model.PartVideo,
-					URL:    anyToString(seg.Data.URL),
-					FileID: anyToString(seg.Data.File),
-				})
+				msg.Parts = append(msg.Parts, model.Part{Kind: model.PartVideo, URL: string(s.Data.URL), FileID: string(s.Data.File)})
 			case "file":
-				sz, _ := strconv.ParseInt(anyToString(seg.Data.FileSize), 10, 64)
-				msg.Parts = append(msg.Parts, model.Part{
-					Kind:     model.PartFile,
-					Title:    anyToString(seg.Data.File),
-					URL:      anyToString(seg.Data.URL),
-					FileID:   anyToString(seg.Data.FileID),
-					FileSize: sz,
-				})
+				sz, _ := strconv.ParseInt(string(s.Data.FileSize), 10, 64)
+				msg.Parts = append(msg.Parts, model.Part{Kind: model.PartFile, Title: string(s.Data.File), URL: string(s.Data.URL), FileID: string(s.Data.FileID), FileSize: sz})
 			case "json":
-				if card := parseQQJSONCard(anyToString(seg.Data.Data)); card != nil {
+				if card := parseQQJSONCard(string(s.Data.Data)); card != nil {
 					msg.Parts = append(msg.Parts, *card)
 				}
 			case "forward":
-				msg.Parts = append(msg.Parts, model.Part{
-					Kind:   model.PartForward,
-					FileID: anyToString(seg.Data.ID),
-				})
+				msg.Parts = append(msg.Parts, model.Part{Kind: model.PartForward, FileID: string(s.Data.ID)})
 			}
 		}
 	} else if ev.RawMessage != "" {
@@ -624,19 +520,35 @@ func parseEventFrame(ev *onebotRawFrame, fallbackSelfID string) *model.Message {
 	return msg
 }
 
+var qqCardURLKeys = [...]struct {
+	key  string
+	prio int
+}{
+	{"qqdocurl", 1}, {"jumpUrl", 2}, {"jump_url", 3}, {"musicUrl", 4}, {"music_url", 4}, {"url", 5},
+}
+
+func jsonStr(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	if f, ok := v.(float64); ok {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	return ""
+}
+
 func parseQQJSONCard(raw string) *model.Part {
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return nil
 	}
-	prompt := strings.TrimSpace(anyToString(m["prompt"]))
+	prompt := strings.TrimSpace(jsonStr(m["prompt"]))
 	var metaTitle, summary, jumpURL string
 	urlPriority := 99
 	pickURL := func(candidate string, prio int) {
 		c := strings.TrimSpace(strings.ReplaceAll(candidate, `\/`, "/"))
-		if (strings.HasPrefix(c, "http://") || strings.HasPrefix(c, "https://")) && prio < urlPriority {
-			jumpURL = c
-			urlPriority = prio
+		if isHTTPURL(c) && prio < urlPriority {
+			jumpURL, urlPriority = c, prio
 		}
 	}
 
@@ -648,33 +560,20 @@ func parseQQJSONCard(raw string) *model.Part {
 		}
 		switch x := node.(type) {
 		case map[string]any:
-			if t := strings.TrimSpace(anyToString(x["title"])); t != "" && metaTitle == "" {
-				metaTitle = t
-			}
-			if d := strings.TrimSpace(anyToString(x["desc"])); d != "" && summary == "" {
-				summary = d
+			if metaTitle == "" {
+				metaTitle = strings.TrimSpace(jsonStr(x["title"]))
 			}
 			if summary == "" {
-				if d := strings.TrimSpace(anyToString(x["tag"])); d != "" {
-					// Keep tag only as low-priority fallback after deeper desc scan.
-					_ = d
-				}
+				summary = strings.TrimSpace(jsonStr(x["desc"]))
 			}
 			// Strict priority: real jump URLs first; never treat cover `preview`/`icon` image URLs as the link target.
-			pickURL(anyToString(x["qqdocurl"]), 1)
-			pickURL(anyToString(x["jumpUrl"]), 2)
-			pickURL(anyToString(x["jump_url"]), 3)
-			pickURL(anyToString(x["musicUrl"]), 4)
-			pickURL(anyToString(x["music_url"]), 4)
-			pickURL(anyToString(x["url"]), 5)
-
+			for _, ku := range qqCardURLKeys {
+				pickURL(jsonStr(x[ku.key]), ku.prio)
+			}
 			for k, v := range x {
 				switch k {
 				case "preview", "icon", "avatar", "cover", "pic", "image":
-					continue
-				}
-				switch v.(type) {
-				case map[string]any, []any:
+				default:
 					walkMeta(v, depth+1)
 				}
 			}
@@ -684,34 +583,23 @@ func parseQQJSONCard(raw string) *model.Part {
 			}
 		}
 	}
-	if meta, ok := m["meta"]; ok {
-		walkMeta(meta, 0)
-	}
+	walkMeta(m["meta"], 0)
 
-	title := prompt
-	if title == "" {
-		title = metaTitle
-	} else if metaTitle != "" && !strings.Contains(title, metaTitle) {
-		// Preserve both prompt (e.g. "[QQ小程序]哔哩哔哩") and specific meta title when distinct.
-		if strings.HasPrefix(title, "[") && strings.HasSuffix(title, "]") {
-			title = title + " " + metaTitle
-		}
+	title := cmp.Or(prompt, metaTitle)
+	if prompt != "" && metaTitle != "" && !strings.Contains(title, metaTitle) &&
+		strings.HasPrefix(title, "[") && strings.HasSuffix(title, "]") {
+		title += " " + metaTitle
 	}
 	if title == "" && summary == "" && jumpURL == "" {
 		return nil
 	}
-	return &model.Part{
-		Kind:    model.PartCard,
-		Title:   title,
-		Summary: summary,
-		URL:     jumpURL,
-	}
+	return &model.Part{Kind: model.PartCard, Title: title, Summary: summary, URL: jumpURL}
 }
 
 // --- Outbound OneBot v11 Actions ---
 
 func (c *Client) callAPI(ctx context.Context, action string, params map[string]any) (apiResponse, error) {
-	return c.callAPIWithTimeout(ctx, action, params, time.Duration(maxInt(c.cfg.APITimeoutSec, 10))*time.Second)
+	return c.callAPIWithTimeout(ctx, action, params, 0)
 }
 
 func (c *Client) callAPIWithTimeout(ctx context.Context, action string, params map[string]any, timeout time.Duration) (apiResponse, error) {
@@ -727,31 +615,24 @@ func (c *Client) callAPIWithTimeout(ctx context.Context, action string, params m
 	c.pendingMu.Lock()
 	c.pending[echo] = ch
 	c.pendingMu.Unlock()
-
 	defer func() {
 		c.pendingMu.Lock()
 		delete(c.pending, echo)
 		c.pendingMu.Unlock()
 	}()
 
-	reqPayload, err := json.Marshal(map[string]any{
-		"action": action,
-		"params": params,
-		"echo":   echo,
-	})
+	reqPayload, err := json.Marshal(map[string]any{"action": action, "params": params, "echo": echo})
 	if err != nil {
 		return apiResponse{}, err
 	}
-
 	if timeout <= 0 {
-		timeout = time.Duration(maxInt(c.cfg.APITimeoutSec, 10)) * time.Second
+		timeout = time.Duration(max(c.cfg.APITimeoutSec, 10)) * time.Second
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	// Never initiate a WebSocket frame write when the caller context is already expired or
-	// nearly expired (<500ms remaining), because gorilla/websocket permanently poisons the
-	// shared Conn on any write timeout.
+	// nearly expired (<500ms remaining), because gorilla/websocket permanently poisons the shared Conn.
 	if err := reqCtx.Err(); err != nil {
 		return apiResponse{}, err
 	}
@@ -759,296 +640,176 @@ func (c *Client) callAPIWithTimeout(ctx context.Context, action string, params m
 		return apiResponse{}, context.DeadlineExceeded
 	}
 
-	// Decouple socket write deadline from caller's remaining reqCtx budget (floor 5s, ceiling 60s);
-	// reqCtx still bounds total response waiting in the select below.
-	writeTimeout := timeout
-	if writeTimeout < 5*time.Second {
-		writeTimeout = 5 * time.Second
-	}
-	if writeTimeout > 60*time.Second {
-		writeTimeout = 60 * time.Second
-	}
-
+	writeTimeout := min(max(timeout, 5*time.Second), 60*time.Second)
 	c.writeMu.Lock()
 	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	err = conn.WriteMessage(websocket.TextMessage, reqPayload)
 	c.writeMu.Unlock()
 	if err != nil {
-		// gorilla/websocket caches write errors permanently on Conn (c.writeErr); immediately
-		// tear down the poisoned connection so readLoop exits and NapCat reconnects cleanly.
-		c.closeBrokenConn(conn, err)
+		c.detachConn(conn, err)
 		return apiResponse{}, err
 	}
 
 	select {
 	case resp, ok := <-ch:
-		if !ok {
+		switch {
+		case !ok:
 			return apiResponse{}, errors.New("onebot: connection closed while awaiting response")
-		}
-		if resp.RetCode == 1200 {
-			if isForwardPackagingFailure(action, resp.Wording) {
-				return resp, fmt.Errorf("onebot api %s forward failed: retcode=%d msg=%s %s", action, resp.RetCode, resp.Message, resp.Wording)
-			}
+		case resp.RetCode == 0:
+			return resp, nil
+		case resp.RetCode == 1200 && !isForwardPackagingFailure(action, resp.Wording):
 			return resp, fmt.Errorf("%w: %s", transport.ErrRiskMuted, resp.Wording)
-		}
-		if resp.RetCode != 0 {
+		default:
 			return resp, fmt.Errorf("onebot api %s failed: retcode=%d msg=%s %s", action, resp.RetCode, resp.Message, resp.Wording)
 		}
-		return resp, nil
 	case <-reqCtx.Done():
 		return apiResponse{}, reqCtx.Err()
 	}
 }
 
 // isForwardPackagingFailure distinguishes NapCat/NTQQ merged-forward upload/packaging errors
-// (which also arrive under retcode 1200, e.g. "发送转发消息（res_id：... 失败") from true group mute/risk-control blocks,
-// allowing the caller to fall back cleanly to plain-text bubbles without triggering a 30-minute channel mute.
+// (which also arrive under retcode 1200) from true group mute/risk-control blocks.
 func isForwardPackagingFailure(action, wording string) bool {
 	if action != "send_group_forward_msg" && action != "send_private_forward_msg" {
 		return false
 	}
 	low := strings.ToLower(strings.TrimSpace(wording))
-	for _, muteCue := range []string{"禁言", "mute", "banned", "风控", "安全限制", "频繁", "被踢", "不在群"} {
-		if strings.Contains(low, muteCue) {
-			return false
-		}
+	if util.ContainsAny(low, "禁言", "mute", "banned", "风控", "安全限制", "频繁", "被踢", "不在群") {
+		return false
 	}
-	return strings.Contains(low, "转发消息") ||
-		strings.Contains(low, "res_id") ||
-		strings.Contains(low, "multimsg") ||
-		strings.Contains(low, "forward")
-}
-
-func (c *Client) closeBrokenConn(conn *websocket.Conn, cause error) {
-	if conn == nil {
-		return
-	}
-	c.connMu.Lock()
-	isCurrent := c.conn == conn
-	if isCurrent {
-		c.conn = nil
-	}
-	c.connMu.Unlock()
-	_ = conn.Close()
-	if isCurrent {
-		c.log.Warn("onebot ws write failed, closed broken connection for reconnect", "err", cause)
-		c.failAllPending()
-	}
+	return util.ContainsAny(low, "转发消息", "res_id", "multimsg", "forward")
 }
 
 func (c *Client) failAllPending() {
 	c.pendingMu.Lock()
-	for k, ch := range c.pending {
+	for _, ch := range c.pending {
 		close(ch)
-		delete(c.pending, k)
 	}
+	clear(c.pending)
 	c.pendingMu.Unlock()
 }
 
+func seg(typ string, data map[string]any) map[string]any {
+	return map[string]any{"type": typ, "data": data}
+}
+
+func base64Seg(typ string, raw []byte) map[string]any {
+	return seg(typ, map[string]any{"file": "base64://" + base64.StdEncoding.EncodeToString(raw)})
+}
+
+func parseIDOrString(s string) any {
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n
+	}
+	return s
+}
+
+func (c *Client) callChannelAPI(ctx context.Context, ch model.ChannelID, groupAction, privAction string, params map[string]any, timeout time.Duration) (apiResponse, error) {
+	_, _, kind, nativeID, ok := model.ParseChannelID(ch)
+	if !ok {
+		return apiResponse{}, fmt.Errorf("onebot: invalid channel id %q", ch)
+	}
+	action := privAction
+	if kind == model.ChannelGroup {
+		action = groupAction
+		params["group_id"] = parseIDOrString(nativeID)
+	} else if _, hasUser := params["user_id"]; !hasUser {
+		params["user_id"] = parseIDOrString(nativeID)
+	}
+	return c.callAPIWithTimeout(ctx, action, params, timeout)
+}
+
+func (c *Client) callChannelMsgID(ctx context.Context, ch model.ChannelID, groupAction, privAction string, params map[string]any, timeout time.Duration) (string, error) {
+	resp, err := c.callChannelAPI(ctx, ch, groupAction, privAction, params, timeout)
+	if err != nil {
+		return "", err
+	}
+	var data struct {
+		MessageID flexStr `json:"message_id"`
+	}
+	_ = json.Unmarshal(resp.Data, &data)
+	return string(data.MessageID), nil
+}
+
+func (c *Client) sendSegments(ctx context.Context, ch model.ChannelID, replyTo string, timeout time.Duration, segs ...map[string]any) (string, error) {
+	if replyTo != "" {
+		segs = append([]map[string]any{seg("reply", map[string]any{"id": replyTo})}, segs...)
+	}
+	return c.callChannelMsgID(ctx, ch, "send_group_msg", "send_private_msg", map[string]any{"message": segs}, timeout)
+}
+
 func (c *Client) SendText(ctx context.Context, ch model.ChannelID, text string, opts transport.SendOptions) (string, error) {
-	segs := make([]map[string]any, 0, 3)
-	if opts.ReplyToMsgID != "" {
-		segs = append(segs, map[string]any{"type": "reply", "data": map[string]any{"id": opts.ReplyToMsgID}})
-	}
 	if opts.MentionUserID != "" && ch.IsGroup() {
-		segs = append(segs, map[string]any{"type": "at", "data": map[string]any{"qq": opts.MentionUserID}})
-		segs = append(segs, map[string]any{"type": "text", "data": map[string]any{"text": " " + text}})
-	} else {
-		segs = append(segs, map[string]any{"type": "text", "data": map[string]any{"text": text}})
+		return c.sendSegments(ctx, ch, opts.ReplyToMsgID, 0, seg("at", map[string]any{"qq": opts.MentionUserID}), seg("text", map[string]any{"text": " " + text}))
 	}
-	return c.sendSegments(ctx, ch, segs)
+	return c.sendSegments(ctx, ch, opts.ReplyToMsgID, 0, seg("text", map[string]any{"text": text}))
 }
 
 func (c *Client) SendImage(ctx context.Context, ch model.ChannelID, imgBytes []byte, _ string, opts transport.SendOptions) (string, error) {
-	segs := make([]map[string]any, 0, 2)
-	if opts.ReplyToMsgID != "" {
-		segs = append(segs, map[string]any{"type": "reply", "data": map[string]any{"id": opts.ReplyToMsgID}})
-	}
-	segs = append(segs, map[string]any{
-		"type": "image",
-		"data": map[string]any{"file": "base64://" + base64.StdEncoding.EncodeToString(imgBytes)},
-	})
-	return c.sendSegments(ctx, ch, segs)
+	return c.sendSegments(ctx, ch, opts.ReplyToMsgID, 0, base64Seg("image", imgBytes))
 }
 
 func (c *Client) SendVideo(ctx context.Context, ch model.ChannelID, videoBytes []byte, _ transport.SendOptions) (string, error) {
 	if len(videoBytes) == 0 {
 		return "", errors.New("onebot: empty video bytes")
 	}
-	segs := []map[string]any{{
-		"type": "video",
-		"data": map[string]any{"file": "base64://" + base64.StdEncoding.EncodeToString(videoBytes)},
-	}}
-	uploadTimeout := time.Duration(maxInt(c.cfg.APITimeoutSec, 60)) * time.Second
-	return c.sendSegmentsWithTimeout(ctx, ch, segs, uploadTimeout)
+	return c.sendSegments(ctx, ch, "", time.Duration(max(c.cfg.APITimeoutSec, 60))*time.Second, base64Seg("video", videoBytes))
 }
 
 // SendForward sends a merged-forward message card via OneBot `send_group_forward_msg` / `send_private_forward_msg`.
 func (c *Client) SendForward(ctx context.Context, ch model.ChannelID, nodes []transport.ForwardNode, summary string) (string, error) {
-	if len(nodes) == 0 {
-		return "", errors.New("onebot: empty forward nodes")
-	}
-	_, _, kind, nativeID, ok := model.ParseChannelID(ch)
-	if !ok {
-		return "", fmt.Errorf("onebot: invalid channel id %q", ch)
-	}
 	selfID := c.SelfID()
 	msgNodes := make([]map[string]any, 0, len(nodes))
 	hasImages := false
 	for _, n := range nodes {
-		txt := strings.TrimSpace(n.Text)
-		if txt == "" && len(n.Images) == 0 {
-			continue
-		}
-		uin := strings.TrimSpace(n.SenderID)
-		if uin == "" {
-			uin = selfID
-		}
-		name := strings.TrimSpace(n.SenderName)
-		if name == "" {
-			name = "fatfish"
-		}
 		content := make([]map[string]any, 0, 1+len(n.Images))
-		if txt != "" {
-			content = append(content, map[string]any{"type": "text", "data": map[string]any{"text": txt}})
+		if txt := strings.TrimSpace(n.Text); txt != "" {
+			content = append(content, seg("text", map[string]any{"text": txt}))
 		}
 		for _, img := range n.Images {
-			if len(img) == 0 {
-				continue
+			if len(img) > 0 {
+				hasImages = true
+				content = append(content, base64Seg("image", img))
 			}
-			hasImages = true
-			content = append(content, map[string]any{
-				"type": "image",
-				"data": map[string]any{"file": "base64://" + base64.StdEncoding.EncodeToString(img)},
-			})
 		}
-		if len(content) == 0 {
-			continue
-		}
-		msgNodes = append(msgNodes, map[string]any{
-			"type": "node",
-			"data": map[string]any{
-				"uin":     uin,
-				"name":    name,
+		if len(content) > 0 {
+			msgNodes = append(msgNodes, seg("node", map[string]any{
+				"uin":     cmp.Or(strings.TrimSpace(n.SenderID), selfID),
+				"name":    cmp.Or(strings.TrimSpace(n.SenderName), "fatfish"),
 				"content": content,
-			},
-		})
+			}))
+		}
 	}
 	if len(msgNodes) == 0 {
-		return "", errors.New("onebot: no non-empty forward nodes")
+		return "", errors.New("onebot: empty forward nodes")
 	}
-
 	params := map[string]any{"messages": msgNodes}
 	if s := strings.TrimSpace(summary); s != "" {
 		params["summary"] = s
 	}
-	var action string
-	if kind == model.ChannelGroup {
-		action = "send_group_forward_msg"
-		if idNum, err := strconv.ParseInt(nativeID, 10, 64); err == nil {
-			params["group_id"] = idNum
-		} else {
-			params["group_id"] = nativeID
-		}
-	} else {
-		action = "send_private_forward_msg"
-		if idNum, err := strconv.ParseInt(nativeID, 10, 64); err == nil {
-			params["user_id"] = idNum
-		} else {
-			params["user_id"] = nativeID
-		}
-	}
-	var (
-		resp apiResponse
-		err  error
-	)
+	var timeout time.Duration
 	if hasImages {
-		uploadTimeout := time.Duration(maxInt(c.cfg.APITimeoutSec, 45)) * time.Second
-		resp, err = c.callAPIWithTimeout(ctx, action, params, uploadTimeout)
-	} else {
-		resp, err = c.callAPI(ctx, action, params)
+		timeout = time.Duration(max(c.cfg.APITimeoutSec, 45)) * time.Second
 	}
-	if err != nil {
-		return "", err
-	}
-	var data struct {
-		MessageID any `json:"message_id"`
-	}
-	_ = json.Unmarshal(resp.Data, &data)
-	return anyToString(data.MessageID), nil
-}
-
-func (c *Client) sendSegments(ctx context.Context, ch model.ChannelID, segs []map[string]any) (string, error) {
-	return c.sendSegmentsWithTimeout(ctx, ch, segs, 0)
-}
-
-func (c *Client) sendSegmentsWithTimeout(ctx context.Context, ch model.ChannelID, segs []map[string]any, timeout time.Duration) (string, error) {
-	_, _, kind, nativeID, ok := model.ParseChannelID(ch)
-	if !ok {
-		return "", fmt.Errorf("onebot: invalid channel id %q", ch)
-	}
-	var action string
-	params := map[string]any{"message": segs}
-	if kind == model.ChannelGroup {
-		action = "send_group_msg"
-		if idNum, err := strconv.ParseInt(nativeID, 10, 64); err == nil {
-			params["group_id"] = idNum
-		} else {
-			params["group_id"] = nativeID
-		}
-	} else {
-		action = "send_private_msg"
-		if idNum, err := strconv.ParseInt(nativeID, 10, 64); err == nil {
-			params["user_id"] = idNum
-		} else {
-			params["user_id"] = nativeID
-		}
-	}
-
-	resp, err := c.callAPIWithTimeout(ctx, action, params, timeout)
-	if err != nil {
-		return "", err
-	}
-	var data struct {
-		MessageID any `json:"message_id"`
-	}
-	_ = json.Unmarshal(resp.Data, &data)
-	return anyToString(data.MessageID), nil
+	return c.callChannelMsgID(ctx, ch, "send_group_forward_msg", "send_private_forward_msg", params, timeout)
 }
 
 func (c *Client) SendPoke(ctx context.Context, ch model.ChannelID, targetUserID string) error {
-	_, _, kind, nativeID, ok := model.ParseChannelID(ch)
-	if !ok {
-		return fmt.Errorf("onebot: invalid channel id %q", ch)
-	}
 	uid, _ := strconv.ParseInt(targetUserID, 10, 64)
-	if kind == model.ChannelGroup {
-		gid, _ := strconv.ParseInt(nativeID, 10, 64)
-		_, err := c.callAPI(ctx, "group_poke", map[string]any{"group_id": gid, "user_id": uid})
-		return err
-	}
-	_, err := c.callAPI(ctx, "friend_poke", map[string]any{"user_id": uid})
+	_, err := c.callChannelAPI(ctx, ch, "group_poke", "friend_poke", map[string]any{"user_id": uid}, 0)
 	return err
 }
 
 func (c *Client) SendReaction(ctx context.Context, _ model.ChannelID, platformMsgID string, emojiID string) error {
 	mid, _ := strconv.ParseInt(platformMsgID, 10, 64)
-	_, err := c.callAPI(ctx, "set_msg_emoji_like", map[string]any{
-		"message_id": mid,
-		"emoji_id":   emojiID,
-	})
+	_, err := c.callAPI(ctx, "set_msg_emoji_like", map[string]any{"message_id": mid, "emoji_id": emojiID})
 	return err
 }
 
 // FetchAudio calls NapCat `get_record` to transcode SILK v3 to WAV and returns the WAV bytes.
 func (c *Client) FetchAudio(ctx context.Context, fileID, outFormat string) ([]byte, string, error) {
-	if outFormat == "" {
-		outFormat = "wav"
-	}
-	resp, err := c.callAPI(ctx, "get_record", map[string]any{
-		"file":       fileID,
-		"out_format": outFormat,
-	})
+	outFormat = cmp.Or(outFormat, "wav")
+	resp, err := c.callAPI(ctx, "get_record", map[string]any{"file": fileID, "out_format": outFormat})
 	if err != nil {
 		return nil, "", err
 	}
@@ -1060,34 +821,25 @@ func (c *Client) FetchAudio(ctx context.Context, fileID, outFormat string) ([]by
 	if err := json.Unmarshal(resp.Data, &data); err != nil {
 		return nil, "", err
 	}
+	fname := "voice." + outFormat
 	if data.Base64 != "" {
 		raw, err := base64.StdEncoding.DecodeString(data.Base64)
-		return raw, "voice." + outFormat, err
+		return raw, fname, err
 	}
 	if data.File != "" {
 		if raw, err := os.ReadFile(data.File); err == nil {
-			return raw, "voice." + outFormat, nil
+			return raw, fname, nil
 		}
 	}
-	if strings.HasPrefix(data.URL, "http") {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, data.URL, nil)
+	if isHTTPURL(data.URL) {
+		raw, _, code, err := netutil.FetchLimited(ctx, cmp.Or(c.httpCli, http.DefaultClient), data.URL, 16<<20, nil)
 		if err != nil {
 			return nil, "", err
 		}
-		hcli := c.httpCli
-		if hcli == nil {
-			hcli = http.DefaultClient
+		if code < 200 || code >= 300 {
+			return nil, "", fmt.Errorf("onebot: fetch audio HTTP %d", code)
 		}
-		hresp, err := hcli.Do(req)
-		if err != nil {
-			return nil, "", err
-		}
-		defer hresp.Body.Close()
-		if hresp.StatusCode < 200 || hresp.StatusCode >= 300 {
-			return nil, "", fmt.Errorf("onebot: fetch audio HTTP %d", hresp.StatusCode)
-		}
-		raw, err := io.ReadAll(io.LimitReader(hresp.Body, 16<<20))
-		return raw, "voice." + outFormat, err
+		return raw, fname, nil
 	}
 	return nil, "", errors.New("onebot: get_record returned no readable audio data")
 }
@@ -1106,10 +858,7 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 	}
 	var data struct {
 		Messages []struct {
-			Sender struct {
-				Nickname string `json:"nickname"`
-				UserID   any    `json:"user_id"`
-			} `json:"sender"`
+			Sender  onebotSender    `json:"sender"`
 			Content json.RawMessage `json:"content"`
 			Message json.RawMessage `json:"message"`
 		} `json:"messages"`
@@ -1117,6 +866,7 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 	if err := json.Unmarshal(resp.Data, &data); err != nil {
 		return nil, err
 	}
+
 	const maxForwardImages = 3
 	fwdImgCount := 0
 	nodes := make([]model.Part, 0, min(len(data.Messages), maxNodes))
@@ -1128,44 +878,33 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 		if len(rawMsg) == 0 {
 			rawMsg = m.Content
 		}
-		sender := strings.TrimSpace(m.Sender.Nickname)
-		if sender == "" {
-			sender = anyToString(m.Sender.UserID)
-		}
+		sender := cmp.Or(strings.TrimSpace(m.Sender.Nickname), string(m.Sender.UserID))
 		var txt string
 		var imgParts []model.Part
-		var segs []struct {
-			Type string         `json:"type"`
-			Data map[string]any `json:"data"`
-		}
+		var segs []onebotSegment
 		if json.Unmarshal(rawMsg, &segs) == nil && len(segs) > 0 {
 			var parts []string
-			for _, s := range segs {
-				if s.Type == "text" {
-					if t := strings.TrimSpace(anyToString(s.Data["text"])); t != "" {
+			for i := range segs {
+				s := &segs[i]
+				switch s.Type {
+				case "text":
+					if t := strings.TrimSpace(string(s.Data.Text)); t != "" {
 						parts = append(parts, t)
 					}
-				} else if s.Type == "image" {
-					imgURL := strings.TrimSpace(anyToString(s.Data["url"]))
-					if imgURL == "" {
-						cand := strings.TrimSpace(anyToString(s.Data["file"]))
-						if strings.HasPrefix(cand, "http://") || strings.HasPrefix(cand, "https://") {
-							imgURL = cand
-						}
+				case "image":
+					imgURL := strings.TrimSpace(string(s.Data.URL))
+					if cand := strings.TrimSpace(string(s.Data.File)); imgURL == "" && isHTTPURL(cand) {
+						imgURL = cand
 					}
 					if imgURL != "" && fwdImgCount < maxForwardImages {
 						fwdImgCount++
-						imgParts = append(imgParts, model.Part{
-							Kind: model.PartImage,
-							URL:  imgURL,
-							Text: sender,
-						})
+						imgParts = append(imgParts, model.Part{Kind: model.PartImage, URL: imgURL, Text: sender})
 						parts = append(parts, "[转发内图片]")
 					} else {
 						parts = append(parts, "[转发内图片，当前不可见]")
 					}
-				} else if s.Type == "json" {
-					if card := parseQQJSONCard(anyToString(s.Data["data"])); card != nil {
+				case "json":
+					if card := parseQQJSONCard(string(s.Data.Data)); card != nil {
 						parts = append(parts, strings.TrimSpace(fmt.Sprintf("[卡片: %s %s %s]", card.Title, card.Summary, card.URL)))
 					}
 				}
@@ -1174,18 +913,11 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 		} else {
 			_ = json.Unmarshal(rawMsg, &txt)
 		}
-		txt = strings.TrimSpace(txt)
-		if txt != "" {
-			nodes = append(nodes, model.Part{
-				Kind: model.PartText,
-				Text: fmt.Sprintf("%s: %s", sender, txt),
-			})
+		if txt = strings.TrimSpace(txt); txt != "" {
+			nodes = append(nodes, model.Part{Kind: model.PartText, Text: fmt.Sprintf("%s: %s", sender, txt)})
 		}
-		for _, ip := range imgParts {
-			if len(nodes) >= maxNodes+maxForwardImages {
-				break
-			}
-			nodes = append(nodes, ip)
+		if rem := maxNodes + maxForwardImages - len(nodes); rem > 0 && len(imgParts) > 0 {
+			nodes = append(nodes, imgParts[:min(len(imgParts), rem)]...)
 		}
 	}
 	return nodes, nil
@@ -1197,52 +929,20 @@ func (c *Client) GetMessage(ctx context.Context, ch model.ChannelID, platformMsg
 	if err != nil {
 		return nil, err
 	}
-	// Wrap into a synthetic message event so ParseEvent can normalize it cleanly.
-	var inner map[string]any
-	if err := json.Unmarshal(resp.Data, &inner); err != nil {
+	var ev onebotRawFrame
+	if err := json.Unmarshal(resp.Data, &ev); err != nil {
 		return nil, err
 	}
-	inner["post_type"] = "message"
-	inner["self_id"] = c.SelfID()
+	ev.PostType = "message"
+	ev.SelfID = flexStr(c.SelfID())
+	ev.MessageType = "private"
 	if ch.IsGroup() {
-		inner["message_type"] = "group"
-		inner["group_id"] = ch.NativeID()
-	} else {
-		inner["message_type"] = "private"
+		ev.MessageType = "group"
+		ev.GroupID = flexStr(ch.NativeID())
 	}
-	wrapped, _ := json.Marshal(inner)
-	msg := ParseEvent(wrapped, c.SelfID())
+	msg := parseEventFrame(&ev, c.SelfID())
 	if msg == nil {
 		return nil, errors.New("onebot: failed to parse get_msg payload")
 	}
 	return msg, nil
-}
-
-func anyToString(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return ""
-	case string:
-		return x
-	case float64:
-		if x == float64(int64(x)) {
-			return strconv.FormatInt(int64(x), 10)
-		}
-		return strconv.FormatFloat(x, 'f', -1, 64)
-	case json.Number:
-		return x.String()
-	case int64:
-		return strconv.FormatInt(x, 10)
-	case int:
-		return strconv.Itoa(x)
-	default:
-		return fmt.Sprint(x)
-	}
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

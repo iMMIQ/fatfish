@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/netutil"
 	"github.com/iMMIQ/fatfish/internal/store"
+	"github.com/iMMIQ/fatfish/internal/util"
 )
 
 const defaultMCPMaxOutputRunes = 8000
@@ -34,8 +37,8 @@ type CachedMCPTool struct {
 	Parameters  json.RawMessage `json:"parameters"`
 }
 
-// mcpManagedSession reference-counts active CallTool users so detaching a broken session
-// never forcibly kills sibling concurrent calls that are still completing on it.
+// mcpManagedSession ref-counts active CallTool users so detaching a broken session
+// never closes it underneath sibling concurrent calls.
 type mcpManagedSession struct {
 	sess     *mcp.ClientSession
 	mu       sync.Mutex
@@ -53,22 +56,16 @@ func (m *mcpManagedSession) acquire() bool {
 	return true
 }
 
-func (m *mcpManagedSession) release() {
+func (m *mcpManagedSession) releaseOrDetach(detach bool) {
 	m.mu.Lock()
-	m.active--
-	shouldClose := m.detached && m.active == 0
-	m.mu.Unlock()
-	if shouldClose && m.sess != nil {
-		_ = m.sess.Close()
+	if detach {
+		m.detached = true
+	} else {
+		m.active--
 	}
-}
-
-func (m *mcpManagedSession) detach() {
-	m.mu.Lock()
-	m.detached = true
-	shouldClose := m.active == 0
+	closeNow := m.detached && m.active == 0
 	m.mu.Unlock()
-	if shouldClose && m.sess != nil {
+	if closeNow && m.sess != nil {
 		_ = m.sess.Close()
 	}
 }
@@ -81,7 +78,7 @@ type mcpServerConn struct {
 }
 
 // MCPBridge connects Streamable HTTP and stdio MCP servers and registers namespaced
-// tools (`mcp.<server>.<tool>`) with SQLite cached manifest fallback.
+// tools (`mcp_<server>_<tool>`) with SQLite cached manifest fallback.
 type MCPBridge struct {
 	store     *store.Store
 	hub       *infer.Hub
@@ -92,19 +89,11 @@ type MCPBridge struct {
 }
 
 func NewMCPBridge(st *store.Store, logger *slog.Logger) *MCPBridge {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	return &MCPBridge{
-		store: st,
-		log:   logger,
+		store: st, log: cmp.Or(logger, slog.Default()),
 		transport: &http.Transport{
-			Proxy:               nil,
-			ForceAttemptHTTP2:   true,
-			MaxIdleConns:        64,
-			MaxIdleConnsPerHost: 16,
-			IdleConnTimeout:     90 * time.Second,
-			TLSHandshakeTimeout: 10 * time.Second,
+			Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 16,
+			IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
 		},
 		servers: make(map[string]*mcpServerConn),
 	}
@@ -117,8 +106,8 @@ func (b *MCPBridge) SetHub(hub *infer.Hub) {
 	b.mu.Unlock()
 }
 
-// InitAndRegister discovers all configured MCP servers in parallel, refreshes `mcp_tool_cache`
-// on success, or falls back to cached tool declarations on failure so `tools` never flaps.
+// InitAndRegister discovers configured MCP servers in parallel, refreshes `mcp_tool_cache`,
+// or falls back to cached tool declarations on outage so `tools` never flaps.
 func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPServerConfig, reg *Registry) {
 	discovered := make([][]CachedMCPTool, len(servers))
 	g, gctx := errgroup.WithContext(ctx)
@@ -128,55 +117,39 @@ func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPSer
 		if strings.TrimSpace(scfg.Name) == "" {
 			continue
 		}
-		idx := i
-		cfg := scfg
-		conn := &mcpServerConn{cfg: cfg}
+		conn := &mcpServerConn{cfg: scfg}
 		b.mu.Lock()
-		b.servers[cfg.Name] = conn
+		b.servers[scfg.Name] = conn
 		b.mu.Unlock()
 
 		g.Go(func() error {
 			tools, err := b.discoverServer(gctx, conn)
 			if err != nil {
-				b.log.Warn("mcp server unavailable at boot, loading cached manifest", "server", cfg.Name, "err", err)
-				if cached := b.loadCached(gctx, cfg.Name); len(cached) > 0 {
-					tools = cached
-				}
+				b.log.Warn("mcp server unavailable at boot, loading cached manifest", "server", scfg.Name, "err", err)
+				tools = b.loadCached(gctx, scfg.Name)
 			} else if len(tools) > 0 && b.store != nil {
 				if raw, merr := json.Marshal(tools); merr == nil {
-					_ = b.store.SaveMCPToolCache(gctx, cfg.Name, string(raw))
+					_ = b.store.SaveMCPToolCache(gctx, scfg.Name, string(raw))
 				}
 			}
-			discovered[idx] = tools
+			discovered[i] = tools
 			return nil
 		})
 	}
 	_ = g.Wait()
 
-	// Register in deterministic config order.
 	for i, scfg := range servers {
 		if strings.TrimSpace(scfg.Name) == "" {
 			continue
 		}
+		timeout := time.Duration(cmp.Or(max(scfg.TimeoutSec, 0), 30)) * time.Second
+		maxRunes := cmp.Or(max(scfg.MaxOutputRunes, 0), defaultMCPMaxOutputRunes)
 		for _, ct := range discovered[i] {
-			remoteName := ct.RemoteName
-			serverName := scfg.Name
-			timeout := time.Duration(scfg.TimeoutSec) * time.Second
-			if timeout <= 0 {
-				timeout = 30 * time.Second
-			}
-			maxRunes := scfg.MaxOutputRunes
-			if maxRunes <= 0 {
-				maxRunes = defaultMCPMaxOutputRunes
-			}
-			readOnly := ct.ReadOnly || scfg.ReadOnly || isKnownReadOnlyMCP(scfg.Name, ct.RemoteName)
 			_ = reg.RegisterRaw(Entry{
-				Name:        ct.FullName,
-				Description: ct.Description,
-				ReadOnly:    readOnly,
-				Parameters:  ct.Parameters,
+				Name: ct.FullName, Description: ct.Description, Parameters: ct.Parameters,
+				ReadOnly: ct.ReadOnly || scfg.ReadOnly || isKnownReadOnlyMCP(scfg.Name, ct.RemoteName),
 				Invoke: func(callCtx context.Context, _ ToolContext, rawArgs json.RawMessage) (ToolResult, error) {
-					return b.invoke(callCtx, serverName, remoteName, rawArgs, timeout, maxRunes)
+					return b.invoke(callCtx, scfg.Name, ct.RemoteName, rawArgs, timeout, maxRunes)
 				},
 			})
 		}
@@ -190,14 +163,14 @@ func (b *MCPBridge) discoverServer(ctx context.Context, conn *mcpServerConn) ([]
 	}
 	ms := &mcpManagedSession{sess: sess}
 	ms.acquire()
-	defer ms.release()
+	defer ms.releaseOrDetach(false)
 
 	conn.mu.Lock()
 	old := conn.session
 	conn.session = ms
 	conn.mu.Unlock()
 	if old != nil {
-		old.detach()
+		old.releaseOrDetach(true)
 	}
 
 	res, err := sess.ListTools(ctx, &mcp.ListToolsParams{})
@@ -208,22 +181,16 @@ func (b *MCPBridge) discoverServer(ctx context.Context, conn *mcpServerConn) ([]
 	for _, t := range res.Tools {
 		params, _ := json.Marshal(t.InputSchema)
 		if len(params) == 0 || string(params) == "null" {
-			params = json.RawMessage(`{"type":"object","properties":{}}`)
+			params = emptyObjectSchema
 		}
 		cleaned, err := StripSchemaMeta(params)
 		if err != nil {
-			cleaned = json.RawMessage(`{"type":"object","properties":{}}`)
-		}
-		readOnly := false
-		if t.Annotations != nil && t.Annotations.ReadOnlyHint {
-			readOnly = true
+			cleaned = emptyObjectSchema
 		}
 		out = append(out, CachedMCPTool{
-			RemoteName:  t.Name,
-			FullName:    fmt.Sprintf("mcp_%s_%s", sanitizeToolPart(conn.cfg.Name), sanitizeToolPart(t.Name)),
-			Description: t.Description,
-			ReadOnly:    readOnly,
-			Parameters:  cleaned,
+			RemoteName: t.Name, Description: t.Description, Parameters: cleaned,
+			FullName: fmt.Sprintf("mcp_%s_%s", sanitizeToolPart(conn.cfg.Name), sanitizeToolPart(t.Name)),
+			ReadOnly: t.Annotations != nil && t.Annotations.ReadOnlyHint,
 		})
 	}
 	return out, nil
@@ -233,34 +200,27 @@ func (b *MCPBridge) loadCached(ctx context.Context, serverName string) []CachedM
 	if b.store == nil {
 		return nil
 	}
-	raw, err := b.store.LoadMCPToolCache(ctx, serverName)
-	if err != nil || raw == "" {
-		return nil
-	}
 	var tools []CachedMCPTool
-	if err := json.Unmarshal([]byte(raw), &tools); err != nil {
-		return nil
+	if raw, err := b.store.LoadMCPToolCache(ctx, serverName); err == nil && raw != "" && json.Unmarshal([]byte(raw), &tools) == nil {
+		return tools
 	}
-	return tools
+	return nil
 }
 
 func (b *MCPBridge) acquireSession(ctx context.Context, conn *mcpServerConn, timeout time.Duration) (*mcpManagedSession, error) {
-	for attempt := 0; attempt < 2; attempt++ {
+	current := func() *mcpManagedSession {
 		conn.mu.Lock()
-		if ms := conn.session; ms != nil && ms.acquire() {
-			conn.mu.Unlock()
+		defer conn.mu.Unlock()
+		return conn.session
+	}
+	for range 2 {
+		if ms := current(); ms != nil && ms.acquire() {
 			return ms, nil
 		}
-		conn.mu.Unlock()
-
 		ch := conn.connectSF.DoChan("connect", func() (any, error) {
-			conn.mu.Lock()
-			if ms := conn.session; ms != nil {
-				conn.mu.Unlock()
+			if ms := current(); ms != nil {
 				return ms, nil
 			}
-			conn.mu.Unlock()
-
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 			defer cancel()
 			sess, err := b.connect(cctx, conn.cfg)
@@ -269,17 +229,14 @@ func (b *MCPBridge) acquireSession(ctx context.Context, conn *mcpServerConn, tim
 			}
 			ms := &mcpManagedSession{sess: sess}
 			conn.mu.Lock()
+			defer conn.mu.Unlock()
 			if conn.session != nil {
-				existing := conn.session
-				conn.mu.Unlock()
 				_ = sess.Close()
-				return existing, nil
+				return conn.session, nil
 			}
 			conn.session = ms
-			conn.mu.Unlock()
 			return ms, nil
 		})
-
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -287,8 +244,7 @@ func (b *MCPBridge) acquireSession(ctx context.Context, conn *mcpServerConn, tim
 			if res.Err != nil {
 				return nil, res.Err
 			}
-			ms := res.Val.(*mcpManagedSession)
-			if ms.acquire() {
+			if ms := res.Val.(*mcpManagedSession); ms.acquire() {
 				return ms, nil
 			}
 		}
@@ -298,26 +254,21 @@ func (b *MCPBridge) acquireSession(ctx context.Context, conn *mcpServerConn, tim
 
 func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, rawArgs json.RawMessage, timeout time.Duration, maxRunes int) (ToolResult, error) {
 	b.mu.Lock()
-	conn := b.servers[serverName]
-	hub := b.hub
+	conn, hub := b.servers[serverName], b.hub
 	b.mu.Unlock()
 	if conn == nil {
 		return ToolResult{}, fmt.Errorf("mcp server %q temporarily unavailable", serverName)
 	}
-
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var argMap map[string]any
+	argMap := map[string]any{}
 	if len(rawArgs) > 0 && string(rawArgs) != "null" {
 		_ = json.Unmarshal(rawArgs, &argMap)
 	}
-	if argMap == nil {
-		argMap = map[string]any{}
-	}
 
 	var lastResult ToolResult
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		if attempt > 0 {
 			select {
 			case <-time.After(300 * time.Millisecond):
@@ -325,7 +276,6 @@ func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, r
 				return lastResult, nil
 			}
 		}
-
 		ms, err := b.acquireSession(callCtx, conn, timeout)
 		if err != nil {
 			lastResult = ToolResult{
@@ -334,21 +284,15 @@ func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, r
 			}
 			continue
 		}
-
-		res, err := ms.sess.CallTool(callCtx, &mcp.CallToolParams{
-			Name:      remoteName,
-			Arguments: argMap,
-		})
+		res, err := ms.sess.CallTool(callCtx, &mcp.CallToolParams{Name: remoteName, Arguments: argMap})
 		if err != nil {
-			// Detach broken session so the next attempt reconnects cleanly, without closing it
-			// underneath any sibling concurrent CallTool invocations still in flight.
 			conn.mu.Lock()
 			if conn.session == ms {
 				conn.session = nil
-				ms.detach()
+				ms.releaseOrDetach(true)
 			}
 			conn.mu.Unlock()
-			ms.release()
+			ms.releaseOrDetach(false)
 			lastResult = ToolResult{
 				TextForLLM: fmt.Sprintf("MCP tool %s.%s temporarily failed: %v", serverName, remoteName, err),
 				SoftError:  fmt.Sprintf("call %s.%s: %v", serverName, remoteName, err),
@@ -358,9 +302,9 @@ func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, r
 			}
 			continue
 		}
-		ms.release()
+		ms.releaseOrDetach(false)
 
-		var texts []string
+		texts := make([]string, 0, len(res.Content))
 		for _, c := range res.Content {
 			if tc, ok := c.(*mcp.TextContent); ok && tc.Text != "" {
 				texts = append(texts, tc.Text)
@@ -370,153 +314,87 @@ func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, r
 		}
 		joined := strings.Join(texts, "\n")
 		if res.IsError {
-			lastResult = ToolResult{
-				TextForLLM: fmt.Sprintf("MCP tool error: %s", clipRunes(joined, 2000)),
-				SoftError:  clipRunes(joined, 500),
-			}
+			lastResult = ToolResult{TextForLLM: "MCP tool error: " + util.ClipRunes(joined, 2000), SoftError: util.ClipRunes(joined, 500)}
 			if attempt == 0 && isTransientMCPError(joined) && callCtx.Err() == nil {
 				continue
 			}
 			return lastResult, nil
 		}
-		joined = compactMCPSearchOutput(serverName, remoteName, joined)
-		joined = trimMCPOutput(ctx, hub, joined, argMap, maxRunes)
+		joined = trimMCPOutput(ctx, hub, compactMCPSearchOutput(serverName, remoteName, joined), argMap, maxRunes)
 		return ToolResult{TextForLLM: netutil.WrapExternalData("mcp:"+serverName+":"+remoteName, joined)}, nil
 	}
 	return lastResult, nil
 }
 
 func isTransientMCPError(msg string) bool {
-	low := strings.ToLower(msg)
-	return strings.Contains(low, "-500") ||
-		strings.Contains(low, "500 internal server error") ||
-		strings.Contains(low, "unexpected system error") ||
-		strings.Contains(low, "temporarily unavailable") ||
-		strings.Contains(msg, "网络错误") ||
-		strings.Contains(msg, "请稍后重试")
+	return util.ContainsAny(strings.ToLower(msg),
+		"-500", "500 internal server error", "unexpected system error", "temporarily unavailable", "网络错误", "请稍后重试")
 }
 
 func isKnownReadOnlyMCP(serverName, remoteName string) bool {
-	s := strings.ToLower(strings.TrimSpace(serverName))
-	r := strings.ToLower(strings.TrimSpace(remoteName))
-	switch s {
-	case "web_search_prime", "web_reader", "zread", "web_search":
-		return true
-	}
-	if strings.HasPrefix(s, "web_search") || strings.HasPrefix(s, "web_reader") {
-		return true
-	}
-	for _, prefix := range []string{"web_search", "web_reader", "search_", "read_", "get_", "fetch_"} {
-		if strings.HasPrefix(r, prefix) {
-			return true
-		}
-	}
-	return false
+	s, r := strings.ToLower(strings.TrimSpace(serverName)), strings.ToLower(strings.TrimSpace(remoteName))
+	return slices.Contains([]string{"web_search_prime", "web_reader", "zread", "web_search"}, s) ||
+		strings.HasPrefix(s, "web_search") || strings.HasPrefix(s, "web_reader") ||
+		slices.ContainsFunc([]string{"web_search", "web_reader", "search_", "read_", "get_", "fetch_"}, func(p string) bool { return strings.HasPrefix(r, p) })
 }
 
 func trimMCPOutput(ctx context.Context, hub *infer.Hub, content string, argMap map[string]any, maxRunes int) string {
-	if maxRunes <= 0 {
-		maxRunes = defaultMCPMaxOutputRunes
-	}
+	maxRunes = cmp.Or(max(maxRunes, 0), defaultMCPMaxOutputRunes)
 	if len([]rune(content)) <= maxRunes {
 		return content
 	}
-	q := extractMCPQueryHint(argMap)
-	if q != "" && hub != nil {
-		return selectRelevantChunksWithHub(ctx, hub, content, q, 6, maxRunes)
+	for _, k := range []string{"query", "search_query", "q", "keyword", "keywords", "topic"} {
+		if s, ok := argMap[k].(string); ok && strings.TrimSpace(s) != "" && hub != nil {
+			return selectRelevantChunksWithHub(ctx, hub, content, strings.TrimSpace(s), 6, maxRunes)
+		}
 	}
 	return clipRunes(content, maxRunes)
 }
 
-func extractMCPQueryHint(argMap map[string]any) string {
-	for _, k := range []string{"query", "search_query", "q", "keyword", "keywords", "topic"} {
-		if v, ok := argMap[k]; ok {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
-			}
-		}
-	}
-	return ""
-}
-
-// compactMCPSearchOutput unwraps double-encoded JSON search arrays (e.g. Zhipu web_search_prime)
-// into a compact, readable numbered list, stripping opaque tracking redirects and redundant metadata
-// to save ~35-50% prompt tokens across multi-turn segments.
+// compactMCPSearchOutput unwraps double-encoded JSON search arrays into a compact numbered list,
+// stripping opaque tracking redirects and redundant metadata.
 func compactMCPSearchOutput(serverName, remoteName, raw string) string {
-	s := strings.ToLower(strings.TrimSpace(serverName + " " + remoteName))
-	if !strings.Contains(s, "search") {
+	if !strings.Contains(strings.ToLower(serverName+" "+remoteName), "search") {
 		return raw
 	}
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return raw
-	}
-	// Many MCP search servers return a JSON-encoded string containing a JSON array.
 	var unwrapped string
 	if strings.HasPrefix(trimmed, `"`) && json.Unmarshal([]byte(trimmed), &unwrapped) == nil {
 		trimmed = strings.TrimSpace(unwrapped)
 	}
-	if !strings.HasPrefix(trimmed, "[") {
-		return raw
-	}
 	type searchItem struct {
-		Title       string `json:"title"`
-		Link        string `json:"link"`
-		URL         string `json:"url"`
-		Content     string `json:"content"`
-		Snippet     string `json:"snippet"`
-		Media       string `json:"media"`
-		Source      string `json:"source"`
-		PublishDate string `json:"publish_date"`
-		Date        string `json:"date"`
+		Title, Link, URL, Content, Snippet, Media, Source, Date string
+		PublishDate                                             string `json:"publish_date"`
 	}
 	var items []searchItem
-	if err := json.Unmarshal([]byte(trimmed), &items); err != nil || len(items) == 0 {
+	if !strings.HasPrefix(trimmed, "[") || json.Unmarshal([]byte(trimmed), &items) != nil || len(items) == 0 {
 		return raw
 	}
+
 	var b strings.Builder
 	written := 0
 	for _, it := range items {
-		title := strings.Join(strings.Fields(strings.TrimSpace(it.Title)), " ")
-		body := strings.Join(strings.Fields(strings.TrimSpace(it.Content)), " ")
-		if body == "" {
-			body = strings.Join(strings.Fields(strings.TrimSpace(it.Snippet)), " ")
-		}
-		link := strings.TrimSpace(it.Link)
-		if link == "" {
-			link = strings.TrimSpace(it.URL)
-		}
+		title := strings.Join(strings.Fields(it.Title), " ")
+		body := strings.Join(strings.Fields(cmp.Or(strings.TrimSpace(it.Content), strings.TrimSpace(it.Snippet))), " ")
+		link := cmp.Or(strings.TrimSpace(it.Link), strings.TrimSpace(it.URL))
 		if title == "" && body == "" {
 			continue
 		}
 		written++
-		var meta []string
-		src := strings.TrimSpace(it.Media)
-		if src == "" {
-			src = strings.TrimSpace(it.Source)
-		}
-		if src != "" {
-			meta = append(meta, src)
-		}
-		dt := strings.TrimSpace(it.PublishDate)
-		if dt == "" {
-			dt = strings.TrimSpace(it.Date)
-		}
-		if dt != "" {
-			meta = append(meta, dt)
-		}
+		meta := slices.DeleteFunc([]string{
+			cmp.Or(strings.TrimSpace(it.Media), strings.TrimSpace(it.Source)),
+			cmp.Or(strings.TrimSpace(it.PublishDate), strings.TrimSpace(it.Date)),
+		}, func(s string) bool { return s == "" })
 		fmt.Fprintf(&b, "%d. %s", written, title)
 		if len(meta) > 0 {
 			fmt.Fprintf(&b, " (%s)", strings.Join(meta, " | "))
 		}
 		b.WriteByte('\n')
 		if body != "" {
-			b.WriteString(clipRunes(body, 280))
-			b.WriteByte('\n')
+			b.WriteString(util.ClipRunes(body, 280) + "\n")
 		}
 		if link != "" && !isOpaqueSearchRedirect(link) && len(link) <= 180 {
-			b.WriteString(link)
-			b.WriteByte('\n')
+			b.WriteString(link + "\n")
 		}
 	}
 	if written == 0 {
@@ -526,11 +404,8 @@ func compactMCPSearchOutput(serverName, remoteName, raw string) string {
 }
 
 func isOpaqueSearchRedirect(u string) bool {
-	low := strings.ToLower(strings.TrimSpace(u))
-	return strings.Contains(low, "google.com/goto?") ||
-		strings.Contains(low, "google.com/url?") ||
-		strings.Contains(low, "baidu.com/link?url=") ||
-		strings.Contains(low, "bing.com/ck/a?")
+	return util.ContainsAny(strings.ToLower(strings.TrimSpace(u)),
+		"google.com/goto?", "google.com/url?", "baidu.com/link?url=", "bing.com/ck/a?")
 }
 
 func (b *MCPBridge) connect(ctx context.Context, scfg config.MCPServerConfig) (*mcp.ClientSession, error) {
@@ -551,29 +426,22 @@ func (b *MCPBridge) connect(ctx context.Context, scfg config.MCPServerConfig) (*
 		if strings.TrimSpace(scfg.URL) == "" {
 			return nil, fmt.Errorf("mcp: http server %q missing url", scfg.Name)
 		}
-		baseRT := http.RoundTripper(b.transport)
-		if baseRT == nil {
-			baseRT = http.DefaultTransport
+		var baseRT http.RoundTripper = http.DefaultTransport
+		if b.transport != nil {
+			baseRT = b.transport
 		}
 		httpCli := &http.Client{
-			Transport: &headerRoundTripper{
-				base:    baseRT,
-				headers: scfg.Headers,
-			},
-			Timeout: time.Duration(max(scfg.TimeoutSec, 30)) * time.Second,
+			Transport: &headerRoundTripper{base: baseRT, headers: scfg.Headers},
+			Timeout:   time.Duration(max(scfg.TimeoutSec, 30)) * time.Second,
 		}
-		return cli.Connect(ctx, &mcp.StreamableClientTransport{
-			Endpoint:             scfg.URL,
-			HTTPClient:           httpCli,
-			DisableStandaloneSSE: true,
-		}, nil)
+		return cli.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: scfg.URL, HTTPClient: httpCli, DisableStandaloneSSE: true}, nil)
 
 	default:
 		return nil, fmt.Errorf("mcp: unsupported transport %q", scfg.Transport)
 	}
 }
 
-// Probe tests connectivity and tool listing for each configured MCP server concurrently (for `fatfish check`).
+// Probe tests connectivity and tool listing for each configured MCP server concurrently.
 func (b *MCPBridge) Probe(ctx context.Context, servers []config.MCPServerConfig) map[string]error {
 	results := make(map[string]error, len(servers))
 	var resMu sync.Mutex
@@ -583,17 +451,16 @@ func (b *MCPBridge) Probe(ctx context.Context, servers []config.MCPServerConfig)
 		if strings.TrimSpace(scfg.Name) == "" {
 			continue
 		}
-		cfg := scfg
 		g.Go(func() error {
 			pctx, cancel := context.WithTimeout(gctx, 8*time.Second)
 			defer cancel()
-			sess, err := b.connect(pctx, cfg)
+			sess, err := b.connect(pctx, scfg)
 			if err == nil {
 				_, err = sess.ListTools(pctx, &mcp.ListToolsParams{})
 				_ = sess.Close()
 			}
 			resMu.Lock()
-			results[cfg.Name] = err
+			results[scfg.Name] = err
 			resMu.Unlock()
 			return nil
 		})
@@ -609,7 +476,7 @@ func (b *MCPBridge) Close() {
 	for _, conn := range b.servers {
 		conn.mu.Lock()
 		if conn.session != nil {
-			conn.session.detach()
+			conn.session.releaseOrDetach(true)
 			conn.session = nil
 		}
 		conn.mu.Unlock()
@@ -630,13 +497,10 @@ func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 }
 
 func sanitizeToolPart(s string) string {
-	var b strings.Builder
-	for _, r := range s {
+	return strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('_')
+			return r
 		}
-	}
-	return b.String()
+		return '_'
+	}, s)
 }
