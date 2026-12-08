@@ -42,31 +42,28 @@ func NewFlatF16Index(dim int, docCenteringAlpha float32) *FlatF16Index {
 	return &FlatF16Index{dim: dim, alpha: docCenteringAlpha, pos: make(map[string]int)}
 }
 func (idx *FlatF16Index) slot(s int) []uint16 { return idx.data[s*idx.dim : (s+1)*idx.dim] }
+func (idx *FlatF16Index) withLock(fn func())  { idx.mu.Lock(); defer idx.mu.Unlock(); fn() }
 func (idx *FlatF16Index) Len() int            { idx.mu.RLock(); defer idx.mu.RUnlock(); return len(idx.ids) }
-
 func (idx *FlatF16Index) Reserve(n int) {
-	if n <= 0 {
-		return
-	}
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	if extra := n - len(idx.ids); extra > 0 {
-		idx.ids, idx.data = slices.Grow(idx.ids, extra), slices.Grow(idx.data, extra*idx.dim)
-	}
-	if len(idx.pos) == 0 {
-		idx.pos = make(map[string]int, n)
+	if n > 0 {
+		idx.withLock(func() {
+			if extra := n - len(idx.ids); extra > 0 {
+				idx.ids, idx.data = slices.Grow(idx.ids, extra), slices.Grow(idx.data, extra*idx.dim)
+			}
+			if len(idx.pos) == 0 {
+				idx.pos = make(map[string]int, n)
+			}
+		})
 	}
 }
-
 func (idx *FlatF16Index) SetMean(mean []float32, alpha float32) {
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	idx.alpha, idx.mean = alpha, nil
-	if len(mean) == idx.dim {
-		idx.mean = slices.Clone(mean)
-	}
+	idx.withLock(func() {
+		idx.alpha, idx.mean = alpha, nil
+		if len(mean) == idx.dim {
+			idx.mean = slices.Clone(mean)
+		}
+	})
 }
-
 func (idx *FlatF16Index) putSlot(id string) []uint16 {
 	s, ok := idx.pos[id]
 	if !ok {
@@ -76,7 +73,6 @@ func (idx *FlatF16Index) putSlot(id string) []uint16 {
 	}
 	return idx.slot(s)
 }
-
 func (idx *FlatF16Index) putF32(id string, v, buf []float32) {
 	copy(buf, v)
 	if idx.alpha > 0 && len(idx.mean) == idx.dim {
@@ -109,9 +105,8 @@ func (idx *FlatF16Index) RebuildCentering(raw map[string][]float32, alpha float3
 	if len(ids) == 0 {
 		return nil
 	}
-	inv := float32(1.0 / float64(len(ids)))
 	for i := range mean {
-		mean[i] *= inv
+		mean[i] /= float32(len(ids))
 	}
 	idx.mean = mean
 	slices.Sort(ids)
@@ -122,74 +117,62 @@ func (idx *FlatF16Index) RebuildCentering(raw map[string][]float32, alpha float3
 	}
 	return slices.Clone(mean)
 }
-
 func (idx *FlatF16Index) Upsert(id string, v []float32) {
-	if len(v) != idx.dim {
-		return
+	if len(v) == idx.dim {
+		idx.withLock(func() { idx.putF32(id, v, make([]float32, idx.dim)) })
 	}
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	idx.putF32(id, v, make([]float32, idx.dim))
 }
-
 func (idx *FlatF16Index) UpsertPreencoded(id string, blob []byte) bool {
 	if len(blob) != idx.dim*2 {
 		return false
 	}
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	dst := idx.putSlot(id)
-	for i := range dst {
-		dst[i] = binary.LittleEndian.Uint16(blob[i*2:])
-	}
+	idx.withLock(func() {
+		dst := idx.putSlot(id)
+		for i := range dst {
+			dst[i] = binary.LittleEndian.Uint16(blob[i*2:])
+		}
+	})
 	return true
 }
-
 func (idx *FlatF16Index) Delete(id string) {
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	s, ok := idx.pos[id]
-	if !ok {
-		return
-	}
-	last := len(idx.ids) - 1
-	if s != last {
-		lastID := idx.ids[last]
-		idx.ids[s], idx.pos[lastID] = lastID, s
-		copy(idx.slot(s), idx.slot(last))
-	}
-	delete(idx.pos, id)
-	idx.ids[last] = ""
-	idx.ids, idx.data = idx.ids[:last], idx.data[:last*idx.dim]
+	idx.withLock(func() {
+		if s, ok := idx.pos[id]; ok {
+			last := len(idx.ids) - 1
+			if s != last {
+				idx.ids[s], idx.pos[idx.ids[last]] = idx.ids[last], s
+				copy(idx.slot(s), idx.slot(last))
+			}
+			delete(idx.pos, id)
+			idx.ids[last] = ""
+			idx.ids, idx.data = idx.ids[:last], idx.data[:last*idx.dim]
+		}
+	})
 }
-
+func readSlot[T any](idx *FlatF16Index, id string, fn func([]uint16) T) (out T, ok bool) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if s, exists := idx.pos[id]; exists {
+		return fn(idx.slot(s)), true
+	}
+	return out, false
+}
 func (idx *FlatF16Index) Vector(id string) ([]float32, bool) {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	s, ok := idx.pos[id]
-	if !ok {
-		return nil, false
-	}
-	out := make([]float32, idx.dim)
-	for i, bits := range idx.slot(s) {
-		out[i] = f16ToF32LUT[bits]
-	}
-	return out, true
+	return readSlot(idx, id, func(src []uint16) []float32 {
+		out := make([]float32, len(src))
+		for i, bits := range src {
+			out[i] = f16ToF32LUT[bits]
+		}
+		return out
+	})
 }
-
 func (idx *FlatF16Index) EncodeID(id string) ([]byte, bool) {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	s, ok := idx.pos[id]
-	if !ok {
-		return nil, false
-	}
-	src := idx.slot(s)
-	out := make([]byte, len(src)*2)
-	for i, bits := range src {
-		binary.LittleEndian.PutUint16(out[i*2:], bits)
-	}
-	return out, true
+	return readSlot(idx, id, func(src []uint16) []byte {
+		out := make([]byte, len(src)*2)
+		for i, bits := range src {
+			binary.LittleEndian.PutUint16(out[i*2:], bits)
+		}
+		return out
+	})
 }
 
 // LookupF16Batch copies float16 vectors for ids into one contiguous slab under a single RLock.
@@ -228,10 +211,8 @@ func DotF16(a, b []uint16) float32 {
 	}
 	return dot
 }
-
 func hitBetter(a, b Hit) bool { return a.Score > b.Score || (a.Score == b.Score && a.ID < b.ID) }
 func cmpHitDesc(a, b Hit) int { return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.ID, b.ID)) }
-
 func pushTopK(h []Hit, cand Hit, k int) []Hit {
 	if len(h) < k {
 		h = append(h, cand)
@@ -256,7 +237,6 @@ func pushTopK(h []Hit, cand Hit, k int) []Hit {
 	}
 	return h
 }
-
 func (idx *FlatF16Index) scanRangeTopK(qn []float32, start, end, k int, filter func(id string) bool) []Hit {
 	hp := make([]Hit, 0, k)
 	ids, data, dim := idx.ids, idx.data, idx.dim
@@ -364,8 +344,7 @@ func DecodeFloat16(b []byte) []float32 {
 
 // WeightedRRF fuses multiple ranked candidate lists via Reciprocal Rank Fusion (typical kConst = 60).
 func WeightedRRF(lists [][]Hit, weights []float32, kConst float32, topK int) []Hit {
-	kConst = cmp.Or(max(kConst, 0), float32(60))
-	scores := make(map[string]float32)
+	kConst, scores := cmp.Or(max(kConst, 0), float32(60)), make(map[string]float32)
 	for li, list := range lists {
 		w := float32(1)
 		if li < len(weights) {
@@ -413,8 +392,7 @@ func MMRRerankF16(candidates []Hit, vecs map[string][]uint16, lambda float32, to
 		if bestIdx < 0 {
 			break
 		}
-		used[bestIdx] = true
-		selected = append(selected, candidates[bestIdx])
+		used[bestIdx], selected = true, append(selected, candidates[bestIdx])
 		if vs := vecs[candidates[bestIdx].ID]; len(vs) > 0 && len(selected) < topK {
 			for i, c := range candidates {
 				if !used[i] && len(vecs[c.ID]) > 0 {

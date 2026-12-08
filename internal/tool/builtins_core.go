@@ -28,15 +28,13 @@ type (
 		Limit  int    `json:"limit,omitempty" jsonschema:"description=Max items to return (default 15, max 50)"`
 	}
 	RecallTool struct{ funcTool[RecallArgs] }
-
-	NoteArgs struct {
+	NoteArgs   struct {
 		Action  string `json:"action" jsonschema:"required,enum=save,enum=list,enum=delete,description=Operation to perform"`
 		Key     string `json:"key,omitempty" jsonschema:"description=Short unique key for save/delete"`
 		Content string `json:"content,omitempty" jsonschema:"description=Note content for save"`
 		Pinned  *bool  `json:"pinned,omitempty" jsonschema:"description=Pin into segment memory snapshot (default true)"`
 	}
-	NoteTool struct{ dynFuncTool[NoteArgs] }
-
+	NoteTool     struct{ dynFuncTool[NoteArgs] }
 	ScheduleArgs struct {
 		Action         string  `json:"action" jsonschema:"required,enum=create,enum=list,enum=cancel,description=Action to perform"`
 		Kind           string  `json:"kind,omitempty" jsonschema:"enum=once,enum=cron,enum=price_alert,description=Task kind: once (one-shot reminder), cron (recurring schedule), or price_alert (zero-LLM market price/change trigger)"`
@@ -50,20 +48,17 @@ type (
 		Prompt         string  `json:"prompt,omitempty" jsonschema:"description=Reminder prompt or alert note to trigger in this channel"`
 		ID             int64   `json:"id,omitempty" jsonschema:"description=Schedule or price_alert ID for cancel (set kind=price_alert to cancel a price alert)"`
 	}
-	ScheduleTool struct{ dynFuncTool[ScheduleArgs] }
-
+	ScheduleTool    struct{ dynFuncTool[ScheduleArgs] }
 	SendStickerArgs struct {
 		Query  string `json:"query" jsonschema:"required,description=Desired sticker mood, caption, or visual description"`
 		PackID string `json:"pack_id,omitempty" jsonschema:"description=Optional sticker pack filter"`
 	}
 	SendStickerTool struct{ funcTool[SendStickerArgs] }
-
-	SendMediaArgs struct {
+	SendMediaArgs   struct {
 		MediaID string `json:"media_id" jsonschema:"required,description=Short channel-scoped media_id (e.g. m_0042) from this channel's history"`
 	}
 	SendMediaTool struct{ funcTool[SendMediaArgs] }
-
-	InteractArgs struct {
+	InteractArgs  struct {
 		Action        string `json:"action" jsonschema:"required,enum=poke,enum=react,enum=relay,description=Social interaction action"`
 		EmojiID       string `json:"emoji_id,omitempty" jsonschema:"description=Platform emoji ID for react"`
 		TargetChannel string `json:"target_channel,omitempty" jsonschema:"description=Target canonical channel_id for relay (admin + allowlist only)"`
@@ -101,17 +96,10 @@ func NewRecallTool(mem *memory.Service) *RecallTool {
 	return &RecallTool{newTool("recall",
 		"Search current channel history, member aliases, date ranges, episodic memories, profiles, lore, notes, and daily digests.", true,
 		func(ctx context.Context, tc ToolContext, a RecallArgs) (ToolResult, error) {
-			res, err := mem.Recall(ctx, memory.RecallOptions{
-				ChannelID: tc.ChannelID, Mode: a.Mode, Query: a.Query, Sender: a.Sender,
-				SinceMs: parseOptionalTimeMs(a.Since, false), UntilMs: parseOptionalTimeMs(a.Until, true), Limit: a.Limit,
-			})
-			if err != nil {
-				return ToolResult{}, err
-			}
-			return ToolResult{TextForLLM: res.Summary}, nil
+			res, err := mem.Recall(ctx, memory.RecallOptions{ChannelID: tc.ChannelID, Mode: a.Mode, Query: a.Query, Sender: a.Sender, SinceMs: parseOptionalTimeMs(a.Since, false), UntilMs: parseOptionalTimeMs(a.Until, true), Limit: a.Limit})
+			return ToolResult{TextForLLM: res.Summary}, err
 		})}
 }
-
 func parseOptionalTimeMs(raw string, endOfDay bool) int64 {
 	if s := strings.TrimSpace(raw); s != "" {
 		for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02T15:04:05", "2006-01-02"} {
@@ -125,7 +113,6 @@ func parseOptionalTimeMs(raw string, endOfDay bool) int64 {
 	}
 	return 0
 }
-
 func NewNoteTool(st *store.Store) *NoteTool {
 	return &NoteTool{newDynTool("note",
 		"Save, list, or delete explicit channel-scoped facts and pinned notes (max 50 per channel).",
@@ -167,7 +154,6 @@ func NewNoteTool(st *store.Store) *NoteTool {
 			}
 		})}
 }
-
 func NewScheduleTool(sc *cron.Scheduler, st *store.Store) *ScheduleTool {
 	return &ScheduleTool{newDynTool("schedule",
 		"Create, list, or cancel channel-scoped one-shot/cron reminders (with optional CN/HK/US trading-day filter) and zero-LLM market price/change alerts.",
@@ -181,15 +167,13 @@ func NewScheduleTool(sc *cron.Scheduler, st *store.Store) *ScheduleTool {
 					if err != nil {
 						return ToolResult{}, err
 					}
-					return textf("Created price alert #%d: %s (%s, market=%s) %s %g (%s)",
-						al.ID, al.DisplayName, al.Symbol, al.Market, al.Condition, al.Threshold, cooldownLabel(al.CooldownMin, "one-shot", "cooldown"))
+					return textf("Created price alert #%d: %s (%s, market=%s) %s %g (%s)", al.ID, al.DisplayName, al.Symbol, al.Market, al.Condition, al.Threshold, cooldownLabel(al.CooldownMin, "one-shot", "cooldown"))
 				}
 				item, err := sc.CreateScheduleWithMarket(ctx, tc.ChannelID, tc.SenderID, a.Kind, a.CronExpr, a.RunAt, a.Prompt, a.MarketDaysOnly)
 				if err != nil {
 					return ToolResult{}, err
 				}
-				return textf("Created schedule #%d (%s%s), next run: %s",
-					item.ID, item.Kind, optPrefixed(item.MarketDaysOnly, ", market_days_only="), item.NextRunAt.Format(time.RFC3339))
+				return textf("Created schedule #%d (%s%s), next run: %s", item.ID, item.Kind, optPrefixed(item.MarketDaysOnly, ", market_days_only="), item.NextRunAt.Format(time.RFC3339))
 			case "list":
 				list, err := st.ListSchedules(ctx, tc.ChannelID, true)
 				if err != nil {
@@ -201,12 +185,10 @@ func NewScheduleTool(sc *cron.Scheduler, st *store.Store) *ScheduleTool {
 				}
 				lines := make([]string, 0, len(list)+len(alerts))
 				for _, item := range list {
-					lines = append(lines, fmt.Sprintf("schedule #%d [%s %s%s] next=%s creator=%s prompt=%q",
-						item.ID, item.Kind, item.CronExpr, optPrefixed(item.MarketDaysOnly, " mkt="), item.NextRunAt.Format("2006-01-02 15:04"), item.CreatorID, item.Prompt))
+					lines = append(lines, fmt.Sprintf("schedule #%d [%s %s%s] next=%s creator=%s prompt=%q", item.ID, item.Kind, item.CronExpr, optPrefixed(item.MarketDaysOnly, " mkt="), item.NextRunAt.Format("2006-01-02 15:04"), item.CreatorID, item.Prompt))
 				}
 				for _, al := range alerts {
-					lines = append(lines, fmt.Sprintf("price_alert #%d [%s (%s) %s %g %s] creator=%s prompt=%q",
-						al.ID, al.DisplayName, al.Symbol, al.Condition, al.Threshold, cooldownLabel(al.CooldownMin, "once", "cd"), al.CreatorID, al.Prompt))
+					lines = append(lines, fmt.Sprintf("price_alert #%d [%s (%s) %s %g %s] creator=%s prompt=%q", al.ID, al.DisplayName, al.Symbol, al.Condition, al.Threshold, cooldownLabel(al.CooldownMin, "once", "cd"), al.CreatorID, al.Prompt))
 				}
 				return ToolResult{TextForLLM: strings.Join(lines, "\n")}, nil
 			case "cancel":
@@ -230,7 +212,6 @@ func NewScheduleTool(sc *cron.Scheduler, st *store.Store) *ScheduleTool {
 			}
 		})}
 }
-
 func NewSendStickerTool(eng *sticker.Engine, st *store.Store) *SendStickerTool {
 	return &SendStickerTool{newTool("send_sticker",
 		"Explicitly search and send a matching sticker image from the indexed sticker pack.", false,
@@ -253,7 +234,6 @@ func NewSendStickerTool(eng *sticker.Engine, st *store.Store) *SendStickerTool {
 			}, nil
 		})}
 }
-
 func NewSendMediaTool(st *store.Store) *SendMediaTool {
 	return &SendMediaTool{newTool("send_media",
 		"Re-send a previously visible image from the current channel using its short media_id.", false,
@@ -272,7 +252,6 @@ func NewSendMediaTool(st *store.Store) *SendMediaTool {
 			}, nil
 		})}
 }
-
 func (t *InteractTool) canRelay(target string) bool {
 	if allow := t.allowRelays.Load(); allow != nil {
 		_, ok := (*allow)[target]
@@ -280,7 +259,6 @@ func (t *InteractTool) canRelay(target string) bool {
 	}
 	return false
 }
-
 func NewInteractTool(tr transport.Transport, allowRelayChannels []string) *InteractTool {
 	t := &InteractTool{}
 	t.UpdateAllowRelayChannels(allowRelayChannels)
@@ -323,7 +301,6 @@ func NewInteractTool(tr transport.Transport, allowRelayChannels []string) *Inter
 		})
 	return t
 }
-
 func (t *InteractTool) UpdateAllowRelayChannels(channels []string) {
 	allow := make(map[string]struct{}, len(channels))
 	for _, c := range channels {

@@ -79,8 +79,7 @@ type (
 		bytes []byte
 		hash  string
 	}
-	// Registry maintains a lexicographically sorted, frozen set of OpenAI function tool declarations
-	// so the serialized [tools] prefix remains 100% byte-identical across turns.
+	// Registry maintains a lexicographically sorted, frozen set of OpenAI function tool declarations.
 	Registry struct {
 		mu        sync.RWMutex
 		entries   map[string]Entry
@@ -103,11 +102,9 @@ func newDynTool[Args any](name, desc string, roArgs func(Args) bool, exec func(c
 	return dynFuncTool[Args]{funcTool: funcTool[Args]{name: name, desc: desc, exec: exec}, roArgs: roArgs}
 }
 func (d dynFuncTool[Args]) ReadOnlyArgs(args Args) bool { return d.roArgs(args) }
-
 func NewRegistry(defaultTimeout time.Duration) *Registry {
 	return &Registry{entries: make(map[string]Entry), defaultTO: cmp.Or(max(defaultTimeout, 0), 30*time.Second), stats: make(map[string]*Stat)}
 }
-
 func unmarshalArgs[Args any](rawArgs json.RawMessage) (args Args, err error) {
 	if len(rawArgs) > 0 && string(rawArgs) != "null" && string(rawArgs) != "{}" {
 		err = json.Unmarshal(rawArgs, &args)
@@ -140,11 +137,9 @@ func Register[Args any](r *Registry, t Tool[Args]) error {
 		},
 	})
 }
-
 func RegisterFunc[Args any](r *Registry, name, desc string, readOnly bool, exec func(context.Context, ToolContext, Args) (ToolResult, error)) error {
 	return Register[Args](r, newTool(name, desc, readOnly, exec))
 }
-
 func (r *Registry) RegisterRaw(e Entry) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -157,15 +152,14 @@ func (r *Registry) RegisterRaw(e Entry) error {
 	if len(e.Parameters) == 0 {
 		e.Parameters = emptyObjectSchema
 	}
-	cleaned, err := StripSchemaMeta(e.Parameters)
-	if err != nil {
+	if cleaned, err := StripSchemaMeta(e.Parameters); err != nil {
 		return fmt.Errorf("tool: normalize schema for %s: %w", e.Name, err)
+	} else {
+		e.Parameters = cleaned
 	}
-	e.Parameters = cleaned
 	r.entries[e.Name], r.stats[e.Name] = e, &Stat{Name: e.Name}
 	return nil
 }
-
 func (r *Registry) HasToolContaining(sub string) bool {
 	if sub = strings.ToLower(strings.TrimSpace(sub)); sub == "" {
 		return false
@@ -197,7 +191,6 @@ func (r *Registry) Freeze() {
 	sum := sha256.Sum256(raw)
 	r.frozen.Store(&frozenState{defs: defs, bytes: raw, hash: hex.EncodeToString(sum[:])})
 }
-
 func (r *Registry) ensureFrozen() *frozenState {
 	if fs := r.frozen.Load(); fs != nil {
 		return fs
@@ -257,7 +250,6 @@ func (r *Registry) Execute(ctx context.Context, tc ToolContext, name, rawArgs st
 	r.mu.Unlock()
 	return res, err
 }
-
 func (r *Registry) Stats() []Stat {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -271,11 +263,11 @@ func (r *Registry) Stats() []Stat {
 
 // FlattenedSchema generates a completely inlined JSON Schema with zero $ref/$defs and no $schema/$id.
 func FlattenedSchema(v any) (json.RawMessage, error) {
-	raw, err := json.Marshal((&jsonschema.Reflector{DoNotReference: true, ExpandedStruct: true, AllowAdditionalProperties: false}).Reflect(v))
-	if err != nil {
+	if raw, err := json.Marshal((&jsonschema.Reflector{DoNotReference: true, ExpandedStruct: true, AllowAdditionalProperties: false}).Reflect(v)); err != nil {
 		return nil, err
+	} else {
+		return StripSchemaMeta(raw)
 	}
-	return StripSchemaMeta(raw)
 }
 
 // StripSchemaMeta inlines local $defs/definitions references and removes $schema, $id, $defs, and definitions keys.
@@ -296,16 +288,15 @@ func StripSchemaMeta(raw json.RawMessage) (json.RawMessage, error) {
 	if len(defs) > 0 {
 		m, _ = inlineSchemaRefs(m, defs, 0).(map[string]any)
 	}
-	if _, ok := m["type"]; !ok {
+	if m["type"] == nil {
 		m["type"] = "object"
 	}
-	if _, ok := m["properties"]; !ok {
+	if m["properties"] == nil {
 		m["properties"] = map[string]any{}
 	}
 	out, err := json.Marshal(m)
 	return json.RawMessage(out), err
 }
-
 func inlineSchemaRefs(v any, defs map[string]any, depth int) any {
 	if depth > 8 {
 		return map[string]any{"type": "object"}
@@ -313,12 +304,8 @@ func inlineSchemaRefs(v any, defs map[string]any, depth int) any {
 	switch x := v.(type) {
 	case map[string]any:
 		if ref, ok := x["$ref"].(string); ok {
-			for _, prefix := range []string{"#/$defs/", "#/definitions/"} {
-				if name, found := strings.CutPrefix(ref, prefix); found {
-					if target, exists := defs[name]; exists {
-						return inlineSchemaRefs(target, defs, depth+1)
-					}
-				}
+			if name := strings.TrimPrefix(strings.TrimPrefix(ref, "#/$defs/"), "#/definitions/"); name != ref && defs[name] != nil {
+				return inlineSchemaRefs(defs[name], defs, depth+1)
 			}
 		}
 		out := make(map[string]any, len(x))

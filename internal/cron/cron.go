@@ -58,10 +58,7 @@ type (
 	}
 )
 
-var (
-	cronParser          = robfigcron.NewParser(robfigcron.Minute | robfigcron.Hour | robfigcron.Dom | robfigcron.Month | robfigcron.Dow)
-	flexibleTimeLayouts = []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02T15:04:05", "2006-01-02T15:04"}
-)
+var cronParser = robfigcron.NewParser(robfigcron.Minute | robfigcron.Hour | robfigcron.Dom | robfigcron.Month | robfigcron.Dow)
 
 func posOr(v, fallback int) int                { return cmp.Or(max(v, 0), fallback) }
 func rlockGet[T any](mu *sync.RWMutex, p *T) T { mu.RLock(); defer mu.RUnlock(); return *p }
@@ -118,7 +115,6 @@ func (s *Scheduler) ValidateCron(expr string) (robfigcron.Schedule, error) {
 	}
 	return sched, nil
 }
-
 func (s *Scheduler) CreateSchedule(ctx context.Context, ch model.ChannelID, creatorID, kind, cronExpr, runAtRFC3339, prompt string) (*model.Schedule, error) {
 	return s.CreateScheduleWithMarket(ctx, ch, creatorID, kind, cronExpr, runAtRFC3339, prompt, "")
 }
@@ -142,14 +138,13 @@ func (s *Scheduler) CreateScheduleWithMarket(ctx context.Context, ch model.Chann
 		if strings.TrimSpace(runAtRFC3339) == "" {
 			return nil, errors.New("cron: run_at is required for once schedule")
 		}
-		t, err := parseFlexibleTime(runAtRFC3339, loc)
-		if err != nil {
+		if t, err := parseFlexibleTime(runAtRFC3339, loc); err != nil {
 			return nil, fmt.Errorf("cron: invalid run_at %q: %w", runAtRFC3339, err)
-		}
-		if t.Before(time.Now().Add(-10 * time.Second)) {
+		} else if t.Before(time.Now().Add(-10 * time.Second)) {
 			return nil, errors.New("cron: run_at must be in the future")
+		} else {
+			nextRun, cronExpr = t, ""
 		}
-		nextRun, cronExpr = t, ""
 	case "cron":
 		sched, err := s.ValidateCron(cronExpr)
 		if err != nil {
@@ -180,7 +175,6 @@ func (s *Scheduler) Start(ctx context.Context) {
 		travelBoot.Stop()
 		distillRetryTimer.Stop()
 	}()
-
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	spawn := func(busy *atomic.Bool, fn func()) {
@@ -271,21 +265,16 @@ func (s *Scheduler) backfillEmbeddings(ctx context.Context) {
 		}
 	}
 }
-
-func (s *Scheduler) allowedChannels(ctx context.Context) []model.ChannelID {
-	chs, err := s.store.ListChannels(ctx)
-	if err != nil {
-		return nil
-	}
-	out := make([]model.ChannelID, 0, len(chs))
-	for _, c := range chs {
-		if s.channelAllowed(c.ChannelID) {
-			out = append(out, c.ChannelID)
+func (s *Scheduler) allowedChannels(ctx context.Context) (out []model.ChannelID) {
+	if chs, err := s.store.ListChannels(ctx); err == nil {
+		for _, c := range chs {
+			if s.channelAllowed(c.ChannelID) {
+				out = append(out, c.ChannelID)
+			}
 		}
 	}
 	return out
 }
-
 func (s *Scheduler) runIncrementalDistill(ctx context.Context) bool {
 	if s.memHooks == nil {
 		return false
@@ -315,12 +304,10 @@ func (s *Scheduler) runIncrementalDistill(ctx context.Context) bool {
 			break
 		}
 		n, err := s.memHooks.DistillIncremental(ctx, chID)
-		total += n
-		if err != nil {
-			if errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
-				s.log.Warn("stopping hourly incremental distill: distill capacity/circuit unavailable", "channel", chID, "err", err)
-				return true
-			}
+		if total += n; errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
+			s.log.Warn("stopping hourly incremental distill: distill capacity/circuit unavailable", "channel", chID, "err", err)
+			return true
+		} else if err != nil {
 			s.log.Warn("incremental distill failed", "channel", chID, "err", err)
 		}
 	}
@@ -329,7 +316,6 @@ func (s *Scheduler) runIncrementalDistill(ctx context.Context) bool {
 	}
 	return false
 }
-
 func (s *Scheduler) digestTargetDay(now time.Time) (time.Time, string, bool) {
 	local := now.In(s.location())
 	if local.Hour() == 0 && local.Minute() < 15 {
@@ -339,7 +325,6 @@ func (s *Scheduler) digestTargetDay(now time.Time) (time.Time, string, bool) {
 	dayKey := yesterday.Format("2006-01-02")
 	return yesterday, dayKey, rlockGet(&s.mu, &s.lastDigestDayKey) != dayKey
 }
-
 func (s *Scheduler) maybeRunDailyDigests(ctx context.Context, now time.Time) {
 	yesterday, dayKey, pending := s.digestTargetDay(now)
 	if !pending {
@@ -370,7 +355,6 @@ func (s *Scheduler) maybeRunDailyDigests(ctx context.Context, now time.Time) {
 		s.log.Info("generated daily digests", "day", dayKey, "channels", n)
 	}
 }
-
 func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 	s.mu.RLock()
 	checkedAt, nextWake := s.nextSchedChecked, s.nextSchedWake
@@ -387,26 +371,22 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 	for _, sc := range due {
 		nextRun, enabled := sc.NextRunAt, false
 		if sc.Kind != "once" {
-			sched, err := cronParser.Parse(sc.CronExpr)
-			if err != nil {
+			if sched, err := cronParser.Parse(sc.CronExpr); err != nil {
 				_ = s.store.UpdateScheduleNextRun(ctx, sc.ID, nextRun, false)
 				continue
+			} else {
+				nextRun, enabled = sched.Next(now.In(loc)), true
 			}
-			nextRun, enabled = sched.Next(now.In(loc)), true
 		}
 		_ = s.store.UpdateScheduleNextRun(ctx, sc.ID, nextRun, enabled)
 		if s.dispatcher != nil && s.channelAllowed(sc.ChannelID) && (sc.MarketDaysOnly == "" || IsTradingDay(sc.MarketDaysOnly, now)) {
-			s.dispatcher.DispatchSystem(model.SystemTriggerEvent{
-				ChannelID: sc.ChannelID, ScheduleID: sc.ID, Kind: "schedule",
-				Prompt: sc.Prompt, CreatorID: sc.CreatorID, CreatedAt: now,
-			})
+			s.dispatcher.DispatchSystem(model.SystemTriggerEvent{ChannelID: sc.ChannelID, ScheduleID: sc.ID, Kind: "schedule", Prompt: sc.Prompt, CreatorID: sc.CreatorID, CreatedAt: now})
 		}
 	}
 	if nextAt, err := s.store.NextEnabledScheduleAt(ctx); err == nil {
 		s.withLock(func() { s.nextSchedWake, s.nextSchedChecked = nextAt, now })
 	}
 }
-
 func (s *Scheduler) runMaintenance(ctx context.Context, now time.Time) {
 	if n, err := s.store.PruneExpiredMedia(ctx, now); err == nil && n > 0 {
 		s.log.Info("pruned expired media assets", "count", n)
@@ -457,12 +437,11 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 	if totalMsgs < 10 || len(allLines) < 8 {
 		return nil, nil
 	}
-	const maxSampleLines = 200
 	sampleLines := allLines
-	if len(allLines) > maxSampleLines {
-		sampleLines = make([]string, maxSampleLines)
-		for i := range maxSampleLines {
-			sampleLines[i] = allLines[i*(len(allLines)-1)/(maxSampleLines-1)]
+	if len(allLines) > 200 {
+		sampleLines = make([]string, 200)
+		for i := range sampleLines {
+			sampleLines[i] = allLines[i*(len(allLines)-1)/199]
 		}
 	}
 	type rankItem struct {
@@ -472,20 +451,17 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 	}
 	ranks := make([]rankItem, 0, len(counts))
 	for id, c := range counts {
-		ranks = append(ranks, rankItem{ID: id, Name: names[id], Count: c})
+		ranks = append(ranks, rankItem{id, names[id], c})
 	}
 	slices.SortFunc(ranks, func(a, b rankItem) int { return cmp.Compare(b.Count, a.Count) })
 	statsBytes, _ := json.Marshal(map[string]any{"total_messages": totalMsgs, "unique_senders": len(counts), "top_speakers": ranks[:min(len(ranks), 5)]})
-
 	report := fmt.Sprintf("Daily Summary (%s): %d messages from %d participants.", dayKey, totalMsgs, len(counts))
 	var embedBlob []byte
 	if s.hub != nil {
-		if resp, err := s.hub.Chat(ctx, "fast", infer.ChatRequest{
-			Messages: []infer.ChatMessage{
-				{Role: "system", Content: "请严格使用简体中文，以简洁要点总结今天本群的核心讨论话题、精彩瞬间与重要结论（不要使用英文）。"},
-				{Role: "user", Content: strings.Join(sampleLines, "\n")},
-			},
-		}); err == nil && strings.TrimSpace(resp.Content) != "" {
+		if resp, err := s.hub.Chat(ctx, "fast", infer.ChatRequest{Messages: []infer.ChatMessage{
+			{Role: "system", Content: "请严格使用简体中文，以简洁要点总结今天本群的核心讨论话题、精彩瞬间与重要结论（不要使用英文）。"},
+			{Role: "user", Content: strings.Join(sampleLines, "\n")},
+		}}); err == nil && strings.TrimSpace(resp.Content) != "" {
 			report = strings.TrimSpace(resp.Content)
 		}
 		if embs, err := s.hub.Embed(ctx, []string{dayKey + " " + report}); err == nil && len(embs) == 1 && len(embs[0]) == s.embedDim {
@@ -499,13 +475,12 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 	}
 	return &digest, nil
 }
-
 func parseFlexibleTime(s string, loc *time.Location) (time.Time, error) {
 	s = strings.TrimSpace(s)
 	if d, err := time.ParseDuration(s); err == nil && d > 0 {
 		return time.Now().Add(d), nil
 	}
-	for _, layout := range flexibleTimeLayouts {
+	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02T15:04:05", "2006-01-02T15:04"} {
 		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
 			return t, nil
 		}

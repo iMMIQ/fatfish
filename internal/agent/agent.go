@@ -27,11 +27,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/util"
 )
 
-const (
-	maxToolIterations        = 6
-	maxToolOutputRunes       = 12000
-	maxParallelReadOnlyTools = 4
-)
+const maxToolIterations, maxToolOutputRunes, maxParallelReadOnlyTools = 6, 12000, 4
 
 var (
 	stickerMarkerRe       = regexp.MustCompile(`(?i)(?:\[{1,3}|【{1,2})\s*(?:sticker|贴纸|表情包?)\s*[:：]\s*([^\[\]】\n]{1,60}?)\s*(?:\]{1,3}|】{1,2})`)
@@ -93,7 +89,6 @@ type (
 func NewRunner(hub *infer.Hub, st *store.Store, fb *frame.Builder, reg *tool.Registry, logger *slog.Logger) *Runner {
 	return &Runner{hub: hub, store: st, frames: fb, registry: reg, log: cmp.Or(logger, slog.Default())}
 }
-
 func (r *Runner) EnableAsyncTelemetry() {
 	r.teleMu.Lock()
 	defer r.teleMu.Unlock()
@@ -107,20 +102,18 @@ func (r *Runner) EnableAsyncTelemetry() {
 		})
 	}
 }
-
 func (r *Runner) Drain(timeout time.Duration) {
 	r.teleMu.Lock()
-	shouldClose := !r.teleClosed && r.teleCh != nil
+	ch, ok := r.teleCh, !r.teleClosed && r.teleCh != nil
 	r.teleClosed = true
-	if shouldClose {
-		close(r.teleCh)
+	if ok {
+		close(ch)
 	}
 	r.teleMu.Unlock()
-	if shouldClose && !util.WaitGroupTimeout(&r.teleWG, timeout) {
+	if ok && !util.WaitGroupTimeout(&r.teleWG, timeout) {
 		r.log.Warn("agent telemetry drain timed out", "timeout", timeout)
 	}
 }
-
 func (r *Runner) enqueueTelemetry(fn func()) {
 	r.teleMu.Lock()
 	if ch := r.teleCh; ch != nil && !r.teleClosed {
@@ -134,11 +127,7 @@ func (r *Runner) enqueueTelemetry(fn func()) {
 	r.teleMu.Unlock()
 	fn()
 }
-
 func (r *Runner) cachedToolTokens() int {
-	if r.registry == nil {
-		return 0
-	}
 	h := r.registry.Hash()
 	if c := r.toolTok.Load(); c != nil && c.hash == h && h != "" {
 		return c.tok
@@ -147,18 +136,13 @@ func (r *Runner) cachedToolTokens() int {
 	r.toolTok.Store(&toolTokenCache{hash: h, tok: tok})
 	return tok
 }
-
 func (in TurnInput) chatReq(msgs []infer.ChatMessage, tools []infer.ToolDefinition) infer.ChatRequest {
-	req := infer.ChatRequest{
-		Messages: msgs, Tools: tools, ReasoningEffort: strings.TrimSpace(in.ReasoningEffort),
-		Temperature: in.Temperature, TopP: in.TopP, PresencePenalty: in.PresencePenalty, FrequencyPenalty: in.FrequencyPenalty,
-	}
+	req := infer.ChatRequest{Messages: msgs, Tools: tools, ReasoningEffort: strings.TrimSpace(in.ReasoningEffort), Temperature: in.Temperature, TopP: in.TopP, PresencePenalty: in.PresencePenalty, FrequencyPenalty: in.FrequencyPenalty}
 	if tt := strings.TrimSpace(in.ThinkingType); tt != "" {
 		req.Thinking = map[string]any{"type": tt}
 	}
 	return req
 }
-
 func (s *TurnStats) add(resp *infer.ChatResponse) {
 	s.Iterations++
 	s.ModelUsed, s.FallbackUsed = cmp.Or(resp.ModelUsed, s.ModelUsed), s.FallbackUsed || resp.FallbackUsed
@@ -188,17 +172,14 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		appendEphemeralHint(&msgs[len(msgs)-1], hint)
 	}
 	newFrames := []frame.StoredFramePayload{userFrame}
-	var directMedia []model.DirectMedia
-	tc := tool.ToolContext{
-		ChannelID: in.ChannelID, SenderID: in.SenderID, SenderName: in.SenderName, IsAdmin: in.IsAdmin,
-		TriggerMsgID: in.TriggerMsgID, Epoch: in.Epoch, SegmentID: in.Segment.ID, PokedThisTurn: &atomic.Bool{},
-	}
-
-	var finalText string
-	var stats TurnStats
-	var exhaustedTools, contentFilterRecovered, usedPrimeSearch bool
-	seenReadOnly := make(map[string]struct{})
-	maxIter := cmp.Or(max(in.MaxToolIterations, 0), maxToolIterations)
+	tc := tool.ToolContext{ChannelID: in.ChannelID, SenderID: in.SenderID, SenderName: in.SenderName, IsAdmin: in.IsAdmin, TriggerMsgID: in.TriggerMsgID, Epoch: in.Epoch, SegmentID: in.Segment.ID, PokedThisTurn: &atomic.Bool{}}
+	var (
+		directMedia                                             []model.DirectMedia
+		finalText                                               string
+		stats                                                   TurnStats
+		exhaustedTools, contentFilterRecovered, usedPrimeSearch bool
+	)
+	seenReadOnly, maxIter := make(map[string]struct{}), cmp.Or(max(in.MaxToolIterations, 0), maxToolIterations)
 
 	for iter := 1; iter <= maxIter; iter++ {
 		iterPrefixHash := assembled.PrefixHash
@@ -207,8 +188,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			h.Write([]byte(assembled.PrefixHash))
 			for _, nf := range newFrames[:len(newFrames)-1] {
 				pb, _ := json.Marshal(nf)
-				h.Write([]byte{0})
-				h.Write(pb)
+				h.Write(append([]byte{0}, pb...))
 			}
 			iterPrefixHash = hex.EncodeToString(h.Sum(nil))
 		}
@@ -295,11 +275,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		}
 		newFrames = append(newFrames, frame.StoredFramePayload{Role: "assistant", Text: assistantText})
 	}
-	return &TurnOutput{
-		Text: cleanText, DirectMedia: directMedia, StickerIntent: stickerIntent,
-		Skipped: skipped, ContentFilterRecovered: contentFilterRecovered,
-		NewFrames: newFrames, TrimUpToIndex: assembled.TrimUpToIndex, Stats: stats,
-	}, nil
+	return &TurnOutput{Text: cleanText, DirectMedia: directMedia, StickerIntent: stickerIntent, Skipped: skipped, ContentFilterRecovered: contentFilterRecovered, NewFrames: newFrames, TrimUpToIndex: assembled.TrimUpToIndex, Stats: stats}, nil
 }
 
 // recoverContentFilter self-heals content filter rejections (e.g. Zhipu 1301):
@@ -348,15 +324,13 @@ func (r *Runner) recordTelemetry(in TurnInput, assembled *frame.AssembleResult, 
 		metricModelKey = r.hub.ModelKey("primary_fallback")
 	}
 	if resp.Usage.PromptTokens > 0 && resp.Usage.CachedTokens == 0 {
-		switch {
-		case resp.FallbackUsed:
+		missReason = "cold"
+		if resp.FallbackUsed {
 			missReason = "fallback"
-		case !assembled.HadHistory && iter == 1:
+		} else if iter == 1 && !assembled.HadHistory {
 			missReason = "new_segment"
-		case assembled.Trimmed && iter == 1:
+		} else if iter == 1 && assembled.Trimmed {
 			missReason = "trimmed"
-		default:
-			missReason = "cold"
 		}
 	}
 	if iter == 1 && missReason != "" {
@@ -366,11 +340,7 @@ func (r *Runner) recordTelemetry(in TurnInput, assembled *frame.AssembleResult, 
 	if r.store == nil && !recordCal {
 		return
 	}
-	metric := model.KVMetric{
-		ChannelID: in.ChannelID, SegmentID: in.Segment.ID, ModelID: metricModelKey, Attempt: iter,
-		PromptTokens: resp.Usage.PromptTokens, CachedTokens: resp.Usage.CachedTokens, CompletionTokens: resp.Usage.CompletionTokens,
-		PrefixHash: prefixHash, MissReason: missReason, LatencyMs: resp.LatencyMs, CreatedAt: time.Now(),
-	}
+	metric := model.KVMetric{ChannelID: in.ChannelID, SegmentID: in.Segment.ID, ModelID: metricModelKey, Attempt: iter, PromptTokens: resp.Usage.PromptTokens, CachedTokens: resp.Usage.CachedTokens, CompletionTokens: resp.Usage.CompletionTokens, PrefixHash: prefixHash, MissReason: missReason, LatencyMs: resp.LatencyMs, CreatedAt: time.Now()}
 	r.enqueueTelemetry(func() {
 		tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -420,7 +390,6 @@ func (r *Runner) executeSingleCall(ctx context.Context, tc tool.ToolContext, c i
 	if err != nil {
 		res = tool.ToolResult{TextForLLM: fmt.Sprintf("tool %s error: %v", c.Function.Name, err), SoftError: err.Error()}
 	}
-	// Fall back to built-in web_search when MCP web_search_prime errors or returns empty payload.
 	if isPrimeSearch(c.Function.Name) && (res.SoftError != "" || isEmptySearchPayload(res.TextForLLM)) && ctx.Err() == nil {
 		if _, ok := r.registry.Lookup("web_search"); ok {
 			args := parseToolArgs(c.Function.Arguments)
@@ -518,8 +487,15 @@ func canonicalToolCallKey(name, rawArgs string) string {
 	trimmed := strings.TrimSpace(rawArgs)
 	if args := parseToolArgs(trimmed); args != nil {
 		if util.ContainsAny(strings.ToLower(name), "web_reader", "webreader") {
-			if norm := normalizeDedupURL(strArg(args, "url")); norm != "" {
-				return name + "\x00url:" + norm
+			if raw := strArg(args, "url"); raw != "" {
+				if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+					u.Scheme, u.Host, u.Fragment = strings.ToLower(u.Scheme), strings.ToLower(u.Host), ""
+					if u.Path != "/" {
+						u.Path = strings.TrimRight(u.Path, "/")
+					}
+					return name + "\x00url:" + u.String()
+				}
+				return name + "\x00url:" + strings.TrimRight(raw, "/")
 			}
 		}
 		if b, err := json.Marshal(args); err == nil {
@@ -527,18 +503,6 @@ func canonicalToolCallKey(name, rawArgs string) string {
 		}
 	}
 	return name + "\x00" + trimmed
-}
-func normalizeDedupURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	u, err := url.Parse(raw)
-	if raw == "" || err != nil || u.Scheme == "" || u.Host == "" {
-		return strings.TrimRight(raw, "/")
-	}
-	u.Scheme, u.Host, u.Fragment = strings.ToLower(u.Scheme), strings.ToLower(u.Host), ""
-	if u.Path != "/" {
-		u.Path = strings.TrimRight(u.Path, "/")
-	}
-	return u.String()
 }
 func isGeneralWebSearchCall(name, rawArgs string) bool {
 	return name == "web_search" && slices.Contains([]string{"", "bing", "baidu"}, strings.ToLower(strArg(parseToolArgs(rawArgs), "engine")))

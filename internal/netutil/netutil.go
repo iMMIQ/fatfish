@@ -83,7 +83,6 @@ func IsBlockedAddr(addr netip.Addr) bool {
 	return u.IsPrivate() || u.IsLoopback() || u.IsLinkLocalUnicast() || u.IsLinkLocalMulticast() || u.IsMulticast() || u.IsUnspecified() ||
 		slices.ContainsFunc(extraBlockedPrefixes, func(p netip.Prefix) bool { return p.Contains(u) })
 }
-
 func parseAllowlist(entries []string) *hostAllowlist {
 	al := &hostAllowlist{addrs: make(map[netip.Addr]struct{}), hosts: make(map[string]struct{})}
 	for _, raw := range entries {
@@ -99,40 +98,31 @@ func parseAllowlist(entries []string) *hostAllowlist {
 	}
 	return al
 }
-
 func (a *hostAllowlist) allowsAddr(addr netip.Addr) bool {
 	u := addr.Unmap()
 	_, ok := a.addrs[u]
 	return ok || slices.ContainsFunc(a.prefixes, func(p netip.Prefix) bool { return p.Contains(u) })
 }
-
 func safeDialer(timeout time.Duration, al *hostAllowlist) *net.Dialer {
-	return &net.Dialer{
-		Timeout: cmp.Or(max(timeout, 0), 15*time.Second), KeepAlive: 30 * time.Second,
-		Control: func(_, address string, _ syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				return fmt.Errorf("%w: invalid address %q", ErrBlockedIP, address)
-			}
-			if addr, err := netip.ParseAddr(host); err != nil {
-				return fmt.Errorf("%w: unparseable IP %q", ErrBlockedIP, host)
-			} else if IsBlockedAddr(addr) && !al.allowsAddr(addr) {
-				return fmt.Errorf("%w: %s", ErrBlockedIP, addr)
-			}
-			return nil
-		},
-	}
+	return &net.Dialer{Timeout: cmp.Or(max(timeout, 0), 15*time.Second), KeepAlive: 30 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return fmt.Errorf("%w: invalid address %q", ErrBlockedIP, address)
+		}
+		if addr, err := netip.ParseAddr(host); err != nil {
+			return fmt.Errorf("%w: unparseable IP %q", ErrBlockedIP, host)
+		} else if IsBlockedAddr(addr) && !al.allowsAddr(addr) {
+			return fmt.Errorf("%w: %s", ErrBlockedIP, addr)
+		}
+		return nil
+	}}
 }
-
-// SafeDialer returns a net.Dialer whose Control hook validates the resolved IP before connect().
 func SafeDialer(timeout time.Duration, allowHosts []string) *net.Dialer {
 	return safeDialer(timeout, parseAllowlist(allowHosts))
 }
-
 func baseTransport(dial func(context.Context, string, string) (net.Conn, error)) *http.Transport {
 	return &http.Transport{DialContext: dial, ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 16, IdleConnTimeout: 60 * time.Second, TLSHandshakeTimeout: 10 * time.Second, ExpectContinueTimeout: time.Second}
 }
-
 func newSafeTransport(dialTimeout time.Duration, allowHosts []string) *http.Transport {
 	al := parseAllowlist(allowHosts)
 	sd, pd := safeDialer(dialTimeout, al), &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
@@ -195,17 +185,13 @@ func NewSafeHTTPClient(opts SafeClientOptions) *http.Client {
 	if ua, lim := strings.TrimSpace(opts.UserAgent), NewRateLimiter(opts.RateLimitPerSec, opts.RateBurst); ua != "" || lim != nil {
 		rt = &clientRoundTripper{base: tr, userAgent: ua, limiter: lim}
 	}
-	return &http.Client{
-		Transport: rt, Timeout: opts.Timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 6 {
-				return errors.New("netutil: too many redirects")
-			}
-			return ValidateURL(req.URL.String())
-		},
-	}
+	return &http.Client{Transport: rt, Timeout: opts.Timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 6 {
+			return errors.New("netutil: too many redirects")
+		}
+		return ValidateURL(req.URL.String())
+	}}
 }
-
 func (c *clientRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := c.limiter.Wait(req.Context()); err != nil {
 		return nil, err
@@ -216,7 +202,6 @@ func (c *clientRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	}
 	return c.base.RoundTrip(req)
 }
-
 func NewClientBox(opts SafeClientOptions) *ClientBox {
 	b := &ClientBox{baseOpts: opts}
 	b.cur.Store(NewSafeHTTPClient(opts))
@@ -228,17 +213,12 @@ func (b *ClientBox) UpdateAllowHosts(allowHosts []string) {
 	opts.AllowHosts = slices.Clone(allowHosts)
 	b.cur.Store(NewSafeHTTPClient(opts))
 }
-
-// ValidateURL performs pre-flight scheme validation.
 func ValidateURL(rawURL string) error {
-	u, err := url.Parse(rawURL)
-	if err != nil {
+	if u, err := url.Parse(rawURL); err != nil {
 		return fmt.Errorf("netutil: invalid url: %w", err)
-	}
-	if s := strings.ToLower(u.Scheme); s != "http" && s != "https" {
+	} else if s := strings.ToLower(u.Scheme); s != "http" && s != "https" {
 		return fmt.Errorf("%w: %q", ErrInvalidScheme, u.Scheme)
-	}
-	if u.Hostname() == "" {
+	} else if u.Hostname() == "" {
 		return errors.New("netutil: missing hostname")
 	}
 	return nil
@@ -278,10 +258,7 @@ func FetchLimited(ctx context.Context, client *http.Client, rawURL string, maxBy
 	}
 	return data, ct, resp.StatusCode, nil
 }
-
-// FetchJSON fetches rawURL via FetchLimited, requires HTTP 2xx, and unmarshals JSON into T.
-func FetchJSON[T any](ctx context.Context, client *http.Client, rawURL string, maxBytes int64, headers map[string]string) (T, error) {
-	var out T
+func FetchJSON[T any](ctx context.Context, client *http.Client, rawURL string, maxBytes int64, headers map[string]string) (out T, err error) {
 	body, _, code, err := FetchLimited(ctx, client, rawURL, maxBytes, headers)
 	if err != nil {
 		return out, err
@@ -291,8 +268,6 @@ func FetchJSON[T any](ctx context.Context, client *http.Client, rawURL string, m
 	}
 	return out, json.Unmarshal(body, &out)
 }
-
-// WrapExternalData wraps untrusted external content with framing boundaries to mitigate prompt injection.
 func WrapExternalData(source, content string) string {
 	return fmt.Sprintf("<external_data source=%q>\n%s\n</external_data>", strings.ReplaceAll(source, `"`, "'"), strings.TrimSpace(content))
 }

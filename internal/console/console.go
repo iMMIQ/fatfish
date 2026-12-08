@@ -74,16 +74,15 @@ func (s *Server) Start() error {
 	}
 	return nil
 }
-
 func writeBadge(w http.ResponseWriter, status int, cls, msg string) {
 	if status != 0 && status != http.StatusOK {
 		w.WriteHeader(status)
 	}
 	_, _ = fmt.Fprintf(w, `<span class="badge %s">%s</span>`, cls, html.EscapeString(msg))
 }
-func writeAsset(w http.ResponseWriter, contentType, cacheControl string, raw []byte) {
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", cacheControl)
+func writeAsset(w http.ResponseWriter, ct, cc string, raw []byte) {
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", cc)
 	_, _ = w.Write(raw)
 }
 func require(ok bool, name string, h http.HandlerFunc) http.HandlerFunc {
@@ -214,15 +213,13 @@ func (s *Server) routes() http.Handler {
 	p.HandleFunc("GET /api/travel/ticket.png", s.serveTravelPNG((*travel.Service).RenderBoardingPassPNG))
 	p.HandleFunc("POST /api/travel/go", badgeAction(d.Travel != nil, "travel", http.StatusBadRequest, "", func(r *http.Request) (string, error) {
 		instant := r.FormValue("instant") == "1"
-		_, target, err := d.Travel.ForceTravel(r.Context(), formTrim(r, "city"), instant)
-		if err != nil {
+		if _, target, err := d.Travel.ForceTravel(r.Context(), formTrim(r, "city"), instant); err != nil {
 			return "", err
+		} else if instant {
+			return fmt.Sprintf("arrived at %s·%s (%s) — refresh page to view", target.CountryZH, target.NameZH, target.AirportCode), nil
+		} else {
+			return fmt.Sprintf("departed toward %s·%s (%s) — refresh page to view", target.CountryZH, target.NameZH, target.AirportCode), nil
 		}
-		mode := "departed toward"
-		if instant {
-			mode = "arrived at"
-		}
-		return fmt.Sprintf("%s %s·%s (%s) — refresh page to view", mode, target.CountryZH, target.NameZH, target.AirportCode), nil
 	}))
 	p.HandleFunc("POST /api/travel/diary", badgeAction(d.Travel != nil, "travel", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
 		if e, err := d.Travel.TriggerDiaryNow(r.Context()); err != nil {
@@ -258,7 +255,6 @@ func (s *Server) routes() http.Handler {
 func (s *Server) tokenMatch(cand string) bool {
 	return s.deps.Token != "" && cand != "" && subtle.ConstantTimeCompare([]byte(cand), []byte(s.deps.Token)) == 1
 }
-
 func (s *Server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -274,18 +270,15 @@ func (s *Server) auth(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
-
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
-	tok := formTrim(r, "token")
-	if !s.tokenMatch(tok) {
+	if tok := formTrim(r, "token"); !s.tokenMatch(tok) {
 		w.WriteHeader(http.StatusUnauthorized)
 		s.render(w, "login", map[string]any{"Error": "Invalid console token"})
-		return
+	} else {
+		http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
-	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
-
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -318,7 +311,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	data["KVHitRate"] = pct(sumCached, sumPrompt)
 	s.render(w, "dashboard", data)
 }
-
 func (s *Server) validateConfig(r *http.Request) (string, error) {
 	var baseDir string
 	if s.deps.Config != nil {
@@ -326,16 +318,13 @@ func (s *Server) validateConfig(r *http.Request) (string, error) {
 			baseDir = filepath.Dir(cfg.ConfigPath)
 		}
 	}
-	cfg, err := config.ParseBytes([]byte(r.FormValue("yaml")), baseDir)
-	if err != nil {
+	if cfg, err := config.ParseBytes([]byte(r.FormValue("yaml")), baseDir); err != nil {
 		return "", fmt.Errorf("Dry-Run Failed: %w", err)
-	}
-	if err := policy.ValidateConfig(cfg); err != nil {
+	} else if err := policy.ValidateConfig(cfg); err != nil {
 		return "", fmt.Errorf("Expr Validation Failed: %w", err)
 	}
 	return "Dry-Run Validated (YAML + all expr rules OK)", nil
 }
-
 func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 	ctx, selected := r.Context(), strings.TrimSpace(r.URL.Query().Get("channel"))
 	var channels []store.ChannelState
@@ -355,7 +344,6 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 	}
 	s.render(w, "memory", data)
 }
-
 func (s *Server) handleStickerSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if s.deps.Stickers == nil || q == "" {
@@ -377,7 +365,6 @@ func (s *Server) handleStickerSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = w.Write([]byte(b.String() + `</tbody></table>`))
 }
-
 func (s *Server) handleStickerImage(w http.ResponseWriter, r *http.Request) {
 	if id := strings.TrimSpace(r.URL.Query().Get("id")); s.deps.Store != nil && s.deps.Stickers != nil && id != "" {
 		if row, err := s.deps.Store.GetStickerByID(r.Context(), id); err == nil && row != nil && (row.Sticker.Status == "needs_review" || row.Sticker.Status == "ready") {
@@ -389,7 +376,6 @@ func (s *Server) handleStickerImage(w http.ResponseWriter, r *http.Request) {
 	}
 	http.NotFound(w, r)
 }
-
 func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
