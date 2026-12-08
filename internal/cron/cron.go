@@ -261,7 +261,7 @@ func (s *Scheduler) backfillEmbeddings(ctx context.Context) {
 		BackfillMissingEmbeddings(context.Context, int) (int, error)
 	}); ok && !s.circuitOpen("embed") {
 		if filled, err := bf.BackfillMissingEmbeddings(ctx, 20); err == nil && filled > 0 {
-			s.log.Info("backfilled missing episode embeddings", "count", filled)
+			s.log.Info("backfilled missing memory embeddings", "count", filled)
 		}
 	}
 }
@@ -396,6 +396,16 @@ func (s *Scheduler) runMaintenance(ctx context.Context, now time.Time) {
 	s.mu.RUnlock()
 	if n, err := s.store.EnforceMediaQuotas(ctx, roomBytes, totalBytes); err == nil && n > 0 {
 		s.log.Info("enforced blobstore media quotas", "evicted", n)
+	}
+	if n, err := s.store.PruneOrphanBlobs(ctx, 48*time.Hour); err == nil && n > 0 {
+		s.log.Info("pruned orphan blob files", "count", n)
+	}
+	if sp, ok := s.memHooks.(interface {
+		PruneStopLore(context.Context) (int64, error)
+	}); ok {
+		if n, err := sp.PruneStopLore(ctx); err == nil && n > 0 {
+			s.log.Info("pruned generic stop-term lore entries", "count", n)
+		}
 	}
 	if n, err := s.store.PruneStaleLore(ctx, 120, 30); err == nil && n > 0 {
 		s.log.Info("pruned stale lore entries", "count", n)

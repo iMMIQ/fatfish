@@ -1737,6 +1737,100 @@ func TestSocialHygieneReactionsPlusOneAndSupersede(t *testing.T) {
 	if canceled {
 		t.Fatal("must NEVER cancel an in-flight turn once delivery has started")
 	}
+
+	// 5. stripRuntimeHintLines strips new compact [模式: ...] and [触发: ...] tags.
+	if got := stripRuntimeHintLines("[12:00] Alice(1): hi\n[模式: 旅游攻略]\n[触发: 多人同时找你]"); got != "[12:00] Alice(1): hi" {
+		t.Fatalf("expected compact mode/trigger tags stripped for summary, got %q", got)
+	}
+}
+
+func TestMentionSkipGuardAndStickerMediaRegistration(t *testing.T) {
+	dir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "[[skip]]"}}},
+			"usage":   map[string]any{"prompt_tokens": 50, "completion_tokens": 4},
+		})
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	yamlCfg := `data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "UTC"
+models:
+  primary:
+    base_url: "` + srv.URL + `"
+    model: "test-m"
+    timeout_sec: 5
+policy:
+  explicit_debounce_sec: 0.01
+  max_msgs_per_min: 8
+  rules:
+    reply_gate: "mentioned"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfgMgr, err := config.NewManager(cfgPath, policy.ValidateConfig)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	st, err := store.Open(dir, 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	pol, _ := policy.NewEngine(cfgMgr.Get().Policy)
+	hub := infer.NewHub(cfgMgr.Get().Models)
+	fb := frame.NewBuilder(st, cfgMgr.Get().Frame)
+	tr := &mockTransport{}
+	mgr := NewManager(Dependencies{
+		Config: cfgMgr, Store: st, Policy: pol, Hub: hub, Frames: fb,
+		Runner: agent.NewRunner(hub, st, fb, nil, nil), Transport: tr,
+	})
+	defer mgr.Drain(2 * time.Second)
+
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "77889")
+	ctx := context.Background()
+
+	// 1. Direct @mention (non-soloMonologue) must NOT silently ghost when model outputs [[skip]].
+	mgr.Dispatch(&model.Message{
+		ChannelID: ch, PlatformMsgID: "m1", SenderID: "u1", SenderName: "Alice",
+		MentionedBot: true, Parts: []model.Part{{Kind: model.PartText, Text: "在吗"}}, CreatedAt: time.Now(),
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for tr.sentTexts.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if tr.sentTexts.Load() < 1 {
+		t.Fatal("expected direct @mention to override unexpected [[skip]] instead of ghosting")
+	}
+
+	// 2. Explicit mention with rem == needed (rem=2, needed=2) must NOT needlessly collapse bubbles.
+	r := newRoom(mgr, ch)
+	now := time.Now()
+	for i := 0; i < 6; i++ {
+		r.recordOutbound(now)
+	}
+	seg, _, _ := fb.EnsureActiveSegment(ctx, ch, 1, "h-eq", nil)
+	beforeTexts := tr.sentTexts.Load()
+	r.deliverPlan(ctx, seg, model.TurnPlan{
+		ChannelID: ch, Epoch: 1, SegmentID: seg.ID, RawText: "a\nb", Bubbles: []string{"a", "b"},
+	}, nil, -1, false, agent.TurnStats{ModelUsed: "m"}, triggerState{kind: "mention"}, cfgMgr.Get())
+	if got := tr.sentTexts.Load() - beforeTexts; got != 2 {
+		t.Fatalf("expected explicit mention with rem=2 needed=2 to send 2 bubbles without collapsing, got %d", got)
+	}
+
+	// 3. sendStickerImage registers blob in media_assets so PruneExpiredMedia cleans it up (no orphan leak).
+	rawPNG := tinyPNGBytes()
+	if _, err := r.sendStickerImage(ctx, cfgMgr.Get(), model.Sticker{StickerID: "stk_test", RelPath: "p/a.png"}, rawPNG, "hi", "bot", 5*time.Second); err != nil {
+		t.Fatalf("sendStickerImage: %v", err)
+	}
+	pruned, err := st.PruneExpiredMedia(ctx, time.Now().Add(48*time.Hour))
+	if err != nil || pruned < 1 {
+		t.Fatalf("expected sent sticker blob to be registered in media_assets and prunable, got pruned=%d err=%v", pruned, err)
+	}
 }
 
 func tinyPNGBytes() []byte {

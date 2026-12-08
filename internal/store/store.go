@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -415,6 +416,58 @@ func (s *Store) EnforceMediaQuotas(ctx context.Context, roomMaxBytes, totalMaxBy
 		 SELECT channel_id, media_id, sha256, mime_type FROM per_chan WHERE chan_cum > ? UNION ALL SELECT channel_id, media_id, sha256, mime_type FROM surviving WHERE global_cum > ?`, rm, rm, tm)
 }
 
+// PruneOrphanBlobs removes on-disk blob files older than minAge that are unreferenced by media_assets or open frames.
+func (s *Store) PruneOrphanBlobs(ctx context.Context, minAge time.Duration) (int, error) {
+	if s.blobs == nil || s.blobs.Dir() == "" {
+		return 0, nil
+	}
+	if minAge <= 0 {
+		minAge = 48 * time.Hour
+	}
+	refs := make(map[string]bool)
+	if shas, err := queryCol[string](ctx, s.readDB, `SELECT DISTINCT sha256 FROM media_assets WHERE sha256 != ''`); err == nil {
+		for _, sha := range shas {
+			refs[sha] = true
+		}
+	} else {
+		return 0, err
+	}
+	if payloads, err := queryCol[string](ctx, s.readDB, `SELECT f.payload_json FROM frames f JOIN segments s ON f.segment_id = s.id WHERE s.closed_at = 0`); err == nil {
+		var fp struct {
+			Images []struct {
+				SHA256 string `json:"sha256"`
+			} `json:"images"`
+		}
+		for _, raw := range payloads {
+			fp.Images = nil
+			if json.Unmarshal([]byte(raw), &fp) == nil {
+				for _, img := range fp.Images {
+					if img.SHA256 != "" {
+						refs[img.SHA256] = true
+					}
+				}
+			}
+		}
+	}
+	cutoff, removed := time.Now().Add(-minAge), 0
+	err := filepath.WalkDir(s.blobs.Dir(), func(path string, d fs.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() || ctx.Err() != nil {
+			return ctx.Err()
+		}
+		info, err := d.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			return nil
+		}
+		sha, _, _ := strings.Cut(d.Name(), ".")
+		if sha != "" && !refs[sha] && os.Remove(path) == nil {
+			s.blobs.EvictCache(sha)
+			removed++
+		}
+		return nil
+	})
+	return removed, err
+}
+
 // --- Segments & FrozenFrames (KV Prefix Cache) ---
 
 type (
@@ -671,8 +724,25 @@ func (s *Store) GetProfilesByIDs(ctx context.Context, ch model.ChannelID, member
 }
 
 func (s *Store) UpsertLore(ctx context.Context, entry model.LoreEntry) error {
-	return s.exec(ctx, `INSERT INTO lore (channel_id, term, meaning, confidence, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(channel_id, term) DO UPDATE SET meaning = excluded.meaning, confidence = MIN(0.95, MAX(confidence, excluded.confidence) + 0.15), updated_at = excluded.updated_at`,
+	return s.exec(ctx, `INSERT INTO lore (channel_id, term, meaning, confidence, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(channel_id, term) DO UPDATE SET meaning = CASE WHEN lore.confidence >= 0.75 AND excluded.confidence < lore.confidence THEN lore.meaning ELSE excluded.meaning END, confidence = MIN(0.95, MAX(lore.confidence, excluded.confidence) + 0.15), updated_at = excluded.updated_at`,
 		string(entry.ChannelID), entry.Term, entry.Meaning, cmp.Or(max(entry.Confidence, 0), 0.45), nowMs())
+}
+
+func (s *Store) PruneLoreByTerms(ctx context.Context, lowerTerms []string) (int64, error) {
+	clean := make([]string, 0, len(lowerTerms))
+	for _, t := range lowerTerms {
+		if v := strings.ToLower(strings.TrimSpace(t)); v != "" {
+			clean = append(clean, v)
+		}
+	}
+	if len(clean) == 0 {
+		return 0, nil
+	}
+	q, args, err := sqlx.In(`DELETE FROM lore WHERE LOWER(TRIM(term)) IN (?)`, clean)
+	if err != nil {
+		return 0, err
+	}
+	return execRowsAffected(ctx, s.writeDB, q, args...)
 }
 
 func (s *Store) PruneStaleLore(ctx context.Context, maxPerChannel, expireLowConfDays int) (total int64, err error) {
@@ -878,6 +948,12 @@ func (s *Store) SaveDailyDigest(ctx context.Context, d model.DailyDigest, embedF
 }
 func (s *Store) ListDailyDigests(ctx context.Context, ch model.ChannelID, limit int) ([]model.DailyDigest, error) {
 	return selectAll[model.DailyDigest](ctx, s.readDB, `SELECT channel_id, day_key, report, stats_json, created_at FROM daily_digests WHERE channel_id = ? ORDER BY day_key DESC LIMIT ?`, string(ch), defaultLimit(limit, 14))
+}
+func (s *Store) DailyDigestsMissingEmbed(ctx context.Context, expectedBytes, limit int) ([]model.DailyDigest, error) {
+	return selectAll[model.DailyDigest](ctx, s.readDB, `SELECT channel_id, day_key, report, stats_json, created_at FROM daily_digests WHERE embed_f16 IS NULL OR length(embed_f16) != ? ORDER BY day_key DESC LIMIT ?`, expectedBytes, defaultLimit(limit, 20))
+}
+func (s *Store) UpdateDailyDigestEmbed(ctx context.Context, ch model.ChannelID, dayKey string, embedF16 []byte) error {
+	return s.exec(ctx, `UPDATE daily_digests SET embed_f16 = ? WHERE channel_id = ? AND day_key = ?`, embedF16, string(ch), dayKey)
 }
 
 // --- MCP Cache, Calibrator, Meta, Pruning & FTS Rebuild ---

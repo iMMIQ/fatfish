@@ -159,8 +159,12 @@ func TestRunnerParallelReadOnlyToolsAndStickerMarker(t *testing.T) {
 
 func TestRunnerExhaustedToolIterationsSynthesizesReply(t *testing.T) {
 	var calls atomic.Int32
+	var synthHadTools bool
+	var synthToolChoice any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
+		var req infer.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.Header().Set("Content-Type", "application/json")
 		if n <= maxToolIterations {
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -175,6 +179,8 @@ func TestRunnerExhaustedToolIterationsSynthesizesReply(t *testing.T) {
 			})
 			return
 		}
+		synthHadTools = len(req.Tools) > 0
+		synthToolChoice = req.ToolChoice
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{{
 				"finish_reason": "stop",
@@ -210,6 +216,9 @@ func TestRunnerExhaustedToolIterationsSynthesizesReply(t *testing.T) {
 	}
 	if out.Text != "synthesized final reply" {
 		t.Fatalf("expected synthesized reply after tool exhaustion, got %q", out.Text)
+	}
+	if !synthHadTools || synthToolChoice != "none" {
+		t.Fatalf("expected synthesis call to preserve tools with tool_choice=none, got hasTools=%v choice=%v", synthHadTools, synthToolChoice)
 	}
 }
 
@@ -870,5 +879,96 @@ func TestAssistantSideContentFilterRetriesFallbackWithoutRotatingSegment(t *test
 	}
 	if primaryHits.Load() != 1 || fallbackHits.Load() != 1 || fbTemp == nil || *fbTemp != 0.3 {
 		t.Fatalf("expected primary=1 fallback=1 temp=0.3, got primary=%d fallback=%d temp=%v", primaryHits.Load(), fallbackHits.Load(), fbTemp)
+	}
+}
+
+func TestWebReaderFallbackAndPerHostErrorCircuit(t *testing.T) {
+	// 1. mcp_web_reader error auto-falls back to built-in read_source with encoded URL spaces.
+	reg := tool.NewRegistry(5 * time.Second)
+	var fallbackURL string
+	_ = reg.RegisterRaw(tool.Entry{
+		Name:       "mcp_web_reader_webReader",
+		ReadOnly:   true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, _ json.RawMessage) (tool.ToolResult, error) {
+			return tool.ToolResult{TextForLLM: "MCP tool error: -400", SoftError: "MCP error -400"}, nil
+		},
+	})
+	_ = reg.RegisterRaw(tool.Entry{
+		Name:       "read_source",
+		ReadOnly:   true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, rawArgs json.RawMessage) (tool.ToolResult, error) {
+			fallbackURL = strArg(parseToolArgs(string(rawArgs)), "url")
+			return tool.ToolResult{TextForLLM: "parsed article body"}, nil
+		},
+	})
+	reg.Freeze()
+
+	r := NewRunner(nil, nil, nil, reg, nil)
+	res := r.executeSingleCall(context.Background(), tool.ToolContext{}, infer.ToolCall{
+		ID:       "w1",
+		Type:     "function",
+		Function: infer.ToolCallFunction{Name: "mcp_web_reader_webReader", Arguments: `{"url":"https://example.com/World Championship 2019/"}`},
+	})
+	if res.SoftError != "" || !strings.Contains(res.TextForLLM, "parsed article body") || fallbackURL != "https://example.com/World%20Championship%202019/" {
+		t.Fatalf("expected clean read_source fallback with encoded spaces, got res=%+v url=%q", res, fallbackURL)
+	}
+
+	// 2. Per-host repeated failure short-circuits 3rd call to the same failing host without executing tool.
+	var failCalls atomic.Int32
+	reg2 := tool.NewRegistry(5 * time.Second)
+	_ = reg2.RegisterRaw(tool.Entry{
+		Name:       "mcp_web_reader_webReader",
+		ReadOnly:   true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, _ json.RawMessage) (tool.ToolResult, error) {
+			failCalls.Add(1)
+			return tool.ToolResult{TextForLLM: "MCP tool error: -400", SoftError: "MCP error -400"}, nil
+		},
+	})
+	reg2.Freeze()
+
+	var llmCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := llmCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n <= 3 {
+			u := "https://bad.example.com/page/" + string(rune('0'+n))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{
+							"id": "c" + string(rune('0'+n)), "type": "function",
+							"function": map[string]any{"name": "mcp_web_reader_webReader", "arguments": `{"url":"` + u + `"}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "stopped retrying"}}},
+		})
+	}))
+	defer srv.Close()
+
+	st, _ := store.Open(t.TempDir(), 512, 5)
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{Primary: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "m", TimeoutSec: 5}})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "93")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, "h", nil)
+
+	out, err := NewRunner(hub, st, fb, reg2, nil).Run(context.Background(), TurnInput{
+		ChannelID: ch, Epoch: 1, Segment: seg, PersonaText: "p",
+		UserPayload: frame.StoredFramePayload{Role: "user", Text: "check bad host"},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if failCalls.Load() != 2 || out.Text != "stopped retrying" {
+		t.Fatalf("expected 3rd call to bad.example.com to short-circuit after 2 failures, got calls=%d text=%q", failCalls.Load(), out.Text)
 	}
 }

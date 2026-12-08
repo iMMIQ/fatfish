@@ -201,7 +201,7 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	if journalKind == "" {
 		if extremeAlert != "" && elapsedAtLeast(st.LastJournalAt, now, 2*time.Hour) {
 			journalKind = "extreme_weather"
-		} else if h := now.In(loadCityLocation(curCity.Timezone)).Hour(); (h < 1 || h >= 7) && elapsedAtLeast(st.LastJournalAt, now, hoursDur(cfg.JournalIntervalHours)) {
+		} else if h := now.In(loadCityLocation(curCity.Timezone)).Hour(); (h < 1 || h >= 8) && elapsedAtLeast(st.LastJournalAt, now, hoursDur(cfg.JournalIntervalHours)) {
 			journalKind = "diary"
 		}
 	}
@@ -493,7 +493,8 @@ const journalBasePrompt = `你是正在环球摸鱼中的角色，用第一人�
 1. 绝不要写旅游攻略、百科科普或鸡汤感叹（禁止“风景如画”“推荐打卡”“令人流连忘返”）。
 2. 轮换不同生活切片：天气体感、路边见闻、交通插曲、宅着发呆、逛小店/书店、听路人闲聊、偶遇小动物或偶尔吃喝；严禁连续几条都套用“几点出门+买小吃+报多少钱”的固定模板。
 3. 不加引号、不加日期前缀、不加标签、不提及任何具体人名或群聊，只输出这一句正文。
-4. 大多数时候像普通人一样自然记录真实体感，不要每条都硬凑角色外貌或种族谐音梗（如反复提尾巴、鱼鳍、鱼嘴、鱼干等）。`
+4. 大多数时候像普通人一样自然记录真实体感，不要每条都硬凑角色外貌或种族谐音梗（如反复提尾巴、鱼鳍、鱼嘴、鱼干等）。
+5. 严格使用纯简体中文口语，禁止夹杂英文单词（如 tourism、market、coffee 等，全部用自然中文表达）。`
 
 func (s *Service) writeJournal(ctx context.Context, st *model.TravelState, city model.TravelCity, kind string, now time.Time) (*model.TravelJournalEntry, error) {
 	cfg, groupLoc, personaHint, _, _, _ := s.snapshotConfig()
@@ -505,9 +506,9 @@ func (s *Service) writeJournal(ctx context.Context, st *model.TravelState, city 
 		role, sysPrompt := cmp.Or(strings.TrimSpace(cfg.JournalModel), "primary"), journalBasePrompt
 		switch {
 		case strings.EqualFold(strings.TrimSpace(cfg.HomeCity), strings.TrimSpace(city.ID)):
-			sysPrompt += "\n5. 你目前就在自己的常驻出发地本地休整/摸鱼，严禁写“倒时差”“住青旅”“酒店前台”“游客”等违和设定。"
+			sysPrompt += "\n6. 你目前就在自己的常驻出发地本地休整/摸鱼，严禁写“倒时差”“住青旅”“酒店前台”“游客”等违和设定。"
 		case groupLoc != nil && tzOffset(now, groupLoc) == tzOffset(now, curLoc):
-			sysPrompt += "\n5. 当前城市与北京无时差，严禁写“倒时差”。"
+			sysPrompt += "\n6. 当前城市与北京无时差，严禁写“倒时差”。"
 		}
 		if personaHint != "" {
 			sysPrompt += "\n角色口吻参考：" + personaHint
@@ -518,9 +519,9 @@ func (s *Service) writeJournal(ctx context.Context, st *model.TravelState, city 
 		if nc, ok := CityByID(st.NextCityID); kind == "departure" && ok {
 			fmt.Fprintf(&ub, "正在出发：乘坐%s前往 %s·%s\n", transportModeZH(st.TransportMode), nc.CountryZH, nc.NameZH)
 		}
-		s.writeRecentJournal(ctx, &ub, 4, "最近几条随手记（请避免重复题材）：\n")
+		s.writeRecentJournal(ctx, &ub, 6, "最近几条随手记（请避免重复题材）：\n")
 		ub.WriteString("请直接输出这一条新的随手记：")
-		temp := 0.9
+		temp := 0.78
 		callCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
 		if resp, err := s.hub.Chat(callCtx, role, infer.ChatRequest{

@@ -532,10 +532,41 @@ func TestDistillAdaptiveHalvingWindowCapAndEmbedBackfill(t *testing.T) {
 	if cnt != 2 {
 		t.Fatalf("expected 2 embedded episodes in DB, got %d", cnt)
 	}
+	// Also verify BackfillMissingEmbeddings heals daily_digests missing embeddings.
+	if err := st.SaveDailyDigest(ctx, model.DailyDigest{ChannelID: ch, DayKey: "2026-12-06", Report: "测试日报", StatsJSON: "{}"}, nil); err != nil {
+		t.Fatalf("SaveDailyDigest: %v", err)
+	}
+	filledDigest, err := svc.BackfillMissingEmbeddings(ctx, 10)
+	if err != nil || filledDigest != 1 {
+		t.Fatalf("expected BackfillMissingEmbeddings to heal 1 daily digest, got filled=%d err=%v", filledDigest, err)
+	}
+	remDigests, _ := st.DailyDigestsMissingEmbed(ctx, 4*2, 10)
+	if len(remDigests) != 0 {
+		t.Fatalf("expected 0 digests missing embeddings after backfill, got %d", len(remDigests))
+	}
+
+	// Verify DistillChannel advances checkpoint past sealed (>1h old) image-only messages so media-only channels don't loop forever.
+	imgCh := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "991122")
+	oldImgTS := time.Now().Add(-3 * time.Hour)
+	for i := 0; i < 12; i++ {
+		_ = st.AppendMessage(ctx, &model.Message{
+			ChannelID:  imgCh,
+			SenderID:   "u9",
+			SenderName: "ImgUser",
+			Parts:      []model.Part{{Kind: model.PartImage, MediaID: fmt.Sprintf("m_%d", i)}},
+			CreatedAt:  oldImgTS.Add(time.Duration(i*5) * time.Second),
+		})
+	}
+	if c, err := svc.DistillChannel(ctx, DistillOptions{ChannelID: imgCh, MaxEpisodes: 5, Concurrency: 1}); err != nil || c != 0 {
+		t.Fatalf("expected 0 episodes for image-only channel, got c=%d err=%v", c, err)
+	}
+	if ckpt, err := st.GetDistillCheckpoint(ctx, imgCh); err != nil || ckpt != 12 {
+		t.Fatalf("expected sealed image-only channel checkpoint to advance to 12, got %d err=%v", ckpt, err)
+	}
 }
 
 func TestProfileFactAndJokeHygieneFilters(t *testing.T) {
-	for _, bad := range []string{"今日需加班", "明天要出差", "昨晚熬夜打游戏", "今天买了咖啡"} {
+	for _, bad := range []string{"今日需加班", "明天要出差", "昨晚熬夜打游戏", "今天买了咖啡", "近期患感冒", "周末预订国宾馆", "正在等待Offer评估"} {
 		if isValidProfileFact(bad) {
 			t.Fatalf("expected ephemeral single-day fact %q to be rejected", bad)
 		}
@@ -549,5 +580,20 @@ func TestProfileFactAndJokeHygieneFilters(t *testing.T) {
 		if !isLowQualityProfileNoise(noisyJoke) {
 			t.Fatalf("expected noisy joke %q to be rejected", noisyJoke)
 		}
+	}
+	// Verify location-prefix normalization merges "常驻杭州" and "在杭州".
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	svc := NewService(st, nil, 4, nil)
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "5566")
+	_ = svc.MergeCandidateFact(ctx, ch, "u1", "常驻杭州", 1, true)
+	_ = svc.MergeCandidateFact(ctx, ch, "u1", "在杭州", 2, true)
+	prof, err := st.GetProfile(ctx, ch, "u1")
+	if err != nil || len(prof.Facts) != 1 || prof.Facts[0].Tentative {
+		t.Fatalf("expected '常驻杭州' and '在杭州' to merge into 1 confirmed fact, got %+v err=%v", prof.Facts, err)
 	}
 }

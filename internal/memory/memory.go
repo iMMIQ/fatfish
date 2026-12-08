@@ -467,6 +467,18 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 		windows = windows[:min(len(windows), opts.MaxEpisodes)]
 	}
 	if len(windows) == 0 {
+		// Advance checkpoint past sealed non-distillable (e.g. image-only) messages older than 2*maxGap
+		// so quiet/media-only channels do not re-scan the same backlog every hour forever.
+		if len(msgs) > 0 {
+			cutoff := time.Now().Add(-time.Hour)
+			for k := len(msgs) - 1; k >= 0; k-- {
+				if msgs[k].Seq > afterSeq && !msgs[k].CreatedAt.IsZero() && msgs[k].CreatedAt.Before(cutoff) &&
+					(k == len(msgs)-1 || msgs[k+1].CreatedAt.Sub(msgs[k].CreatedAt) > 30*time.Minute) {
+					_ = s.store.SetDistillCheckpoint(ctx, ch, msgs[k].Seq)
+					break
+				}
+			}
+		}
 		return 0, nil
 	}
 	g, gctx := errgroup.WithContext(ctx)
@@ -630,11 +642,15 @@ func (s *Service) MergeCandidateFact(ctx context.Context, ch model.ChannelID, me
 		return nil
 	}
 	lk, trimmed := s.profileLock(ch, memberID), strings.TrimSpace(factText)
-	norm := strings.ToLower(trimmed)
+	norm, normCore := strings.ToLower(trimmed), stripFactLocPrefix(strings.ToLower(trimmed))
 	findLex := func(facts []model.ProfileFact) int {
 		return slices.IndexFunc(facts, func(f model.ProfileFact) bool {
 			ex := strings.ToLower(strings.TrimSpace(f.Text))
-			return ex == norm || strings.Contains(ex, norm) || strings.Contains(norm, ex) || factBigramDice(ex, norm) >= 0.45
+			if ex == norm || strings.Contains(ex, norm) || strings.Contains(norm, ex) || factBigramDice(ex, norm) >= 0.45 {
+				return true
+			}
+			exCore := stripFactLocPrefix(ex)
+			return normCore != "" && exCore == normCore
 		})
 	}
 	lk.Lock()
@@ -736,7 +752,7 @@ func (s *Service) ReloadIndex(ctx context.Context) (int, error) {
 var (
 	genericLoreStopTerms = []string{"v我50", "v50", "赤石", "大的要来了", "ai", "bot", "机器人", "群友", "群主", "管理员", "沪爷", "京爷", "补药", "oncall", "二游", "男娘", "同担", "复读机", "亏麻了", "老师", "赛博养鱼", "宛平南路600号", "破防", "难绷"}
 	factRejectPrefixes   = []string{"指出", "转发", "分享了", "提到了", "评论了", "讨论了", "询问了", "发了一张", "发送了", "贴了", "今日", "今天", "明天", "明日", "昨晚", "昨天", "今晚", "刚才", "刚刚", "正在加班", "准备睡觉"}
-	factEphemeralCues    = []string{"今日需", "今天要", "今天吃", "今天买", "明天要", "今晚要", "昨晚没", "刚睡醒", "刚下班"}
+	factEphemeralCues    = []string{"今日需", "今天要", "今天吃", "今天买", "明天要", "今晚要", "昨晚没", "刚睡醒", "刚下班", "近期患", "最近感冒", "周末预订", "正在等待", "目前处于", "计划去", "打算去", "准备去"}
 	englishMetaCues      = []string{"is likely bait", "bait or shitpost", "exaggerated lore", "is a joke about", "repeatedly posting", "constantly posting", "joked about", "joking about", "frequently asks", "claiming to be", "pretending to be", "mocking ", "trolling "}
 	noiseFillers         = []string{"好家伙", "666", "666666", "太强了", "哈哈", "哈哈哈", "笑死", "草", "确实", "收到", "好的"}
 	noiseBadCues         = []string{"[face]", "[表情", "好家伙 / 666", "666666 /", "黄段子", "开车段子", "成人玩笑", "色情", "约炮", "口交", "自慰", "嫖娼", "草逼", "操逼", "牛子", "鸡巴", "jb", "性爱", "高空性爱", "睾丸", "生殖器", "裸照", "鸭王", "草死你", "处男", "飞机杯", "发黄图", "清水健", "免费的杯子", "免费杯子", "肉棒", "做爱", "私密幻想", "亲密互动", "nsfw", "explicit sexual", "vulgar", "shitpost"}
@@ -819,27 +835,57 @@ func (s *Service) ReindexEmbeddings(ctx context.Context) (int, error) {
 	}
 	return s.LoadIndex(ctx)
 }
+func (s *Service) PruneStopLore(ctx context.Context) (int64, error) {
+	if s.store == nil {
+		return 0, nil
+	}
+	return s.store.PruneLoreByTerms(ctx, genericLoreStopTerms)
+}
+
+func stripFactLocPrefix(s string) string {
+	for _, pfx := range []string{"常驻", "现居", "居住在", "住在", "位于", "在"} {
+		if rest, ok := strings.CutPrefix(s, pfx); ok && len([]rune(rest)) >= 2 && len([]rune(rest)) <= 6 {
+			return rest
+		}
+	}
+	return ""
+}
+
 func (s *Service) BackfillMissingEmbeddings(ctx context.Context, limit int) (int, error) {
 	if s.hub == nil || s.store == nil {
 		return 0, nil
 	}
-	missing, err := s.store.EpisodesMissingEmbed(ctx, s.dim*2, cmp.Or(max(limit, 0), 20))
-	if err != nil || len(missing) == 0 {
-		return 0, err
-	}
-	embs, err := s.hub.Embed(ctx, fmtLines(missing, func(ep model.Episode) string { return ep.Topic + "\n" + ep.Summary }))
+	lim, filled := cmp.Or(max(limit, 0), 20), 0
+	missing, err := s.store.EpisodesMissingEmbed(ctx, s.dim*2, lim)
 	if err != nil {
 		return 0, err
 	}
-	filled := 0
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i, ep := range missing {
-		if i < len(embs) && len(embs[i]) == s.dim {
-			vec.NormalizeInPlace(embs[i])
-			if s.store.UpdateEpisodeEmbed(ctx, ep.ID, vec.EncodeFloat16(embs[i])) == nil {
-				s.upsertEpisodeVecLocked(ep.ChannelID, ep.ID, embs[i])
-				filled++
+	if len(missing) > 0 {
+		embs, eerr := s.hub.Embed(ctx, fmtLines(missing, func(ep model.Episode) string { return ep.Topic + "\n" + ep.Summary }))
+		if eerr != nil {
+			return 0, eerr
+		}
+		s.mu.Lock()
+		for i, ep := range missing {
+			if i < len(embs) && len(embs[i]) == s.dim {
+				vec.NormalizeInPlace(embs[i])
+				if s.store.UpdateEpisodeEmbed(ctx, ep.ID, vec.EncodeFloat16(embs[i])) == nil {
+					s.upsertEpisodeVecLocked(ep.ChannelID, ep.ID, embs[i])
+					filled++
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
+	if digests, derr := s.store.DailyDigestsMissingEmbed(ctx, s.dim*2, lim); derr == nil && len(digests) > 0 {
+		if dembs, eerr := s.hub.Embed(ctx, fmtLines(digests, func(d model.DailyDigest) string { return d.DayKey + " " + d.Report })); eerr == nil {
+			for i, d := range digests {
+				if i < len(dembs) && len(dembs[i]) == s.dim {
+					vec.NormalizeInPlace(dembs[i])
+					if s.store.UpdateDailyDigestEmbed(ctx, d.ChannelID, d.DayKey, vec.EncodeFloat16(dembs[i])) == nil {
+						filled++
+					}
+				}
 			}
 		}
 	}

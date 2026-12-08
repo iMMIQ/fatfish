@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/gif"
 	"image/png"
+	"os"
 	"testing"
 	"time"
 
@@ -254,5 +255,49 @@ func TestRefactoredStoreInvariants(t *testing.T) {
 	}
 	if _, err := st.Blobs().DataURI(cb.SHA256, cb.MimeType); err == nil {
 		t.Fatalf("expected DataURI to fail after Delete invalidated cache")
+	}
+
+	// 6. PruneOrphanBlobs removes old unreferenced blobs but preserves active media_assets blobs.
+	cbKeep, err := st.Blobs().PutImage(pngBuf.Bytes())
+	if err != nil {
+		t.Fatalf("PutImage keep: %v", err)
+	}
+	_, _ = st.RegisterMediaAsset(ctx, ch1, "u1", cbKeep, time.Hour)
+
+	img2 := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	img2.Set(0, 0, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+	var pngBuf2 bytes.Buffer
+	_ = png.Encode(&pngBuf2, img2)
+	cbOrphan, err := st.Blobs().PutImage(pngBuf2.Bytes())
+	if err != nil {
+		t.Fatalf("PutImage orphan: %v", err)
+	}
+	oldTS := time.Now().Add(-72 * time.Hour)
+	_ = os.Chtimes(cbKeep.Path, oldTS, oldTS)
+	_ = os.Chtimes(cbOrphan.Path, oldTS, oldTS)
+
+	removed, err := st.PruneOrphanBlobs(ctx, 48*time.Hour)
+	if err != nil || removed != 1 {
+		t.Fatalf("PruneOrphanBlobs expected 1 removed, got %d err=%v", removed, err)
+	}
+	if _, err := os.Stat(cbKeep.Path); err != nil {
+		t.Fatalf("expected referenced blob to survive PruneOrphanBlobs: %v", err)
+	}
+	if _, err := os.Stat(cbOrphan.Path); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan blob to be deleted, stat err=%v", err)
+	}
+
+	// 7. UpsertLore protects high-confidence meaning from low-confidence overwrite, and PruneLoreByTerms deletes stop terms.
+	for i := 0; i < 3; i++ {
+		_ = st.UpsertLore(ctx, model.LoreEntry{ChannelID: ch1, Term: "狗子", Meaning: "指代Google", Confidence: 0.45})
+	}
+	_ = st.UpsertLore(ctx, model.LoreEntry{ChannelID: ch1, Term: "狗子", Meaning: "错误误抽", Confidence: 0.45})
+	_ = st.UpsertLore(ctx, model.LoreEntry{ChannelID: ch1, Term: "老师", Meaning: "泛用词", Confidence: 0.80})
+	if n, err := st.PruneLoreByTerms(ctx, []string{"老师"}); err != nil || n != 1 {
+		t.Fatalf("PruneLoreByTerms expected 1 deleted, got %d err=%v", n, err)
+	}
+	lores, err := st.ListLore(ctx, ch1, 10)
+	if err != nil || len(lores) != 1 || lores[0].Meaning != "指代Google" {
+		t.Fatalf("expected high-confidence lore meaning preserved and stop term pruned, got %+v err=%v", lores, err)
 	}
 }

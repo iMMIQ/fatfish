@@ -230,6 +230,15 @@ func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, r
 	if len(rawArgs) > 0 && string(rawArgs) != "null" {
 		_ = json.Unmarshal(rawArgs, &argMap)
 	}
+	if util.ContainsAny(strings.ToLower(serverName+" "+remoteName), "web_reader", "webreader") {
+		if rawURL, ok := argMap["url"].(string); ok {
+			u := strings.Trim(strings.TrimSpace(rawURL), "<>")
+			if strings.Contains(u, " ") {
+				u = strings.ReplaceAll(u, " ", "%20")
+			}
+			argMap["url"] = u
+		}
+	}
 	var last ToolResult
 	for attempt := range 2 {
 		if attempt > 0 {

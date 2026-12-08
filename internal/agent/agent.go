@@ -27,7 +27,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/util"
 )
 
-const maxToolIterations, maxToolOutputRunes, maxParallelReadOnlyTools = 6, 12000, 4
+const maxToolIterations, maxToolOutputRunes, maxParallelReadOnlyTools = 4, 12000, 4
 
 var (
 	stickerMarkerRe       = regexp.MustCompile(`(?i)(?:\[{1,3}|【{1,2})\s*(?:sticker|贴纸|表情包?)\s*[:：]\s*([^\[\]】\n]{1,60}?)\s*(?:\]{1,3}|】{1,2})`)
@@ -180,17 +180,24 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		exhaustedTools, contentFilterRecovered, usedPrimeSearch bool
 	)
 	seenReadOnly, maxIter := make(map[string]struct{}), cmp.Or(max(in.MaxToolIterations, 0), maxToolIterations)
+	toolErrs, hostToolErrs := make(map[string]int), make(map[string]int)
+	computeIterHash := func() string {
+		if len(newFrames) <= 1 {
+			return assembled.PrefixHash
+		}
+		h := sha256.New()
+		h.Write([]byte(assembled.PrefixHash))
+		for _, nf := range newFrames[:len(newFrames)-1] {
+			pb, _ := json.Marshal(nf)
+			h.Write(append([]byte{0}, pb...))
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
 
 	for iter := 1; iter <= maxIter; iter++ {
 		iterPrefixHash := assembled.PrefixHash
-		if iter > 1 && len(newFrames) > 1 {
-			h := sha256.New()
-			h.Write([]byte(assembled.PrefixHash))
-			for _, nf := range newFrames[:len(newFrames)-1] {
-				pb, _ := json.Marshal(nf)
-				h.Write(append([]byte{0}, pb...))
-			}
-			iterPrefixHash = hex.EncodeToString(h.Sum(nil))
+		if iter > 1 {
+			iterPrefixHash = computeIterHash()
 		}
 		resp, err := r.hub.Chat(ctx, "primary", in.chatReq(msgs, defs))
 		if err != nil && iter == 1 && infer.IsContentFiltered(err) && len(msgs) >= 2 {
@@ -217,6 +224,14 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 				results[i].TextForLLM = "[System: skipped redundant web_search(bing/baidu) because web_search_prime is already covering this search in the same turn; reuse web_search_prime results or specify engine=github/hf_mirror/arxiv for specialized search.]"
 				continue
 			}
+			if scope := toolErrorScope(call.Function.Name, call.Function.Arguments); scope != "" && hostToolErrs[call.Function.Name+"\x00"+scope] >= 2 {
+				results[i].TextForLLM = fmt.Sprintf("[System: skipped repeated %s call for %q after 2 prior errors in this turn; do not retry this host/target, answer with available info or try another source.]", call.Function.Name, scope)
+				continue
+			}
+			if toolErrs[call.Function.Name] >= 3 {
+				results[i].TextForLLM = fmt.Sprintf("[System: %s already failed 3 times in this turn; stop retrying this tool and answer concisely with available information.]", call.Function.Name)
+				continue
+			}
 			if r.registry != nil && r.registry.IsReadOnlyCall(call.Function.Name, call.Function.Arguments) {
 				key := canonicalToolCallKey(call.Function.Name, call.Function.Arguments)
 				if _, dup := seenReadOnly[key]; dup {
@@ -237,6 +252,10 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			res := results[i]
 			if res.SoftError != "" {
 				stats.ToolErrors++
+				toolErrs[call.Function.Name]++
+				if scope := toolErrorScope(call.Function.Name, call.Function.Arguments); scope != "" {
+					hostToolErrs[call.Function.Name+"\x00"+scope]++
+				}
 			}
 			if res.SideEffect != "" {
 				r.log.Info("tool side effect", "channel", in.ChannelID, "tool", call.Function.Name, "effect", res.SideEffect)
@@ -260,8 +279,17 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	}
 
 	if exhaustedTools && finalText == "" && ctx.Err() == nil {
-		if resp, err := r.hub.Chat(ctx, "primary", in.chatReq(msgs, nil)); err == nil {
+		synthReq := in.chatReq(msgs, defs)
+		if len(defs) > 0 {
+			synthReq.ToolChoice = "none"
+		}
+		resp, err := r.hub.Chat(ctx, "primary", synthReq)
+		if err != nil && len(defs) > 0 {
+			resp, err = r.hub.Chat(ctx, "primary", in.chatReq(msgs, nil))
+		}
+		if err == nil {
 			stats.add(resp)
+			r.recordTelemetry(in, assembled, modelKey, maxIter+1, computeIterHash(), resp, &stats)
 			finalText = strings.TrimSpace(resp.Content)
 		}
 	}
@@ -402,11 +430,40 @@ func (r *Runner) executeSingleCall(ctx context.Context, tc tool.ToolContext, c i
 			}
 		}
 	}
+	if isWebReaderCall(c.Function.Name) && res.SoftError != "" && ctx.Err() == nil {
+		if _, ok := r.registry.Lookup("read_source"); ok {
+			if rawURL := strings.ReplaceAll(strings.Trim(strArg(parseToolArgs(c.Function.Arguments), "url"), "<>"), " ", "%20"); rawURL != "" {
+				fbArgs, _ := json.Marshal(map[string]any{"url": rawURL})
+				if fbRes, fbErr := r.registry.Execute(ctx, tc, "read_source", string(fbArgs)); fbErr == nil && fbRes.SoftError == "" && strings.TrimSpace(fbRes.TextForLLM) != "" {
+					fbRes.TextForLLM = "[System: web_reader failed; automatically fell back to read_source]\n" + fbRes.TextForLLM
+					return fbRes
+				}
+			}
+		}
+	}
 	return res
 }
 
 func isPrimeSearch(name string) bool {
 	return strings.Contains(strings.ToLower(name), "web_search_prime")
+}
+func isWebReaderCall(name string) bool {
+	return util.ContainsAny(strings.ToLower(name), "web_reader", "webreader")
+}
+func toolErrorScope(name, rawArgs string) string {
+	args := parseToolArgs(rawArgs)
+	if args == nil {
+		return ""
+	}
+	if rawURL := strings.ReplaceAll(strings.Trim(strArg(args, "url"), "<>"), " ", "%20"); rawURL != "" {
+		if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+			return strings.ToLower(u.Host)
+		}
+	}
+	if repo := cmp.Or(strArg(args, "repo_name"), strArg(args, "repo")); repo != "" {
+		return strings.ToLower(repo)
+	}
+	return ""
 }
 func parseToolArgs(rawArgs string) (m map[string]any) {
 	_ = json.Unmarshal([]byte(strings.TrimSpace(rawArgs)), &m)

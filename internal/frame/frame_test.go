@@ -293,6 +293,22 @@ func TestKVCacheMultiImageTrimAndCalibratorNoCompounding(t *testing.T) {
 		t.Fatalf("expected preserved text multiplier ~1.80 despite 140 multimodal samples, got %v", balMult)
 	}
 
+	// Verify high-sample calibration tightens text margin to ~1.08x and allows imgReserve to calibrate downward (floor 600).
+	tightModel := "primary|t|tight"
+	for i := 0; i < 12; i++ {
+		builder.RecordCalibratorSample(ctx, tightModel, 1000, 1040, 0) // 1.04 ratio -> ~1.123x
+	}
+	for i := 0; i < 10; i++ {
+		builder.RecordCalibratorSample(ctx, tightModel, 1000, 1840, 1) // ~800 extra -> ~880 implied
+	}
+	tightMult, tightImgRes := builder.CalibratedBudget(ctx, tightModel)
+	if tightMult < 1.11 || tightMult > 1.14 {
+		t.Fatalf("expected tightened ~1.123x multiplier with >=10 samples, got %v", tightMult)
+	}
+	if tightImgRes < 850 || tightImgRes > 950 {
+		t.Fatalf("expected downward calibrated image reserve ~880 with >=8 samples, got %d", tightImgRes)
+	}
+
 	// Verify FormatUserTurnWithLimits skips stale (>5m) background images and prefers newest recent one.
 	tNow := time.Unix(1760003600, 0)
 	turnP := FormatUserTurnWithLimits([]model.Message{

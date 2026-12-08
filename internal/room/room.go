@@ -539,9 +539,10 @@ func (r *Room) sendStickerImage(ctx context.Context, cfg *config.Config, st mode
 		return "", err
 	}
 	stkSHA, stkMime := st.SHA256, mime
-	if blobs := r.blobs(); blobs != nil && len(raw) > 0 {
-		if blob, berr := blobs.PutImage(raw); berr == nil && blob.SHA256 != "" {
-			stkSHA, stkMime = blob.SHA256, blob.MimeType
+	if len(raw) > 0 {
+		retention := time.Duration(posOr(cfg.Frame.MediaRetentionHours, 24)) * time.Hour
+		if asset, _, ok := r.storeImageAsset(ctx, r.selfID(), raw, retention); ok && asset.SHA256 != "" {
+			stkSHA, stkMime = asset.SHA256, asset.MimeType
 		}
 	}
 	text := "[sticker:" + st.StickerID + "]"
@@ -1964,9 +1965,17 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	advisoryMode := advisoryDomain != AdvisoryDomainNone
 	outcome.advisoryDomain = advisoryDomain
 
+	if modeTag := buildTurnModeTag(trig, advisoryDomain); modeTag != "" {
+		if strings.TrimSpace(userPayload.Text) != "" {
+			userPayload.Text += "\n" + modeTag
+		} else {
+			userPayload.Text = modeTag
+		}
+	}
+
 	turnIn := agent.TurnInput{
 		ChannelID: r.ch, Epoch: startEpoch, Segment: seg, PersonaText: cfg.PersonaText,
-		UserPayload: userPayload, EphemeralHint: buildEphemeralHint(trig, advisoryDomain),
+		UserPayload: userPayload,
 		SenderID: trig.msg.SenderID, SenderName: trig.msg.SenderName, IsAdmin: cfg.IsAdmin(trig.msg.SenderID),
 		TriggerMsgID: trig.msg.PlatformMsgID, TriggerKind: trig.kind, AdvisoryMode: advisoryMode,
 	}
@@ -1988,15 +1997,27 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 
 	if out.Skipped && out.Text == "" && len(out.DirectMedia) == 0 && out.StickerIntent == "" {
-		r.mgr.Logger.Info("turn skipped gracefully", "channel", r.ch, "trigger", trig.kind, "solo_monologue", trig.soloMonologue,
-			"seg_id", seg.ID, "prompt_tok", out.Stats.PromptTokens, "cached_tok", out.Stats.CachedTokens, "latency_ms", out.Stats.TotalLatencyMs)
-		if seg.ID != lastSegID && r.mgr.Store != nil {
-			if deleted, _ := r.mgr.Store.DeleteEmptySegment(ctx, r.ch, seg.ID); deleted {
-				outcome.segID = lastSegID
+		if (trig.kind == "mention" || trig.kind == "dm") && !trig.soloMonologue {
+			r.mgr.Logger.Warn("overrode unexpected skip on explicit trigger", "channel", r.ch, "trigger", trig.kind, "seg_id", seg.ID)
+			out.Skipped = false
+			if r.mgr.Stickers != nil && cfg.Sticker.Enabled {
+				out.StickerIntent = "歪头疑惑 探头看你"
+				out.NewFrames = append(out.NewFrames, frame.StoredFramePayload{Role: "assistant", Text: "[[sticker: " + out.StickerIntent + "]]"})
+			} else {
+				out.Text = "？"
+				out.NewFrames = append(out.NewFrames, frame.StoredFramePayload{Role: "assistant", Text: out.Text})
 			}
+		} else {
+			r.mgr.Logger.Info("turn skipped gracefully", "channel", r.ch, "trigger", trig.kind, "solo_monologue", trig.soloMonologue,
+				"seg_id", seg.ID, "prompt_tok", out.Stats.PromptTokens, "cached_tok", out.Stats.CachedTokens, "latency_ms", out.Stats.TotalLatencyMs)
+			if seg.ID != lastSegID && r.mgr.Store != nil {
+				if deleted, _ := r.mgr.Store.DeleteEmptySegment(ctx, r.ch, seg.ID); deleted {
+					outcome.segID = lastSegID
+				}
+			}
+			outcome.skippedThread, outcome.proactiveActed = trig.kind == "thread", trig.proactive || trig.kind == "nickname"
+			return outcome
 		}
-		outcome.skippedThread, outcome.proactiveActed = trig.kind == "thread", trig.proactive || trig.kind == "nickname"
-		return outcome
 	}
 	if r.epoch.Load() != startEpoch || r.isStale(trig, cfg) {
 		r.mgr.Logger.Info("turn dropped stale", "channel", r.ch, "trigger", trig.kind, "stage", "post_gen", "new_msgs", int(r.msgCount.Load()-trig.enqMsgCnt))
@@ -2021,6 +2042,12 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	bubblePolicy, cleanRuneLen := cfg.Policy, len([]rune(strings.TrimSpace(cleanOutText)))
 	if trig.soloMonologue && !advisoryMode {
 		bubblePolicy.MaxReplyBubbles = 1
+	} else if r.ch.IsGroup() && !advisoryMode && cfg.Policy.MaxMsgsPerMin > 0 {
+		if rem := r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin); rem <= 2 {
+			bubblePolicy.MaxReplyBubbles = 1
+		} else if rem <= 4 {
+			bubblePolicy.MaxReplyBubbles = min(posOr(bubblePolicy.MaxReplyBubbles, 3), 2)
+		}
 	}
 	var forwardLead string
 	var forwardNodeTexts []string
@@ -2088,7 +2115,8 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 
 		if r.ch.IsGroup() && maxPerMin > 0 {
 			rem, needed := r.outboundRemaining(time.Now(), maxPerMin), len(plan.Bubbles)+len(plan.DirectMedia)
-			if len(plan.Bubbles) > 1 && rem <= needed {
+			tight := pick(isExplicitTriggerKind(trig.kind), rem < needed, rem <= needed)
+			if len(plan.Bubbles) > 1 && tight {
 				plan.Bubbles = []string{strings.Join(plan.Bubbles, "\n")}
 				r.mgr.Logger.Info("collapsed bubbles for rate-limit headroom", "channel", r.ch, "remaining", rem, "needed", needed)
 			}
@@ -2253,36 +2281,38 @@ func (r *Room) logTurnDelivered(segID int64, trigKind string, plan model.TurnPla
 
 // --- Prompts, Proactive Gate & Segment Summarization ---
 
-var directTriggerHints = map[string]string{
-	"plus_one_break": "[提示: 多名群友正在刷屏复读同一句话（并不是在抄你的话），用一句简短俏皮的话自然打断复读队列即可（1~15字）。]",
-	"poke_bystander": "[提示: 这是群友之间互戳，不是戳你；觉得有节目效果就随口吃瓜调侃一句，没必要接就回复 [[skip]]。]",
-	"recall_gossip":  "[提示: 群友刚秒撤回了一条消息，顺口吃瓜调侃一句（1~12字，别原封不动复述敏感或隐私内容），没意思就直接输出 [[skip]]。]",
-	"link":           "[提示: 系统已将这条链接的解析预览（文字/卡片/图文或视频）发到群里了，不要重复复读标题和播放量等基础信息；只按你的性格顺口吐槽、接梗或补一句有意思的点评，觉得解析本身已经够清楚、没必要再补话就直接输出 [[skip]]。]",
+var directTriggerTags = map[string]string{
+	"plus_one_break": "[触发: 复读打断]",
+	"poke_bystander": "[触发: 旁观互戳]",
+	"recall_gossip":  "[触发: 撤回吃瓜]",
+	"link":           "[触发: 链接点评]",
 }
 
-func buildEphemeralHint(trig triggerState, advisoryDomain AdvisoryDomain) string {
+// buildTurnModeTag returns a tiny, immutable mode/trigger marker committed inside the user frame
+// so Turn N and Turn N+1 share 100% byte-identical KV prefixes (static SOP rules live in [msg 0]).
+func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
 	advisoryMode := advisoryDomain != AdvisoryDomainNone
-	var hint string
+	var tag string
 	switch {
 	case trig.soloMonologue && !advisoryMode:
-		hint = "[提示: 过去几分钟里你已经连续和同一位群友刷了好几轮闲聊，为避免霸屏惹烦其他群友，本轮务必极简冷处理（1~6字收尾，或仅发一个表情包；若是反复表白/调戏/连戳则直接输出 [[skip]] 闭嘴），绝不要分多条刷屏或陪演戏。]"
-	case directTriggerHints[trig.kind] != "":
-		hint = directTriggerHints[trig.kind]
+		tag = "[触发: 防刷屏极简]"
+	case directTriggerTags[trig.kind] != "":
+		tag = directTriggerTags[trig.kind]
 	case trig.kind == "nickname" && !advisoryMode:
-		hint = "[提示: 群友提到了你的昵称；若是在叫你或调侃你就自然短句接一句，若只是在和别人第三人称顺带提到你、或带抱怨嫌烦语气，直接输出 [[skip]] 闭嘴。]"
+		tag = "[触发: 昵称提及]"
 	case trig.kind == "proactive" && !advisoryMode:
-		hint = "[提示: 你正在主动插话（没人点名你），务必极简轻松（最多1条短句，3~18字），只接明显好玩/有梗的点；绝不要说教、挑衅拱火，也不要抢答别人明显在问其他群友或吐槽发泄的话，觉得插嘴多余就直接输出 [[skip]]。]"
+		tag = "[触发: 主动插话]"
 	case advisoryDomain == AdvisoryDomainTravel:
-		hint = "[提示: 群友在认真问旅游/出行/酒店/美食/航旅攻略，切入“嘴硬但真懂行的旅行老哥”模式：1) 先注意对方群名片或上下文里的常驻地、出发日期、航班车次和预算；2) 先并发核验：做海外/长线/多日路线或片区选址时，并发调 kb_search（拿地理片区、经典动线骨架与人文深度）和 web_search_prime(content_size=\"high\", search_recency_filter=\"oneYear\")（核验今年最新营业状态、价格、预约、闭馆日与签证退税新政，绝不照搬旧书价格或过时店名），需要未来天气/日落调 weather，需要外币换算调 quote，顺手可用 recall(mode=\"memory\"或\"raw\", query=\"目的地\") 翻本群群友近期去过的实测经验；3) 先甩结论，按地理分区排顺路动线不折返跑，落到具体片区/地铁站或店名，补1~2条实战避坑，查不到实时房价舱位就坦诚说明并给查价动作绝不瞎编；4) 多日行程或酒店对比可直接用 compute 的 chart.card/chart.table 出图，正文保持高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。]"
+		tag = "[模式: 旅游攻略]"
 	case advisoryMode:
-		hint = "[提示: 群友在认真问攻略/建议/研判，切入“嘴硬但真懂行的群友”模式：先给结论、给带取舍条件的方案、补1~2条实战避坑（涉及时效价格/财报/版本/新规先并发查证再答）；做多款参数横评或多日行程表可直接用 compute 的 chart.table/chart.card 出图，正文保持高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。]"
+		tag = "[模式: 攻略咨询]"
 	case trig.kind == "thread" && !hasPartKind(trig.msg.Parts, model.PartImage, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6:
-		hint = "[提示: 这是续聊且对方回复很简短，若已自然收尾可直接输出 [[skip]] 闭嘴，或只输出 [[sticker: 情绪]] 纯发表情包，不必硬接文字。]"
+		tag = "[触发: 续聊短句]"
 	}
 	if len(trig.extraTriggers) > 0 {
-		return strings.TrimPrefix(hint+"\n[提示: 本轮有两位及以上群友同时找你（均列在 [当前触发消息] 中），请顺手分别简短回应各自的问题，别漏掉前一位。]", "\n")
+		return strings.TrimPrefix(tag+"\n[触发: 多人同时找你]", "\n")
 	}
-	return hint
+	return tag
 }
 
 func (r *Room) isStale(trig triggerState, cfg *config.Config) bool {
@@ -2402,12 +2432,12 @@ func (m *Manager) generateSegmentSummary(ctx context.Context, seg *store.Segment
 }
 
 func stripRuntimeHintLines(s string) string {
-	if !util.ContainsAny(s, "[提示:", "[系统注记:", "[其他Bot]") {
+	if !util.ContainsAny(s, "[提示:", "[模式:", "[触发:", "[系统注记:", "[其他Bot]") {
 		return strings.TrimSpace(s)
 	}
 	return strings.TrimSpace(strings.Join(slices.DeleteFunc(strings.Split(s, "\n"), func(line string) bool {
 		tr := strings.TrimSpace(line)
-		return strings.HasPrefix(tr, "[提示:") || strings.HasPrefix(tr, "[系统注记:") || strings.Contains(tr, "] [其他Bot] ")
+		return strings.HasPrefix(tr, "[提示:") || strings.HasPrefix(tr, "[模式:") || strings.HasPrefix(tr, "[触发:") || strings.HasPrefix(tr, "[系统注记:") || strings.Contains(tr, "] [其他Bot] ")
 	}), "\n"))
 }
 

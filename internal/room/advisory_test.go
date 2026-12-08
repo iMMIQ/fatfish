@@ -379,22 +379,43 @@ policy:
 		t.Fatalf("expected 1 merged forward card for long group guide, got %d", tr.sentForwards.Load())
 	}
 
+	// Turn 3: follow-up after advisory turn -> ENTIRE Turn 2 wire prefix (including [模式: 攻略咨询] tag)
+	// must stay 100% bit-for-bit identical in Turn 3 so KV cache never breaks after advisory turns!
+	mgr.Dispatch(&model.Message{
+		ChannelID:     ch,
+		PlatformMsgID: "m3",
+		SenderID:      "u1",
+		SenderName:    "Alice",
+		MentionedBot:  true,
+		Parts:         []model.Part{{Kind: model.PartText, Text: "那预算加到4000呢"}},
+		CreatedAt:     time.Now(),
+	})
+	deadline = time.Now().Add(3 * time.Second)
+	for tr.sentTexts.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(captured) != 2 {
-		t.Fatalf("expected 2 LLM requests, got %d", len(captured))
+	if len(captured) != 3 {
+		t.Fatalf("expected 3 LLM requests, got %d", len(captured))
 	}
-	r1, r2 := captured[0], captured[1]
+	r1, r2, r3 := captured[0], captured[1], captured[2]
 	if r1.ReasoningEffort != "low" || r1.Temperature == nil || *r1.Temperature != 0.9 {
 		t.Fatalf("turn 1 should use default casual params, got effort=%q temp=%v", r1.ReasoningEffort, r1.Temperature)
 	}
 	if r2.ReasoningEffort != "medium" || r2.Temperature == nil || *r2.Temperature != 0.55 || r2.PresencePenalty == nil || *r2.PresencePenalty != 0.0 {
 		t.Fatalf("turn 2 should use advisory params, got effort=%q temp=%v pp=%v", r2.ReasoningEffort, r2.Temperature, r2.PresencePenalty)
 	}
-	// KV Cache invariant: [msg 0] (system) and [msg 1] (pinned snapshot) must be byte-identical across turns!
+	// KV Cache invariant: every message sent in Turn 2 must remain bit-for-bit identical in Turn 3!
 	b1, _ := json.Marshal(r1.Messages[:2])
 	b2, _ := json.Marshal(r2.Messages[:2])
 	if string(b1) != string(b2) {
 		t.Fatalf("KV prefix [msg 0..1] mutated between casual and advisory turns!\n1: %s\n2: %s", b1, b2)
+	}
+	b2Full, _ := json.Marshal(r2.Messages)
+	b3Prefix, _ := json.Marshal(r3.Messages[:len(r2.Messages)])
+	if string(b2Full) != string(b3Prefix) {
+		t.Fatalf("KV prefix diverged after advisory turn!\n2: %s\n3: %s", b2Full, b3Prefix)
 	}
 }

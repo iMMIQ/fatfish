@@ -201,13 +201,21 @@ func (b *BlobStore) DataURI(sha256Hex, mimeType string) (string, error) {
 	return uri, nil
 }
 
-// Delete removes a blob file (and any preserved animated GIF companion) if it exists.
-func (b *BlobStore) Delete(sha256Hex, mimeType string) error {
+// Dir returns the root directory of the BlobStore.
+func (b *BlobStore) Dir() string { return b.dir }
+
+// EvictCache removes a sha256 entry from the in-memory DataURI LRU cache.
+func (b *BlobStore) EvictCache(sha256Hex string) {
 	if sha256Hex != "" {
 		b.cacheMu.Lock()
 		b.cache.Remove(sha256Hex)
 		b.cacheMu.Unlock()
 	}
+}
+
+// Delete removes a blob file (and any preserved animated GIF companion) if it exists.
+func (b *BlobStore) Delete(sha256Hex, mimeType string) error {
+	b.EvictCache(sha256Hex)
 	p := b.PathFor(sha256Hex, mimeType)
 	if p == "" {
 		return nil
