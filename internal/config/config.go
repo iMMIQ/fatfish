@@ -110,7 +110,7 @@ type (
 		Notes      int `yaml:"notes" default:"140"`
 		Profiles   int `yaml:"profiles" default:"220"`
 		Highlights int `yaml:"highlights" default:"220"`
-		Travel     int `yaml:"travel" default:"140" pos:"1"`
+		Travel     int `yaml:"travel" default:"200" pos:"1"`
 	}
 	PolicyConfig struct {
 		EnabledChannels         []string                       `yaml:"enabled_channels"`

@@ -1102,10 +1102,10 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	}
 
 	hour := now.In(cfg.Location()).Hour()
-	isNight, botLocalHour, botSleeping, botInTransit := isNightHour(hour), hour, false, false
+	isNight, botLocalHour, botSleeping, botInTransit, botInFlight := isNightHour(hour), hour, false, false, false
 	if r.mgr.Travel != nil {
-		if bh, bs, bt, ok := r.mgr.Travel.BotClock(now); ok {
-			botLocalHour, botSleeping, botInTransit = bh, bs, bt
+		if p := r.mgr.Travel.BotPresence(now); p.OK {
+			botLocalHour, botSleeping, botInTransit, botInFlight = p.LocalHour, p.Sleeping, p.InTransit, p.InFlight
 		}
 	}
 	threadMax, threadWindowSec := r.mgr.Policy.ThreadMaxTurns(r.ch), pol.ThreadContinuationSec
@@ -1120,7 +1120,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		IsGroup: isGroup, FromBot: msg.FromBot, IsAdmin: cfg.IsAdmin(msg.SenderID),
 		Mentioned: msg.MentionedBot, MentionedOther: mentionedOther, RepliedToBot: msg.RepliedToBot, RepliedToOther: repliedToOther,
 		Poked: pokedForPolicy, HitNickname: hitNickname && !dismissedBot, InThread: inThread, ThreadTurns: r.threadTurns,
-		CooldownOK: cooldownOK, IsNight: isNight, Hour: hour, BotLocalHour: botLocalHour, BotSleeping: botSleeping, BotInTransit: botInTransit,
+		CooldownOK: cooldownOK, IsNight: isNight, Hour: hour, BotLocalHour: botLocalHour, BotSleeping: botSleeping, BotInTransit: botInTransit, BotInFlight: botInFlight,
 		BurstUsers: len(burstSeen), HasLink: hasLinkCandidate, TextLen: len([]rune(plain)), Rand: rand.Float64(),
 	}
 

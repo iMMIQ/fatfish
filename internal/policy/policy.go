@@ -33,6 +33,7 @@ type PolicyEnv struct {
 	BotLocalHour   int     `expr:"bot_local_hour"`
 	BotSleeping    bool    `expr:"bot_sleeping"`
 	BotInTransit   bool    `expr:"bot_in_transit"`
+	BotInFlight    bool    `expr:"bot_in_flight"`
 	BurstUsers     int     `expr:"burst_users"`
 	NewMsgs        int     `expr:"new_msgs"`
 	WaitSec        float64 `expr:"wait_sec"`

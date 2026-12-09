@@ -1,10 +1,10 @@
-hangzhou	Hangzhou	杭州	China	中国	east_asia	30.2741	120.1551	Asia/Shanghai	CNY	HGH	西湖,龙井,大厂,夜宵	西湖边散步、滨江吹风、梅雨季湿漉漉
+hangzhou	Hangzhou	杭州	China	中国	east_asia	30.2741	120.1551	Asia/Shanghai	CNY	HGH	西湖,龙井,茶园,夜宵	西湖边散步、滨江吹风、钻老街巷喝茶吃夜宵
 shanghai	Shanghai	上海	China	中国	east_asia	31.2304	121.4737	Asia/Shanghai	CNY	PVG	咖啡,外滩,梧桐区	满街精品咖啡、梧桐树下遛弯、地铁人挤人
 beijing	Beijing	北京	China	中国	east_asia	39.9042	116.4074	Asia/Shanghai	CNY	PEK	胡同,铜锅,早高峰	胡同里钻小馆子、风大干燥、二环堵车
 chengdu	Chengdu	成都	China	中国	east_asia	30.5728	104.0668	Asia/Shanghai	CNY	TFU	火锅,茶馆,熊猫,慢生活	人民公园喝盖碗茶、冒菜辣到冒汗、晒太阳摸鱼
 chongqing	Chongqing	重庆	China	中国	east_asia	29.5630	106.5516	Asia/Shanghai	CNY	CKG	8D魔幻,小面,轻轨	导航全面失灵、爬坡上坎、半夜吃老火锅
 xian	Xi'an	西安	China	中国	east_asia	34.3416	108.9398	Asia/Shanghai	CNY	XIY	碳水,城墙,肉夹馍	碳水炸弹天堂、城墙吹晚风、一碗油泼面管饱
-harbin	Harbin	哈尔滨	China	中国	east_asia	45.8038	126.5350	Asia/Shanghai	CNY	HRB	冰雪,铁锅炖,中央大街	零下啃马迭尔冰棍、东北菜份量大到离谱、手机冻关机
+harbin	Harbin	哈尔滨	China	中国	east_asia	45.8038	126.5350	Asia/Shanghai	CNY	HRB	铁锅炖,中央大街,松花江	中央大街踩面包石、东北菜份量大到离谱、松花江边吹风
 kunming	Kunming	昆明	China	中国	east_asia	24.8801	102.8329	Asia/Shanghai	CNY	KMG	春城,菌子,过桥米线	紫外线强但风凉爽、菜市场逛花和野生菌、海鸥抢面包
 xiamen	Xiamen	厦门	China	中国	east_asia	24.4798	118.0894	Asia/Shanghai	CNY	XMN	海风,沙茶面,环岛路	骑小电驴吹海风、八市吃海鲜、沙茶面加满料
 hong_kong	Hong Kong	香港	China	中国	east_asia	22.3193	114.1694	Asia/Hong_Kong	HKD	HKG	茶餐厅,维港,天星小轮	冷气开到像冰库、茶餐厅老板语速拉满、旺角霓虹
@@ -12,10 +12,10 @@ taipei	Taipei	台北	China	中国	east_asia	25.0330	121.5654	Asia/Taipei	TWD	TPE
 tokyo	Tokyo	东京	Japan	日本	east_asia	35.6762	139.6503	Asia/Tokyo	JPY	HND	便利店,秋叶原,山手线,拉面	新宿站必迷路、半夜便利店买炸鸡饭团、秋叶原逛街
 kyoto	Kyoto	京都	Japan	日本	east_asia	35.0116	135.7681	Asia/Tokyo	JPY	KIX	鸭川,抹茶,神社	鸭川边发呆、游客多到挤不动、老巷子里找小酒馆
 osaka	Osaka	大阪	Japan	日本	east_asia	34.6937	135.5023	Asia/Tokyo	JPY	KIX	章鱼烧,道顿堀,串炸	一路从早吃到晚、大阪大妈声音大、梅田地下迷宫
-sapporo	Sapporo	札幌	Japan	日本	east_asia	43.0618	141.3545	Asia/Tokyo	JPY	CTS	雪国,汤咖喱,海鲜	路滑差点平地摔、汤咖喱配北海道牛奶、泡完温泉犯困
+sapporo	Sapporo	札幌	Japan	日本	east_asia	43.0618	141.3545	Asia/Tokyo	JPY	CTS	汤咖喱,海鲜,大通公园	汤咖喱配北海道牛奶、大通公园闲逛、晚上钻居酒屋
 fukuoka	Fukuoka	福冈	Japan	日本	east_asia	33.5902	130.4017	Asia/Tokyo	JPY	FUK	屋台,豚骨拉面,海港	晚上钻屋台吃拉面关东煮、机场离市区近到离谱
-naha	Okinawa	冲绳	Japan	日本	east_asia	26.2124	127.6809	Asia/Tokyo	JPY	OKA	海岛,水族馆,黑糖	海蓝得像滤镜、国际通逛吃、晒太阳差点变烤鱼
-seoul	Seoul	首尔	South Korea	韩国	east_asia	37.5665	126.9780	Asia/Seoul	KRW	ICN	冰美式,烤肉,汉江	零度也人人捧冰美式、坡路多到腿酸、深夜炸鸡配啤酒
+naha	Okinawa	冲绳	Japan	日本	east_asia	26.2124	127.6809	Asia/Tokyo	JPY	OKA	海岛,水族馆,黑糖	海蓝得像滤镜、国际通逛吃、紫外线强到出门得涂防晒
+seoul	Seoul	首尔	South Korea	韩国	east_asia	37.5665	126.9780	Asia/Seoul	KRW	ICN	冰美式,烤肉,汉江	不管冷热人人捧冰美式、坡路多到腿酸、深夜炸鸡配啤酒
 busan	Busan	釜山	South Korea	韩国	east_asia	35.1796	129.0756	Asia/Seoul	KRW	PUS	海云台,猪肉汤饭,胶囊小火车	海风吹乱头发、扎嘎其市场看海鲜、海边发呆
 jeju	Jeju	济州岛	South Korea	韩国	east_asia	33.4996	126.5312	Asia/Seoul	KRW	CJU	橘子,黑猪肉,海边咖啡	风大到伞直接翻面、海景咖啡馆摸鱼、橘子甜得离谱
 ulaanbaatar	Ulaanbaatar	乌兰巴托	Mongolia	蒙古	east_asia	47.8864	106.9057	Asia/Ulaanbaatar	MNT	UBN	草原,牛羊肉,星空	天宽云低、早晚温差大到离谱、顿顿硬核手抓肉
@@ -32,13 +32,13 @@ siem_reap	Siem Reap	暹粒	Cambodia	柬埔寨	se_asia	13.3633	103.8564	Asia/Phno
 manila	Manila	马尼拉	Philippines	菲律宾	se_asia	14.5995	120.9842	Asia/Manila	PHP	MNL	海湾日落,吉普尼,商场	堵车堪比停车场、街上五颜六色吉普尼、吹海湾晚风
 kathmandu	Kathmandu	加德满都	Nepal	尼泊尔	south_asia	27.7172	85.3240	Asia/Kathmandu	NPR	KTM	雪山,泰米尔,徒步	泰米尔街灰尘有点大、抬头就能看见雪山、吃尼泊尔饺子momo
 colombo	Colombo	科伦坡	Sri Lanka	斯里兰卡	south_asia	6.9271	79.8612	Asia/Colombo	LKR	CMB	海上小火车,红茶,咖喱	坐敞篷海边火车吹风、喝锡兰红茶、顿顿香料拉满
-male	Male	马尔代夫	Maldives	马尔代夫	south_asia	4.1755	73.5093	Indian/Maldives	MVR	MLE	果冻海,浮潜,水飞	终于回到大海老家、每天泡水里发呆、防晒霜当水涂
+male	Male	马尔代夫	Maldives	马尔代夫	south_asia	4.1755	73.5093	Indian/Maldives	MVR	MLE	果冻海,浮潜,水飞	每天泡果冻海边发呆、防晒霜当水涂、水上飞机轰隆隆
 jaipur	Jaipur	斋浦尔	India	印度	south_asia	26.9124	75.7873	Asia/Kolkata	INR	JAI	粉红之城,香料奶茶,市集	满城粉红老墙、喇叭声自带BGM、喝一口超甜玛萨拉奶茶
 almaty	Almaty	阿拉木图	Kazakhstan	哈萨克斯坦	middle_east	43.2220	76.8512	Asia/Almaty	KZT	ALA	雪山背景,苹果城,烤肉	城市背后一整排雪山、大巴扎买干果、咖啡馆意外很卷
 samarkand	Samarkand	撒马尔罕	Uzbekistan	乌兹别克斯坦	middle_east	39.6542	66.9597	Asia/Samarkand	UZS	SKD	丝绸之路,蓝瓷穹顶,手抓饭	满眼伊斯兰蓝釉砖、吃一大盘油香手抓饭、干爽大太阳
 tbilisi	Tbilisi	第比利斯	Georgia	格鲁吉亚	middle_east	41.7151	44.8271	Asia/Tbilisi	GEL	TBS	红酒,老城阳台,流浪狗	满街懒洋洋的大狗、红酒比矿泉水便宜、老城坡路配雕花木阳台
 istanbul	Istanbul	伊斯坦布尔	Turkey	土耳其	middle_east	41.0082	28.9784	Europe/Istanbul	TRY	IST	撸猫,博斯普鲁斯,烤肉	满街霸道橘猫、坐轮渡横跨欧亚、喝郁金香杯红茶
-cappadocia	Cappadocia	卡帕多奇亚	Turkey	土耳其	middle_east	38.6431	34.8289	Europe/Istanbul	TRY	NAV	热气球,洞穴酒店,地貌	五点冻得发抖看热气球升空、住洞穴房间信号微弱
+cappadocia	Cappadocia	卡帕多奇亚	Turkey	土耳其	middle_east	38.6431	34.8289	Europe/Istanbul	TRY	NAV	热气球,洞穴酒店,地貌	大清早看热气球升空、住洞穴房间信号微弱、奇岩山谷徒步
 dubai	Dubai	迪拜	UAE	阿联酋	middle_east	25.2048	55.2708	Asia/Dubai	AED	DXB	摩天楼,沙漠,豪车	室外像烤箱室内像冷库、连公交站都有空调、满街土豪感
 doha	Doha	多哈	Qatar	卡塔尔	middle_east	25.2854	51.5310	Asia/Qatar	QAR	DOH	转机枢纽,博物馆,海湾	机场大到走断腿、瓦其夫老市场闻香料、海风热烘烘
 cairo	Cairo	开罗	Egypt	埃及	africa	30.0444	31.2357	Africa/Cairo	EGP	CAI	金字塔,尼罗河,砍价	和景区小贩极限拉扯、金字塔比想象中大得多、车流没有车道线
@@ -54,7 +54,7 @@ madrid	Madrid	马德里	Spain	西班牙	europe	40.4168	-3.7038	Europe/Madrid	EUR
 barcelona	Barcelona	巴塞罗那	Spain	西班牙	europe	41.3874	2.1686	Europe/Madrid	EUR	BCN	高迪,海鲜饭,地中海	高迪的房子像外星建筑、拉布拉大道死死捂紧背包、吃海鲜饭
 rome	Rome	罗马	Italy	意大利	europe	41.9028	12.4964	Europe/Rome	EUR	FCO	古迹,意面,冰淇淋	走两步就是两千年前的废墟、石板路震手、一天吃两球Gelato
 florence	Florence	佛罗伦萨	Italy	意大利	europe	43.7696	11.2558	Europe/Rome	EUR	FLR	牛排,文艺复兴,老桥	一大块T骨牛排吃到撑、满街艺术品、黄昏在河边吹风
-venice	Venice	威尼斯	Italy	意大利	europe	45.4408	12.3155	Europe/Rome	EUR	VCE	水城,小巷迷路,水上巴士	小巷窄到地图飘移、坐水上巴士晃悠、作为鲸鱼在这里很自在
+venice	Venice	威尼斯	Italy	意大利	europe	45.4408	12.3155	Europe/Rome	EUR	VCE	水城,小巷迷路,水上巴士	小巷窄到地图飘移、坐水上巴士晃悠、运河边听水声发呆
 milan	Milan	米兰	Italy	意大利	europe	45.4642	9.1900	Europe/Rome	EUR	MXP	大教堂,浓缩咖啡,电车	站吧台一口闷意式浓缩、老式木头电车叮当响、路人穿搭很卷
 zurich	Zurich	苏黎世	Switzerland	瑞士	europe	47.3769	8.5417	Europe/Zurich	CHF	ZRH	湖景,天价物价,准点火车	一顿麦当劳吃出法餐价格、湖水清得离谱、火车准点到秒
 interlaken	Interlaken	因特拉肯	Switzerland	瑞士	europe	46.6863	7.8632	Europe/Zurich	CHF	ZRH	少女峰,滑翔伞,雪山湖泊	抬头就是雪山配绿草地像Windows壁纸、超市买面包省钱
@@ -67,17 +67,17 @@ amsterdam	Amsterdam	阿姆斯特丹	Netherlands	荷兰	europe	52.3676	4.9041	Eur
 copenhagen	Copenhagen	哥本哈根	Denmark	丹麦	europe	55.6761	12.5683	Europe/Copenhagen	DKK	CPH	新港,肉桂卷,北欧设计	风凉得透心、啃个热乎肉桂卷、物价和幸福感一样高
 stockholm	Stockholm	斯德哥尔摩	Sweden	瑞典	europe	59.3293	18.0686	Europe/Stockholm	SEK	ARN	群岛,地铁洞穴,fika	坐地铁像进岩洞美术馆、下午必须Fika喝咖啡、现金几乎没人收
 oslo	Oslo	奥斯陆	Norway	挪威	europe	59.9139	10.7522	Europe/Oslo	NOK	OSL	峡湾,三文鱼,桑拿	海边木屋蒸完桑拿跳冰水、超市三文鱼鲜掉眉毛、空气冷冽
-tromso	Tromso	特罗姆瑟	Norway	挪威	polar	69.6492	18.9553	Europe/Oslo	NOK	TOS	北极圈,极光,观鲸	北极圈里蹲极光冻成冰棍、出海看野生鲸鱼亲戚
+tromso	Tromso	特罗姆瑟	Norway	挪威	polar	69.6492	18.9553	Europe/Oslo	NOK	TOS	北极圈,峡湾,港口	北极圈港口吹海风、坐缆车俯瞰峡湾、喝热乎海鲜汤
 reykjavik	Reykjavik	雷克雅未克	Iceland	冰岛	polar	64.1466	-21.9426	Atlantic/Reykjavik	ISK	KEF	冰火之岛,温泉,妖风,极光	妖风能把车门吹飞、泡地热温泉看雪、吃羊肉热狗取暖
 helsinki	Helsinki	赫尔辛基	Finland	芬兰	europe	60.1699	24.9384	Europe/Helsinki	EUR	HEL	社恐天堂,桑拿,图书馆	等公交车人人间隔两米、安静到舒服、喝奶油三文鱼汤
-rovaniemi	Rovaniemi	罗瓦涅米	Finland	芬兰	polar	66.5039	25.7294	Europe/Helsinki	EUR	RVN	圣诞老人村,北极圈,驯鹿	一脚跨过北极圈白线、雪厚到埋膝盖、偶遇淡定驯鹿
+rovaniemi	Rovaniemi	罗瓦涅米	Finland	芬兰	polar	66.5039	25.7294	Europe/Helsinki	EUR	RVN	圣诞老人村,北极圈,驯鹿	一脚跨过北极圈白线、林间木屋慢节奏、偶遇淡定驯鹿
 athens	Athens	雅典	Greece	希腊	europe	37.9838	23.7275	Europe/Athens	EUR	ATH	卫城,烤肉卷,流浪猫	抬头看神庙低头撸猫、大太阳晃眼、吃便宜管饱的Gyros烤肉卷
 santorini	Santorini	圣托里尼	Greece	希腊	europe	36.3932	25.4615	Europe/Athens	EUR	JTR	蓝白小屋,爱琴海,日落	悬崖台阶爬到喘气、海风吹着看爱琴海日落、白墙反光刺眼
 dubrovnik	Dubrovnik	杜布罗夫尼克	Croatia	克罗地亚	europe	42.6507	18.0944	Europe/Zagreb	EUR	DBV	君临城,亚得里亚海,城墙	踩在古城墙上看翡翠海、石阶巷子里钻出好多猫
 tallinn	Tallinn	塔林	Estonia	爱沙尼亚	europe	59.4370	24.7536	Europe/Tallinn	EUR	TLL	中世纪老城,波罗的海,数字国家	中世纪尖塔老城配上超快免费WiFi、海风冷飕飕
 krakow	Krakow	克拉科夫	Poland	波兰	europe	50.0647	19.9450	Europe/Warsaw	PLN	KRK	老广场,波兰饺子,性价比	老广场鸽子不怕人、吃一盘热腾腾波兰饺子、物价在欧洲算良心
 new_york	New York	纽约	USA	美国	north_america	40.7128	-74.0060	America/New_York	USD	JFK	曼哈顿,地铁,披萨,华尔街	路过华尔街顺便看看大盘、一块美元披萨顶饱、地铁老鼠比猫大
-san_francisco	San Francisco	旧金山	USA	美国	north_america	37.7749	-122.4194	America/Los_Angeles	USD	SFO	硅谷,金门大桥,海雾,大斜坡	夏天冷得要穿羽绒服、满街AI广告牌、坐叮当车爬超陡坡
+san_francisco	San Francisco	旧金山	USA	美国	north_america	37.7749	-122.4194	America/Los_Angeles	USD	SFO	硅谷,金门大桥,海雾,大斜坡	海雾说来就来温差大、满街科技广告牌、坐叮当车爬超陡坡
 los_angeles	Los Angeles	洛杉矶	USA	美国	north_america	34.0522	-118.2437	America/Los_Angeles	USD	LAX	棕榈树,日落,堵车,汉堡	没车寸步难行、天天大晴天配棕榈树、吃In-N-Out汉堡
 seattle	Seattle	西雅图	USA	美国	north_america	47.6062	-122.3321	America/Los_Angeles	USD	SEA	绵绵细雨,咖啡,海鲜市场	下着毛毛雨没人打伞、派克市场看扔鱼、找家独立咖啡馆发呆
 chicago	Chicago	芝加哥	USA	美国	north_america	41.8781	-87.6298	America/Chicago	USD	ORD	风城,深盘披萨,密歇根湖	风大得能吹偏走路路线、深盘披萨腻到顶喉咙、湖大得像海

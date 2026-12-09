@@ -97,6 +97,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		} else if meta, merr := a.KB.Meta(context.Background()); merr == nil {
 			a.Logger.Info("mounted read-only reference kb", "path", cfg.KB.Path, "books", meta["total_books"], "chunks", meta["total_chunks"])
 		}
+		a.Travel.SetGuideLookup(kbGuideAdapter{svc: a.KB})
 	}
 	if enableTransport && (cfg.Transport.OneBot.WSListen != "" || cfg.Transport.OneBot.WSURL != "") {
 		a.Trans = onebot.New(cfg.Transport.OneBot, a.Logger)
@@ -344,3 +345,33 @@ func (a *App) Close() { _ = a.closeErr() }
 type dispatcherFunc func(model.SystemTriggerEvent)
 
 func (f dispatcherFunc) DispatchSystem(ev model.SystemTriggerEvent) { f(ev) }
+
+type kbGuideAdapter struct{ svc *kb.Service }
+
+func (k kbGuideAdapter) LookupCityGuides(ctx context.Context, city model.TravelCity) []string {
+	if k.svc == nil || !k.svc.Enabled() {
+		return nil
+	}
+	var out []string
+	queries := [][2]string{
+		{"neighborhood", "住宿 片区 街区"},
+		{"food", "美食 小吃 咖啡"},
+		{"transport", "地铁 交通 步行"},
+	}
+	for _, q := range queries {
+		chunks, err := k.svc.Search(ctx, kb.SearchOptions{
+			Query: q[1], Entity: city.NameZH, Category: q[0], Limit: 1,
+		})
+		if err == nil && len(chunks) > 0 {
+			out = append(out, chunks[0].Breadcrumb+": "+chunks[0].Content)
+		}
+	}
+	if len(out) == 0 {
+		if chunks, err := k.svc.Search(ctx, kb.SearchOptions{Query: city.NameZH + " " + city.CountryZH, Entity: city.NameZH, Limit: 2}); err == nil {
+			for _, c := range chunks {
+				out = append(out, c.Breadcrumb+": "+c.Content)
+			}
+		}
+	}
+	return out
+}

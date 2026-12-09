@@ -3,6 +3,7 @@ package travel
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"slices"
 	"strings"
@@ -12,38 +13,11 @@ import (
 	"github.com/iMMIQ/fatfish/internal/svgrender"
 )
 
-// Simplified equirectangular continent/island polygons (lon, lat) for zero-asset world map rendering.
-var worldPolygons = [][][2]float64{
-	{{-168, 66}, {-162, 70}, {-140, 70}, {-125, 70}, {-110, 68}, {-94, 62}, {-82, 62}, {-78, 52}, {-64, 60}, {-55, 52}, {-60, 46}, {-70, 42}, {-76, 35}, {-81, 25}, {-83, 30}, {-90, 29}, {-97, 26}, {-97, 19}, {-87, 21}, {-84, 10}, {-79, 8}, {-85, 11}, {-92, 15}, {-105, 20}, {-110, 25}, {-117, 32}, {-124, 41}, {-124, 49}, {-135, 57}, {-150, 60}, {-162, 55}},
-	{{-52, 60}, {-42, 60}, {-32, 68}, {-18, 76}, {-24, 82}, {-48, 82}, {-62, 76}, {-54, 68}}, {{-79, 9}, {-72, 12}, {-62, 10}, {-50, 1}, {-35, -6}, {-38, -14}, {-41, -23}, {-52, -33}, {-58, -38}, {-65, -43}, {-68, -55}, {-74, -52}, {-73, -40}, {-71, -30}, {-70, -18}, {-81, -5}, {-79, 2}},
-	{{-9, 37}, {-9, 43}, {-2, 43}, {-5, 48}, {2, 51}, {8, 54}, {10, 57}, {5, 60}, {10, 64}, {20, 70}, {31, 70}, {42, 66}, {50, 66}, {58, 55}, {44, 46}, {38, 45}, {30, 46}, {26, 41}, {23, 37}, {19, 41}, {13, 45}, {16, 40}, {12, 42}, {8, 44}, {3, 43}, {-5, 36}},
-	{{-6, 50}, {1, 51}, {-1, 55}, {-4, 58}, {-6, 56}, {-5, 52}}, {{-10, 52}, {-6, 52}, {-6, 55}, {-9, 55}}, {{-24, 64}, {-14, 64}, {-15, 66}, {-23, 66}}, {{44, -25}, {47, -25}, {50, -13}, {47, -14}, {44, -20}},
-	{{-17, 15}, {-13, 28}, {-6, 36}, {10, 37}, {12, 33}, {25, 32}, {33, 31}, {39, 21}, {43, 12}, {51, 12}, {42, 0}, {40, -11}, {35, -24}, {28, -33}, {18, -34}, {14, -22}, {12, -6}, {9, 4}, {2, 6}, {-8, 5}, {-16, 11}},
-	{{27, 41}, {36, 37}, {35, 31}, {44, 13}, {59, 22}, {51, 26}, {56, 26}, {66, 25}, {73, 20}, {77, 8}, {81, 16}, {88, 22}, {93, 20}, {98, 16}, {100, 7}, {104, 1}, {104, 10}, {109, 12}, {106, 20}, {114, 22}, {121, 25}, {122, 31}, {120, 36}, {126, 38}, {129, 35}, {131, 42}, {140, 52}, {142, 60}, {160, 60}, {175, 66}, {160, 70}, {135, 72}, {105, 76}, {80, 73}, {62, 69}, {50, 66}, {58, 55}, {48, 46}, {41, 41}},
-	{{130, 31}, {132, 33}, {136, 34}, {140, 36}, {141, 41}, {145, 44}, {141, 45}, {139, 39}, {135, 36}, {130, 34}}, {{120, 22}, {122, 25}, {121, 25}, {120, 23}}, {{120, 14}, {122, 18}, {124, 13}, {126, 7}, {122, 7}},
-	{{95, 5}, {104, -1}, {106, -6}, {101, -4}}, {{106, -6}, {115, -8}, {114, -9}, {106, -7}}, {{109, 1}, {117, 6}, {119, 1}, {116, -3}, {111, -3}},
-	{{114, -22}, {122, -18}, {130, -12}, {136, -12}, {142, -11}, {146, -18}, {153, -27}, {150, -37}, {141, -38}, {135, -35}, {129, -32}, {115, -34}, {113, -26}}, {{167, -46}, {174, -41}, {178, -37}, {173, -35}, {172, -41}, {166, -45}},
-}
-
-const boardingPassShell = `<rect x="24" y="24" width="852" height="372" rx="16" fill="#162138" stroke="#334155" stroke-width="1.2"/>` +
-	`<path d="M24,40A16,16 0 0 1 40,24H860A16,16 0 0 1 876,40V86H24Z" fill="%[1]s"/>` +
-	`<line x1="24" y1="86" x2="876" y2="86" stroke="%[2]s" stroke-width="2"/>` +
-	`<line x1="624" y1="98" x2="624" y2="384" stroke="#334155" stroke-width="1.5" stroke-dasharray="6,5"/>` +
-	`<circle cx="624" cy="24" r="11" fill="#0B132B" stroke="#334155" stroke-width="1.2"/><rect x="612" y="12" width="24" height="12" fill="#0B132B"/>` +
-	`<circle cx="624" cy="396" r="11" fill="#0B132B" stroke="#334155" stroke-width="1.2"/><rect x="612" y="397" width="24" height="12" fill="#0B132B"/>` +
-	`<line x1="188" y1="148" x2="452" y2="148" stroke="%[2]s" stroke-width="2.2" stroke-dasharray="5,4"/>` +
-	`<circle cx="188" cy="148" r="4" fill="#F8FAFC"/><circle cx="452" cy="148" r="4.5" fill="%[2]s"/>` +
-	`<rect x="272" y="135" width="96" height="26" rx="13" fill="#1E293B" stroke="%[2]s" stroke-width="1.2"/>` +
-	`<line x1="48" y1="218" x2="600" y2="218" stroke="#334155" stroke-width="1"/>` +
-	`<rect x="650" y="108" width="118" height="26" rx="13" fill="%[3]s"/>` +
-	`<g font-family="Noto Sans SC" font-size="11" font-weight="600" fill="#94A3B8">` +
-	`<text x="48" y="244">RECENT NOTE · 随手记</text><text x="650" y="164">LOCAL TIME</text>` +
-	`<text x="650" y="250">WEATHER</text><text x="650" y="338">TOTAL DISTANCE</text></g>`
-
-// OverviewData bundles current travel state, city, visits, journal, and suggestions for Console & rendering.
+// OverviewData bundles current travel state, Stay Arc, city, visits, journal, and suggestions for Console & rendering.
 type OverviewData struct {
 	Enabled                                      bool
 	State                                        *model.TravelState
+	StayProfile                                  *TravelStayProfile
 	CurrentCity                                  model.TravelCity
 	NextCity                                     *model.TravelCity
 	LocalTimeStr, TimezoneDelta, SnapshotPreview string
@@ -62,8 +36,11 @@ func (s *Service) Overview(ctx context.Context) (*OverviewData, error) {
 	curLoc := loadCityLocation(cur.Timezone)
 	localNow := now.In(curLoc)
 	d := &OverviewData{
-		Enabled: s.Enabled(), State: st, CurrentCity: cur,
-		LocalTimeStr:    localNow.Format("2006-01-02 15:04") + " " + periodZH(localNow.Hour()),
+		Enabled:         s.Enabled(),
+		State:           st,
+		StayProfile:     parseStayProfile(st.StayJSON),
+		CurrentCity:     cur,
+		LocalTimeStr:    localNow.Format("2006-01-02 15:04") + " " + weekdayZH(localNow.Weekday()) + " " + periodZH(localNow.Hour()),
 		TimezoneDelta:   formatTimezoneDelta(now, groupLoc, curLoc),
 		DaysOnRoad:      max(1, int(now.Sub(st.StartedAt).Hours()/24)+1),
 		SnapshotPreview: s.SnapshotForChannel(ctx, "", now, groupLoc),
@@ -93,7 +70,8 @@ func (s *Service) renderView(ctx context.Context) (time.Time, *model.TravelState
 	return now, st, cur, nc, nc.ID != "" && st.Status == "in_transit", groupLoc, fontPath, nil
 }
 
-// RenderMapPNG renders a dark-theme world footprint map PNG with great-circle arcs, visited markers, and stats.
+// RenderMapPNG renders a dark-theme world/regional footprint map PNG with live solar day/night terminator,
+// mode-differentiated routes (flight/train/ferry), smart regional auto-focus + global mini-inset, and journey stats.
 func (s *Service) RenderMapPNG(ctx context.Context) ([]byte, error) {
 	now, st, cur, nc, inTransit, _, fontPath, err := s.renderView(ctx)
 	if err != nil {
@@ -102,24 +80,42 @@ func (s *Service) RenderMapPNG(ctx context.Context) ([]byte, error) {
 	visits, _ := s.store.ListTravelVisits(ctx, 200, true)
 	citiesCnt, countriesCnt, _ := s.store.CountTravelStats(ctx)
 
-	const mapX, mapY, mapW, mapH = 24.0, 58.0, 912.0, 422.0
+	const mapX, mapY, mapW, mapH = 24.0, 58.0, 912.0, 420.0
+	minLon, maxLon, minLat, maxLat, zoomed := computeMapViewport(visits, cur, nc, inTransit, mapW/mapH)
 	proj := func(lat, lon float64) (float64, float64) {
-		return mapX + (lon+180)/360*mapW, mapY + (82-max(-62.0, min(82.0, lat)))/144*mapH
+		return mapX + (lon-minLon)/(maxLon-minLon)*mapW, mapY + (maxLat-max(minLat-5, min(maxLat+5, lat)))/(maxLat-minLat)*mapH
 	}
-	b := svgrender.New(960, 540, "#0B132B")
+
+	b := svgrender.New(960, 548, "#0B132B")
+	b.Raw(fmt.Sprintf(`<defs><clipPath id="mapclip"><rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="8"/></clipPath></defs>`, mapX, mapY, mapW, mapH))
 	b.Rect(mapX, mapY, mapW, mapH, "#0F1A36", "#26385E", 1.2, 8)
+	b.Raw(`<g clip-path="url(#mapclip)">`)
+
+	// Graticule grid
 	var grid, land strings.Builder
-	for lon := -150.0; lon <= 150; lon += 30 {
+	lonStep := 30.0
+	if zoomed {
+		lonStep = 15.0
+	}
+	for lon := math.Ceil(minLon/lonStep) * lonStep; lon <= maxLon; lon += lonStep {
 		x, _ := proj(0, lon)
 		fmt.Fprintf(&grid, "M%.1f,%.1fV%.1f ", x, mapY, mapY+mapH)
 	}
-	for lat := -45.0; lat <= 60; lat += 25 {
+	latStep := 25.0
+	if zoomed {
+		latStep = 15.0
+	}
+	for lat := math.Ceil(minLat/latStep) * latStep; lat <= maxLat; lat += latStep {
 		_, y := proj(lat, 0)
 		fmt.Fprintf(&grid, "M%.1f,%.1fH%.1f ", mapX, y, mapX+mapW)
 	}
 	b.Path(grid.String(), "", "#1B2A4A", 0.8)
-	_, eqY := proj(0, 0)
-	b.Line(mapX, eqY, mapX+mapW, eqY, "#2A406E", 1.0, "4,4")
+	if minLat < 0 && maxLat > 0 {
+		_, eqY := proj(0, 0)
+		b.Line(mapX, eqY, mapX+mapW, eqY, "#2A406E", 1.0, "4,4")
+	}
+
+	// Coastline polygons
 	for _, poly := range worldPolygons {
 		for i, p := range poly {
 			x, y := proj(p[1], p[0])
@@ -128,21 +124,41 @@ func (s *Service) RenderMapPNG(ctx context.Context) ([]byte, error) {
 		land.WriteByte('Z')
 	}
 	b.Path(strings.TrimLeft(land.String(), " "), "#1D2D4C", "#3B527A", 0.9)
+
+	// Live real-time solar day/night shadow and twilight terminator
+	nightPoly, twilightCurve := solarDayNightPaths(now, minLon, maxLon, minLat, maxLat, proj)
+	b.Raw(fmt.Sprintf(`<path d="%s" fill="#020617" fill-opacity="0.42"/>`, nightPoly))
+	b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#F59E0B" stroke-opacity="0.34" stroke-width="1.4"/>`, twilightCurve))
+
+	// Completed journey legs differentiated by transport mode
 	for i := 1; i < len(visits); i++ {
-		b.Path(arcPath(visits[i-1].Lat, visits[i-1].Lon, visits[i].Lat, visits[i].Lon, proj), "", "#38BDF8", 1.8)
+		d := arcPath(visits[i-1].Lat, visits[i-1].Lon, visits[i].Lat, visits[i].Lon, proj)
+		switch visits[i].TransportMode {
+		case "train":
+			b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#34D399" stroke-width="2.1" stroke-dasharray="5,3" stroke-linecap="round"/>`, d))
+		case "ferry":
+			b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#A78BFA" stroke-width="2.0" stroke-dasharray="2,4" stroke-linecap="round"/>`, d))
+		default:
+			b.Path(d, "", "#38BDF8", 1.9)
+		}
 	}
 
 	var placed [][4]float64
+	if zoomed {
+		// Reserve bottom-left global inset box so city labels never overlap it.
+		placed = append(placed, [4]float64{mapX + 6, mapY + mapH - 110, mapX + 216, mapY + mapH - 4})
+	}
 	tryLabel := func(text string, x, y float64, col, weight string) {
 		tw := svgrender.TextWidth(text, 11)
 		if x+tw+6 > mapX+mapW-4 {
 			x -= tw + 16
 		}
 		lx := max(mapX+4, x)
-		bx := [4]float64{lx, y - 12, lx + tw + 4, y + 3}
+		ly := max(mapY+14, min(mapY+mapH-8, y))
+		bx := [4]float64{lx, ly - 12, lx + tw + 4, ly + 3}
 		if !slices.ContainsFunc(placed, func(p [4]float64) bool { return bx[0] < p[2] && bx[2] > p[0] && bx[1] < p[3] && bx[3] > p[1] }) {
 			placed = append(placed, bx)
-			b.Text(lx, y, 11, col, "", weight, text)
+			b.Text(lx, ly, 11, col, "", weight, text)
 		}
 	}
 	pulse := func(x, y float64, fill, stroke string) {
@@ -154,7 +170,7 @@ func (s *Service) RenderMapPNG(ctx context.Context) ([]byte, error) {
 	cx, cy := proj(cur.Lat, cur.Lon)
 	if inTransit {
 		headerRight = fmt.Sprintf("移动中: %s → %s (%s)", cur.NameZH, nc.NameZH, transportModeZH(st.TransportMode))
-		b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#F59E0B" stroke-width="2.2" stroke-dasharray="6,4" stroke-linecap="round"/>`, arcPath(cur.Lat, cur.Lon, nc.Lat, nc.Lon, proj)))
+		b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#F59E0B" stroke-width="2.3" stroke-dasharray="6,4" stroke-linecap="round"/>`, arcPath(cur.Lat, cur.Lon, nc.Lat, nc.Lon, proj)))
 		prog := 0.5
 		if dur := st.TransitETA.Sub(st.DepartAt).Seconds(); dur > 0 {
 			prog = max(0.05, min(0.95, now.Sub(st.DepartAt).Seconds()/dur))
@@ -178,63 +194,427 @@ func (s *Service) RenderMapPNG(ctx context.Context) ([]byte, error) {
 		}
 	}
 
-	b.Text(mapX, 37, 19, "#38BDF8", "", "700", "环球旅行足迹图 · WORLD JOURNEY")
+	// Render mini global locator inset when main map is regionally focused.
+	if zoomed {
+		ix, iy, iw, ih := mapX+12, mapY+mapH-102, 196.0, 90.0
+		gProj := func(lat, lon float64) (float64, float64) {
+			return ix + (lon+180)/360*iw, iy + (82-max(-62.0, min(82.0, lat)))/144*ih
+		}
+		b.Rect(ix, iy, iw, ih, "#0B132B", "#334155", 1.0, 6)
+		var mLand strings.Builder
+		for _, poly := range worldPolygons {
+			for i, p := range poly {
+				x, y := gProj(p[1], p[0])
+				appendPt(&mLand, i == 0, x, y)
+			}
+			mLand.WriteByte('Z')
+		}
+		b.Path(strings.TrimLeft(mLand.String(), " "), "#1E3256", "", 0)
+		bx1, by1 := gProj(maxLat, minLon)
+		bx2, by2 := gProj(minLat, maxLon)
+		b.Rect(bx1, by1, max(4, bx2-bx1), max(4, by2-by1), "", "#F59E0B", 1.1, 2)
+		gx, gy := gProj(cur.Lat, cur.Lon)
+		b.Circle(gx, gy, 2.5, "#4ADE80", "", 0)
+	}
+	b.Raw(`</g>`)
+
+	title := "环球旅行足迹图 · WORLD JOURNEY"
+	if zoomed {
+		title = "旅行足迹聚焦图 · REGIONAL VIEW"
+	}
+	b.Text(mapX, 37, 19, "#38BDF8", "", "700", title)
 	b.Text(mapX+mapW, 37, 13, "#E2E8F0", "end", "", headerRight)
-	b.Text(mapX, 514, 13, "#E2E8F0", "", "", fmt.Sprintf("已旅行 %d 天  |  足迹 %d 城 / %d 国  |  累计里程 %.0f km",
+
+	// Footer stats & transport/day-night legend
+	b.Text(mapX, 504, 13, "#E2E8F0", "", "", fmt.Sprintf("已旅行 %d 天  |  足迹 %d 城 / %d 国  |  累计里程 %.0f km",
 		max(1, int(now.Sub(st.StartedAt).Hours()/24)+1), citiesCnt, countriesCnt, st.TotalDistanceKm))
 	if st.WeatherSummary != "" && st.Status == "staying" {
-		b.Text(mapX+mapW, 514, 13, "#94A3B8", "end", "", "当地天气: "+st.WeatherSummary)
+		b.Text(mapX+mapW, 504, 13, "#94A3B8", "end", "", "当地天气: "+st.WeatherSummary)
 	}
+	// Legend strip
+	b.Line(mapX, 528, mapX+22, 528, "#38BDF8", 2.0, "")
+	b.Text(mapX+28, 532, 11, "#94A3B8", "", "", "航班")
+	b.Line(mapX+68, 528, mapX+90, 528, "#34D399", 2.0, "5,3")
+	b.Text(mapX+96, 532, 11, "#94A3B8", "", "", "铁路")
+	b.Line(mapX+136, 528, mapX+158, 528, "#A78BFA", 2.0, "2,4")
+	b.Text(mapX+164, 532, 11, "#94A3B8", "", "", "渡轮")
+	b.Line(mapX+204, 528, mapX+226, 528, "#F59E0B", 1.6, "")
+	b.Text(mapX+232, 532, 11, "#94A3B8", "", "", "实时太阳晨昏线（暗部为黑夜）")
 	return b.PNG(ctx, fontPath)
 }
 
-// RenderBoardingPassPNG renders a modern dark/amber boarding pass or travel postcard PNG for the current leg.
+func computeMapViewport(visits []model.TravelVisit, cur, nc model.TravelCity, inTransit bool, aspect float64) (minLon, maxLon, minLat, maxLat float64, zoomed bool) {
+	pts := make([][2]float64, 0, len(visits)+2)
+	for _, v := range visits {
+		pts = append(pts, [2]float64{v.Lat, v.Lon})
+	}
+	if cur.ID != "" {
+		pts = append(pts, [2]float64{cur.Lat, cur.Lon})
+	}
+	if inTransit && nc.ID != "" {
+		pts = append(pts, [2]float64{nc.Lat, nc.Lon})
+	}
+	if len(pts) == 0 {
+		return -180, 180, -62, 82, false
+	}
+	minLat, maxLat, minLon, maxLon = pts[0][0], pts[0][0], pts[0][1], pts[0][1]
+	for _, p := range pts[1:] {
+		minLat, maxLat = min(minLat, p[0]), max(maxLat, p[0])
+		minLon, maxLon = min(minLon, p[1]), max(maxLon, p[1])
+	}
+	lonSpan, latSpan := maxLon-minLon, maxLat-minLat
+	if lonSpan >= 115 || latSpan >= 56 {
+		return -180, 180, -62, 82, false
+	}
+	padLon := max(22.0, lonSpan*0.35)
+	padLat := max(13.0, latSpan*0.38)
+	minLon, maxLon = minLon-padLon, maxLon+padLon
+	minLat, maxLat = minLat-padLat, maxLat+padLat
+	// Enforce map container aspect ratio so continents look natural.
+	curLonSpan, curLatSpan := maxLon-minLon, maxLat-minLat
+	if curLonSpan/curLatSpan < aspect {
+		need := curLatSpan*aspect - curLonSpan
+		minLon -= need / 2
+		maxLon += need / 2
+	} else {
+		need := curLonSpan/aspect - curLatSpan
+		minLat -= need / 2
+		maxLat += need / 2
+	}
+	if minLon < -180 {
+		maxLon += -180 - minLon
+		minLon = -180
+	}
+	if maxLon > 180 {
+		minLon -= maxLon - 180
+		maxLon = 180
+	}
+	minLon, maxLon = max(-180.0, minLon), min(180.0, maxLon)
+	minLat, maxLat = max(-62.0, minLat), min(82.0, maxLat)
+	if maxLon-minLon >= 220 {
+		return -180, 180, -62, 82, false
+	}
+	return minLon, maxLon, minLat, maxLat, true
+}
+
+// RenderBoardingPassPNG renders a mode-appropriate artifact:
+//   - in_transit flight -> authentic airline boarding pass with flight no, seat, gate & barcode
+//   - in_transit train/ferry -> rail/ferry ticket using real station/port names (no airport codes)
+//   - staying -> warm paper vintage travel postcard with postage stamp, postmark & micro-diary
 func (s *Service) RenderBoardingPassPNG(ctx context.Context) ([]byte, error) {
 	now, st, cur, nc, inTransit, _, fontPath, err := s.renderView(ctx)
 	if err != nil {
 		return nil, err
 	}
-	visits, _ := s.store.ListTravelVisits(ctx, 2, false)
 	journal, _ := s.store.ListTravelJournal(ctx, 1)
+	note := "正在世界各地慢悠悠摸鱼中。"
+	if len(journal) > 0 && journal[0].Content != "" {
+		note = journal[0].Content
+	}
+	if !inTransit {
+		return s.renderPostcardPNG(ctx, now, st, cur, note, fontPath)
+	}
+	return s.renderTransitTicketPNG(ctx, now, st, cur, nc, note, fontPath)
+}
 
-	from, to, mode := cur, cur, strings.ToUpper(emptyOr(st.TransportMode, "FLIGHT"))
-	header, status, modeLbl, headerBg, accent, badge := "TRAVEL POSTCARD · 在途明信片", "STAYING", "EXPLORING", "#0E7490", "#38BDF8", "#22C55E"
-	if inTransit {
-		to, header, status, modeLbl, headerBg, accent, badge = nc, "BOARDING PASS · 环球登机牌", "IN TRANSIT", mode, "#B45309", "#F59E0B", "#F59E0B"
-	} else if len(visits) >= 2 {
-		if prev, ok := CityByID(visits[1].CityID); ok {
-			from, header, accent, modeLbl = prev, "ARRIVAL PASS · 抵达纪念票", "#F59E0B", mode
-		}
+func (s *Service) renderTransitTicketPNG(ctx context.Context, now time.Time, st *model.TravelState, from, to model.TravelCity, note, fontPath string) ([]byte, error) {
+	mode := emptyOr(st.TransportMode, "flight")
+	code, seat, gate := TransitCode(from, to, mode, st.LegCount+1)
+	_, _, legDist := EstimateTransit(from, to)
+	fromLoc, toLoc := loadCityLocation(from.Timezone), loadCityLocation(to.Timezone)
+	depLocal, arrLocal := st.DepartAt.In(fromLoc), st.TransitETA.In(toLoc)
+	arrDayTag := ""
+	if arrLocal.YearDay() != depLocal.YearDay() || arrLocal.Year() != depLocal.Year() {
+		arrDayTag = " +1d"
+	}
+
+	headerBg, accent, title, modeBadge := "#B45309", "#F59E0B", "BOARDING PASS · 环球登机牌", "FLIGHT"
+	fromBig, toBig := from.AirportCode, to.AirportCode
+	fromSub, toSub := from.CountryZH+"·"+from.NameZH, to.CountryZH+"·"+to.NameZH
+	if mode == "train" {
+		headerBg, accent, title, modeBadge = "#065F46", "#34D399", "RAIL TICKET · 铁路车票", "RAIL"
+		fromBig, toBig = RailStationLabel(from), RailStationLabel(to)
+		fromSub, toSub = from.CountryZH+"·"+from.NameZH, to.CountryZH+"·"+to.NameZH
+	} else if mode == "ferry" {
+		headerBg, accent, title, modeBadge = "#0E7490", "#38BDF8", "FERRY PASS · 跨海船票", "FERRY"
+		fromBig, toBig = from.NameZH+"港", to.NameZH+"港"
 	}
 
 	b := svgrender.New(900, 420, "#0B132B")
-	b.Raw(fmt.Sprintf(boardingPassShell, headerBg, accent, badge))
-	_, _, legDist := EstimateTransit(from, to)
-	distStr, quote := "HOME BASE", "正在世界各地慢悠悠摸鱼打卡中。"
-	if from.ID != to.ID {
-		distStr = fmt.Sprintf("%.0f km", legDist)
+	b.Rect(24, 24, 852, 372, "#142038", "#334155", 1.2, 16)
+	b.Raw(fmt.Sprintf(`<path d="M24,40A16,16 0 0 1 40,24H860A16,16 0 0 1 876,40V86H24Z" fill="%s"/>`, headerBg))
+	b.Line(24, 86, 876, 86, accent, 2.0, "")
+	// Perforated stub divider & notches
+	b.Line(630, 98, 630, 384, "#334155", 1.5, "6,5")
+	b.Raw(`<circle cx="630" cy="24" r="11" fill="#0B132B" stroke="#334155" stroke-width="1.2"/><rect x="618" y="12" width="24" height="12" fill="#0B132B"/>`)
+	b.Raw(`<circle cx="630" cy="396" r="11" fill="#0B132B" stroke="#334155" stroke-width="1.2"/><rect x="618" y="397" width="24" height="12" fill="#0B132B"/>`)
+
+	b.Text(48, 62, 18, "#F8FAFC", "", "700", title)
+	b.Text(852, 61, 13, "#FEF3C7", "end", "700", fmt.Sprintf("%s  ·  LEG #%02d", code, st.LegCount+1))
+
+	// Origin -> Destination hero block
+	heroSize := 42
+	if mode != "flight" {
+		heroSize = 26
 	}
-	if len(journal) > 0 && journal[0].Content != "" {
-		quote = "“" + journal[0].Content + "”"
-	}
-	localNow := now.In(loadCityLocation(cur.Timezone))
-	b.Text(48, 62, 18, "#F8FAFC", "", "700", header)
-	b.Text(852, 61, 13, "#FEF3C7", "end", "600", fmt.Sprintf("LEG #%02d  ·  %s", st.LegCount, modeLbl))
-	b.Text(48, 164, 44, "#F8FAFC", "", "700", from.AirportCode)
-	b.Text(48, 192, 14, "#94A3B8", "", "", from.CountryZH+"·"+from.NameZH)
-	b.Text(592, 164, 44, accent, "end", "700", to.AirportCode)
-	b.Text(592, 192, 14, "#94A3B8", "end", "", to.CountryZH+"·"+to.NameZH)
-	b.Text(320, 152, 11, accent, "middle", "700", modeLbl)
-	b.Text(320, 182, 12, "#94A3B8", "middle", "", distStr)
-	qLines, _ := svgrender.WrapText(quote, 528, 15, 4)
-	b.TextLines(48, 274, 15, 26, "#F1F5F9", "", qLines)
-	b.Text(709, 125, 12, "#0B132B", "middle", "700", status)
-	b.Text(650, 196, 26, "#F8FAFC", "", "700", localNow.Format("15:04"))
-	b.Text(650, 218, 12, "#94A3B8", "", "", localNow.Format("2006-01-02")+" "+periodZH(localNow.Hour()))
-	wLines, _ := svgrender.WrapText(emptyOr(st.WeatherSummary, "未同步"), 200, 14, 2)
-	b.TextLines(650, 274, 14, 22, "#F8FAFC", "", wLines)
-	b.Text(650, 366, 18, accent, "", "700", fmt.Sprintf("%.0f km", st.TotalDistanceKm))
+	b.Text(48, 152, heroSize, "#F8FAFC", "", "700", svgrender.FirstLine(fromBig, 210, heroSize))
+	b.Text(48, 180, 13, "#94A3B8", "", "", fromSub)
+	b.Text(48, 200, 12, "#CBD5E1", "", "600", "出发 "+depLocal.Format("01-02 15:04"))
+
+	b.Text(604, 152, heroSize, accent, "end", "700", svgrender.FirstLine(toBig, 210, heroSize))
+	b.Text(604, 180, 13, "#94A3B8", "end", "", toSub)
+	b.Text(604, 200, 12, "#CBD5E1", "end", "600", "预计 "+arrLocal.Format("01-02 15:04")+arrDayTag)
+
+	// Center route line + badge
+	b.Line(238, 142, 414, 142, accent, 2.2, "5,4")
+	b.Circle(238, 142, 4, "#F8FAFC", "", 0)
+	b.Circle(414, 142, 4.5, accent, "", 0)
+	b.Rect(284, 129, 84, 26, "#1E293B", accent, 1.2, 13)
+	b.Text(326, 146, 11, accent, "middle", "700", modeBadge)
+	b.Text(326, 174, 12, "#94A3B8", "middle", "", fmt.Sprintf("%.0f km", legDist))
+
+	// Metadata row
+	b.Line(48, 224, 604, 224, "#293A59", 1.0, "")
+	b.Text(48, 246, 10, "#94A3B8", "", "600", "CARRIER / NO.")
+	b.Text(48, 268, 15, "#F8FAFC", "", "700", code)
+	b.Text(210, 246, 10, "#94A3B8", "", "600", "SEAT / COACH")
+	b.Text(210, 268, 15, "#F8FAFC", "", "700", seat)
+	b.Text(390, 246, 10, "#94A3B8", "", "600", "GATE / PLATFORM")
+	b.Text(390, 268, 15, accent, "", "700", gate)
+
+	// In-transit micro note
+	b.Line(48, 286, 604, 286, "#293A59", 1.0, "")
+	b.Text(48, 306, 10, "#94A3B8", "", "600", "IN-TRANSIT NOTE · 在途随手记")
+	qLines, _ := svgrender.WrapText("“"+note+"”", 550, 14, 3)
+	b.TextLines(48, 330, 14, 22, "#E2E8F0", "", qLines)
+
+	// Right stub: status, ETA, barcode
+	b.Rect(654, 108, 120, 26, accent, "", 0, 13)
+	b.Text(714, 125, 11, "#0B132B", "middle", "700", "IN TRANSIT")
+	b.Text(654, 162, 10, "#94A3B8", "", "600", "REMAINING")
+	b.Text(654, 190, 22, "#F8FAFC", "", "700", formatShortDuration(max(st.TransitETA.Sub(now), 0)))
+	b.Text(654, 224, 10, "#94A3B8", "", "600", "TOTAL DISTANCE")
+	b.Text(654, 248, 16, accent, "", "700", fmt.Sprintf("%.0f km", st.TotalDistanceKm))
+	drawBarcode(b, 654, 278, 194, 84, code+from.ID+to.ID)
+	b.Text(751, 378, 10, "#94A3B8", "middle", "", fmt.Sprintf("%s-%s-%02d", from.AirportCode, to.AirportCode, st.LegCount+1))
 	return b.PNG(ctx, fontPath)
+}
+
+func (s *Service) renderPostcardPNG(ctx context.Context, now time.Time, st *model.TravelState, cur model.TravelCity, note, fontPath string) ([]byte, error) {
+	curLoc := loadCityLocation(cur.Timezone)
+	localNow := now.In(curLoc)
+	stay := parseStayProfile(st.StayJSON)
+	stayDay := max(int(now.Sub(st.ArrivedAt).Hours()/24)+1, 1)
+	citiesCnt, countriesCnt, _ := s.store.CountTravelStats(ctx)
+
+	// Warm vintage paper postcard (900x440)
+	b := svgrender.New(900, 440, "#EAE2D3")
+	b.Rect(20, 20, 860, 400, "#FAF6EE", "#C9BFA9", 1.5, 12)
+	// Subtle airmail red/blue top & bottom edge ticks
+	for x := 36.0; x < 850; x += 36 {
+		col := "#C2410C"
+		if int(x/36)%2 == 0 {
+			col = "#1D4ED8"
+		}
+		b.Raw(fmt.Sprintf(`<polygon points="%.0f,20 %.0f,20 %.0f,27 %.0f,27" fill="%s" fill-opacity="0.72"/>`, x, x+18, x+12, x-6, col))
+		b.Raw(fmt.Sprintf(`<polygon points="%.0f,413 %.0f,413 %.0f,420 %.0f,420" fill="%s" fill-opacity="0.72"/>`, x, x+18, x+12, x-6, col))
+	}
+	// Center postcard divider
+	b.Line(556, 56, 556, 384, "#D6CBB8", 1.3, "")
+
+	// Left side: editorial travel note
+	b.Text(52, 66, 11, "#9A3412", "", "700", fmt.Sprintf("POSTCARD  ·  在途明信片  ·  DAY %d", stayDay))
+	b.Text(52, 112, 34, "#1C1917", "", "700", cur.CountryZH+" · "+cur.NameZH)
+	sub := cur.Name + " (" + cur.AirportCode + ") · " + LocalSeasonZH(cur.Lat, localNow.Month())
+	b.Text(52, 138, 12, "#78716C", "", "", svgrender.FirstLine(sub, 480, 12))
+	if stay != nil && stay.BaseArea != "" {
+		b.Rect(52, 152, min(470, svgrender.TextWidth("落脚: "+stay.BaseArea, 12)+24), 24, "#F0E9DC", "#D6CBB8", 1.0, 12)
+		b.Text(64, 168, 12, "#44403C", "", "600", svgrender.FirstLine("落脚: "+stay.BaseArea, 446, 12))
+	}
+
+	b.Line(52, 194, 524, 194, "#E7DFD1", 1.0, "")
+	qLines, _ := svgrender.WrapText("“"+note+"”", 472, 17, 5)
+	b.TextLines(52, 232, 17, 29, "#1E293B", "", qLines)
+	if stay != nil && stay.CarryStatus != "" {
+		b.Text(52, 378, 12, "#78716C", "", "", svgrender.FirstLine("随身记事: "+stay.CarryStatus, 476, 12))
+	}
+
+	// Right side: postage stamp + circular postmark + real local conditions
+	stampCol := stampColorFor(cur.Region)
+	b.Rect(746, 48, 102, 118, "#FFFDF9", stampCol, 1.8, 4)
+	b.Rect(753, 55, 88, 104, stampCol, "", 0, 2)
+	b.Text(797, 80, 10, "#FEF3C7", "middle", "700", "AIR MAIL")
+	b.Text(797, 116, 26, "#FFFFFF", "middle", "700", cur.AirportCode)
+	b.Text(797, 144, 11, "#E2E8F0", "middle", "", cur.Currency)
+
+	// Circular postmark & wavy cancellation lines overlapping left edge of stamp
+	b.Raw(`<g opacity="0.65">`)
+	b.Circle(700, 108, 36, "", "#57534E", 1.4)
+	b.Circle(700, 108, 30, "", "#57534E", 0.9)
+	b.Text(700, 102, 9, "#44403C", "middle", "700", strings.ToUpper(svgrender.FirstLine(cur.Name, 54, 9)))
+	b.Text(700, 116, 9, "#44403C", "middle", "700", localNow.Format("06.01.02"))
+	for i := range 3 {
+		y := 96.0 + float64(i*10)
+		b.Raw(fmt.Sprintf(`<path d="M736,%.1f Q744,%.1f 752,%.1f T768,%.1f" fill="none" stroke="#57534E" stroke-width="1.2"/>`, y, y-4, y, y))
+	}
+	b.Raw(`</g>`)
+
+	// Address-style ruled metadata lines
+	b.Text(584, 200, 10, "#78716C", "", "700", "LOCAL TIME · 当地时间")
+	b.Text(584, 228, 22, "#1C1917", "", "700", localNow.Format("15:04")+"  "+weekdayZH(localNow.Weekday())+" "+periodZH(localNow.Hour()))
+	b.Line(584, 240, 848, 240, "#D6CBB8", 1.0, "")
+
+	b.Text(584, 264, 10, "#78716C", "", "700", "WEATHER & DAYLIGHT")
+	wText := emptyOr(st.WeatherSummary, "暂未同步")
+	if st.SunriseLocal != "" && st.SunsetLocal != "" {
+		wText += fmt.Sprintf("  日落 %s", st.SunsetLocal)
+	}
+	wLines, _ := svgrender.WrapText(wText, 264, 13, 2)
+	b.TextLines(584, 286, 13, 20, "#292524", "600", wLines)
+	b.Line(584, 316, 848, 316, "#D6CBB8", 1.0, "")
+
+	if stay != nil && stay.LocalFX != "" {
+		b.Text(584, 338, 12, "#57534E", "", "", "汇率参考: "+stay.LocalFX)
+	}
+	b.Text(584, 378, 12, "#78716C", "", "600", fmt.Sprintf("足迹 %d 城 / %d 国 · 累计 %.0f km", citiesCnt, countriesCnt, st.TotalDistanceKm))
+	return b.PNG(ctx, fontPath)
+}
+
+// RenderPassportPNG renders an authentic cream passport spread filled with rotated, styled city entry ink stamps.
+func (s *Service) RenderPassportPNG(ctx context.Context) ([]byte, error) {
+	_, st, _, _, _, _, fontPath, err := s.renderView(ctx)
+	if err != nil {
+		return nil, err
+	}
+	visits, _ := s.store.ListTravelVisits(ctx, 100, false)
+	citiesCnt, countriesCnt, _ := s.store.CountTravelStats(ctx)
+
+	// Deduplicate keeping the most recent visit per city (up to 12 stamps on the spread).
+	seen := make(map[string]bool, 12)
+	stamps := make([]model.TravelVisit, 0, 12)
+	var latestHighlight string
+	for _, v := range visits {
+		if latestHighlight == "" && strings.TrimSpace(v.Highlight) != "" {
+			latestHighlight = v.CityName + "：" + v.Highlight
+		}
+		if !seen[v.CityID] {
+			seen[v.CityID] = true
+			stamps = append(stamps, v)
+			if len(stamps) >= 12 {
+				break
+			}
+		}
+	}
+
+	b := svgrender.New(920, 560, "#262322")
+	// Passport open double-page paper background
+	b.Rect(20, 20, 880, 520, "#F6EFE1", "#B8A98E", 1.5, 10)
+	// Subtle watermark grid & center binding fold
+	var wm strings.Builder
+	for x := 40.0; x < 880; x += 28 {
+		fmt.Fprintf(&wm, "M%.0f,24V536 ", x)
+	}
+	for y := 40.0; y < 536; y += 28 {
+		fmt.Fprintf(&wm, "M24,%.0fH896 ", y)
+	}
+	b.Path(wm.String(), "", "#ECE2CE", 0.7)
+	b.Raw(`<rect x="452" y="20" width="16" height="520" fill="#000000" fill-opacity="0.06"/>`)
+	b.Line(460, 20, 460, 540, "#C4B49A", 1.2, "4,4")
+
+	// Header
+	b.Text(44, 56, 15, "#5C4B37", "", "700", "PASSPORT  ·  环球旅行签证与入境章")
+	b.Text(876, 56, 12, "#786852", "end", "600", fmt.Sprintf("已盖 %d 城 / %d 国  ·  %.0f km", citiesCnt, countriesCnt, st.TotalDistanceKm))
+	b.Line(44, 68, 440, 68, "#D4C6AE", 1.0, "")
+	b.Line(480, 68, 876, 68, "#D4C6AE", 1.0, "")
+
+	// 4 columns (2 on left page, 2 on right page) x 3 rows
+	colX := [4]float64{142, 344, 576, 778}
+	rowY := [3]float64{148, 282, 416}
+	colors := [4]string{"#B91C1C", "#1D4ED8", "#15803D", "#6D28D9"}
+	for idx, v := range stamps {
+		cx, cy := colX[idx%4], rowY[idx/4]
+		h := fnv.New32a()
+		_, _ = fmt.Fprintf(h, "%s|%d", v.CityID, v.ArrivedAt.Unix())
+		sum := h.Sum32()
+		angle := float64(int(sum%19) - 9) // -9..+9 degrees
+		col := colors[int(sum>>4)%len(colors)]
+		shape := int(sum>>8) % 4
+		code := strings.ToUpper(v.CityID)
+		if c, ok := CityByID(v.CityID); ok && c.AirportCode != "" {
+			code = c.AirportCode
+		}
+		modeTag := "AIR"
+		switch v.TransportMode {
+		case "train":
+			modeTag = "RAIL"
+		case "ferry":
+			modeTag = "SEA"
+		case "":
+			modeTag = "HOME"
+		}
+		b.Raw(fmt.Sprintf(`<g transform="translate(%.1f,%.1f) rotate(%.1f)" opacity="0.86">`, cx, cy, angle))
+		switch shape {
+		case 0: // Schengen rounded rectangle
+			b.Rect(-78, -46, 156, 92, "", col, 2.4, 10)
+			b.Rect(-73, -41, 146, 82, "", col, 1.0, 7)
+		case 1: // Oval port stamp
+			b.Raw(fmt.Sprintf(`<ellipse cx="0" cy="0" rx="80" ry="48" fill="none" stroke="%s" stroke-width="2.4"/><ellipse cx="0" cy="0" rx="74" ry="42" fill="none" stroke="%s" stroke-width="1.0"/>`, col, col))
+		case 2: // Octagon customs stamp
+			b.Raw(fmt.Sprintf(`<polygon points="-60,-46 60,-46 80,-26 80,26 60,46 -60,46 -80,26 -80,-26" fill="none" stroke="%s" stroke-width="2.4"/><polygon points="-56,-41 56,-41 74,-23 74,23 56,41 -56,41 -74,23 -74,-23" fill="none" stroke="%s" stroke-width="1.0"/>`, col, col))
+		default: // Double circle classic stamp
+			b.Circle(0, 0, 52, "", col, 2.4)
+			b.Circle(0, 0, 46, "", col, 1.0)
+		}
+		b.Text(0, -21, 10, col, "middle", "700", fmt.Sprintf("%s · %s", code, modeTag))
+		b.Text(0, 6, 17, col, "middle", "700", svgrender.FirstLine(v.CityName, 116, 17))
+		b.Text(0, 24, 10, col, "middle", "600", v.ArrivedAt.Format("2006.01.02"))
+		b.Text(0, 36, 8, col, "middle", "700", "ENTRY · "+svgrender.FirstLine(v.Country, 66, 8))
+		b.Raw(`</g>`)
+	}
+	if len(stamps) == 0 {
+		b.Text(460, 280, 16, "#8C7B65", "middle", "", "护照页还是空的，准备盖下第一枚入境章。")
+	}
+
+	// Footer memory line
+	b.Line(44, 496, 876, 496, "#D4C6AE", 1.0, "")
+	if latestHighlight != "" {
+		b.Text(44, 520, 12, "#5C4B37", "", "", svgrender.FirstLine("旅途印象 · "+latestHighlight, 820, 12))
+	} else {
+		b.Text(44, 520, 12, "#786852", "", "", "WORLD TRAVEL PASSPORT  ·  每一次落地都会留下一枚真实印记")
+	}
+	return b.PNG(ctx, fontPath)
+}
+
+func drawBarcode(b *svgrender.Builder, x, y, w, h float64, seed string) {
+	h32 := fnv.New32a()
+	_, _ = h32.Write([]byte(seed))
+	v := h32.Sum32()
+	curX := x
+	for curX < x+w-2 {
+		v = v*1664525 + 1013904223
+		bw := 1.5 + float64((v>>24)%3)*1.2
+		gap := 1.5 + float64((v>>16)%3)*1.0
+		if curX+bw > x+w {
+			break
+		}
+		b.Rect(curX, y, bw, h, "#CBD5E1", "", 0, 0)
+		curX += bw + gap
+	}
+}
+
+func stampColorFor(region string) string {
+	switch region {
+	case "europe":
+		return "#1D4ED8"
+	case "east_asia", "se_asia":
+		return "#B91C1C"
+	case "north_america", "south_america":
+		return "#0F766E"
+	case "polar":
+		return "#0369A1"
+	default:
+		return "#9A3412"
+	}
 }
 
 func appendPt(sb *strings.Builder, move bool, x, y float64) {

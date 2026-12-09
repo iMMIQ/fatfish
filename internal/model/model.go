@@ -485,23 +485,36 @@ type TravelCity struct {
 
 // TravelState persists the bot's global, cross-channel consistent world-travel state machine.
 type TravelState struct {
-	Status           string    `json:"status"` // "staying" | "in_transit"
-	CurrentCityID    string    `json:"current_city_id"`
-	NextCityID       string    `json:"next_city_id,omitempty"`
-	TransportMode    string    `json:"transport_mode,omitempty"` // "flight" | "train" | "ferry"
-	ArrivedAt        time.Time `json:"arrived_at"`
-	DepartAt         time.Time `json:"depart_at"`
-	TransitETA       time.Time `json:"transit_eta,omitempty"`
-	WeatherSummary   string    `json:"weather_summary,omitempty"`
-	WeatherCode      int       `json:"weather_code"`
-	WeatherTempC     float64   `json:"weather_temp_c"`
-	WeatherUpdatedAt time.Time `json:"weather_updated_at,omitempty"`
-	LastJournalAt    time.Time `json:"last_journal_at,omitempty"`
-	LastProactiveAt  time.Time `json:"last_proactive_at,omitempty"`
-	LegCount         int       `json:"leg_count"`
-	TotalDistanceKm  float64   `json:"total_distance_km"`
-	StartedAt        time.Time `json:"started_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	Status             string    `json:"status"` // "staying" | "in_transit"
+	CurrentCityID      string    `json:"current_city_id"`
+	NextCityID         string    `json:"next_city_id,omitempty"`
+	TransportMode      string    `json:"transport_mode,omitempty"` // "flight" | "train" | "ferry"
+	ArrivedAt          time.Time `json:"arrived_at"`
+	DepartAt           time.Time `json:"depart_at"`
+	TransitETA         time.Time `json:"transit_eta,omitempty"`
+	WeatherSummary     string    `json:"weather_summary,omitempty"`
+	WeatherCode        int       `json:"weather_code"`
+	WeatherTempC       float64   `json:"weather_temp_c"`
+	WeatherHumidity    int       `json:"weather_humidity,omitempty"`
+	WeatherTempMaxC    float64   `json:"weather_temp_max_c,omitempty"`
+	WeatherTempMinC    float64   `json:"weather_temp_min_c,omitempty"`
+	SunriseLocal       string    `json:"sunrise_local,omitempty"`
+	SunsetLocal        string    `json:"sunset_local,omitempty"`
+	PrevWeatherCode    int       `json:"prev_weather_code"`
+	PrevWeatherTempC   float64   `json:"prev_weather_temp_c,omitempty"`
+	RainStreak         int       `json:"rain_streak,omitempty"`
+	PrevTZOffsetSec    int       `json:"prev_tz_offset_sec,omitempty"`
+	PendingArrivalPost bool      `json:"pending_arrival_post,omitempty"`
+	NextJournalAt      time.Time `json:"next_journal_at,omitempty"`
+	StayJSON           string    `json:"stay_json,omitempty"`
+	TripsSinceHome     int       `json:"trips_since_home,omitempty"`
+	WeatherUpdatedAt   time.Time `json:"weather_updated_at,omitempty"`
+	LastJournalAt      time.Time `json:"last_journal_at,omitempty"`
+	LastProactiveAt    time.Time `json:"last_proactive_at,omitempty"`
+	LegCount           int       `json:"leg_count"`
+	TotalDistanceKm    float64   `json:"total_distance_km"`
+	StartedAt          time.Time `json:"started_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
 
 // TravelJournalEntry records a short, persona-voiced micro-diary entry along the journey.
@@ -513,7 +526,7 @@ type TravelJournalEntry struct {
 	Status    string    `json:"status"` // "staying" | "in_transit"
 	Weather   string    `json:"weather,omitempty"`
 	LocalTime string    `json:"local_time,omitempty"`
-	Kind      string    `json:"kind"` // "diary" | "arrival" | "departure" | "extreme_weather"
+	Kind      string    `json:"kind"` // "diary" | "arrival" | "departure" | "transit" | "extreme_weather"
 	Content   string    `json:"content"`
 	CreatedAt time.Time `json:"created_at"`
 }
@@ -528,11 +541,12 @@ type TravelVisit struct {
 	Lon           float64   `json:"lon"`
 	TransportMode string    `json:"transport_mode,omitempty"`
 	DistanceKm    float64   `json:"distance_km"`
+	Highlight     string    `json:"highlight,omitempty"`
 	ArrivedAt     time.Time `json:"arrived_at"`
 	DepartedAt    time.Time `json:"departed_at,omitempty"`
 }
 
-// TravelSuggestion records a channel-scoped member suggestion for the next travel destination.
+// TravelSuggestion records a channel-scoped member suggestion or current-city errand.
 // Attribution (MemberID/MemberName) is strictly scoped to ChannelID (never leaked across channels).
 type TravelSuggestion struct {
 	ID         int64     `json:"id"`
@@ -541,6 +555,7 @@ type TravelSuggestion struct {
 	MemberName string    `json:"member_name"`
 	CityID     string    `json:"city_id"`
 	CityName   string    `json:"city_name"`
+	Kind       string    `json:"kind"` // "next_city" | "errand"
 	Note       string    `json:"note,omitempty"`
 	Status     string    `json:"status"` // "pending" | "selected" | "visited" | "expired"
 	CreatedAt  time.Time `json:"created_at"`

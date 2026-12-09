@@ -12,12 +12,14 @@ import (
 
 // --- Global World Travel Persistence ---
 
+const travelStateCols = `status, current_city_id, next_city_id, transport_mode, arrived_at, depart_at, transit_eta,
+	weather_summary, weather_code, weather_temp_c, weather_humidity, weather_temp_max_c, weather_temp_min_c,
+	sunrise_local, sunset_local, prev_weather_code, prev_weather_temp_c, rain_streak, prev_tz_offset_sec,
+	pending_arrival_post, next_journal_at, stay_json, trips_since_home,
+	weather_updated_at, last_journal_at, last_proactive_at, leg_count, total_distance_km, started_at, updated_at`
+
 func (s *Store) GetTravelState(ctx context.Context) (*model.TravelState, error) {
-	st, err := selectOnePtr[model.TravelState](ctx, s.readDB,
-		`SELECT status, current_city_id, next_city_id, transport_mode, arrived_at, depart_at, transit_eta,
-		        weather_summary, weather_code, weather_temp_c, weather_updated_at, last_journal_at, last_proactive_at,
-		        leg_count, total_distance_km, started_at, updated_at
-		 FROM travel_state WHERE id = 1`)
+	st, err := selectOnePtr[model.TravelState](ctx, s.readDB, `SELECT `+travelStateCols+` FROM travel_state WHERE id = 1`)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -34,22 +36,28 @@ func (s *Store) SaveTravelState(ctx context.Context, st *model.TravelState) erro
 	}
 	st.UpdatedAt = now
 	return s.exec(ctx, `
-		INSERT INTO travel_state(id, status, current_city_id, next_city_id, transport_mode, arrived_at, depart_at, transit_eta,
-			weather_summary, weather_code, weather_temp_c, weather_updated_at, last_journal_at, last_proactive_at,
-			leg_count, total_distance_km, started_at, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO travel_state(id, `+travelStateCols+`)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			status = excluded.status, current_city_id = excluded.current_city_id, next_city_id = excluded.next_city_id,
 			transport_mode = excluded.transport_mode, arrived_at = excluded.arrived_at, depart_at = excluded.depart_at,
 			transit_eta = excluded.transit_eta, weather_summary = excluded.weather_summary, weather_code = excluded.weather_code,
-			weather_temp_c = excluded.weather_temp_c, weather_updated_at = excluded.weather_updated_at,
-			last_journal_at = excluded.last_journal_at, last_proactive_at = excluded.last_proactive_at,
-			leg_count = excluded.leg_count, total_distance_km = excluded.total_distance_km,
-			started_at = excluded.started_at, updated_at = excluded.updated_at`,
+			weather_temp_c = excluded.weather_temp_c, weather_humidity = excluded.weather_humidity,
+			weather_temp_max_c = excluded.weather_temp_max_c, weather_temp_min_c = excluded.weather_temp_min_c,
+			sunrise_local = excluded.sunrise_local, sunset_local = excluded.sunset_local,
+			prev_weather_code = excluded.prev_weather_code, prev_weather_temp_c = excluded.prev_weather_temp_c,
+			rain_streak = excluded.rain_streak, prev_tz_offset_sec = excluded.prev_tz_offset_sec,
+			pending_arrival_post = excluded.pending_arrival_post, next_journal_at = excluded.next_journal_at,
+			stay_json = excluded.stay_json, trips_since_home = excluded.trips_since_home,
+			weather_updated_at = excluded.weather_updated_at, last_journal_at = excluded.last_journal_at,
+			last_proactive_at = excluded.last_proactive_at, leg_count = excluded.leg_count,
+			total_distance_km = excluded.total_distance_km, started_at = excluded.started_at, updated_at = excluded.updated_at`,
 		st.Status, st.CurrentCityID, st.NextCityID, st.TransportMode,
 		toUnixMs(st.ArrivedAt), toUnixMs(st.DepartAt), toUnixMs(st.TransitETA),
-		st.WeatherSummary, st.WeatherCode, st.WeatherTempC, toUnixMs(st.WeatherUpdatedAt),
-		toUnixMs(st.LastJournalAt), toUnixMs(st.LastProactiveAt),
+		st.WeatherSummary, st.WeatherCode, st.WeatherTempC, st.WeatherHumidity, st.WeatherTempMaxC, st.WeatherTempMinC,
+		st.SunriseLocal, st.SunsetLocal, st.PrevWeatherCode, st.PrevWeatherTempC, st.RainStreak, st.PrevTZOffsetSec,
+		st.PendingArrivalPost, toUnixMs(st.NextJournalAt), st.StayJSON, st.TripsSinceHome,
+		toUnixMs(st.WeatherUpdatedAt), toUnixMs(st.LastJournalAt), toUnixMs(st.LastProactiveAt),
 		st.LegCount, st.TotalDistanceKm, toUnixMs(st.StartedAt), toUnixMs(st.UpdatedAt))
 }
 
@@ -73,6 +81,13 @@ func (s *Store) ListTravelJournal(ctx context.Context, limit int) ([]model.Trave
 		defaultLimit(limit, 20))
 }
 
+func (s *Store) ListTravelJournalByCity(ctx context.Context, cityID string, since time.Time, limit int) ([]model.TravelJournalEntry, error) {
+	return selectAll[model.TravelJournalEntry](ctx, s.readDB,
+		`SELECT id, city_id, city_name, country, status, weather, local_time, kind, content, created_at
+		 FROM travel_journal WHERE city_id = ? AND created_at >= ? ORDER BY created_at ASC, id ASC LIMIT ?`,
+		cityID, toUnixMs(since), defaultLimit(limit, 20))
+}
+
 func (s *Store) AddTravelVisit(ctx context.Context, v *model.TravelVisit) (err error) {
 	if v == nil {
 		return nil
@@ -81,8 +96,8 @@ func (s *Store) AddTravelVisit(ctx context.Context, v *model.TravelVisit) (err e
 		v.ArrivedAt = time.Now()
 	}
 	v.ID, err = execInsertID(ctx, s.writeDB,
-		`INSERT INTO travel_visits(city_id, city_name, country, lat, lon, transport_mode, distance_km, arrived_at, departed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		v.CityID, v.CityName, v.Country, v.Lat, v.Lon, v.TransportMode, v.DistanceKm, v.ArrivedAt.UnixMilli(), toUnixMs(v.DepartedAt))
+		`INSERT INTO travel_visits(city_id, city_name, country, lat, lon, transport_mode, distance_km, highlight, arrived_at, departed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		v.CityID, v.CityName, v.Country, v.Lat, v.Lon, v.TransportMode, v.DistanceKm, v.Highlight, v.ArrivedAt.UnixMilli(), toUnixMs(v.DepartedAt))
 	return err
 }
 
@@ -92,6 +107,15 @@ func (s *Store) UpdateLatestTravelVisitDeparture(ctx context.Context, cityID str
 		departedAt.UnixMilli(), cityID)
 }
 
+func (s *Store) UpdateLatestTravelVisitHighlight(ctx context.Context, cityID, highlight string) error {
+	if highlight == "" {
+		return nil
+	}
+	return s.exec(ctx,
+		`UPDATE travel_visits SET highlight = ? WHERE id = (SELECT id FROM travel_visits WHERE city_id = ? ORDER BY arrived_at DESC, id DESC LIMIT 1)`,
+		highlight, cityID)
+}
+
 // ListTravelVisits returns visited cities in chronological order when ascending=true, else reverse chronological.
 func (s *Store) ListTravelVisits(ctx context.Context, limit int, ascending bool) ([]model.TravelVisit, error) {
 	order := "DESC"
@@ -99,7 +123,7 @@ func (s *Store) ListTravelVisits(ctx context.Context, limit int, ascending bool)
 		order = "ASC"
 	}
 	return selectAll[model.TravelVisit](ctx, s.readDB,
-		`SELECT id, city_id, city_name, country, lat, lon, transport_mode, distance_km, arrived_at, departed_at FROM travel_visits ORDER BY arrived_at `+order+`, id `+order+` LIMIT ?`,
+		`SELECT id, city_id, city_name, country, lat, lon, transport_mode, distance_km, highlight, arrived_at, departed_at FROM travel_visits ORDER BY arrived_at `+order+`, id `+order+` LIMIT ?`,
 		defaultLimit(limit, 200))
 }
 
@@ -116,32 +140,40 @@ func (s *Store) AddTravelSuggestion(ctx context.Context, sg *model.TravelSuggest
 		sg.CreatedAt = time.Now()
 	}
 	sg.Status = cmp.Or(sg.Status, "pending")
+	sg.Kind = cmp.Or(sg.Kind, "next_city")
 	sg.ID, err = execInsertID(ctx, s.writeDB,
-		`INSERT INTO travel_suggestions(channel_id, member_id, member_name, city_id, city_name, note, status, created_at, visited_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		string(sg.ChannelID), sg.MemberID, sg.MemberName, sg.CityID, sg.CityName, sg.Note, sg.Status, sg.CreatedAt.UnixMilli(), toUnixMs(sg.VisitedAt))
+		`INSERT INTO travel_suggestions(channel_id, member_id, member_name, city_id, city_name, kind, note, status, created_at, visited_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		string(sg.ChannelID), sg.MemberID, sg.MemberName, sg.CityID, sg.CityName, sg.Kind, sg.Note, sg.Status, sg.CreatedAt.UnixMilli(), toUnixMs(sg.VisitedAt))
 	return err
 }
 
-const travelSuggestionSelect = `SELECT id, channel_id, member_id, member_name, city_id, city_name, note, status, created_at, visited_at FROM travel_suggestions`
+const travelSuggestionSelect = `SELECT id, channel_id, member_id, member_name, city_id, city_name, kind, note, status, created_at, visited_at FROM travel_suggestions`
 
 func (s *Store) ListTravelSuggestions(ctx context.Context, status string, limit int) ([]model.TravelSuggestion, error) {
 	limit = defaultLimit(limit, 30)
 	if status != "" {
-		return selectAll[model.TravelSuggestion](ctx, s.readDB, travelSuggestionSelect+` WHERE status = ? ORDER BY created_at ASC, id ASC LIMIT ?`, status, limit)
+		return selectAll[model.TravelSuggestion](ctx, s.readDB, travelSuggestionSelect+` WHERE status = ? AND kind = 'next_city' ORDER BY created_at ASC, id ASC LIMIT ?`, status, limit)
 	}
 	return selectAll[model.TravelSuggestion](ctx, s.readDB, travelSuggestionSelect+` ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
 }
 
-// ListChannelSuggestionsForCity returns channel-scoped member suggestions for cityID so attribution never crosses channels.
+// ListChannelSuggestionsForCity returns channel-scoped member suggestions/errands for cityID so attribution never crosses channels.
 func (s *Store) ListChannelSuggestionsForCity(ctx context.Context, ch model.ChannelID, cityID string) ([]model.TravelSuggestion, error) {
 	return selectAll[model.TravelSuggestion](ctx, s.readDB,
-		travelSuggestionSelect+` WHERE channel_id = ? AND city_id = ? AND status IN ('pending', 'selected', 'visited') ORDER BY created_at DESC LIMIT 5`,
+		travelSuggestionSelect+` WHERE channel_id = ? AND city_id = ? AND status IN ('pending', 'selected', 'visited') ORDER BY CASE WHEN kind = 'errand' AND status = 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 8`,
 		string(ch), cityID)
 }
 
 func (s *Store) MarkTravelSuggestionsByCity(ctx context.Context, cityID, fromStatus, toStatus string, visitedAt time.Time) error {
 	vMs := toUnixMs(visitedAt)
 	return s.exec(ctx,
-		`UPDATE travel_suggestions SET status = ?, visited_at = CASE WHEN ? > 0 THEN ? ELSE visited_at END WHERE city_id = ? AND status = ?`,
+		`UPDATE travel_suggestions SET status = ?, visited_at = CASE WHEN ? > 0 THEN ? ELSE visited_at END WHERE city_id = ? AND status = ? AND kind = 'next_city'`,
 		toStatus, vMs, vMs, cityID, fromStatus)
+}
+
+func (s *Store) MarkTravelErrandsVisited(ctx context.Context, cityID string, visitedAt time.Time) error {
+	vMs := toUnixMs(visitedAt)
+	return s.exec(ctx,
+		`UPDATE travel_suggestions SET status = 'visited', visited_at = CASE WHEN ? > 0 THEN ? ELSE visited_at END WHERE city_id = ? AND status = 'pending' AND kind = 'errand'`,
+		vMs, vMs, cityID)
 }

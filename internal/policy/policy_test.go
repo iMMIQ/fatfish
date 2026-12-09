@@ -110,6 +110,22 @@ func TestBotTravelClockPolicyEnv(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("expected allowed proactive while awake, ok=%v err=%v", ok, err)
 	}
+
+	// Differentiate flight (offline) vs train (still online) via bot_in_flight
+	engFlight, err := NewEngine(config.PolicyConfig{
+		Rules: config.PolicyRulesConfig{
+			ReplyGate: "mentioned || (cooldown_ok && (bot_in_flight ? rand < 0.01 : rand < 0.10))",
+		},
+	})
+	if err != nil {
+		t.Fatalf("compile bot_in_flight rule: %v", err)
+	}
+	if ok, _ := engFlight.EvalReplyGate(ch, PolicyEnv{CooldownOK: true, BotInTransit: true, BotInFlight: true, Rand: 0.05}); ok {
+		t.Fatalf("expected suppressed proactive while bot_in_flight")
+	}
+	if ok, _ := engFlight.EvalReplyGate(ch, PolicyEnv{CooldownOK: true, BotInTransit: true, BotInFlight: false, Rand: 0.05}); !ok {
+		t.Fatalf("expected allowed proactive on train (BotInTransit=true, BotInFlight=false)")
+	}
 }
 
 func TestMentionOnlyChannels(t *testing.T) {

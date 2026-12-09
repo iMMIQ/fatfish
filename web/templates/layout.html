@@ -243,8 +243,22 @@
     </div>
   </div>
   <div class="grid grid-lg">
-    <div class="card"><h3>World Footprint Map</h3><img src="/api/travel/map.png?t={{.CacheBust}}" alt="World Footprint Map" class="img-card" /></div>
-    <div class="card"><h3>Current Boarding Pass / Postcard</h3><img src="/api/travel/ticket.png?t={{.CacheBust}}" alt="Boarding Pass" class="img-card" /></div>
+    <div class="card"><h3>World Footprint Map (Live Day/Night)</h3><img src="/api/travel/map.png?t={{.CacheBust}}" alt="World Footprint Map" class="img-card" /></div>
+    <div class="card"><h3>Ticket / Travel Postcard</h3><img src="/api/travel/ticket.png?t={{.CacheBust}}" alt="Ticket or Postcard" class="img-card" /></div>
+  </div>
+  <div class="grid grid-lg">
+    <div class="card"><h3>Passport Entry Stamps</h3><img src="/api/travel/passport.png?t={{.CacheBust}}" alt="Passport Stamps" class="img-card" /></div>
+    <div class="card">
+      <h3>Current Stay Arc</h3>
+      {{if $ov.StayProfile}}
+        <p><strong>Base Area:</strong> {{$ov.StayProfile.BaseArea}}</p>
+        {{if $ov.StayProfile.LocalFX}}<p><strong>FX Reference:</strong> {{$ov.StayProfile.LocalFX}}</p>{{end}}
+        {{if $ov.StayProfile.CarryStatus}}<p><strong>Carry Status:</strong> {{$ov.StayProfile.CarryStatus}}</p>{{end}}
+        {{if $ov.StayProfile.DayPlans}}<p class="muted"><strong>Loose Day Arc:</strong></p><ul>{{range $ov.StayProfile.DayPlans}}<li>{{.}}</li>{{end}}</ul>{{end}}
+      {{else}}
+        <p class="muted">No active stay profile yet.</p>
+      {{end}}
+    </div>
   </div>
   <div class="card">
     <h3>Segment-Pinned Snapshot Preview ([msg 1])</h3>
@@ -261,15 +275,15 @@
     <div class="card">
       <h3>Visited Cities</h3>
       <table>
-        <thead><tr><th>Arrived</th><th>City</th><th>Leg</th></tr></thead>
-        <tbody>{{range $ov.Visits}}<tr><td class="muted">{{.ArrivedAt.Format "2006-01-02 15:04"}}</td><td>{{.Country}}·{{.CityName}}</td><td class="muted">{{if gt .DistanceKm 0.0}}{{.TransportMode}} {{printf "%.0f" .DistanceKm}}km{{else}}start{{end}}</td></tr>{{end}}</tbody>
+        <thead><tr><th>Arrived</th><th>City</th><th>Leg</th><th>Highlight</th></tr></thead>
+        <tbody>{{range $ov.Visits}}<tr><td class="muted">{{.ArrivedAt.Format "2006-01-02 15:04"}}</td><td>{{.Country}}·{{.CityName}}</td><td class="muted">{{if gt .DistanceKm 0.0}}{{.TransportMode}} {{printf "%.0f" .DistanceKm}}km{{else}}start{{end}}</td><td class="muted">{{.Highlight}}</td></tr>{{end}}</tbody>
       </table>
     </div>
     <div class="card">
-      <h3>Member Suggestions (Channel-Scoped)</h3>
+      <h3>Suggestions &amp; Errands (Channel-Scoped)</h3>
       <table>
-        <thead><tr><th>City</th><th>Member</th><th>Note</th><th>Status</th></tr></thead>
-        <tbody>{{range $ov.Suggestions}}<tr><td>{{.CityName}}</td><td class="muted">{{.MemberName}}</td><td class="muted">{{.Note}}</td><td><span class="badge {{if eq .Status "selected"}}warn{{else}}ok{{end}}">{{.Status}}</span></td></tr>{{end}}</tbody>
+        <thead><tr><th>Kind</th><th>City</th><th>Member</th><th>Note</th><th>Status</th></tr></thead>
+        <tbody>{{range $ov.Suggestions}}<tr><td><span class="badge">{{.Kind}}</span></td><td>{{.CityName}}</td><td class="muted">{{.MemberName}}</td><td class="muted">{{.Note}}</td><td><span class="badge {{if eq .Status "selected"}}warn{{else}}ok{{end}}">{{.Status}}</span></td></tr>{{end}}</tbody>
       </table>
     </div>
   </div>

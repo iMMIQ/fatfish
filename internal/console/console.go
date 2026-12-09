@@ -211,6 +211,7 @@ func (s *Server) routes() http.Handler {
 	})
 	p.HandleFunc("GET /api/travel/map.png", s.serveTravelPNG((*travel.Service).RenderMapPNG))
 	p.HandleFunc("GET /api/travel/ticket.png", s.serveTravelPNG((*travel.Service).RenderBoardingPassPNG))
+	p.HandleFunc("GET /api/travel/passport.png", s.serveTravelPNG((*travel.Service).RenderPassportPNG))
 	p.HandleFunc("POST /api/travel/go", badgeAction(d.Travel != nil, "travel", http.StatusBadRequest, "", func(r *http.Request) (string, error) {
 		instant := r.FormValue("instant") == "1"
 		if _, target, err := d.Travel.ForceTravel(r.Context(), formTrim(r, "city"), instant); err != nil {

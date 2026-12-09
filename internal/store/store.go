@@ -61,6 +61,21 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 		`ALTER TABLE profiles ADD COLUMN style_note TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE schedules ADD COLUMN market_days_only TEXT NOT NULL DEFAULT ''`,
 		`DROP INDEX IF EXISTS idx_messages_dedup`,
+		`ALTER TABLE travel_state ADD COLUMN weather_humidity INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE travel_state ADD COLUMN weather_temp_max_c REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE travel_state ADD COLUMN weather_temp_min_c REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE travel_state ADD COLUMN sunrise_local TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE travel_state ADD COLUMN sunset_local TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE travel_state ADD COLUMN prev_weather_code INTEGER NOT NULL DEFAULT -1`,
+		`ALTER TABLE travel_state ADD COLUMN prev_weather_temp_c REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE travel_state ADD COLUMN rain_streak INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE travel_state ADD COLUMN prev_tz_offset_sec INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE travel_state ADD COLUMN pending_arrival_post INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE travel_state ADD COLUMN next_journal_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE travel_state ADD COLUMN stay_json TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE travel_state ADD COLUMN trips_since_home INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE travel_visits ADD COLUMN highlight TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE travel_suggestions ADD COLUMN kind TEXT NOT NULL DEFAULT 'next_city'`,
 	} {
 		_, _ = writeDB.Exec(mig)
 	}

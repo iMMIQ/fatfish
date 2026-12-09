@@ -310,3 +310,365 @@ func TestResolveProactiveChannelsSkipsDormantAndMuted(t *testing.T) {
 		t.Fatalf("expected only chActive for wildcard proactive travel, got %v", targets)
 	}
 }
+
+type stubGuideLookup struct {
+	snippets map[string][]string
+}
+
+func (g stubGuideLookup) LookupCityGuides(_ context.Context, city model.TravelCity) []string {
+	return g.snippets[city.ID]
+}
+
+func TestScheduleDepartureSeasonAndTransitCodes(t *testing.T) {
+	tokyo, _ := CityByID("tokyo")
+	kyoto, _ := CityByID("kyoto")
+	osaka, _ := CityByID("osaka")
+	sydney, _ := CityByID("sydney")
+	tromso, _ := CityByID("tromso")
+	dubai, _ := CityByID("dubai")
+	hz, _ := CityByID("hangzhou")
+	sh, _ := CityByID("shanghai")
+	lis, _ := CityByID("lisbon")
+
+	// Late-night arrival (02:30 local) must still schedule departure in human hours (08:00..21:59).
+	loc := loadCityLocation(tokyo.Timezone)
+	arr := time.Date(2026, 12, 10, 2, 30, 0, 0, loc)
+	for range 30 {
+		dep := ScheduleDeparture(arr, 3, tokyo).In(loc)
+		if dep.Hour() < 8 || dep.Hour() >= 22 {
+			t.Fatalf("unexpected night departure hour %02d:%02d", dep.Hour(), dep.Minute())
+		}
+		if dep.Sub(arr) < 18*time.Hour {
+			t.Fatalf("departure too soon after arrival: %v", dep.Sub(arr))
+		}
+	}
+
+	// Hemisphere & polar seasonality checks
+	if s := LocalSeasonZH(sydney.Lat, time.December); !strings.Contains(s, "南半球盛夏") {
+		t.Fatalf("expected southern summer for Sydney in Dec, got %q", s)
+	}
+	if s := LocalSeasonZH(tromso.Lat, time.June); !strings.Contains(s, "看不到极光") {
+		t.Fatalf("expected polar midnight sun note for Tromso in June, got %q", s)
+	}
+	if s := LocalSeasonZH(tromso.Lat, time.December); !strings.Contains(s, "极夜") {
+		t.Fatalf("expected polar night note for Tromso in Dec, got %q", s)
+	}
+	if SeasonWeight(dubai, time.July) >= SeasonWeight(dubai, time.December) {
+		t.Fatalf("expected Dubai to be weighted lower in July than December")
+	}
+
+	// Rail station labels & deterministic transit codes
+	if RailStationLabel(kyoto) == RailStationLabel(osaka) {
+		t.Fatalf("expected distinct rail station labels for Kyoto vs Osaka")
+	}
+	cnCode, cnSeat, _ := TransitCode(hz, sh, "train", 1)
+	if !strings.HasPrefix(cnCode, "G") || !strings.Contains(cnSeat, "车") {
+		t.Fatalf("expected Chinese HSR train code/seat, got code=%q seat=%q", cnCode, cnSeat)
+	}
+	flCode, flSeat, flGate := TransitCode(hz, lis, "flight", 2)
+	if flCode == "" || flSeat == "" || flGate == "" {
+		t.Fatalf("expected populated flight metadata, got %q %q %q", flCode, flSeat, flGate)
+	}
+}
+
+func TestWeatherDaylightAndDeltaDetection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"current": map[string]any{
+				"temperature_2m":       6.0,
+				"apparent_temperature": 3.0,
+				"relative_humidity_2m": 88,
+				"precipitation":        1.2,
+				"weather_code":         61,
+				"wind_speed_10m":       22.0,
+			},
+			"daily": map[string]any{
+				"sunrise":            []string{"2026-12-09T09:15"},
+				"sunset":             []string{"2026-12-09T15:35"},
+				"temperature_2m_max": []float64{8.5},
+				"temperature_2m_min": []float64{-4.5},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	info, err := FetchWeather(context.Background(), srv.Client(), srv.URL, 64.1466, -21.9426)
+	if err != nil {
+		t.Fatalf("FetchWeather: %v", err)
+	}
+	if info.Sunrise != "09:15" || info.Sunset != "15:35" || info.Humidity != 88 || info.TempMaxC != 8.5 {
+		t.Fatalf("unexpected parsed weather fields: %+v", info)
+	}
+	darkAt4PM := time.Date(2026, 12, 9, 16, 20, 0, 0, time.UTC)
+	if cue := DaylightCue(darkAt4PM, info.Sunrise, info.Sunset); !strings.Contains(cue, "天就全黑了") {
+		t.Fatalf("expected early darkness cue, got %q", cue)
+	}
+	st := &model.TravelState{
+		WeatherCode: 61, WeatherTempC: 6.0,
+		PrevWeatherCode: 0, PrevWeatherTempC: 13.0,
+		WeatherTempMaxC: 8.5, WeatherTempMinC: -4.5, RainStreak: 3,
+	}
+	delta, sig := WeatherDeltaHint(st)
+	if !sig || !strings.Contains(delta, "突然转雨") || !strings.Contains(delta, "骤降") {
+		t.Fatalf("expected significant weather delta, got sig=%v delta=%q", sig, delta)
+	}
+}
+
+func TestInTransitDiaryDoesNotHallucinateCityWalk(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var mu sync.Mutex
+	var prompts []string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		if len(req.Messages) > 1 {
+			prompts = append(prompts, req.Messages[1].Content)
+		}
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message":       map[string]any{"content": "飞了一半机舱里干得要命，窝小桌板边上继续打盹"},
+				"finish_reason": "stop",
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: llmSrv.URL, APIKey: "k", Model: "m", TimeoutSec: 5},
+	})
+	shLoc, _ := time.LoadLocation("Asia/Shanghai")
+	svc := NewService(st, hub, config.TravelConfig{
+		Enabled: true, HomeCity: "hangzhou", JournalIntervalHours: 4, WeatherIntervalHours: 3, JournalModel: "primary",
+	}, shLoc, "嘴硬短句群友", "", []string{"127.0.0.1"}, nil)
+	svc.fxURL = "disabled"
+
+	stTransit, _, err := svc.ForceTravel(ctx, "lisbon", false)
+	if err != nil || stTransit.Status != "in_transit" {
+		t.Fatalf("ForceTravel transit: %+v err=%v", stTransit, err)
+	}
+	// Advance 5h into ~14h flight -> must write a "transit" diary describing the flight, never walking in Hangzhou.
+	midFlight := stTransit.DepartAt.Add(5 * time.Hour)
+	if err := svc.Tick(ctx, midFlight); err != nil {
+		t.Fatalf("mid-flight Tick: %v", err)
+	}
+	entries, _ := st.ListTravelJournal(ctx, 5)
+	if len(entries) == 0 || entries[0].Kind != "transit" {
+		t.Fatalf("expected latest diary kind=transit, got %+v", entries)
+	}
+	mu.Lock()
+	lastPrompt := prompts[len(prompts)-1]
+	mu.Unlock()
+	if !strings.Contains(lastPrompt, "正在乘坐航班") || !strings.Contains(lastPrompt, "在途途中") {
+		t.Fatalf("expected in-transit prompt context, got:\n%s", lastPrompt)
+	}
+}
+
+func TestQuietHoursDelayedArrivalAnnouncement(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "55555")
+	_, _ = st.EnsureChannel(ctx, ch)
+	shLoc, _ := time.LoadLocation("Asia/Shanghai")
+	svc := NewService(st, nil, config.TravelConfig{
+		Enabled: true, HomeCity: "hangzhou", StayMinDays: 3, StayMaxDays: 4,
+		JournalIntervalHours: 5, WeatherIntervalHours: 3,
+		ProactiveEnabled: true, ProactiveChannels: []string{"*"},
+		ProactiveQuietStartHour: 23, ProactiveQuietEndHour: 9, ProactiveMinGapHours: 12,
+	}, shLoc, "", "", []string{"127.0.0.1"}, nil)
+	svc.fxURL = "disabled"
+	disp := &captureDispatcher{}
+	svc.SetHooks(disp, allowAllFilter{})
+
+	// Put bot in transit arriving at 02:30 CST (inside quiet hours 23:00..09:00).
+	quietArrive := time.Date(2026, 12, 10, 2, 30, 0, 0, shLoc)
+	curState, _ := svc.EnsureState(ctx, quietArrive.Add(-15*time.Hour))
+	curState.Status, curState.NextCityID, curState.TransportMode = "in_transit", "lisbon", "flight"
+	curState.DepartAt, curState.TransitETA = quietArrive.Add(-13*time.Hour), quietArrive.Add(-5*time.Minute)
+	_ = svc.saveState(ctx, curState)
+
+	if err := svc.Tick(ctx, quietArrive); err != nil {
+		t.Fatalf("quiet arrival tick: %v", err)
+	}
+	afterQuiet, _ := st.GetTravelState(ctx)
+	if !afterQuiet.PendingArrivalPost || len(disp.Events()) != 0 {
+		t.Fatalf("expected pending arrival deferred during quiet hours, pending=%v events=%d", afterQuiet.PendingArrivalPost, len(disp.Events()))
+	}
+
+	// Next morning at 10:30 CST -> delayed arrival fires and clears PendingArrivalPost.
+	morning := time.Date(2026, 12, 10, 10, 30, 0, 0, shLoc)
+	if err := svc.Tick(ctx, morning); err != nil {
+		t.Fatalf("morning tick: %v", err)
+	}
+	afterMorning, _ := st.GetTravelState(ctx)
+	events := disp.Events()
+	if afterMorning.PendingArrivalPost || len(events) != 1 {
+		t.Fatalf("expected delayed arrival dispatched once in morning, pending=%v events=%d", afterMorning.PendingArrivalPost, len(events))
+	}
+	if !strings.Contains(events[0].Prompt, "昨晚/半夜") {
+		t.Fatalf("expected delayed arrival phrasing, got: %s", events[0].Prompt)
+	}
+}
+
+func TestStayArcKBFXCarryStateErrandsJetLagAndVisuals(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	chA := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "101")
+	chB := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "202")
+	_, _ = st.EnsureChannel(ctx, chA)
+	_, _ = st.EnsureChannel(ctx, chB)
+
+	fxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"rates": map[string]float64{"EUR": 0.128, "JPY": 21.5},
+		})
+	}))
+	defer fxSrv.Close()
+
+	weatherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"current": map[string]any{"temperature_2m": 15.0, "apparent_temperature": 14.0, "relative_humidity_2m": 68, "weather_code": 2, "wind_speed_10m": 14.0},
+			"daily":   map[string]any{"sunrise": []string{"2026-12-09T07:45"}, "sunset": []string{"2026-12-09T17:15"}, "temperature_2m_max": []float64{17}, "temperature_2m_min": []float64{10}},
+		})
+	}))
+	defer weatherSrv.Close()
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sys := ""
+		if len(req.Messages) > 0 {
+			sys = req.Messages[0].Content
+		}
+		reply := "坡路爬得腿发软，拐角买了个热乎蛋挞回血\n[[state: 刚在便利店买了把透明伞]]"
+		switch {
+		case strings.Contains(sys, "微型生活档案"):
+			reply = `{"base_area":"阿尔法玛老城坡上小公寓","spots":["阿尔法玛","贝伦蛋挞","28路电车"],"day_plans":["落地休整去楼下买点吃的","沿老城坡路慢慢逛","坐电车吹海风收尾"],"carry_status":"刚安顿好行李准备出门"}`
+		case strings.Contains(sys, "浓缩成一句极短的第一人称回忆印象"):
+			reply = "里斯本的坡快把人爬散架了，不过热蛋挞和海风确实值"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": reply}, "finish_reason": "stop"}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: llmSrv.URL, APIKey: "k", Model: "m", TimeoutSec: 5},
+	})
+	shLoc, _ := time.LoadLocation("Asia/Shanghai")
+	fontPath := filepath.Join("..", "..", "assets", "fonts", "NotoSansSC-Regular.ttf")
+	svc := NewService(st, hub, config.TravelConfig{
+		Enabled: true, HomeCity: "hangzhou", StayMinDays: 3, StayMaxDays: 4,
+		JournalIntervalHours: 5, WeatherIntervalHours: 3, JournalModel: "primary", AllowSuggestions: true,
+	}, shLoc, "蓝白配色、鲸鱼尾巴。\n嘴硬短句群友。", fontPath, []string{"127.0.0.1"}, nil)
+	svc.weatherURL, svc.fxURL = weatherSrv.URL, fxSrv.URL
+	svc.SetGuideLookup(stubGuideLookup{snippets: map[string][]string{
+		"lisbon": {"里斯本>片区: 阿尔法玛老城和拜沙区适合步行探索"},
+	}})
+	if strings.Contains(svc.personaHint, "鲸鱼尾巴") {
+		t.Fatalf("expected compactPersonaHint to skip appearance lines, got %q", svc.personaHint)
+	}
+
+	// Instant arrive in Lisbon -> builds Stay Arc with KB + FX + updates CarryStatus via [[state: ...]].
+	stLis, _, err := svc.ForceTravel(ctx, "lisbon", true)
+	if err != nil {
+		t.Fatalf("ForceTravel lisbon: %v", err)
+	}
+	prof := parseStayProfile(stLis.StayJSON)
+	if prof == nil || prof.BaseArea != "阿尔法玛老城坡上小公寓" || !strings.Contains(prof.LocalFX, "1EUR") {
+		t.Fatalf("unexpected StayProfile: %+v", prof)
+	}
+	if prof.CarryStatus != "刚在便利店买了把透明伞" {
+		t.Fatalf("expected [[state: ...]] tag to update CarryStatus, got %q", prof.CarryStatus)
+	}
+	entries, _ := st.ListTravelJournal(ctx, 2)
+	if len(entries) == 0 || strings.Contains(entries[0].Content, "[[state") {
+		t.Fatalf("expected [[state]] tag stripped from journal content, got %+v", entries)
+	}
+
+	// Jet lag detection after Hangzhou (UTC+8) -> Lisbon (UTC+0): delta = -8h.
+	pres := svc.BotPresence(time.Now())
+	if !pres.OK || pres.JetLagHours != -8 || pres.InFlight {
+		t.Fatalf("expected JetLagHours=-8 and InFlight=false while staying in Lisbon, got %+v", pres)
+	}
+
+	// Channel-scoped errand via SuggestNext on current city with note -> isolated strictly to chA.
+	errandSg, _, err := svc.SuggestNext(ctx, chA, "u1", "Bob", "里斯本", "去试试贝伦蛋挞")
+	if err != nil || errandSg.Kind != "errand" {
+		t.Fatalf("expected current-city suggestion with note to become errand, sg=%+v err=%v", errandSg, err)
+	}
+	snapA := svc.SnapshotForChannel(ctx, chA, time.Now(), shLoc)
+	snapB := svc.SnapshotForChannel(ctx, chB, time.Now(), shLoc)
+	if !strings.Contains(snapA, "阿尔法玛老城坡上小公寓") || !strings.Contains(snapA, "Bob") || !strings.Contains(snapA, "1EUR") {
+		t.Fatalf("expected rich chA snapshot with base area, FX, and errand:\n%s", snapA)
+	}
+	if strings.Contains(snapB, "Bob") || strings.Contains(snapB, "贝伦蛋挞") {
+		t.Fatalf("channel isolation breached! chB snapshot leaked chA errand:\n%s", snapB)
+	}
+
+	// Render staying postcard + zoomed/global map + passport PNGs.
+	for name, fn := range map[string]func(context.Context) ([]byte, error){
+		"postcard": svc.RenderBoardingPassPNG,
+		"map":      svc.RenderMapPNG,
+		"passport": svc.RenderPassportPNG,
+	} {
+		raw, rerr := fn(ctx)
+		if rerr != nil {
+			t.Fatalf("render %s: %v", name, rerr)
+		}
+		img, derr := png.Decode(bytes.NewReader(raw))
+		if derr != nil || img.Bounds().Dx() < 800 {
+			t.Fatalf("invalid %s PNG: err=%v bounds=%v", name, derr, img.Bounds())
+		}
+	}
+
+	// Depart Lisbon by train to Porto -> distills Lisbon highlight & verifies InTransit=true, InFlight=false + Rail Ticket PNG.
+	_, _ = svc.TriggerDiaryNow(ctx)
+	stTrain, _, err := svc.ForceTravel(ctx, "porto", false)
+	if err != nil || stTrain.TransportMode != "train" {
+		t.Fatalf("expected Lisbon->Porto train transit, got %+v err=%v", stTrain, err)
+	}
+	presTrain := svc.BotPresence(time.Now())
+	if !presTrain.InTransit || presTrain.InFlight {
+		t.Fatalf("expected train transit to have InTransit=true, InFlight=false, got %+v", presTrain)
+	}
+	hist, _ := svc.HistorySummary(ctx, 5)
+	if !strings.Contains(hist, "印象：") {
+		t.Fatalf("expected distilled visit highlight in HistorySummary:\n%s", hist)
+	}
+	railPNG, err := svc.RenderBoardingPassPNG(ctx)
+	if err != nil {
+		t.Fatalf("render rail ticket: %v", err)
+	}
+	if _, err := png.Decode(bytes.NewReader(railPNG)); err != nil {
+		t.Fatalf("decode rail ticket PNG: %v", err)
+	}
+}
