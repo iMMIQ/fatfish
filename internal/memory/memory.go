@@ -405,7 +405,7 @@ Rules:
 3. summary: for travel/hotel/food/airline/visa/tax-refund chats, retain destinations, hotel/shop names, approximate prices, and pros/cons or pitfall warnings.
 4. candidate_jokes & candidate_lore: concise Simplified Chinese (<=16 chars), NO English commentary, @mentions, "[Face]", fillers ("好家伙/666/太强了"), or one-off banter. candidate_lore (<=3): ONLY group-specific slang/inside jokes/nicknames; NO numbers, ordinary words, universal memes ("V我50/赤石/大的要来了/沪爷/补药/二游/同担/Oncall/复读机/亏麻了"), bot command words ("老师"), bot nicknames, or generic products.
 5. member_styles: brief Chinese vibe (<=12 chars). Arrays <=5 items. Strictly SFW/neutral (omit explicit/vulgar/political details).
-6. Output ONLY valid compact JSON: {"topic":"...","summary":"...","participants":[{"id":"...","role_in_topic":"..."}],"notable_quotes":["..."],"candidate_facts":[{"member_id":"...","fact":"...","serious":true}],"candidate_jokes":[{"member_id":"...","joke":"..."}],"member_styles":[{"member_id":"...","style":"..."}],"candidate_lore":[{"term":"...","meaning":"..."}]}`
+6. Output ONLY valid compact JSON (use 「」 or single quotes inside string values, never unescaped "): {"topic":"...","summary":"...","participants":[{"id":"...","role_in_topic":"..."}],"notable_quotes":["..."],"candidate_facts":[{"member_id":"...","fact":"...","serious":true}],"candidate_jokes":[{"member_id":"...","joke":"..."}],"member_styles":[{"member_id":"...","style":"..."}],"candidate_lore":[{"term":"...","meaning":"..."}]}`
 )
 
 func PartitionWindows(msgs []model.Message, maxGap time.Duration, maxMsgs, minMsgs int) [][]model.Message {
