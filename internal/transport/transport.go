@@ -41,6 +41,7 @@ type Transport interface {
 	SendPoke(ctx context.Context, ch model.ChannelID, targetUserID string) error
 	SendReaction(ctx context.Context, ch model.ChannelID, platformMsgID string, emojiID string) error
 	FetchAudio(ctx context.Context, fileID, outFormat string) (audioBytes []byte, filename string, err error)
+	FetchVideo(ctx context.Context, rawURL, fileID string, maxBytes int64) (videoBytes []byte, filename string, err error)
 	GetMessage(ctx context.Context, ch model.ChannelID, platformMsgID string) (*model.Message, error)
 	GetForward(ctx context.Context, forwardID string, maxNodes int) ([]model.Part, error)
 }

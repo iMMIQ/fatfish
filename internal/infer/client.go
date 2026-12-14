@@ -70,10 +70,14 @@ type (
 		Type     string    `json:"type"`
 		Text     string    `json:"text,omitempty"`
 		ImageURL *ImageURL `json:"image_url,omitempty"`
+		VideoURL *VideoURL `json:"video_url,omitempty"`
 	}
 	ImageURL struct {
 		URL    string `json:"url"`
 		Detail string `json:"detail,omitempty"`
+	}
+	VideoURL struct {
+		URL string `json:"url"`
 	}
 	ToolCall struct {
 		ID       string           `json:"id"`

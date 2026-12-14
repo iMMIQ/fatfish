@@ -247,3 +247,93 @@ func TestIsForwardPackagingFailure(t *testing.T) {
 		t.Fatal("expected non-forward action not to match forward packaging failure")
 	}
 }
+
+func TestParseVideoMFaceURLAndFetchVideoFallback(t *testing.T) {
+	raw := []byte(`{
+		"post_type": "message",
+		"message_type": "group",
+		"self_id": 10001,
+		"group_id": 99999,
+		"user_id": 20001,
+		"message_id": 990,
+		"sender": {"user_id": 20001, "card": "Bob"},
+		"message": [
+			{"type": "video", "data": {"file": "clip.mp4", "file_id": "vid_ticket_123", "url": "https://cdn.example/clip.mp4", "file_size": "204800", "duration": "18"}},
+			{"type": "mface", "data": {"summary": "[冲鸭]", "url": "https://gchat.qpic.cn/mface/1.webp"}}
+		]
+	}`)
+	msg := ParseEvent(raw, "10001")
+	if msg == nil || len(msg.Parts) != 2 {
+		t.Fatalf("expected 2 parts, got %+v", msg)
+	}
+	v := msg.Parts[0]
+	if v.Kind != model.PartVideo || v.FileID != "vid_ticket_123" || v.FileSize != 204800 || v.DurationMs != 18000 || v.MediaStatus != "pending" {
+		t.Fatalf("unexpected video part: %+v", v)
+	}
+	mf := msg.Parts[1]
+	if mf.Kind != model.PartImage || mf.URL != "https://gchat.qpic.cn/mface/1.webp" || mf.Text != "[冲鸭]" {
+		t.Fatalf("unexpected mface image part: %+v", mf)
+	}
+
+	// Verify FetchVideo falls back to OneBot get_file when direct URL fails.
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/expired.mp4":
+			w.WriteHeader(http.StatusForbidden)
+		case "/fresh.mp4":
+			_, _ = w.Write([]byte("FRESH_MP4_PAYLOAD"))
+		}
+	}))
+	defer fileSrv.Close()
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, reqBytes, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var req struct {
+			Action string         `json:"action"`
+			Params map[string]any `json:"params"`
+			Echo   string         `json:"echo"`
+		}
+		_ = json.Unmarshal(reqBytes, &req)
+		resp, _ := json.Marshal(map[string]any{
+			"status":  "ok",
+			"retcode": 0,
+			"echo":    req.Echo,
+			"data": map[string]any{
+				"file_name": "fresh.mp4",
+				"url":       fileSrv.URL + "/fresh.mp4",
+			},
+		})
+		_ = conn.WriteMessage(websocket.TextMessage, resp)
+	}))
+	defer wsSrv.Close()
+
+	cli := New(config.OneBotConfig{WSURL: "ws" + strings.TrimPrefix(wsSrv.URL, "http"), SelfID: "10001", APITimeoutSec: 5}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := cli.Start(ctx, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer cli.Stop()
+	for range 50 {
+		cli.connMu.Lock()
+		connected := cli.conn != nil
+		cli.connMu.Unlock()
+		if connected {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	got, fname, err := cli.FetchVideo(ctx, fileSrv.URL+"/expired.mp4", "vid_ticket_123", 1<<20)
+	if err != nil || string(got) != "FRESH_MP4_PAYLOAD" || fname != "fresh.mp4" {
+		t.Fatalf("FetchVideo fallback failed: got=%q fname=%q err=%v", string(got), fname, err)
+	}
+}

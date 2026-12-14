@@ -738,6 +738,64 @@ class SidecarTestCase(unittest.TestCase):
         finally:
             se.yt_dlp = orig
 
+    def test_analyze_video_and_animated_endpoints(self) -> None:
+        if not se.FFMPEG_BIN or se.Image is None:
+            self.skipTest("ffmpeg or Pillow not available")
+        import base64, io, subprocess, tempfile
+
+        # 1. Generate a real 4-second synthetic MP4 with color pattern + 440Hz sine audio track.
+        with tempfile.TemporaryDirectory() as td:
+            mp4_path = os.path.join(td, "sample.mp4")
+            subprocess.run(
+                [
+                    se.FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc=duration=4:size=320x180:rate=10",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", mp4_path,
+                ],
+                check=True, timeout=15,
+            )
+            with open(mp4_path, "rb") as f:
+                mp4_bytes = f.read()
+
+        # Binary upload -> storyboard + audio + individual frames.
+        req = urllib.request.Request(
+            self.base + "/analyze-video?max_frames=4&max_dim=640&extract_audio=1&return_individual_frames=1",
+            data=mp4_bytes, headers={"Content-Type": "video/mp4"}, method="POST",
+        )
+        with self.opener.open(req, timeout=20) as resp:
+            self.assertEqual(resp.status, 200)
+            res = json.loads(resp.read())
+        self.assertGreaterEqual(res["duration_ms"], 3500)
+        self.assertTrue(res["has_audio"])
+        self.assertEqual(res["frame_count"], 4)
+        self.assertEqual(len(res["frames_b64"]), 4)
+        self.assertTrue(len(base64.b64decode(res["storyboard_b64"])) > 500)
+        self.assertTrue(len(base64.b64decode(res["audio_b64"])) > 200)
+
+        # Remote URL JSON mode -> fetches from mock HTTP server and analyzes zoomed range.
+        mock_vid = self.start_mock(lambda h: (h.send_response(200), h.send_header("Content-Type", "video/mp4"), h.send_header("Content-Length", str(len(mp4_bytes))), h.end_headers(), h.wfile.write(mp4_bytes)))
+        code, _, raw = self.http_call("POST", "/analyze-video", {"url": mock_vid.url + "/clip.mp4", "start_sec": 1.0, "end_sec": 3.0, "max_frames": 3, "extract_audio": False})
+        self.assertEqual(code, 200)
+        res2 = json.loads(raw)
+        self.assertEqual(res2["frame_count"], 3)
+        self.assertEqual(res2["audio_b64"], "")
+
+        # Animated WebP via /analyze-animated.
+        buf = io.BytesIO()
+        frames = [se.Image.new("RGBA", (100, 80), c) for c in [(200, 20, 20, 255), (20, 200, 20, 255), (20, 20, 200, 255)]]
+        frames[0].save(buf, format="WEBP", save_all=True, append_images=frames[1:], duration=200, loop=0)
+        areq = urllib.request.Request(
+            self.base + "/analyze-animated?max_frames=4&max_dim=640",
+            data=buf.getvalue(), headers={"Content-Type": "image/webp"}, method="POST",
+        )
+        with self.opener.open(areq, timeout=15) as resp:
+            self.assertEqual(resp.status, 200)
+            ares = json.loads(resp.read())
+        self.assertTrue(ares["is_animated"])
+        self.assertEqual(ares["frame_count"], 3)
+        self.assertTrue(len(base64.b64decode(ares["storyboard_b64"])) > 300)
+
 
 if __name__ == "__main__":
     unittest.main()

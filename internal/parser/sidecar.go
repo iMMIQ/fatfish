@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -167,4 +170,207 @@ func (s *Service) FetchBilibiliVideoMP4(ctx context.Context, bvid string, cid, m
 // FetchBilibiliAudio downloads a bounded Bilibili audio stream via the social sidecar /media endpoint for local ASR.
 func (s *Service) FetchBilibiliAudio(ctx context.Context, bvid string, cid, maxBytes int64) ([]byte, string, error) {
 	return s.fetchSidecarMedia(ctx, sidecarMediaReq{Kind: "audio", BVID: bvid, CID: cid, MaxBytes: cmp.Or(max(maxBytes, 0), int64(10<<20))})
+}
+
+// VideoAnalyzeOptions configures keyframe storyboard & audio extraction on the sidecar.
+type VideoAnalyzeOptions struct {
+	MaxFrames              int
+	MaxDim                 int
+	StartSec               float64
+	EndSec                 float64
+	ExtractAudio           bool
+	MaxAudioDurationSec    int
+	ReturnIndividualFrames bool
+	MaxBytes               int64
+}
+
+// VideoAnalysis holds the extracted storyboard JPEG, optional individual keyframes, and audio track.
+type VideoAnalysis struct {
+	Width, Height            int
+	VideoWidth, VideoHeight  int
+	DurationMs               int
+	HasAudio                 bool
+	FrameCount               int
+	FrameTimestampsSec       []float64
+	StoryboardJPEG           []byte
+	FramesJPEG               [][]byte
+	AudioBytes               []byte
+	AudioFilename            string
+}
+
+type sidecarVideoAnalyzeWire struct {
+	Width              int       `json:"width"`
+	Height             int       `json:"height"`
+	VideoWidth         int       `json:"video_width"`
+	VideoHeight        int       `json:"video_height"`
+	DurationMs         int       `json:"duration_ms"`
+	HasAudio           bool      `json:"has_audio"`
+	FrameCount         int       `json:"frame_count"`
+	FrameTimestampsSec []float64 `json:"frame_timestamps_sec"`
+	StoryboardB64      string    `json:"storyboard_b64"`
+	FramesB64          []string  `json:"frames_b64"`
+	AudioB64           string    `json:"audio_b64"`
+	AudioFilename      string    `json:"audio_filename"`
+}
+
+func decodeVideoAnalysisWire(body []byte) (*VideoAnalysis, error) {
+	var w sidecarVideoAnalyzeWire
+	if err := json.Unmarshal(body, &w); err != nil {
+		return nil, fmt.Errorf("parser: decode sidecar analyze-video: %w", err)
+	}
+	res := &VideoAnalysis{
+		Width: w.Width, Height: w.Height, VideoWidth: w.VideoWidth, VideoHeight: w.VideoHeight,
+		DurationMs: w.DurationMs, HasAudio: w.HasAudio, FrameCount: w.FrameCount,
+		FrameTimestampsSec: w.FrameTimestampsSec, AudioFilename: w.AudioFilename,
+	}
+	if w.StoryboardB64 != "" {
+		b, err := base64.StdEncoding.DecodeString(w.StoryboardB64)
+		if err != nil {
+			return nil, fmt.Errorf("parser: decode storyboard_b64: %w", err)
+		}
+		res.StoryboardJPEG = b
+	}
+	for _, fb := range w.FramesB64 {
+		if b, err := base64.StdEncoding.DecodeString(fb); err == nil && len(b) > 0 {
+			res.FramesJPEG = append(res.FramesJPEG, b)
+		}
+	}
+	if w.AudioB64 != "" {
+		if b, err := base64.StdEncoding.DecodeString(w.AudioB64); err == nil && len(b) > 0 {
+			res.AudioBytes = b
+		}
+	}
+	return res, nil
+}
+
+func (s *Service) postSidecarRaw(ctx context.Context, endpoint, contentType string, raw []byte, maxRespBytes int64) ([]byte, error) {
+	base := strings.TrimSpace(s.st.Load().opts.SidecarURL)
+	if base == "" {
+		return nil, errors.New("parser: sidecar_url not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(base, "/")+endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", cmp.Or(contentType, "application/octet-stream"))
+	resp, err := s.sidecarClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("parser: sidecar %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		return nil, ErrVideoTooLarge
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, cmp.Or(maxRespBytes, int64(24<<20))+1))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var eb struct {
+			Error       string `json:"error"`
+			Unsupported bool   `json:"unsupported"`
+		}
+		if _ = json.Unmarshal(body, &eb); resp.StatusCode == http.StatusUnprocessableEntity && eb.Unsupported {
+			return nil, ErrUnsupportedContent
+		}
+		return nil, fmt.Errorf("parser: sidecar HTTP %d: %s", resp.StatusCode, cmp.Or(eb.Error, util.ClipRunes(string(body), 200)))
+	}
+	return body, nil
+}
+
+// HasSidecar reports whether a sidecar_url is configured.
+func (s *Service) HasSidecar() bool {
+	return s != nil && strings.TrimSpace(s.st.Load().opts.SidecarURL) != ""
+}
+
+// AnalyzeVideoBytes uploads raw video bytes to the sidecar /analyze-video endpoint to extract
+// a timestamped storyboard JPEG, optional individual keyframes, and optional 16kHz audio track.
+func (s *Service) AnalyzeVideoBytes(ctx context.Context, raw []byte, opts VideoAnalyzeOptions) (*VideoAnalysis, error) {
+	if len(raw) == 0 {
+		return nil, ErrEmptyContent
+	}
+	q := url.Values{}
+	if opts.MaxFrames > 0 {
+		q.Set("max_frames", strconv.Itoa(opts.MaxFrames))
+	}
+	if opts.MaxDim > 0 {
+		q.Set("max_dim", strconv.Itoa(opts.MaxDim))
+	}
+	if opts.StartSec > 0 {
+		q.Set("start_sec", strconv.FormatFloat(opts.StartSec, 'f', 2, 64))
+	}
+	if opts.EndSec > 0 {
+		q.Set("end_sec", strconv.FormatFloat(opts.EndSec, 'f', 2, 64))
+	}
+	q.Set("extract_audio", pick(opts.ExtractAudio, "1", "0"))
+	if opts.MaxAudioDurationSec > 0 {
+		q.Set("max_audio_duration_sec", strconv.Itoa(opts.MaxAudioDurationSec))
+	}
+	if opts.ReturnIndividualFrames {
+		q.Set("return_individual_frames", "1")
+	}
+	body, err := s.postSidecarRaw(ctx, "/analyze-video?"+q.Encode(), "video/mp4", raw, 24<<20)
+	if err != nil {
+		return nil, err
+	}
+	return decodeVideoAnalysisWire(body)
+}
+
+// AnalyzeVideoRemote asks the sidecar to download and analyze a remote video URL or Bilibili BVID/CID directly.
+func (s *Service) AnalyzeVideoRemote(ctx context.Context, targetURL, bvid string, cid int64, headers map[string]string, opts VideoAnalyzeOptions) (*VideoAnalysis, error) {
+	st := s.st.Load().opts
+	payload := map[string]any{
+		"url":                      strings.TrimSpace(targetURL),
+		"bvid":                     strings.TrimSpace(bvid),
+		"cid":                      cid,
+		"headers":                  headers,
+		"cookies":                  sidecarCookies(st),
+		"proxy_url":                strings.TrimSpace(st.ProxyURL),
+		"max_bytes":                min(cmp.Or(max(opts.MaxBytes, 0), int64(25<<20)), int64(50<<20)),
+		"max_frames":               cmp.Or(max(opts.MaxFrames, 0), 6),
+		"max_dim":                  cmp.Or(max(opts.MaxDim, 0), 1280),
+		"start_sec":                opts.StartSec,
+		"end_sec":                  opts.EndSec,
+		"extract_audio":            opts.ExtractAudio,
+		"max_audio_duration_sec":   cmp.Or(max(opts.MaxAudioDurationSec, 0), 180),
+		"return_individual_frames": opts.ReturnIndividualFrames,
+	}
+	body, _, err := s.postSidecar(ctx, st.SidecarURL, "/analyze-video", payload, 24<<20)
+	if err != nil {
+		return nil, err
+	}
+	return decodeVideoAnalysisWire(body)
+}
+
+// AnalyzeAnimatedBytes asks the sidecar (Pillow) to render a storyboard JPEG from animated image bytes.
+func (s *Service) AnalyzeAnimatedBytes(ctx context.Context, raw []byte, mimeType string, maxFrames, maxDim int) ([]byte, int, int, int, int, error) {
+	if len(raw) == 0 {
+		return nil, 0, 0, 0, 0, ErrEmptyContent
+	}
+	q := url.Values{}
+	if maxFrames > 0 {
+		q.Set("max_frames", strconv.Itoa(maxFrames))
+	}
+	if maxDim > 0 {
+		q.Set("max_dim", strconv.Itoa(maxDim))
+	}
+	body, err := s.postSidecarRaw(ctx, "/analyze-animated?"+q.Encode(), cmp.Or(mimeType, "application/octet-stream"), raw, 8<<20)
+	if err != nil {
+		return nil, 0, 0, 0, 0, err
+	}
+	var w struct {
+		Width         int    `json:"width"`
+		Height        int    `json:"height"`
+		FrameCount    int    `json:"frame_count"`
+		DurationMs    int    `json:"duration_ms"`
+		StoryboardB64 string `json:"storyboard_b64"`
+	}
+	if err := json.Unmarshal(body, &w); err != nil {
+		return nil, 0, 0, 0, 0, err
+	}
+	sb, err := base64.StdEncoding.DecodeString(w.StoryboardB64)
+	if err != nil {
+		return nil, 0, 0, 0, 0, err
+	}
+	return sb, w.Width, w.Height, w.FrameCount, w.DurationMs, nil
 }

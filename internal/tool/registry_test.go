@@ -84,6 +84,9 @@ func (s *stubTransport) SendReaction(context.Context, model.ChannelID, string, s
 func (s *stubTransport) FetchAudio(context.Context, string, string) ([]byte, string, error) {
 	return nil, "", nil
 }
+func (s *stubTransport) FetchVideo(context.Context, string, string, int64) ([]byte, string, error) {
+	return nil, "", nil
+}
 func (s *stubTransport) GetMessage(context.Context, model.ChannelID, string) (*model.Message, error) {
 	return nil, nil
 }

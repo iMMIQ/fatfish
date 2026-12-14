@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -286,6 +287,7 @@ type (
 			URL      flexStr `json:"url"`
 			File     flexStr `json:"file"`
 			FileID   flexStr `json:"file_id"`
+			Path     flexStr `json:"path"`
 			FileSize flexStr `json:"file_size"`
 			Duration flexStr `json:"duration"`
 			Time     flexStr `json:"time"`
@@ -398,18 +400,31 @@ func parseEventFrame(ev *onebotRawFrame, fallbackSelfID string) *model.Message {
 					add(model.Part{Kind: model.PartText, Text: ftxt})
 				}
 			case "mface":
-				add(model.Part{Kind: model.PartText, Text: cmp.Or(strings.TrimSpace(string(d.Summary)), "[大表情]")})
+				lbl := cmp.Or(strings.TrimSpace(string(d.Summary)), "[大表情]")
+				if u := strings.TrimSpace(string(d.URL)); isHTTPURL(u) {
+					add(model.Part{Kind: model.PartImage, URL: u, Text: lbl})
+				} else {
+					add(model.Part{Kind: model.PartText, Text: lbl})
+				}
 			case "reply":
 				if rid := string(d.ID); rid != "" {
 					msg.ReplyToMsgID = rid
 					add(model.Part{Kind: model.PartQuote, RefMsgID: rid})
 				}
 			case "image":
-				add(model.Part{Kind: model.PartImage, URL: cmp.Or(string(d.URL), string(d.File)), FileID: string(d.File)})
+				add(model.Part{Kind: model.PartImage, URL: cmp.Or(string(d.URL), string(d.File)), FileID: string(d.File), Text: strings.TrimSpace(string(d.Summary))})
 			case "record":
 				add(model.Part{Kind: model.PartAudio, URL: string(d.URL), FileID: string(d.File), DurationMs: cmp.Or(max(int(d.Duration.int64()), 0), max(int(d.Time.int64()), 0)) * 1000, ASRStatus: "pending"})
 			case "video":
-				add(model.Part{Kind: model.PartVideo, URL: string(d.URL), FileID: string(d.File)})
+				add(model.Part{
+					Kind:        model.PartVideo,
+					URL:         string(d.URL),
+					FileID:      cmp.Or(string(d.FileID), string(d.File)),
+					Title:       cmp.Or(string(d.File), string(d.Path)),
+					FileSize:    d.FileSize.int64(),
+					DurationMs:  max(int(d.Duration.int64()), 0) * 1000,
+					MediaStatus: "pending",
+				})
 			case "file":
 				add(model.Part{Kind: model.PartFile, Title: string(d.File), URL: string(d.URL), FileID: string(d.FileID), FileSize: d.FileSize.int64()})
 			case "json":
@@ -673,6 +688,93 @@ func (c *Client) FetchAudio(ctx context.Context, fileID, outFormat string) ([]by
 	}
 	return raw, fname, nil
 }
+func (c *Client) FetchVideo(ctx context.Context, rawURL, fileID string, maxBytes int64) ([]byte, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = 25 << 20
+	}
+	vidCli := &http.Client{Timeout: 45 * time.Second}
+	if c.httpCli != nil && c.httpCli.Transport != nil {
+		vidCli.Transport = c.httpCli.Transport
+	}
+	fetchURL := func(u string) ([]byte, error) {
+		raw, _, code, err := netutil.FetchLimited(ctx, vidCli, u, maxBytes, nil)
+		if err != nil {
+			return nil, err
+		}
+		if code < 200 || code >= 300 || len(raw) == 0 {
+			return nil, fmt.Errorf("onebot: fetch video HTTP %d", code)
+		}
+		return raw, nil
+	}
+	readLocal := func(p string) ([]byte, bool, error) {
+		if p == "" || !filepath.IsAbs(p) {
+			return nil, false, nil
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			return nil, false, nil
+		}
+		if fi.Size() > maxBytes {
+			return nil, true, netutil.ErrResponseTooLarge
+		}
+		raw, err := os.ReadFile(p)
+		return raw, true, err
+	}
+
+	if u := strings.TrimSpace(rawURL); isHTTPURL(u) {
+		if raw, err := fetchURL(u); err == nil {
+			return raw, "video.mp4", nil
+		} else if errors.Is(err, netutil.ErrResponseTooLarge) {
+			return nil, "", err
+		}
+	}
+	fid := strings.TrimSpace(fileID)
+	if fid == "" {
+		return nil, "", errors.New("onebot: missing video url and file_id")
+	}
+	if raw, ok, err := readLocal(fid); ok {
+		return raw, cmp.Or(filepath.Base(fid), "video.mp4"), err
+	}
+	resp, err := c.callAPIWithTimeout(ctx, "get_file", map[string]any{"file_id": fid}, 25*time.Second)
+	if err != nil {
+		resp, err = c.callAPIWithTimeout(ctx, "get_file", map[string]any{"file": fid}, 25*time.Second)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var data struct {
+		File     string  `json:"file"`
+		FilePath string  `json:"file_path"`
+		FileName string  `json:"file_name"`
+		FileSize flexStr `json:"file_size"`
+		URL      string  `json:"url"`
+		Base64   string  `json:"base64"`
+	}
+	if err := json.Unmarshal(resp.Data, &data); err != nil {
+		return nil, "", err
+	}
+	if sz := data.FileSize.int64(); sz > 0 && sz > maxBytes {
+		return nil, "", netutil.ErrResponseTooLarge
+	}
+	fname := cmp.Or(strings.TrimSpace(data.FileName), "video.mp4")
+	for _, p := range []string{data.FilePath, data.File} {
+		if raw, ok, rerr := readLocal(p); ok {
+			return raw, fname, rerr
+		}
+	}
+	if u := strings.TrimSpace(data.URL); isHTTPURL(u) {
+		raw, uerr := fetchURL(u)
+		return raw, fname, uerr
+	}
+	if data.Base64 != "" {
+		if int64(len(data.Base64)*3/4) > maxBytes {
+			return nil, "", netutil.ErrResponseTooLarge
+		}
+		raw, derr := base64.StdEncoding.DecodeString(data.Base64)
+		return raw, fname, derr
+	}
+	return nil, "", errors.New("onebot: get_file returned no readable video data")
+}
 func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int) ([]model.Part, error) {
 	if strings.TrimSpace(forwardID) == "" {
 		return nil, nil
@@ -693,8 +795,8 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 	if err := json.Unmarshal(resp.Data, &data); err != nil {
 		return nil, err
 	}
-	const maxFwdImgs = 3
-	fwdImgs, nodes := 0, make([]model.Part, 0, min(len(data.Messages), maxNodes))
+	const maxFwdImgs, maxFwdVids = 3, 1
+	fwdImgs, fwdVids, nodes := 0, 0, make([]model.Part, 0, min(len(data.Messages), maxNodes))
 	for _, m := range data.Messages {
 		if len(nodes) >= maxNodes {
 			break
@@ -704,7 +806,7 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 			rawMsg = m.Content
 		}
 		sender, txt := cmp.Or(strings.TrimSpace(m.Sender.Nickname), string(m.Sender.UserID)), ""
-		var imgParts []model.Part
+		var mediaParts []model.Part
 		var segs []onebotSegment
 		if json.Unmarshal(rawMsg, &segs) == nil && len(segs) > 0 {
 			var parts []string
@@ -715,15 +817,31 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 					if t := strings.TrimSpace(string(d.Text)); t != "" {
 						parts = append(parts, t)
 					}
+				case "mface":
+					lbl := cmp.Or(strings.TrimSpace(string(d.Summary)), "[大表情]")
+					if u := strings.TrimSpace(string(d.URL)); isHTTPURL(u) && fwdImgs < maxFwdImgs {
+						fwdImgs, mediaParts, parts = fwdImgs+1, append(mediaParts, model.Part{Kind: model.PartImage, URL: u, Text: sender + " " + lbl}), append(parts, lbl)
+					} else {
+						parts = append(parts, lbl)
+					}
 				case "image":
 					imgURL := strings.TrimSpace(string(d.URL))
 					if cand := strings.TrimSpace(string(d.File)); imgURL == "" && isHTTPURL(cand) {
 						imgURL = cand
 					}
 					if imgURL != "" && fwdImgs < maxFwdImgs {
-						fwdImgs, imgParts, parts = fwdImgs+1, append(imgParts, model.Part{Kind: model.PartImage, URL: imgURL, Text: sender}), append(parts, "[转发内图片]")
+						fwdImgs, mediaParts, parts = fwdImgs+1, append(mediaParts, model.Part{Kind: model.PartImage, URL: imgURL, Text: sender}), append(parts, "[转发内图片]")
 					} else {
 						parts = append(parts, "[转发内图片，当前不可见]")
+					}
+				case "video":
+					vidURL, vidFID := strings.TrimSpace(string(d.URL)), cmp.Or(strings.TrimSpace(string(d.FileID)), strings.TrimSpace(string(d.File)))
+					if (isHTTPURL(vidURL) || vidFID != "") && fwdVids < maxFwdVids {
+						fwdVids++
+						mediaParts = append(mediaParts, model.Part{Kind: model.PartVideo, URL: vidURL, FileID: vidFID, Text: sender, DurationMs: max(int(d.Duration.int64()), 0) * 1000, MediaStatus: "pending"})
+						parts = append(parts, "[转发内视频]")
+					} else {
+						parts = append(parts, "[转发内视频，当前不可见]")
 					}
 				case "json":
 					if card := parseQQJSONCard(string(d.Data)); card != nil {
@@ -738,8 +856,8 @@ func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int)
 		if txt = strings.TrimSpace(txt); txt != "" {
 			nodes = append(nodes, model.Part{Kind: model.PartText, Text: sender + ": " + txt})
 		}
-		if rem := maxNodes + maxFwdImgs - len(nodes); rem > 0 && len(imgParts) > 0 {
-			nodes = append(nodes, imgParts[:min(len(imgParts), rem)]...)
+		if rem := maxNodes + maxFwdImgs + maxFwdVids - len(nodes); rem > 0 && len(mediaParts) > 0 {
+			nodes = append(nodes, mediaParts[:min(len(mediaParts), rem)]...)
 		}
 	}
 	return nodes, nil

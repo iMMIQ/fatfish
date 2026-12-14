@@ -101,6 +101,14 @@ type (
 		ImageTokenReserve     int                   `yaml:"image_token_reserve" default:"1600"`
 		ImageMaxDim           int                   `yaml:"image_max_dim" default:"1280" pos:"1"`
 		MaxImageMiB           int                   `yaml:"max_image_mib" default:"10" pos:"1"`
+		AnimatedMaxFrames     int                   `yaml:"animated_max_frames" default:"6" pos:"1" clamp:"1,9"`
+		VideoEnabled          *bool                 `yaml:"video_enabled,omitempty"` // Default true
+		MaxInboundVideoMiB    int                   `yaml:"max_inbound_video_mib" default:"25" pos:"1" clamp:"1,50"`
+		MaxVideoDurationSec   int                   `yaml:"max_video_duration_sec" default:"180" pos:"1"`
+		VideoGridFrames       int                   `yaml:"video_grid_frames" default:"6" pos:"1" clamp:"1,9"`
+		VideoASREnabled       *bool                 `yaml:"video_asr_enabled,omitempty"` // Default true
+		VideoBGPerception     string                `yaml:"video_bg_perception"`         // "keyframes" (default) | "full" | "off"
+		VideoNativeURL        bool                  `yaml:"video_native_url"`            // Optional native video_url in inspect_video
 		MediaRetentionHours   int                   `yaml:"media_retention_hours" default:"24" pos:"1"`
 		RoomMediaMiB          int                   `yaml:"room_media_mib" default:"256" pos:"1"`
 		TotalMediaMiB         int                   `yaml:"total_media_mib" default:"1024" pos:"1"`
@@ -122,6 +130,7 @@ type (
 		ExplicitDebounceSec     float64                        `yaml:"explicit_debounce_sec"`
 		MediaWaitSec            float64                        `yaml:"media_wait_sec" default:"3.0"`
 		ASRWaitSec              float64                        `yaml:"asr_wait_sec" default:"4.0"`
+		VideoWaitSec            float64                        `yaml:"video_wait_sec" default:"8.0" pos:"1"`
 		InputDebounceSec        float64                        `yaml:"input_debounce_sec" default:"1.2"`
 		ProactiveCooldownSec    int                            `yaml:"proactive_cooldown_sec" default:"60"`
 		GateTokenBudget         int                            `yaml:"gate_token_budget" default:"4096"`
@@ -301,6 +310,8 @@ func boolOr(p *bool, def bool) bool {
 func (m ModelEndpointConfig) IsEnabled() bool {
 	return boolOr(m.Enabled, strings.TrimSpace(m.BaseURL) != "" && strings.TrimSpace(m.Model) != "")
 }
+func (f FrameConfig) IsVideoEnabled() bool           { return boolOr(f.VideoEnabled, true) }
+func (f FrameConfig) IsVideoASREnabled() bool        { return boolOr(f.VideoASREnabled, true) }
 func (a AdvisoryConfig) IsEnabled() bool             { return boolOr(a.Enabled, true) }
 func (c LinkParserConfig) IsSendVideoEnabled() bool  { return boolOr(c.SendVideo, true) }
 func (c LinkParserConfig) IsSendImagesEnabled() bool { return boolOr(c.SendImages, true) }
@@ -423,6 +434,11 @@ func applyCustomDefaults(cfg *Config) {
 		cfg.LinkParser.RenderMode = "text"
 	}
 	cfg.LinkParser.VisionImages = min(cmp.Or(cfg.LinkParser.VisionImages, 2), 4)
+	if bg := strings.ToLower(strings.TrimSpace(cfg.Frame.VideoBGPerception)); bg == "off" || bg == "full" {
+		cfg.Frame.VideoBGPerception = bg
+	} else {
+		cfg.Frame.VideoBGPerception = "keyframes"
+	}
 	if cfg.Travel.StayMaxDays < cfg.Travel.StayMinDays {
 		cfg.Travel.StayMaxDays = cfg.Travel.StayMinDays + 2
 	}

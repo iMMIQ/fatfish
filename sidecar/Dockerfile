@@ -2,7 +2,7 @@
 
 FROM alpine:3.23
 
-RUN apk add --no-cache ca-certificates tzdata python3 yt-dlp
+RUN apk add --no-cache ca-certificates tzdata python3 yt-dlp ffmpeg py3-pillow
 
 WORKDIR /app
 COPY social_extractor.py /app/social_extractor.py

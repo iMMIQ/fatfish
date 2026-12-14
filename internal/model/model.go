@@ -106,11 +106,13 @@ type Part struct {
 	MediaID    string   `json:"media_id,omitempty"`
 	SHA256     string   `json:"sha256,omitempty"`
 	MimeType   string   `json:"mime_type,omitempty"`
-	Width      int      `json:"width,omitempty"`
-	Height     int      `json:"height,omitempty"`
-	DurationMs int      `json:"duration_ms,omitempty"`
-	Transcript string   `json:"transcript,omitempty"`
-	ASRStatus  string   `json:"asr_status,omitempty"` // "" | "pending" | "ok" | "failed"
+	Width       int      `json:"width,omitempty"`
+	Height      int      `json:"height,omitempty"`
+	FrameCount  int      `json:"frame_count,omitempty"` // >1 when SHA256 holds a multi-frame storyboard grid
+	DurationMs  int      `json:"duration_ms,omitempty"`
+	Transcript  string   `json:"transcript,omitempty"`
+	ASRStatus   string   `json:"asr_status,omitempty"`   // "" | "pending" | "ok" | "failed"
+	MediaStatus string   `json:"media_status,omitempty"` // "" | "pending" | "ok" | "too_large" | "failed" | "skipped"
 	Title      string   `json:"title,omitempty"`
 	Summary    string   `json:"summary,omitempty"`
 	URL        string   `json:"url,omitempty"`
@@ -144,7 +146,7 @@ func partText(p Part, includeMeta bool) string {
 	switch p.Kind {
 	case PartText:
 		return strings.TrimSpace(p.Text)
-	case PartAudio:
+	case PartAudio, PartVideo:
 		return strings.TrimSpace(p.Transcript)
 	case PartCard:
 		return strings.TrimSpace(p.Title + " " + p.Summary)

@@ -113,9 +113,12 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	a.Sched.SetMediaQuotas(cfg.Frame.RoomMediaMiB, cfg.Frame.TotalMediaMiB)
 
 	linkParser := parser.NewService(parser.OptionsFromConfig(cfg, a.Logger))
+	a.Store.Blobs().SetAnimatedMaxFrames(cfg.Frame.AnimatedMaxFrames)
+	a.Store.Blobs().SetAnimatedFallback(linkParser.AnalyzeAnimatedBytes)
 	webSearchTool := tool.NewWebSearchTool(cfg.Tools.SSRFAllowHosts)
 	readSourceTool := tool.NewReadSourceTool(a.Hub, cfg.Tools.SSRFAllowHosts)
 	readSourceTool.SetParser(linkParser)
+	inspectVideoTool := tool.NewInspectVideoTool(a.Store, a.Hub, linkParser, cfg.Frame.MaxInboundVideoMiB, cfg.Frame.VideoNativeURL)
 	quoteTool := tool.NewQuoteTool(cfg.Tools.SSRFAllowHosts, a.Compute.Renderer())
 	a.Sched.SetPriceFetcher(quoteTool)
 	weatherTool := tool.NewWeatherTool(cfg.Tools.SSRFAllowHosts)
@@ -127,6 +130,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		tool.Register[tool.NoteArgs](a.Registry, tool.NewNoteTool(a.Store)),
 		tool.Register[tool.WebSearchArgs](a.Registry, webSearchTool),
 		tool.Register[tool.ReadSourceArgs](a.Registry, readSourceTool),
+		tool.Register[tool.InspectVideoArgs](a.Registry, inspectVideoTool),
 		tool.Register[tool.ComputeArgs](a.Registry, a.Compute),
 		tool.Register[tool.QuoteArgs](a.Registry, quoteTool),
 		tool.Register[tool.WeatherArgs](a.Registry, weatherTool),
@@ -194,6 +198,8 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		}
 		a.Hub.UpdateConfig(newCfg.Models)
 		a.Frames.UpdateConfig(newCfg.Frame)
+		a.Store.Blobs().SetAnimatedMaxFrames(newCfg.Frame.AnimatedMaxFrames)
+		inspectVideoTool.UpdateConfig(newCfg.Frame.MaxInboundVideoMiB, newCfg.Frame.VideoNativeURL)
 		a.Memory.SetIgnoredBots(newCfg.Policy.IgnoredBots)
 		a.Stickers.UpdateConfig(newCfg.Sticker)
 		a.Travel.UpdateConfig(newCfg.Travel, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath, newCfg.Tools.SSRFAllowHosts)

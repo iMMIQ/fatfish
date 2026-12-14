@@ -2,13 +2,14 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
-	"image/gif"
+	_ "image/gif"
 	"image/jpeg"
 	"image/png"
 	"math"
@@ -16,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"golang.org/x/image/draw"
@@ -24,12 +27,18 @@ import (
 	"github.com/iMMIQ/fatfish/internal/util"
 )
 
-// CanonicalBlob describes a deterministically encoded image stored in BlobStore.
+// AnimatedFallbackFunc optionally decodes exotic animated images via an external helper (e.g. sidecar).
+type AnimatedFallbackFunc func(ctx context.Context, raw []byte, mimeType string, maxFrames, maxDim int) (jpegBytes []byte, width, height, frameCount, durationMs int, err error)
+
+// CanonicalBlob describes a deterministically encoded image (or animation/video storyboard) stored in BlobStore.
 type CanonicalBlob struct {
 	SHA256, MimeType, Ext string
 	Width, Height         int
 	ByteSize              int64
 	Path                  string
+	IsAnimated            bool
+	FrameCount            int
+	DurationMs            int
 }
 
 const (
@@ -37,10 +46,21 @@ const (
 	defaultDataURICacheMaxSingle = 4 << 20  // Do not cache single entries >4 MiB
 )
 
+var animatedCompanionTypes = []struct {
+	ext  string
+	mime string
+}{
+	{".raw.gif", "image/gif"},
+	{".raw.webp", "image/webp"},
+	{".raw.apng", "image/png"},
+}
+
 // BlobStore manages SHA-256 content-addressed canonical images on disk.
 type BlobStore struct {
 	dir                 string
 	maxDim, maxImageMiB int
+	animMaxFrames       atomic.Int32
+	animFallback        atomic.Pointer[AnimatedFallbackFunc]
 	writeMu, cacheMu    sync.Mutex
 	cache               *simplelru.LRU[string, string]
 	cacheBytes          int64
@@ -52,12 +72,30 @@ func NewBlobStore(dir string, maxDim, maxImageMiB int) (*BlobStore, error) {
 		return nil, fmt.Errorf("store: mkdir blobs %s: %w", dir, err)
 	}
 	b := &BlobStore{dir: dir, maxDim: defaultLimit(maxDim, 1280), maxImageMiB: defaultLimit(maxImageMiB, 10)}
+	b.animMaxFrames.Store(defaultAnimFrames)
 	b.cache, _ = simplelru.NewLRU[string, string](math.MaxInt, func(_ string, v string) { b.cacheBytes -= int64(len(v)) })
 	return b, nil
 }
 
-// PutImage decodes JPEG/PNG/GIF/WebP raw bytes, resizes if larger than maxDim,
-// and deterministically encodes ONCE as JPEG (q=85) or PNG (when alpha is non-opaque).
+// SetAnimatedMaxFrames updates the max storyboard frames extracted for animated images (1 disables grid).
+func (b *BlobStore) SetAnimatedMaxFrames(n int) {
+	if n <= 0 {
+		n = defaultAnimFrames
+	}
+	b.animMaxFrames.Store(int32(min(n, 9)))
+}
+
+// SetAnimatedFallback registers an optional fallback decoder for animated formats unsupported by Pure Go.
+func (b *BlobStore) SetAnimatedFallback(fn AnimatedFallbackFunc) {
+	if fn == nil {
+		b.animFallback.Store(nil)
+		return
+	}
+	b.animFallback.Store(&fn)
+}
+
+// PutImage decodes JPEG/PNG/GIF/WebP/APNG raw bytes, compositing animated images into a deterministic
+// storyboard JPEG while preserving original animated bytes for send_media, or resizing static images.
 func (b *BlobStore) PutImage(raw []byte) (CanonicalBlob, error) {
 	if int64(len(raw)) > int64(b.maxImageMiB)<<20 {
 		return CanonicalBlob{}, fmt.Errorf("store: image exceeds %d MiB limit", b.maxImageMiB)
@@ -66,18 +104,28 @@ func (b *BlobStore) PutImage(raw []byte) (CanonicalBlob, error) {
 		return CanonicalBlob{}, errors.New("store: empty image")
 	}
 
-	var img image.Image
-	isAnimatedGIF := false
-	if bytes.HasPrefix(raw, []byte("GIF8")) {
-		if g, err := gif.DecodeAll(bytes.NewReader(raw)); err == nil && len(g.Image) > 0 {
-			img, isAnimatedGIF = g.Image[0], len(g.Image) > 1
+	maxFrames := int(b.animMaxFrames.Load())
+	if maxFrames <= 0 {
+		maxFrames = defaultAnimFrames
+	}
+	if compExt, compMime, isAnimCandidate := DetectAnimatedKind(raw); isAnimCandidate {
+		jpegBytes, w, h, fc, durMs, isAnim, err := RenderAnimatedStoryboard(raw, maxFrames, b.maxDim)
+		if (err != nil || len(jpegBytes) == 0) && b.animFallback.Load() != nil {
+			fb := *b.animFallback.Load()
+			fbCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			if fbBytes, fw, fh, ffc, fdur, ferr := fb(fbCtx, raw, compMime, maxFrames, b.maxDim); ferr == nil && len(fbBytes) > 0 {
+				jpegBytes, w, h, fc, durMs, isAnim, err = fbBytes, fw, fh, ffc, fdur, true, nil
+			}
+			cancel()
+		}
+		if err == nil && len(jpegBytes) > 0 && isAnim {
+			return b.writeCanonical(jpegBytes, "image/jpeg", ".jpg", w, h, compExt, raw, true, fc, durMs)
 		}
 	}
-	if img == nil {
-		var err error
-		if img, _, err = image.Decode(bytes.NewReader(raw)); err != nil {
-			return CanonicalBlob{}, fmt.Errorf("store: decode image: %w", err)
-		}
+
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return CanonicalBlob{}, fmt.Errorf("store: decode image: %w", err)
 	}
 
 	bounds := img.Bounds()
@@ -105,8 +153,39 @@ func (b *BlobStore) PutImage(raw []byte) (CanonicalBlob, error) {
 	} else if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 85}); err != nil {
 		return CanonicalBlob{}, fmt.Errorf("store: encode jpeg: %w", err)
 	}
+	return b.writeCanonical(out.Bytes(), mimeType, ext, w, h, "", nil, false, 1, 0)
+}
 
-	encoded := out.Bytes()
+// PutStoryboard stores a pre-rendered storyboard JPEG (e.g. from video analysis) along with an optional
+// raw companion file (e.g. ".raw.mp4") accounted under the same media quota and cleanup lifecycle.
+func (b *BlobStore) PutStoryboard(storyboardRaw []byte, companionExt string, companionRaw []byte, frameCount, durationMs int) (CanonicalBlob, error) {
+	if len(storyboardRaw) == 0 {
+		return CanonicalBlob{}, errors.New("store: empty storyboard")
+	}
+	img, _, err := image.Decode(bytes.NewReader(storyboardRaw))
+	if err != nil {
+		return CanonicalBlob{}, fmt.Errorf("store: decode storyboard: %w", err)
+	}
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return CanonicalBlob{}, errors.New("store: zero-dimension storyboard")
+	}
+	if w > b.maxDim || h > b.maxDim {
+		scaled := fitImage(img, b.maxDim)
+		img, w, h = scaled, scaled.Bounds().Dx(), scaled.Bounds().Dy()
+	}
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, flattenOnLight(img), &jpeg.Options{Quality: 85}); err != nil {
+		return CanonicalBlob{}, fmt.Errorf("store: encode storyboard jpeg: %w", err)
+	}
+	if frameCount <= 0 {
+		frameCount = 1
+	}
+	return b.writeCanonical(out.Bytes(), "image/jpeg", ".jpg", w, h, companionExt, companionRaw, frameCount > 1, frameCount, durationMs)
+}
+
+func (b *BlobStore) writeCanonical(encoded []byte, mimeType, ext string, w, h int, companionExt string, companionRaw []byte, isAnim bool, frameCount, durationMs int) (CanonicalBlob, error) {
 	sum := sha256.Sum256(encoded)
 	hash := hex.EncodeToString(sum[:])
 	if err := os.MkdirAll(filepath.Join(b.dir, hash[:2]), 0o755); err != nil {
@@ -117,14 +196,15 @@ func (b *BlobStore) PutImage(raw []byte) (CanonicalBlob, error) {
 		return CanonicalBlob{}, err
 	}
 	totalSize := int64(len(encoded))
-	if isAnimatedGIF {
-		if sz, err := b.writeOnce(b.blobPath(hash, ".raw.gif"), raw); err == nil {
+	if companionExt != "" && len(companionRaw) > 0 {
+		if sz, err := b.writeOnce(b.blobPath(hash, companionExt), companionRaw); err == nil {
 			totalSize += sz
 		}
 	}
 	return CanonicalBlob{
 		SHA256: hash, MimeType: mimeType, Ext: ext,
 		Width: w, Height: h, ByteSize: totalSize, Path: dstPath,
+		IsAnimated: isAnim, FrameCount: frameCount, DurationMs: durationMs,
 	}, nil
 }
 
@@ -162,16 +242,26 @@ func (b *BlobStore) readBytes(sha256Hex, mimeType string) ([]byte, error) {
 	return nil, errors.New("store: invalid sha256")
 }
 
-// ReadMediaBytes returns the preserved raw animated GIF if present (for send_media),
+// ReadMediaBytes returns the preserved raw animated image if present (for send_media),
 // otherwise returns the canonical JPEG/PNG bytes and mimeType.
 func (b *BlobStore) ReadMediaBytes(sha256Hex, mimeType string) ([]byte, string, error) {
-	if p := b.blobPath(sha256Hex, ".raw.gif"); p != "" {
-		if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
-			return raw, "image/gif", nil
+	for _, c := range animatedCompanionTypes {
+		if p := b.blobPath(sha256Hex, c.ext); p != "" {
+			if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
+				return raw, c.mime, nil
+			}
 		}
 	}
 	raw, err := b.readBytes(sha256Hex, mimeType)
 	return raw, mimeType, err
+}
+
+// ReadVideoCompanion returns the preserved raw MP4 companion file for a video storyboard if cached.
+func (b *BlobStore) ReadVideoCompanion(sha256Hex string) ([]byte, error) {
+	if p := b.blobPath(sha256Hex, ".raw.mp4"); p != "" {
+		return os.ReadFile(p)
+	}
+	return nil, errors.New("store: invalid sha256")
 }
 
 // DataURI returns the deterministic base64 data URI for LLM payloads,
@@ -213,14 +303,17 @@ func (b *BlobStore) EvictCache(sha256Hex string) {
 	}
 }
 
-// Delete removes a blob file (and any preserved animated GIF companion) if it exists.
+// Delete removes a blob file (and any preserved animated/video companion) if it exists.
 func (b *BlobStore) Delete(sha256Hex, mimeType string) error {
 	b.EvictCache(sha256Hex)
 	p := b.PathFor(sha256Hex, mimeType)
 	if p == "" {
 		return nil
 	}
-	_ = os.Remove(b.blobPath(sha256Hex, ".raw.gif"))
+	for _, c := range animatedCompanionTypes {
+		_ = os.Remove(b.blobPath(sha256Hex, c.ext))
+	}
+	_ = os.Remove(b.blobPath(sha256Hex, ".raw.mp4"))
 	if err := os.Remove(p); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

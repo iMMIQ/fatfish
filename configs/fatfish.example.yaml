@@ -95,6 +95,14 @@ frame:
   image_token_reserve: 1600
   image_max_dim: 1280
   max_image_mib: 10
+  animated_max_frames: 6         # Max storyboard keyframes for animated GIF/WebP/APNG (1 disables grid)
+  video_enabled: true            # Enable inbound/link short-video visual storyboard + ASR perception
+  max_inbound_video_mib: 25      # Max inbound QQ video size fetched for perception (capped at 50 MiB)
+  max_video_duration_sec: 180    # Max video duration (sec) for automatic ASR audio extraction
+  video_grid_frames: 6           # Default video storyboard grid frames (1-9; e.g. 6 = 3x2)
+  video_asr_enabled: true        # Extract mono 16kHz audio for local ASR transcription
+  video_bg_perception: "keyframes" # Background video perception: "keyframes" | "full" | "off"
+  video_native_url: false        # Optional: try native video_url in inspect_video for small cached MP4s
   media_retention_hours: 24
   room_media_mib: 256
   total_media_mib: 1024
@@ -109,6 +117,7 @@ policy:
   explicit_debounce_sec: 0.8
   media_wait_sec: 3.0
   asr_wait_sec: 4.0
+  video_wait_sec: 8.0
   input_debounce_sec: 1.2
   proactive_cooldown_sec: 60
   gate_token_budget: 4096

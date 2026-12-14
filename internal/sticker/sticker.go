@@ -389,13 +389,20 @@ func (e *Engine) EnrichAndTag(ctx context.Context, tagUntagged bool) (int, int, 
 		} else if tagUntagged && st.Status == "needs_review" && strings.TrimSpace(st.ContentText+st.IntentText) == "" {
 			g.Go(func() error {
 				if raw, rerr := e.ReadStickerFile(st); rerr == nil && len(raw) > 0 {
+					imgBytes, imgMime, promptTxt := raw, MimeTypeFor(st), "Analyze this sticker:"
+					if sb, _, _, fc, _, isAnim, serr := store.RenderAnimatedStoryboard(raw, 4, 1024); serr == nil && len(sb) > 0 && isAnim {
+						imgBytes, imgMime = sb, "image/jpeg"
+						if fc > 1 {
+							promptTxt = fmt.Sprintf("Analyze this animated sticker (%d sequential keyframes ordered left-to-right, top-to-bottom):", fc)
+						}
+					}
 					p, cerr := infer.ChatJSON[struct {
 						OCRText     string `json:"ocr_text"`
 						IntentText  string `json:"intent_text"`
 						ContentText string `json:"content_text"`
 					}](gctx, e.hub, "primary", infer.ChatRequest{Messages: []infer.ChatMessage{
 						{Role: "system", Content: `Tag this chat sticker as JSON: {"ocr_text":"...","intent_text":"emotions/reply scenes in Chinese","content_text":"visual description in Chinese"}`},
-						{Role: "user", Content: []infer.ContentPart{{Type: "text", Text: "Analyze this sticker:"}, {Type: "image_url", ImageURL: &infer.ImageURL{URL: "data:" + MimeTypeFor(st) + ";base64," + base64.StdEncoding.EncodeToString(raw)}}}},
+						{Role: "user", Content: []infer.ContentPart{{Type: "text", Text: promptTxt}, {Type: "image_url", ImageURL: &infer.ImageURL{URL: "data:" + imgMime + ";base64," + base64.StdEncoding.EncodeToString(imgBytes)}}}},
 					}})
 					if cerr == nil && (p.IntentText != "" || p.ContentText != "") && e.store.UpdateStickerStatus(gctx, st.StickerID, "needs_review", strings.TrimSpace(p.OCRText), strings.TrimSpace(p.IntentText), strings.TrimSpace(p.ContentText)) == nil {
 						taggedCnt.Add(1)

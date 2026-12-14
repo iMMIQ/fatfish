@@ -68,7 +68,7 @@ type Manager struct {
 	rooms             map[model.ChannelID]*Room
 	draining          atomic.Bool
 	wg                sync.WaitGroup
-	percSem, videoSem chan struct{}
+	percSem, videoSem, videoPercSem chan struct{}
 	shutdownCtx       context.Context
 	shutdownCancel    context.CancelFunc
 }
@@ -87,7 +87,7 @@ func NewManager(deps Dependencies) *Manager {
 	return &Manager{
 		Dependencies: deps, frames: deps.Frames,
 		httpBox: netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 10 * time.Second, AllowHosts: allowHosts}),
-		rooms:   make(map[model.ChannelID]*Room), percSem: make(chan struct{}, 16), videoSem: make(chan struct{}, 1),
+		rooms:   make(map[model.ChannelID]*Room), percSem: make(chan struct{}, 16), videoSem: make(chan struct{}, 1), videoPercSem: make(chan struct{}, 2),
 		shutdownCtx: sdCtx, shutdownCancel: sdCancel,
 	}
 }
@@ -919,10 +919,36 @@ func (r *Room) downloadAndSendLinkVideo(it parsedLink, expEpoch int64, cfg *conf
 			}
 			return nil, nil, model.Part{}, 0
 		}
+		vPart := model.Part{Kind: model.PartVideo, Text: formatLinkMediaNote("视频", res.Title, ""), DurationMs: res.DurationSec * 1000}
+		// Reuse the already-downloaded bytes to extract a visual storyboard (+ optional ASR) for follow-up Q&A.
+		if cfg.Frame.IsVideoEnabled() && r.mgr.Parser != nil && r.mgr.Parser.HasSidecar() && r.mgr.Store != nil &&
+			(!res.HasTranscript && strings.TrimSpace(res.AISummary) == "") && (res.DurationSec <= 0 || res.DurationSec <= posOr(cfg.Frame.MaxVideoDurationSec, 180)) {
+			anCtx, anCancel := context.WithTimeout(r.mgr.shutdownCtx, 15*time.Second)
+			wantASR := cfg.Frame.IsVideoASREnabled() && r.mgr.Hub != nil
+			if analysis, aerr := r.mgr.Parser.AnalyzeVideoBytes(anCtx, videoBytes, parser.VideoAnalyzeOptions{
+				MaxFrames: cfg.Frame.VideoGridFrames, MaxDim: cfg.Frame.ImageMaxDim,
+				ExtractAudio: wantASR, MaxAudioDurationSec: cfg.Frame.MaxVideoDurationSec,
+			}); aerr == nil && analysis != nil && len(analysis.StoryboardJPEG) > 0 {
+				retention := time.Duration(posOr(cfg.Frame.MediaRetentionHours, 24)) * time.Hour
+				if asset, blob, ok := r.storeVideoStoryboard(anCtx, r.selfID(), analysis.StoryboardJPEG, videoBytes, analysis.FrameCount, analysis.DurationMs, retention); ok {
+					vPart.MediaID, vPart.SHA256, vPart.MimeType = asset.MediaID, asset.SHA256, asset.MimeType
+					vPart.Width, vPart.Height, vPart.FrameCount, vPart.MediaStatus = asset.Width, asset.Height, blob.FrameCount, "ok"
+					if analysis.DurationMs > 0 {
+						vPart.DurationMs = analysis.DurationMs
+					}
+				}
+				if wantASR && len(analysis.AudioBytes) > 0 {
+					if tr, terr := r.mgr.Hub.TranscribeWithTimeout(anCtx, analysis.AudioFilename, analysis.AudioBytes, 15*time.Second); terr == nil && strings.TrimSpace(tr) != "" {
+						vPart.Transcript, vPart.ASRStatus = strings.TrimSpace(tr), "ok"
+					}
+				}
+			}
+			anCancel()
+		}
 		return nil, func(c context.Context) (string, error) {
 				return r.mgr.Transport.SendVideo(c, r.ch, videoBytes, transport.SendOptions{})
 			},
-			model.Part{Kind: model.PartVideo, Text: formatLinkMediaNote("视频", res.Title, "")}, len(videoBytes) / 1024
+			vPart, len(videoBytes) / 1024
 	})
 }
 
@@ -1201,10 +1227,16 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 
 func (r *Room) maybeLaunchPerception(msg *model.Message, cfg *config.Config, hasLink, blockingTurn, linkCandidate bool, msgCntAtIngress uint64) {
 	hasAudio := hasPartKind(msg.Parts, model.PartAudio)
-	if !hasLink && !hasAudio && !hasPartKind(msg.Parts, model.PartImage, model.PartForward) {
+	hasVideo := cfg.Frame.IsVideoEnabled() && hasPartKind(msg.Parts, model.PartVideo)
+	if !hasLink && !hasAudio && !hasVideo && !hasPartKind(msg.Parts, model.PartImage, model.PartForward) {
 		return
 	}
-	waitDur := posOr(max(secDur(cfg.Policy.MediaWaitSec), pick(hasAudio, secDur(cfg.Policy.ASRWaitSec), 0), pick(hasLink, secDur(cfg.LinkParser.WaitSec), 0)), 3*time.Second)
+	waitDur := posOr(max(
+		secDur(cfg.Policy.MediaWaitSec),
+		pick(hasAudio, secDur(cfg.Policy.ASRWaitSec), 0),
+		pick(hasVideo, secDur(posOr(cfg.Policy.VideoWaitSec, 8.0)), 0),
+		pick(hasLink, secDur(cfg.LinkParser.WaitSec), 0),
+	), 3*time.Second)
 	r.percLocalSeq++
 	pKey, startEpoch, msgCopy := r.percLocalSeq, r.epoch.Load(), cloneMessage(*msg)
 	if blockingTurn || linkCandidate {
@@ -1220,7 +1252,7 @@ func (r *Room) maybeLaunchPerception(msg *model.Message, cfg *config.Config, has
 		case <-r.mgr.shutdownCtx.Done():
 			return
 		}
-		parts, changed, links := r.runPerception(&msgCopy, cfg)
+		parts, changed, links := r.runPerception(&msgCopy, cfg, blockingTurn)
 		r.post(func() {
 			if wait, arm := r.onPerceptionPatch(pKey, msgCopy.Seq, startEpoch, parts, changed, links); arm && r.pendingTrigger != nil {
 				r.armDebounce(wait)
@@ -1357,7 +1389,7 @@ func (r *Room) resolveQuoteChain(ctx context.Context, msg *model.Message, maxDep
 		}
 		if depth == 0 {
 			if blobs := r.blobs(); blobs != nil {
-				var attachedImg, attachedLink bool
+				var attachedImg, attachedVid, attachedLink bool
 				for _, pp := range prev.Parts {
 					if !attachedImg && pp.Kind == model.PartImage && pp.SHA256 != "" && pp.MimeType != "" &&
 						!slices.ContainsFunc(msg.Parts, func(ep model.Part) bool { return ep.Kind == model.PartImage && ep.SHA256 == pp.SHA256 }) {
@@ -1367,6 +1399,23 @@ func (r *Room) resolveQuoteChain(ctx context.Context, msg *model.Message, maxDep
 							qImg.RefMsgID = cmp.Or(prev.PlatformMsgID, curID)
 							qImg.Text = pick(t != "" && !strings.HasPrefix(t, "[sticker:"), t+", 原发送者: "+prevSender, "原发送者: "+prevSender)
 							msg.Parts, attachedImg = append(msg.Parts, qImg), true
+						}
+					} else if !attachedVid && pp.Kind == model.PartVideo &&
+						!slices.ContainsFunc(msg.Parts, func(ep model.Part) bool {
+							return ep.Kind == model.PartVideo && ((pp.SHA256 != "" && ep.SHA256 == pp.SHA256) || (pp.FileID != "" && ep.FileID == pp.FileID))
+						}) {
+						if pp.SHA256 != "" && pp.MimeType != "" {
+							if _, serr := os.Stat(blobs.PathFor(pp.SHA256, pp.MimeType)); serr == nil {
+								qVid := pp
+								qVid.RefMsgID = cmp.Or(prev.PlatformMsgID, curID)
+								msg.Parts, attachedVid = append(msg.Parts, qVid), true
+							}
+						} else if pp.URL != "" || pp.FileID != "" {
+							// Quoted video was skipped or pending in background; attach for on-demand perception.
+							qVid := pp
+							qVid.RefMsgID = cmp.Or(prev.PlatformMsgID, curID)
+							qVid.MediaStatus = "pending"
+							msg.Parts, attachedVid = append(msg.Parts, qVid), true
 						}
 					} else if !attachedLink && pp.Kind == model.PartLink && pp.Text != "" &&
 						!slices.ContainsFunc(msg.Parts, func(ep model.Part) bool { return ep.Kind == model.PartLink && ep.URL == pp.URL }) {
@@ -1397,14 +1446,126 @@ func (r *Room) linkParserEnabled(cfg *config.Config) bool {
 }
 
 func (r *Room) storeImageAsset(ctx context.Context, senderID string, raw []byte, retention time.Duration) (model.MediaAsset, string, bool) {
+	asset, blob, ok := r.storeImageAssetBlob(ctx, senderID, raw, retention)
+	return asset, blob.Ext, ok
+}
+
+func (r *Room) storeImageAssetBlob(ctx context.Context, senderID string, raw []byte, retention time.Duration) (model.MediaAsset, store.CanonicalBlob, bool) {
 	if r.mgr.Store != nil && len(raw) > 0 {
 		if blob, err := r.mgr.Store.Blobs().PutImage(raw); err == nil {
 			if asset, err := r.mgr.Store.RegisterMediaAsset(ctx, r.ch, senderID, blob, retention); err == nil {
-				return asset, blob.Ext, true
+				return asset, blob, true
 			}
 		}
 	}
-	return model.MediaAsset{}, "", false
+	return model.MediaAsset{}, store.CanonicalBlob{}, false
+}
+
+func (r *Room) storeVideoStoryboard(ctx context.Context, senderID string, storyboardJPEG, rawVideo []byte, frameCount, durationMs int, retention time.Duration) (model.MediaAsset, store.CanonicalBlob, bool) {
+	if r.mgr.Store == nil || len(storyboardJPEG) == 0 {
+		return model.MediaAsset{}, store.CanonicalBlob{}, false
+	}
+	compExt, compRaw := "", []byte(nil)
+	if len(rawVideo) > 0 && len(rawVideo) <= (25<<20) {
+		compExt, compRaw = ".raw.mp4", rawVideo
+	}
+	blob, err := r.mgr.Store.Blobs().PutStoryboard(storyboardJPEG, compExt, compRaw, frameCount, durationMs)
+	if err != nil {
+		return model.MediaAsset{}, store.CanonicalBlob{}, false
+	}
+	asset, err := r.mgr.Store.RegisterMediaAsset(ctx, r.ch, senderID, blob, retention)
+	if err != nil {
+		return model.MediaAsset{}, store.CanonicalBlob{}, false
+	}
+	return asset, blob, true
+}
+
+func (r *Room) perceiveVideoPart(ctx context.Context, senderID string, p *model.Part, cfg *config.Config, retention time.Duration, wantASR bool) bool {
+	if p == nil || !cfg.Frame.IsVideoEnabled() || r.mgr.Parser == nil || !r.mgr.Parser.HasSidecar() || r.mgr.Store == nil {
+		return false
+	}
+	if r.mgr.videoPercSem != nil {
+		select {
+		case r.mgr.videoPercSem <- struct{}{}:
+			defer func() { <-r.mgr.videoPercSem }()
+		case <-ctx.Done():
+			return false
+		}
+	}
+	// Backfill ASR only when a quoted video already has a cached storyboard + raw MP4 companion.
+	if p.SHA256 != "" {
+		if !wantASR || p.Transcript != "" || p.ASRStatus != "" || r.mgr.Hub == nil {
+			return false
+		}
+		rawVid, err := r.mgr.Store.Blobs().ReadVideoCompanion(p.SHA256)
+		if err != nil || len(rawVid) == 0 {
+			return false
+		}
+		p.ASRStatus = "failed"
+		if analysis, aerr := r.mgr.Parser.AnalyzeVideoBytes(ctx, rawVid, parser.VideoAnalyzeOptions{
+			MaxFrames: 1, MaxDim: 512, ExtractAudio: true, MaxAudioDurationSec: cfg.Frame.MaxVideoDurationSec,
+		}); aerr == nil && analysis != nil && len(analysis.AudioBytes) > 0 {
+			if tr, terr := r.mgr.Hub.TranscribeWithTimeout(ctx, analysis.AudioFilename, analysis.AudioBytes, 20*time.Second); terr == nil && strings.TrimSpace(tr) != "" {
+				p.Transcript, p.ASRStatus = strings.TrimSpace(tr), "ok"
+			}
+		}
+		return true
+	}
+
+	maxBytes := int64(posOr(cfg.Frame.MaxInboundVideoMiB, 25)) << 20
+	if p.FileSize > 0 && p.FileSize > maxBytes {
+		p.MediaStatus = "too_large"
+		return true
+	}
+	var rawVid []byte
+	var err error
+	if r.mgr.Transport != nil {
+		rawVid, _, err = r.mgr.Transport.FetchVideo(ctx, p.URL, p.FileID, maxBytes)
+	} else if strings.HasPrefix(p.URL, "http://") || strings.HasPrefix(p.URL, "https://") {
+		rawVid, _, _, err = netutil.FetchLimited(ctx, r.mgr.httpBox.Get(), p.URL, maxBytes, nil)
+	}
+	if errors.Is(err, netutil.ErrResponseTooLarge) {
+		p.MediaStatus = "too_large"
+		return true
+	}
+	if err != nil || len(rawVid) == 0 {
+		p.MediaStatus = "failed"
+		if err != nil {
+			r.mgr.Logger.Warn("video perception fetch failed", "channel", r.ch, "err", err)
+		}
+		return true
+	}
+
+	analysis, aerr := r.mgr.Parser.AnalyzeVideoBytes(ctx, rawVid, parser.VideoAnalyzeOptions{
+		MaxFrames:           posOr(cfg.Frame.VideoGridFrames, 6),
+		MaxDim:              posOr(cfg.Frame.ImageMaxDim, 1280),
+		ExtractAudio:        wantASR,
+		MaxAudioDurationSec: posOr(cfg.Frame.MaxVideoDurationSec, 180),
+	})
+	if aerr != nil || analysis == nil || len(analysis.StoryboardJPEG) == 0 {
+		p.MediaStatus = pick(errors.Is(aerr, parser.ErrVideoTooLarge), "too_large", "failed")
+		if aerr != nil {
+			r.mgr.Logger.Warn("video perception analyze failed", "channel", r.ch, "err", aerr)
+		}
+		return true
+	}
+	if analysis.DurationMs > 0 {
+		p.DurationMs = analysis.DurationMs
+	}
+	asset, blob, ok := r.storeVideoStoryboard(ctx, senderID, analysis.StoryboardJPEG, rawVid, analysis.FrameCount, p.DurationMs, retention)
+	if !ok {
+		p.MediaStatus = "failed"
+		return true
+	}
+	p.MediaID, p.SHA256, p.MimeType, p.Width, p.Height, p.FrameCount = asset.MediaID, asset.SHA256, asset.MimeType, asset.Width, asset.Height, blob.FrameCount
+	p.MediaStatus = "ok"
+	if wantASR && len(analysis.AudioBytes) > 0 && r.mgr.Hub != nil {
+		p.ASRStatus = "failed"
+		if tr, terr := r.mgr.Hub.TranscribeWithTimeout(ctx, analysis.AudioFilename, analysis.AudioBytes, 20*time.Second); terr == nil && strings.TrimSpace(tr) != "" {
+			p.Transcript, p.ASRStatus = strings.TrimSpace(tr), "ok"
+		}
+	}
+	return true
 }
 
 func (r *Room) decodeAndAnnotateQR(p *model.Part, raw []byte, cfg *config.Config, record func([]string)) bool {
@@ -1421,8 +1582,9 @@ func (r *Room) decodeAndAnnotateQR(p *model.Part, raw []byte, cfg *config.Config
 	return true
 }
 
-func (r *Room) runPerception(msg *model.Message, cfg *config.Config) ([]model.Part, bool, []parsedLink) {
-	ctx, cancel := context.WithTimeout(r.mgr.shutdownCtx, 20*time.Second)
+func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTurn bool) ([]model.Part, bool, []parsedLink) {
+	percTimeout := pick(hasPartKind(msg.Parts, model.PartVideo), 35*time.Second, 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.mgr.shutdownCtx, percTimeout)
 	defer cancel()
 	retention, linksOn := time.Duration(cfg.Frame.MediaRetentionHours)*time.Hour, r.linkParserEnabled(cfg)
 	var changedFlag atomic.Bool
@@ -1439,6 +1601,12 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) ([]model.Pa
 		qrMu.Unlock()
 	}
 
+	hasLinkPart, linkTimeout := hasPartKind(msg.Parts, model.PartLink), intSec(posOr(cfg.LinkParser.TimeoutSec, 12))
+	var msgForLinks model.Message
+	if linksOn && !hasLinkPart {
+		msgForLinks = cloneMessage(*msg)
+	}
+
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(4)
 	for i := range msg.Parts {
@@ -1447,11 +1615,12 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) ([]model.Pa
 			if p.SHA256 == "" {
 				g.Go(func() error {
 					raw := r.fetchInboundImage(gctx, p, int64(cfg.Frame.MaxImageMiB)<<20)
-					asset, ext, ok := r.storeImageAsset(gctx, msg.SenderID, raw, retention)
+					asset, blob, ok := r.storeImageAssetBlob(gctx, msg.SenderID, raw, retention)
 					if !ok {
 						return nil
 					}
 					p.MediaID, p.SHA256, p.MimeType, p.Width, p.Height = asset.MediaID, asset.SHA256, asset.MimeType, asset.Width, asset.Height
+					p.FrameCount, p.DurationMs = blob.FrameCount, blob.DurationMs
 					changedFlag.Store(true)
 					if linksOn {
 						r.decodeAndAnnotateQR(p, raw, cfg, recordQR)
@@ -1462,8 +1631,23 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) ([]model.Pa
 							IsGroup: r.ch.IsGroup(), FromBot: msg.FromBot, IsAdmin: cfg.IsAdmin(msg.SenderID),
 							IsNight: isNightHour(hour), Hour: hour, ImageKB: len(raw) / 1024, Rand: rand.Float64(),
 						}); err == nil && ok {
-							r.autoCollectSticker(gctx, cfg, raw, ext)
+							r.autoCollectSticker(gctx, cfg, raw, blob.Ext)
 						}
+					}
+					return nil
+				})
+			}
+		case model.PartVideo:
+			if cfg.Frame.IsVideoEnabled() && (p.SHA256 == "" || (blockingTurn && cfg.Frame.IsVideoASREnabled() && p.Transcript == "" && p.ASRStatus == "")) {
+				if !blockingTurn && p.SHA256 == "" && cfg.Frame.VideoBGPerception == "off" {
+					p.MediaStatus = "skipped"
+					changedFlag.Store(true)
+					continue
+				}
+				wantASR := cfg.Frame.IsVideoASREnabled() && (blockingTurn || cfg.Frame.VideoBGPerception == "full")
+				g.Go(func() error {
+					if r.perceiveVideoPart(gctx, msg.SenderID, p, cfg, retention, wantASR) {
+						changedFlag.Store(true)
 					}
 					return nil
 				})
@@ -1490,6 +1674,8 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) ([]model.Pa
 								if fetched, _, ok := r.fetchLinkImagePartWithRaw(gctx, msg.SenderID, nodes[ni].URL, nil, cfg, retention); ok {
 									fetched.Text, nodes[ni] = nodes[ni].Text, fetched
 								}
+							} else if nodes[ni].Kind == model.PartVideo && nodes[ni].SHA256 == "" && cfg.Frame.IsVideoEnabled() {
+								r.perceiveVideoPart(gctx, msg.SenderID, &nodes[ni], cfg, retention, blockingTurn && cfg.Frame.IsVideoASREnabled())
 							}
 						}
 						p.Nodes = nodes
@@ -1501,9 +1687,7 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config) ([]model.Pa
 		}
 	}
 
-	hasLinkPart, linkTimeout := hasPartKind(msg.Parts, model.PartLink), intSec(posOr(cfg.LinkParser.TimeoutSec, 12))
 	if linksOn && !hasLinkPart {
-		msgForLinks := cloneMessage(*msg)
 		g.Go(func() error {
 			lCtx, lCancel := context.WithTimeout(gctx, linkTimeout)
 			defer lCancel()
@@ -1586,12 +1770,14 @@ func (r *Room) attachParsedLinks(ctx context.Context, msg *model.Message, linkRe
 	isDirectTrigger, visionBudget, userNoURL := msg.MentionedBot || msg.RepliedToBot || !r.ch.IsGroup(), max(cfg.LinkParser.VisionImages, 0), stripURLsForDedup(msg.TextOnly())
 
 	type visionTask struct {
-		linkIdx     int
-		isCover, ok bool
-		url         string
-		headers     map[string]string
-		part        model.Part
-		raw         []byte
+		linkIdx          int
+		isCover, ok      bool
+		isVideoSB        bool
+		res              *parser.Result
+		url              string
+		headers          map[string]string
+		part             model.Part
+		raw              []byte
 	}
 	var parsedLinks []parsedLink
 	var vTasks []visionTask
@@ -1614,7 +1800,13 @@ func (r *Room) attachParsedLinks(ctx context.Context, msg *model.Message, linkRe
 		parsedLinks, changed = append(parsedLinks, parsedLink{res: res}), true
 
 		if !hasExistingImg && len(vTasks) < visionBudget && r.mgr.Store != nil {
-			if len(res.Images) > 0 {
+			canVideoSB := isDirectTrigger && cfg.Frame.IsVideoEnabled() && r.mgr.Parser != nil && r.mgr.Parser.HasSidecar() &&
+				!res.HasTranscript && strings.TrimSpace(res.AISummary) == "" && len(res.Images) == 0 &&
+				(res.DurationSec <= 0 || res.DurationSec <= posOr(cfg.Frame.MaxVideoDurationSec, 180)) &&
+				((res.Platform == "bilibili" && res.VideoBvid != "" && res.VideoCid > 0) || (res.Video != nil && strings.TrimSpace(res.Video.URL) != ""))
+			if canVideoSB {
+				vTasks = append(vTasks, visionTask{linkIdx: linkIdx, isVideoSB: true, res: res})
+			} else if len(res.Images) > 0 {
 				for _, img := range res.Images[:min(len(res.Images), visionBudget-len(vTasks))] {
 					vTasks = append(vTasks, visionTask{linkIdx: linkIdx, isCover: img.URL == res.CoverURL || res.CoverURL == "", url: img.URL, headers: img.Headers})
 				}
@@ -1629,12 +1821,54 @@ func (r *Room) attachParsedLinks(ctx context.Context, msg *model.Message, linkRe
 	}
 
 	if len(vTasks) > 0 {
-		vCtx, vCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+		hasVidTask := slices.ContainsFunc(vTasks, func(tk visionTask) bool { return tk.isVideoSB })
+		vCtx, vCancel := context.WithTimeout(ctx, pick(hasVidTask, 12*time.Second, 3500*time.Millisecond))
 		var vg errgroup.Group
 		vg.SetLimit(3)
 		for i := range vTasks {
 			vg.Go(func() error {
 				tk := &vTasks[i]
+				if tk.isVideoSB && tk.res != nil {
+					vURL, hdrs := "", map[string]string(nil)
+					if tk.res.Video != nil {
+						vURL, hdrs = tk.res.Video.URL, tk.res.Video.Headers
+					}
+					wantASR := cfg.Frame.IsVideoASREnabled() && r.mgr.Hub != nil
+					if analysis, aerr := r.mgr.Parser.AnalyzeVideoRemote(vCtx, vURL, tk.res.VideoBvid, tk.res.VideoCid, hdrs, parser.VideoAnalyzeOptions{
+						MaxFrames: posOr(cfg.Frame.VideoGridFrames, 6), MaxDim: posOr(cfg.Frame.ImageMaxDim, 1280),
+						ExtractAudio: wantASR, MaxAudioDurationSec: posOr(cfg.Frame.MaxVideoDurationSec, 180),
+						MaxBytes: int64(posOr(cfg.LinkParser.MaxVideoMiB, 20)) << 20,
+					}); aerr == nil && analysis != nil && len(analysis.StoryboardJPEG) > 0 {
+						if asset, blob, ok := r.storeVideoStoryboard(vCtx, msg.SenderID, analysis.StoryboardJPEG, nil, analysis.FrameCount, cmp.Or(analysis.DurationMs, tk.res.DurationSec*1000), retention); ok {
+							vp := model.Part{
+								Kind: model.PartVideo, URL: tk.res.CanonicalURL, MediaID: asset.MediaID, SHA256: asset.SHA256,
+								MimeType: asset.MimeType, Width: asset.Width, Height: asset.Height, FrameCount: blob.FrameCount,
+								DurationMs: cmp.Or(analysis.DurationMs, tk.res.DurationSec*1000), MediaStatus: "ok",
+							}
+							if wantASR && len(analysis.AudioBytes) > 0 {
+								if tr, terr := r.mgr.Hub.TranscribeWithTimeout(vCtx, analysis.AudioFilename, analysis.AudioBytes, 10*time.Second); terr == nil && strings.TrimSpace(tr) != "" {
+									vp.Transcript, vp.ASRStatus = strings.TrimSpace(tr), "ok"
+								}
+							}
+							tk.part, tk.ok = vp, true
+							return nil
+						}
+					}
+					// Fallback to cover thumbnail if video storyboard extraction failed.
+					if tk.res.CoverURL != "" {
+						hdrs := tk.res.CoverHeaders
+						if len(hdrs) == 0 && tk.res.Platform == "bilibili" {
+							hdrs = map[string]string{"Referer": "https://www.bilibili.com/"}
+						}
+						if part, raw, ok := r.fetchLinkImagePartWithRaw(vCtx, msg.SenderID, tk.res.CoverURL, hdrs, cfg, retention); ok {
+							tk.part, tk.ok = part, true
+							if len(raw) <= 8<<20 {
+								tk.raw = raw
+							}
+						}
+					}
+					return nil
+				}
 				if part, raw, ok := r.fetchLinkImagePartWithRaw(vCtx, msg.SenderID, tk.url, tk.headers, cfg, retention); ok {
 					tk.part, tk.ok = part, true
 					if tk.isCover && len(raw) <= 8<<20 {
@@ -1678,8 +1912,8 @@ func (r *Room) fetchLinkImagePartWithRaw(ctx context.Context, senderID, imgURL s
 	if err != nil || len(raw) == 0 {
 		return model.Part{}, nil, false
 	}
-	if asset, _, ok := r.storeImageAsset(cctx, senderID, raw, retention); ok {
-		return model.Part{Kind: model.PartImage, URL: imgURL, MediaID: asset.MediaID, SHA256: asset.SHA256, MimeType: asset.MimeType, Width: asset.Width, Height: asset.Height}, raw, true
+	if asset, blob, ok := r.storeImageAssetBlob(cctx, senderID, raw, retention); ok {
+		return model.Part{Kind: model.PartImage, URL: imgURL, MediaID: asset.MediaID, SHA256: asset.SHA256, MimeType: asset.MimeType, Width: asset.Width, Height: asset.Height, FrameCount: blob.FrameCount, DurationMs: blob.DurationMs}, raw, true
 	}
 	return model.Part{}, nil, false
 }
@@ -1691,7 +1925,18 @@ func channelInList(list []string, ch model.ChannelID) bool {
 
 func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw []byte, fallbackExt string) {
 	sum := sha256.Sum256(raw)
-	hash, pack, ext := hex.EncodeToString(sum[:]), cmp.Or(cfg.Sticker.DefaultPack, "default"), pick(len(raw) >= 4 && string(raw[:4]) == "GIF8", ".gif", cmp.Or(fallbackExt, ".png"))
+	ext := cmp.Or(fallbackExt, ".png")
+	if ce, _, ok := store.DetectAnimatedKind(raw); ok {
+		switch ce {
+		case ".raw.gif":
+			ext = ".gif"
+		case ".raw.webp":
+			ext = ".webp"
+		case ".raw.apng":
+			ext = ".png"
+		}
+	}
+	hash, pack := hex.EncodeToString(sum[:]), cmp.Or(cfg.Sticker.DefaultPack, "default")
 	dir, name := filepath.Join(cfg.Sticker.PackDir, pack), hash[:16]+ext
 	if os.MkdirAll(dir, 0o755) != nil {
 		return
@@ -2328,7 +2573,7 @@ func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
 		tag = "[模式: 旅游攻略]"
 	case advisoryMode:
 		tag = "[模式: 攻略咨询]"
-	case trig.kind == "thread" && !hasPartKind(trig.msg.Parts, model.PartImage, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6:
+	case trig.kind == "thread" && !hasPartKind(trig.msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6:
 		tag = "[触发: 续聊短句]"
 	}
 	if len(trig.extraTriggers) > 0 {
@@ -2688,6 +2933,8 @@ func summarizeNonTextParts(parts []model.Part) string {
 		s := nonTextKindLabels[p.Kind]
 		if p.Kind == model.PartImage {
 			s = cmp.Or(strings.TrimSpace(p.Text), pick(p.MediaID != "", "[图片 media_id="+p.MediaID+"]", "[图片]"))
+		} else if p.Kind == model.PartVideo {
+			s = cmp.Or(strings.TrimSpace(p.Transcript), pick(p.MediaID != "", "[视频 media_id="+p.MediaID+"]", "[视频]"))
 		} else if p.Kind == model.PartFile {
 			s = pick(p.Title != "", "[文件: "+p.Title+"]", "[文件]")
 		}

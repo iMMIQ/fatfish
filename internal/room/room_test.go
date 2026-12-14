@@ -186,6 +186,9 @@ func (m *mockTransport) SendReaction(context.Context, model.ChannelID, string, s
 func (m *mockTransport) FetchAudio(context.Context, string, string) ([]byte, string, error) {
 	return nil, "", nil
 }
+func (m *mockTransport) FetchVideo(context.Context, string, string, int64) ([]byte, string, error) {
+	return nil, "", nil
+}
 func (m *mockTransport) GetMessage(context.Context, model.ChannelID, string) (*model.Message, error) {
 	return nil, nil
 }

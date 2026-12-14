@@ -2,7 +2,7 @@
 """Lightweight HTTP sidecar for social media extraction and bounded media fetch."""
 from __future__ import annotations
 
-import concurrent.futures as cf, gzip, hashlib, html, http.server, json, os, re, threading, time, zlib
+import base64, concurrent.futures as cf, gzip, hashlib, html, http.server, io, json, os, re, shutil, subprocess, tempfile, threading, time, zlib
 import urllib.error, urllib.parse as up, urllib.request as ur
 from datetime import datetime
 from html.parser import HTMLParser
@@ -12,6 +12,16 @@ try:
     import yt_dlp  # type: ignore
 except ImportError:
     yt_dlp = None
+
+try:
+    from PIL import Image, ImageDraw, ImageFont, ImageSequence  # type: ignore
+except ImportError:
+    Image = ImageDraw = ImageFont = ImageSequence = None  # type: ignore
+
+FFMPEG_BIN = shutil.which("ffmpeg") or ""
+FFPROBE_BIN = shutil.which("ffprobe") or ""
+MAX_UPLOAD_BYTES = 50 << 20
+_MEDIA_SEM = threading.Semaphore(2)
 
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
@@ -609,6 +619,193 @@ class Extractor:
         if not info.get("url"): raise UpstreamError("yt_dlp resolved no media url")
         return http_fetch(info["url"], dict(info.get("http_headers") or {}), 45.0, max_b, c.proxy, binary=True)[0], ("audio/mp4" if kind == "audio" else "video/mp4"), f"media.{'m4a' if kind == 'audio' else 'mp4'}"
 
+    # --- Video & Animated Image Storyboard + Audio Extraction ---
+    @staticmethod
+    def _load_badge_font(size: int) -> Any:
+        if ImageFont is None: return None
+        try: return ImageFont.load_default(size=size)
+        except TypeError: return ImageFont.load_default()
+
+    @classmethod
+    def _compose_storyboard_pil(cls, frames: list[tuple[Any, str]], max_dim: int) -> tuple[bytes, int, int]:
+        n = len(frames)
+        cols = 1 if n <= 1 else (3 if (n == 3 or n >= 5) else 2)
+        rows = (n + cols - 1) // cols
+        pad = 4 if n > 1 else 0
+        src_w, src_h = frames[0][0].size
+        max_tw = max((max_dim - pad * (cols + 1)) // cols, 32)
+        max_th = max((max_dim - pad * (rows + 1)) // rows, 32)
+        scale = min(1.0, max_tw / max(src_w, 1), max_th / max(src_h, 1))
+        tw, th = max(1, int(round(src_w * scale))), max(1, int(round(src_h * scale)))
+        out_w, out_h = cols * tw + (cols + 1) * pad, rows * th + (rows + 1) * pad
+        canvas = Image.new("RGB", (out_w, out_h), (238, 240, 244))
+        draw = ImageDraw.Draw(canvas, "RGBA")
+        font = cls._load_badge_font(15 if tw >= 320 else 12)
+        for idx, (im, lbl) in enumerate(frames):
+            r, c = divmod(idx, cols)
+            x0, y0 = pad + c * (tw + pad), pad + r * (th + pad)
+            rgba = im.convert("RGBA")
+            if rgba.size != (tw, th):
+                rgba = rgba.resize((tw, th), Image.Resampling.BILINEAR)
+            tile = Image.new("RGB", (tw, th), (248, 249, 251))
+            tile.paste(rgba, (0, 0), rgba)
+            canvas.paste(tile, (x0, y0))
+            if n > 1:
+                draw.rectangle([x0, y0, x0 + tw - 1, y0 + th - 1], outline=(195, 200, 210, 255), width=1)
+            if lbl and tw >= 80 and th >= 48:
+                tb = draw.textbbox((0, 0), lbl, font=font)
+                bw, bh = (tb[2] - tb[0]) + 10, (tb[3] - tb[1]) + 6
+                draw.rectangle([x0 + 4, y0 + 4, x0 + 4 + bw, y0 + 4 + bh], fill=(15, 18, 24, 200))
+                draw.text((x0 + 9 - tb[0], y0 + 7 - tb[1]), lbl, fill=(255, 255, 255, 255), font=font)
+        buf = io.BytesIO()
+        canvas.save(buf, format="JPEG", quality=85, optimize=True)
+        return buf.getvalue(), out_w, out_h
+
+    @staticmethod
+    def _ffprobe_info(path: str) -> tuple[float, int, int, bool]:
+        if not FFPROBE_BIN: return 0.0, 0, 0, False
+        proc = subprocess.run(
+            [FFPROBE_BIN, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+            capture_output=True, text=True, timeout=8, check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout: return 0.0, 0, 0, False
+        try: data = json.loads(proc.stdout)
+        except Exception: return 0.0, 0, 0, False
+        dur = float(dig(data, "format", "duration") or 0.0)
+        w = h = 0
+        has_audio = False
+        for st in data.get("streams") or []:
+            ct = (st.get("codec_type") or "").lower()
+            if ct == "video" and w == 0:
+                w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+                if dur <= 0:
+                    try: dur = float(st.get("duration") or 0.0)
+                    except (TypeError, ValueError): pass
+            elif ct == "audio":
+                has_audio = True
+        return max(0.0, dur), w, h, has_audio
+
+    def analyze_video_bytes(self, raw: bytes, opts: dict[str, Any]) -> dict[str, Any]:
+        if not FFMPEG_BIN: raise UnsupportedError("ffmpeg not installed in sidecar")
+        if not raw: raise UnsupportedError("empty video payload")
+        if len(raw) > MAX_UPLOAD_BYTES: raise MediaTooLargeError("video exceeds max_bytes")
+        max_frames = max(1, min(int(opts.get("max_frames") or 6), 9))
+        max_dim = max(256, min(int(opts.get("max_dim") or 1280), 1920))
+        start_sec = max(0.0, float(opts.get("start_sec") or 0.0))
+        end_sec = max(0.0, float(opts.get("end_sec") or 0.0))
+        extract_audio = bool(opts.get("extract_audio", True))
+        max_audio_dur = max(10, min(int(opts.get("max_audio_duration_sec") or 180), 600))
+        ret_indiv = bool(opts.get("return_individual_frames", False))
+
+        with _MEDIA_SEM, tempfile.TemporaryDirectory(prefix="ffvid_") as td:
+            in_path = os.path.join(td, "in.mp4")
+            with open(in_path, "wb") as f: f.write(raw)
+            dur, w, h, has_audio = self._ffprobe_info(in_path)
+            t0 = min(start_sec, max(0.0, dur - 0.1)) if dur > 0 else start_sec
+            t1 = min(end_sec, dur) if (end_sec > 0 and dur > 0) else (end_sec if end_sec > 0 else dur)
+            if t1 <= t0: t1 = dur if dur > t0 else t0
+            span = max(0.0, t1 - t0)
+
+            n_frames = max_frames
+            if not opts.get("max_frames"):
+                n_frames = 4 if span <= 8 else (6 if span <= 90 else 9)
+            if span <= 0.3:
+                timestamps = [t0]
+            elif n_frames == 1:
+                timestamps = [round(t0 + span * 0.5, 2)]
+            else:
+                timestamps = [round(t0 + span * (0.06 + 0.88 * i / (n_frames - 1)), 2) for i in range(n_frames)]
+
+            tile_cap = max(320, min(960 if ret_indiv else max_dim // (2 if len(timestamps) <= 4 else 3) + 64, max_dim))
+            scale_vf = f"scale='min({tile_cap},iw)':'min({tile_cap},ih)':force_original_aspect_ratio=decrease"
+            extracted: list[tuple[bytes, float]] = []
+            for idx, ts in enumerate(timestamps):
+                out_jpg = os.path.join(td, f"f_{idx}.jpg")
+                cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y"]
+                if ts > 0: cmd += ["-ss", f"{ts:.2f}"]
+                cmd += ["-i", in_path, "-frames:v", "1", "-vf", scale_vf, "-q:v", "4", out_jpg]
+                proc = subprocess.run(cmd, capture_output=True, timeout=8, check=False)
+                if proc.returncode == 0 and os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+                    with open(out_jpg, "rb") as ff: extracted.append((ff.read(), ts))
+            if not extracted:
+                out_jpg = os.path.join(td, "f_fallback.jpg")
+                proc = subprocess.run([FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-i", in_path, "-frames:v", "1", "-vf", scale_vf, "-q:v", "4", out_jpg], capture_output=True, timeout=8, check=False)
+                if proc.returncode == 0 and os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+                    with open(out_jpg, "rb") as ff: extracted.append((ff.read(), t0))
+            if not extracted:
+                raise UnsupportedError("failed to extract any video frames")
+
+            sb_bytes, sb_w, sb_h = extracted[0][0], w, h
+            if Image is not None:
+                pil_frames = []
+                for idx, (fb, ts) in enumerate(extracted):
+                    im = Image.open(io.BytesIO(fb))
+                    im.load()
+                    if w == 0: w, h = im.size
+                    pil_frames.append((im, f"#{idx + 1} {fmt_dur(int(round(ts)))}"))
+                sb_bytes, sb_w, sb_h = self._compose_storyboard_pil(pil_frames, max_dim)
+
+            audio_b64, audio_fname = "", ""
+            if extract_audio and has_audio and (dur <= max_audio_dur or (end_sec > start_sec and span <= max_audio_dur)):
+                aud_path = os.path.join(td, "audio.m4a")
+                acmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y"]
+                if t0 > 0: acmd += ["-ss", f"{t0:.2f}"]
+                acmd += ["-i", in_path, "-t", str(min(max_audio_dur, int(span) + 2) if span > 0 else max_audio_dur), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "32k", aud_path]
+                aproc = subprocess.run(acmd, capture_output=True, timeout=15, check=False)
+                if aproc.returncode == 0 and os.path.exists(aud_path) and 0 < os.path.getsize(aud_path) <= (6 << 20):
+                    with open(aud_path, "rb") as af:
+                        audio_b64, audio_fname = base64.b64encode(af.read()).decode("ascii"), "audio.m4a"
+
+            res: dict[str, Any] = {
+                "width": sb_w, "height": sb_h, "video_width": w, "video_height": h,
+                "duration_ms": int(round(dur * 1000)), "has_audio": has_audio,
+                "frame_count": len(extracted), "frame_timestamps_sec": [ts for _, ts in extracted],
+                "storyboard_b64": base64.b64encode(sb_bytes).decode("ascii"),
+                "audio_b64": audio_b64, "audio_filename": audio_fname,
+            }
+            if ret_indiv:
+                res["frames_b64"] = [base64.b64encode(fb).decode("ascii") for fb, _ in extracted]
+            return res
+
+    def analyze_video_req(self, req: dict[str, Any]) -> dict[str, Any]:
+        raw, _, _ = self.fetch_media(req | {"kind": "video"})
+        return self.analyze_video_bytes(raw, req)
+
+    def analyze_animated_bytes(self, raw: bytes, opts: dict[str, Any]) -> dict[str, Any]:
+        if Image is None: raise UnsupportedError("pillow not installed in sidecar")
+        if not raw: raise UnsupportedError("empty image payload")
+        if len(raw) > (16 << 20): raise MediaTooLargeError("image exceeds 16 MiB")
+        max_frames = max(1, min(int(opts.get("max_frames") or 6), 9))
+        max_dim = max(256, min(int(opts.get("max_dim") or 1280), 1920))
+        with _MEDIA_SEM:
+            im = Image.open(io.BytesIO(raw))
+            total_frames = getattr(im, "n_frames", 1)
+            if total_frames <= 1:
+                rgb = im.convert("RGB")
+                rgb.thumbnail((max_dim, max_dim))
+                buf = io.BytesIO(); rgb.save(buf, format="JPEG", quality=85)
+                return {"width": rgb.width, "height": rgb.height, "frame_count": 1, "duration_ms": 0, "is_animated": False, "storyboard_b64": base64.b64encode(buf.getvalue()).decode("ascii")}
+            scan_n = min(total_frames, 240)
+            cands = set(int(k * (scan_n - 1) / max(1, min(scan_n, 16) - 1)) for k in range(min(scan_n, 16)))
+            sampled: list[tuple[Any, int]] = []
+            cur_ms = 0
+            for i in range(scan_n):
+                im.seek(i)
+                dur = int(im.info.get("duration") or 100)
+                if dur <= 10: dur = 100
+                if i in cands:
+                    sampled.append((im.convert("RGBA").copy(), cur_ms))
+                cur_ms += dur
+            if len(sampled) > max_frames:
+                idxs = [int(k * (len(sampled) - 1) / (max_frames - 1)) for k in range(max_frames)]
+                sampled = [sampled[i] for i in idxs]
+            pil_frames = [(fr, f"#{i + 1} {ms / 1000.0:.1f}s") for i, (fr, ms) in enumerate(sampled)]
+            sb_bytes, sb_w, sb_h = self._compose_storyboard_pil(pil_frames, max_dim)
+            return {
+                "width": sb_w, "height": sb_h, "frame_count": len(pil_frames), "duration_ms": cur_ms,
+                "is_animated": True, "storyboard_b64": base64.b64encode(sb_bytes).decode("ascii"),
+            }
+
 
 class SidecarHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address, daemon_threads = True, True
@@ -626,17 +823,47 @@ class SidecarHandler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
     def _json(self, code: int, payload: dict[str, Any]) -> None: self._send(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
-    def do_GET(self) -> None: self._json(200, {"ok": True, "yt_dlp": yt_dlp is not None}) if up.urlparse(self.path).path == "/healthz" else self._json(404, {"error": "not found"})
+    def do_GET(self) -> None:
+        if up.urlparse(self.path).path == "/healthz":
+            self._json(200, {"ok": True, "yt_dlp": yt_dlp is not None, "ffmpeg": bool(FFMPEG_BIN), "pillow": Image is not None})
+        else:
+            self._json(404, {"error": "not found"})
+    def _parse_query_opts(self, query: str) -> dict[str, Any]:
+        qs = up.parse_qs(query)
+        g = lambda k: (qs.get(k) or [""])[0].strip()
+        opts: dict[str, Any] = {}
+        for k in ("max_frames", "max_dim", "max_audio_duration_sec"):
+            if (v := g(k)).isdigit(): opts[k] = int(v)
+        for k in ("start_sec", "end_sec"):
+            if v := g(k):
+                try: opts[k] = float(v)
+                except ValueError: pass
+        for k in ("extract_audio", "return_individual_frames"):
+            if v := g(k).lower(): opts[k] = v in {"1", "true", "yes"}
+        return opts
     def do_POST(self) -> None:
-        path = up.urlparse(self.path).path
-        if path not in {"/extract", "/media"}: return self._json(404, {"error": "not found"})
-        try: cl = int(self.headers.get("Content-Length") or "0"); req = json.loads(self.rfile.read(cl)) if 0 < cl <= (1 << 20) else None
-        except Exception: req = None
-        if not isinstance(req, dict): return self._json(400, {"error": "invalid json body"})
+        parsed = up.urlparse(self.path)
+        path = parsed.path
+        if path not in {"/extract", "/media", "/analyze-video", "/analyze-animated"}:
+            return self._json(404, {"error": "not found"})
+        ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        try: cl = int(self.headers.get("Content-Length") or "0")
+        except ValueError: cl = 0
         ext: Extractor = self.server.extractor  # type: ignore[attr-defined]
         try:
+            if path in {"/analyze-video", "/analyze-animated"} and ct != "application/json":
+                if cl <= 0 or cl > MAX_UPLOAD_BYTES: return self._json(413 if cl > MAX_UPLOAD_BYTES else 400, {"error": "invalid payload size"})
+                raw = self.rfile.read(cl)
+                opts = self._parse_query_opts(parsed.query)
+                res = ext.analyze_video_bytes(raw, opts) if path == "/analyze-video" else ext.analyze_animated_bytes(raw, opts)
+                return self._json(200, res)
+            try: req = json.loads(self.rfile.read(cl)) if 0 < cl <= (1 << 20) else None
+            except Exception: req = None
+            if not isinstance(req, dict): return self._json(400, {"error": "invalid json body"})
             if path == "/extract": self._json(200, ext.extract(req))
-            else: data, ct, fname = ext.fetch_media(req); self._send(200, data, ct, {"X-Filename": fname})
+            elif path == "/media": data, mct, fname = ext.fetch_media(req); self._send(200, data, mct, {"X-Filename": fname})
+            elif path == "/analyze-video": self._json(200, ext.analyze_video_req(req))
+            else: return self._json(400, {"error": "binary body required for /analyze-animated"})
         except MediaTooLargeError: self._json(413, {"error": "media exceeds max_bytes"})
         except UnsupportedError as exc: self._json(422, {"error": str(exc), "unsupported": True})
         except Exception as exc: self._json(502, {"error": str(exc)})
