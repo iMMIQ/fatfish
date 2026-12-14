@@ -356,3 +356,150 @@ func TestDistill503DeviceMemoryOverflowDoesNotTripGlobalBreaker(t *testing.T) {
 		t.Fatalf("unexpected IsAssistantContentFiltered classification")
 	}
 }
+
+func TestGeminiOpenAICompatNormalizationAndCrossVendorFallback(t *testing.T) {
+	var geminiBody, fallbackBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if body["model"] == "gemini-4-neon" {
+			geminiBody = body
+			if _, hasFreq := body["frequency_penalty"]; hasFreq {
+				http.Error(w, `Unknown name "frequency_penalty"`, http.StatusBadRequest)
+				return
+			}
+			if _, hasThinking := body["thinking"]; hasThinking {
+				http.Error(w, `Unknown name "thinking"`, http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"extra_content": map[string]any{"google": map[string]any{"thought_signature": "msg-sig"}},
+						"tool_calls": []map[string]any{{
+							"id":            "tc-new",
+							"type":          "function",
+							"function":      map[string]any{"name": "get_time", "arguments": "{}"},
+							"extra_content": map[string]any{"google": map[string]any{"thought_signature": "tc-sig"}},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		fallbackBody = body
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "glm-ok"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	freq, pres := 0.0, 0.0
+	hub := NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{
+			BaseURL: srv.URL, Model: "gemini-4-neon",
+			PresencePenalty: &pres, FrequencyPenalty: &freq,
+			ReasoningEffort: "low", ThinkingType: "disabled", TimeoutSec: 5,
+		},
+		PrimaryFallback: config.ModelEndpointConfig{
+			BaseURL: srv.URL, Model: "glm-5.4",
+			PresencePenalty: &pres, FrequencyPenalty: &freq, TimeoutSec: 5,
+		},
+	})
+
+	// Historical tool call without extra_content (e.g. from prior GLM turn) plus one with a real Gemini signature.
+	realSig := json.RawMessage(`{"google":{"thought_signature":"real-sig"}}`)
+	msgs := []ChatMessage{
+		{Role: "user", Content: "check time"},
+		{Role: "assistant", ExtraContent: realSig, ToolCalls: []ToolCall{
+			{ID: "tc-legacy", Type: "function", Function: ToolCallFunction{Name: "old_tool", Arguments: "{}"}},
+			{ID: "tc-gemini", Type: "function", Function: ToolCallFunction{Name: "new_tool", Arguments: "{}"}, ExtraContent: realSig},
+		}},
+		{Role: "tool", ToolCallID: "tc-legacy", Name: "old_tool", Content: "old"},
+		{Role: "tool", ToolCallID: "tc-gemini", Name: "new_tool", Content: "new"},
+	}
+
+	resp, err := hub.Chat(context.Background(), "primary", ChatRequest{Messages: msgs})
+	if err != nil {
+		t.Fatalf("Gemini Chat failed: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 || !strings.Contains(string(resp.ToolCalls[0].ExtraContent), "tc-sig") {
+		t.Fatalf("expected response ToolCall.ExtraContent preserved, got %+v", resp.ToolCalls)
+	}
+	if !strings.Contains(string(resp.ExtraContent), "msg-sig") {
+		t.Fatalf("expected response Message.ExtraContent preserved, got %s", string(resp.ExtraContent))
+	}
+	// Caller's original slice must NOT be mutated.
+	if len(msgs[1].ToolCalls[0].ExtraContent) != 0 {
+		t.Fatalf("caller message slice was unexpectedly mutated")
+	}
+	// Outbound Gemini request must inject skip_thought_signature_validator only on missing signature, and keep realSig.
+	rawGemini, _ := json.Marshal(geminiBody)
+	if !strings.Contains(string(rawGemini), "skip_thought_signature_validator") || !strings.Contains(string(rawGemini), "real-sig") {
+		t.Fatalf("unexpected Gemini outbound payload: %s", string(rawGemini))
+	}
+
+	// Non-Gemini endpoint must strip extra_content from historical Gemini frames while retaining frequency_penalty.
+	fbResp, err := hub.Chat(context.Background(), "primary_fallback", ChatRequest{Messages: msgs})
+	if err != nil || fbResp.Content != "glm-ok" {
+		t.Fatalf("fallback Chat failed: resp=%+v err=%v", fbResp, err)
+	}
+	rawFB, _ := json.Marshal(fallbackBody)
+	if strings.Contains(string(rawFB), "extra_content") || strings.Contains(string(rawFB), "thought_signature") {
+		t.Fatalf("non-Gemini endpoint should strip Gemini extra_content, got: %s", string(rawFB))
+	}
+	if _, hasFreq := fallbackBody["frequency_penalty"]; !hasFreq {
+		t.Fatalf("non-Gemini endpoint should preserve frequency_penalty, got: %s", string(rawFB))
+	}
+}
+
+func TestPerEndpointProxyURL(t *testing.T) {
+	var proxyHits, directHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "via-proxy"}}},
+		})
+	}))
+	defer proxySrv.Close()
+
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "direct"}}},
+		})
+	}))
+	defer directSrv.Close()
+
+	hub := NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{
+			BaseURL: "http://upstream.invalid/v1", ProxyURL: proxySrv.URL, Model: "gemini-4-neon", TimeoutSec: 5,
+		},
+		PrimaryFallback: config.ModelEndpointConfig{
+			BaseURL: directSrv.URL, Model: "glm-5.4", TimeoutSec: 5,
+		},
+		Fast: config.ModelEndpointConfig{
+			BaseURL: "http://upstream.invalid/v1", ProxyURL: "ftp://bad-scheme:1234", Model: "m", TimeoutSec: 5,
+		},
+	})
+
+	resp, err := hub.Chat(context.Background(), "primary", ChatRequest{Messages: []ChatMessage{{Role: "user", Content: "hi"}}})
+	if err != nil || resp.Content != "via-proxy" || proxyHits.Load() != 1 {
+		t.Fatalf("expected primary routed via proxy_url, got resp=%+v hits=%d err=%v", resp, proxyHits.Load(), err)
+	}
+	fbResp, err := hub.Chat(context.Background(), "primary_fallback", ChatRequest{Messages: []ChatMessage{{Role: "user", Content: "hi"}}})
+	if err != nil || fbResp.Content != "direct" || directHits.Load() != 1 || proxyHits.Load() != 1 {
+		t.Fatalf("expected fallback with own base_url to bypass primary proxy, got resp=%+v direct=%d proxy=%d err=%v",
+			fbResp, directHits.Load(), proxyHits.Load(), err)
+	}
+	if _, err := hub.Chat(context.Background(), "fast", ChatRequest{Messages: []ChatMessage{{Role: "user", Content: "hi"}}}); err == nil {
+		t.Fatal("expected invalid proxy_url scheme to fail")
+	}
+}

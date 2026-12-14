@@ -993,3 +993,85 @@ func TestSkipChinesePseudoTagAndCyrillicGuard(t *testing.T) {
 		t.Fatalf("should NOT flag normal Chinese reply")
 	}
 }
+
+func TestAgentPreservesToolCallExtraContentAcrossLoopAndFrames(t *testing.T) {
+	reg := tool.NewRegistry(5 * time.Second)
+	_ = reg.RegisterRaw(tool.Entry{
+		Name: "get_time", Description: "time", ReadOnly: true,
+		Invoke: func(context.Context, tool.ToolContext, json.RawMessage) (tool.ToolResult, error) {
+			return tool.ToolResult{TextForLLM: "15:40"}, nil
+		},
+	})
+	reg.Freeze()
+
+	var iter atomic.Int32
+	var sawSigInSecondIter atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := iter.Add(1)
+		var req struct {
+			Messages []infer.ChatMessage `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{
+							"id":            "c1",
+							"type":          "function",
+							"function":      map[string]any{"name": "get_time", "arguments": "{}"},
+							"extra_content": map[string]any{"google": map[string]any{"thought_signature": "opaque-sig-123"}},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		for _, m := range req.Messages {
+			for _, tc := range m.ToolCalls {
+				if strings.Contains(string(tc.ExtraContent), "opaque-sig-123") {
+					sawSigInSecondIter.Store(true)
+				}
+			}
+		}
+		if !sawSigInSecondIter.Load() {
+			http.Error(w, "missing thought_signature", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "现在是 15:40"}}},
+		})
+	}))
+	defer srv.Close()
+
+	st, _ := store.Open(t.TempDir(), 512, 5)
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{Primary: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "gemini-4-neon", TimeoutSec: 5}})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "94")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, "h", nil)
+
+	out, err := NewRunner(hub, st, fb, reg, nil).Run(context.Background(), TurnInput{
+		ChannelID: ch, Epoch: 1, Segment: seg, PersonaText: "p",
+		UserPayload: frame.StoredFramePayload{Role: "user", Text: "几点了"},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !sawSigInSecondIter.Load() || out.Text != "现在是 15:40" {
+		t.Fatalf("expected thought_signature roundtrip, sawSig=%v text=%q", sawSigInSecondIter.Load(), out.Text)
+	}
+	var foundInFrames bool
+	for _, nf := range out.NewFrames {
+		for _, tc := range nf.ToolCalls {
+			if strings.Contains(string(tc.ExtraContent), "opaque-sig-123") {
+				foundInFrames = true
+			}
+		}
+	}
+	if !foundInFrames {
+		t.Fatalf("expected ToolCall.ExtraContent persisted in NewFrames, got %+v", out.NewFrames)
+	}
+}

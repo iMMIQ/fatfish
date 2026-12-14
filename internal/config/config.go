@@ -72,6 +72,7 @@ type (
 	ModelEndpointConfig struct {
 		Enabled          *bool    `yaml:"enabled,omitempty"`
 		BaseURL          string   `yaml:"base_url"`
+		ProxyURL         string   `yaml:"proxy_url,omitempty"`
 		APIKey           string   `yaml:"api_key"`
 		Model            string   `yaml:"model"`
 		Multimodal       bool     `yaml:"multimodal"`

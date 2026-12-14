@@ -61,6 +61,7 @@ type StoredFramePayload struct {
 	Role             string           `json:"role"`
 	Text             string           `json:"text,omitempty"`
 	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ExtraContent     json.RawMessage  `json:"extra_content,omitempty"`
 	Images           []MediaRef       `json:"images,omitempty"`
 	ToolCalls        []infer.ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string           `json:"tool_call_id,omitempty"`
@@ -686,7 +687,7 @@ func mentionsVisualCue(text string) bool {
 	return s == "" || util.ContainsAny(strings.ToLower(s), visualCueSubstrings...)
 }
 func (b *Builder) rehydratePayload(p StoredFramePayload, includeImages bool) (infer.ChatMessage, int) {
-	cm := infer.ChatMessage{Role: p.Role, ReasoningContent: p.ReasoningContent, ToolCalls: p.ToolCalls, ToolCallID: p.ToolCallID, Name: p.Name, Content: p.Text}
+	cm := infer.ChatMessage{Role: p.Role, ReasoningContent: p.ReasoningContent, ExtraContent: p.ExtraContent, ToolCalls: p.ToolCalls, ToolCallID: p.ToolCallID, Name: p.Name, Content: p.Text}
 	if !includeImages || len(p.Images) == 0 || b.store == nil {
 		return cm, 0
 	}

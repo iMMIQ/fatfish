@@ -11,6 +11,7 @@ import (
 	"math"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -32,7 +33,7 @@ var (
 func IsCapacityUnavailable(err error) bool  { return errors.Is(err, ErrCapacityUnavailable) }
 func IsDeviceMemoryExceeded(err error) bool { return errors.Is(err, ErrDeviceMemoryExceeded) }
 func hasContentFilterMarker(s string) bool {
-	return util.ContainsAny(s, "contentFilter", `"code":"1301"`, "content_filter")
+	return util.ContainsAny(s, "contentFilter", `"code":"1301"`, "content_filter", "PROHIBITED_CONTENT")
 }
 func IsContentFiltered(err error) bool {
 	return err != nil && (errors.Is(err, ErrContentFiltered) || hasContentFilterMarker(err.Error()))
@@ -51,6 +52,7 @@ type ChatMessage struct {
 	Role             string          `json:"role"`
 	Content          any             `json:"content,omitempty"`
 	ReasoningContent string          `json:"reasoning_content,omitempty"`
+	ExtraContent     json.RawMessage `json:"extra_content,omitempty"`
 	ToolCalls        []ToolCall      `json:"tool_calls,omitempty"`
 	ToolCallID       string          `json:"tool_call_id,omitempty"`
 	Name             string          `json:"name,omitempty"`
@@ -80,9 +82,10 @@ type (
 		URL string `json:"url"`
 	}
 	ToolCall struct {
-		ID       string           `json:"id"`
-		Type     string           `json:"type"`
-		Function ToolCallFunction `json:"function"`
+		ID           string           `json:"id"`
+		Type         string           `json:"type"`
+		Function     ToolCallFunction `json:"function"`
+		ExtraContent json.RawMessage  `json:"extra_content,omitempty"`
 	}
 	ToolCallFunction struct {
 		Name      string `json:"name"`
@@ -115,6 +118,7 @@ type (
 	ChatUsage    struct{ PromptTokens, CachedTokens, CompletionTokens, TotalTokens int }
 	ChatResponse struct {
 		Content, ReasoningContent string
+		ExtraContent              json.RawMessage
 		ToolCalls                 []ToolCall
 		FinishReason, ModelUsed   string
 		FallbackUsed              bool
@@ -133,13 +137,14 @@ var allRoles = []string{"primary", "primary_fallback", "fast", "distill", "embed
 
 // Hub manages all OpenAI-compatible & local inference clients, circuit breakers, and GPU concurrency limits.
 type Hub struct {
-	mu       sync.RWMutex
-	cfg      config.ModelsConfig
-	client   *http.Client
-	heavySem chan struct{}
-	fgActive atomic.Int32
-	breakers map[string]*CircuitBreaker
-	embCache *lru.Cache[string, []float32]
+	mu           sync.RWMutex
+	cfg          config.ModelsConfig
+	client       *http.Client
+	proxyClients map[string]*http.Client
+	heavySem     chan struct{}
+	fgActive     atomic.Int32
+	breakers     map[string]*CircuitBreaker
+	embCache     *lru.Cache[string, []float32]
 }
 
 func NewHub(cfg config.ModelsConfig) *Hub {
@@ -150,7 +155,8 @@ func NewHub(cfg config.ModelsConfig) *Hub {
 	embCache, _ := lru.New[string, []float32](defaultEmbedCacheEntries)
 	return &Hub{
 		cfg: cfg, heavySem: make(chan struct{}, max(cfg.Distill.MaxConcurrent, 1)), breakers: breakers, embCache: embCache,
-		client: &http.Client{Transport: &http.Transport{Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second}},
+		client:       &http.Client{Transport: &http.Transport{Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second}},
+		proxyClients: make(map[string]*http.Client),
 	}
 }
 
@@ -193,7 +199,10 @@ func (h *Hub) endpoint(role string) (ep config.ModelEndpointConfig, cb *CircuitB
 		return ep, nil, fmt.Errorf("infer: unknown role %q", role)
 	}
 	if role == "primary_fallback" && ep.Model != "" {
-		ep.BaseURL, ep.APIKey = cmp.Or(strings.TrimSpace(ep.BaseURL), cfg.Primary.BaseURL), cmp.Or(strings.TrimSpace(ep.APIKey), cfg.Primary.APIKey)
+		if strings.TrimSpace(ep.BaseURL) == "" {
+			ep.BaseURL, ep.ProxyURL = cfg.Primary.BaseURL, cmp.Or(strings.TrimSpace(ep.ProxyURL), cfg.Primary.ProxyURL)
+		}
+		ep.APIKey = cmp.Or(strings.TrimSpace(ep.APIKey), cfg.Primary.APIKey)
 		ep.TimeoutSec = cmp.Or(max(ep.TimeoutSec, 0), cfg.Primary.TimeoutSec)
 	} else if role == "fast" && !ep.IsEnabled() {
 		ep = cfg.Primary
@@ -214,7 +223,46 @@ func clampBatch(n int) int {
 	return n
 }
 
+func (h *Hub) httpClientFor(proxyURL string) (*http.Client, error) {
+	p := strings.TrimSpace(proxyURL)
+	if p == "" {
+		return h.client, nil
+	}
+	h.mu.RLock()
+	hc := h.proxyClients[p]
+	h.mu.RUnlock()
+	if hc != nil {
+		return hc, nil
+	}
+	pu, err := url.Parse(p)
+	if err != nil || pu.Host == "" {
+		return nil, fmt.Errorf("infer: invalid proxy_url %q", p)
+	}
+	scheme := strings.ToLower(pu.Scheme)
+	if scheme == "socks5h" {
+		pu.Scheme, scheme = "socks5", "socks5"
+	}
+	if scheme != "http" && scheme != "https" && scheme != "socks5" {
+		return nil, fmt.Errorf("infer: unsupported proxy_url scheme %q", pu.Scheme)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if hc = h.proxyClients[p]; hc != nil {
+		return hc, nil
+	}
+	hc = &http.Client{Transport: &http.Transport{
+		Proxy: http.ProxyURL(pu), ForceAttemptHTTP2: true, MaxIdleConns: 32, MaxIdleConnsPerHost: 16,
+		IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
+	}}
+	h.proxyClients[p] = hc
+	return hc, nil
+}
+
 func (h *Hub) doHTTP(ctx context.Context, ep config.ModelEndpointConfig, method, path, contentType string, body io.Reader, timeout time.Duration, maxRespBytes int64) (int, []byte, error) {
+	hc, err := h.httpClientFor(ep.ProxyURL)
+	if err != nil {
+		return 0, nil, err
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, strings.TrimRight(ep.BaseURL, "/")+path, body)
@@ -227,7 +275,7 @@ func (h *Hub) doHTTP(ctx context.Context, ep config.ModelEndpointConfig, method,
 	if ep.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+ep.APIKey)
 	}
-	resp, err := h.client.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -344,14 +392,16 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 	if tt := strings.TrimSpace(ep.ThinkingType); req.Thinking == nil && tt != "" {
 		req.Thinking = map[string]any{"type": tt}
 	}
+	normalizeChatRequest(ep, &req)
 
 	type wireResp struct {
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
-				Content          string     `json:"content"`
-				ReasoningContent string     `json:"reasoning_content"`
-				ToolCalls        []ToolCall `json:"tool_calls"`
+				Content          string          `json:"content"`
+				ReasoningContent string          `json:"reasoning_content"`
+				ExtraContent     json.RawMessage `json:"extra_content"`
+				ToolCalls        []ToolCall      `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
 		Usage struct {
@@ -402,10 +452,109 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 	cb.Record(nil)
 	ch, u := parsed.Choices[0], parsed.Usage
 	return &ChatResponse{
-		Content: ch.Message.Content, ReasoningContent: ch.Message.ReasoningContent, ToolCalls: ch.Message.ToolCalls,
+		Content: ch.Message.Content, ReasoningContent: ch.Message.ReasoningContent, ExtraContent: ch.Message.ExtraContent, ToolCalls: ch.Message.ToolCalls,
 		FinishReason: ch.FinishReason, ModelUsed: req.Model, LatencyMs: time.Since(start).Milliseconds(),
 		Usage: ChatUsage{u.PromptTokens, cmp.Or(u.PromptTokensDetails.CachedTokens, max(0, u.PromptCacheHitTok)), u.CompletionTokens, u.TotalTokens},
 	}, nil
+}
+
+var geminiSkipThoughtSig = json.RawMessage(`{"google":{"thought_signature":"skip_thought_signature_validator"}}`)
+
+func isGeminiOpenAICompat(baseURL, model string) bool {
+	u := strings.ToLower(strings.TrimSpace(baseURL))
+	m := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(u, "generativelanguage.googleapis.com") ||
+		strings.Contains(u, "aiplatform.googleapis.com") ||
+		strings.HasPrefix(m, "gemini-") ||
+		strings.HasPrefix(m, "google/gemini-")
+}
+
+// normalizeChatRequest adapts provider-specific quirks without mutating caller-owned message slices.
+func normalizeChatRequest(ep config.ModelEndpointConfig, req *ChatRequest) {
+	if isGeminiOpenAICompat(ep.BaseURL, req.Model) {
+		// Gemini's OpenAI compatibility endpoint rejects frequency_penalty and vendor-specific thinking blocks.
+		req.FrequencyPenalty = nil
+		req.Thinking = nil
+		needsSig := false
+		for _, m := range req.Messages {
+			for _, tc := range m.ToolCalls {
+				if len(tc.ExtraContent) == 0 {
+					needsSig = true
+					break
+				}
+			}
+			if needsSig {
+				break
+			}
+		}
+		if needsSig {
+			cloned := slices.Clone(req.Messages)
+			for i := range cloned {
+				if len(cloned[i].ToolCalls) == 0 {
+					continue
+				}
+				var tcs []ToolCall
+				for j, tc := range cloned[i].ToolCalls {
+					if len(tc.ExtraContent) == 0 {
+						if tcs == nil {
+							tcs = slices.Clone(cloned[i].ToolCalls)
+						}
+						tcs[j].ExtraContent = geminiSkipThoughtSig
+					}
+				}
+				if tcs != nil {
+					cloned[i].ToolCalls = tcs
+					cloned[i].PreencodedJSON = nil
+				}
+			}
+			req.Messages = cloned
+		}
+		return
+	}
+	// Strip Gemini-only extra_content when routing historical frames to non-Gemini providers (e.g. fallback).
+	hasExtra := false
+	for _, m := range req.Messages {
+		if len(m.ExtraContent) > 0 {
+			hasExtra = true
+			break
+		}
+		for _, tc := range m.ToolCalls {
+			if len(tc.ExtraContent) > 0 {
+				hasExtra = true
+				break
+			}
+		}
+		if hasExtra {
+			break
+		}
+	}
+	if !hasExtra {
+		return
+	}
+	cloned := slices.Clone(req.Messages)
+	for i := range cloned {
+		changed := len(cloned[i].ExtraContent) > 0
+		if changed {
+			cloned[i].ExtraContent = nil
+		}
+		var tcs []ToolCall
+		for j, tc := range cloned[i].ToolCalls {
+			if len(tc.ExtraContent) > 0 {
+				if tcs == nil {
+					tcs = slices.Clone(cloned[i].ToolCalls)
+				}
+				tcs[j].ExtraContent = nil
+				changed = true
+			}
+		}
+		if tcs != nil {
+			cloned[i].ToolCalls = tcs
+		}
+		if changed {
+			cloned[i].PreencodedJSON = nil
+		}
+	}
+	req.Messages = cloned
 }
 func (h *Hub) yieldForForeground(ctx context.Context) error {
 	for deadline := time.Now().Add(1500 * time.Millisecond); h.fgActive.Load() > 0 && time.Now().Before(deadline); {

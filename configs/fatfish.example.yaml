@@ -20,6 +20,7 @@ transport:
 models:
   primary:
     base_url: "${LLM_BASE_URL}"
+    proxy_url: "" # Optional HTTP/HTTPS/SOCKS5 proxy applied only to this model endpoint
     api_key: "${LLM_API_KEY}"
     model: "glm-5.4"
     multimodal: true

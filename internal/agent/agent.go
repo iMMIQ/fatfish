@@ -216,9 +216,9 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			finalText = strings.TrimSpace(resp.Content)
 			break
 		}
-		// Preserve reasoning_content in live messages and FrozenFrames for 100% KV prefix cache stability.
-		msgs = append(msgs, infer.ChatMessage{Role: "assistant", Content: resp.Content, ReasoningContent: resp.ReasoningContent, ToolCalls: resp.ToolCalls})
-		newFrames = append(newFrames, frame.StoredFramePayload{Role: "assistant", Text: resp.Content, ReasoningContent: resp.ReasoningContent, ToolCalls: resp.ToolCalls})
+		// Preserve reasoning_content and provider extra_content (e.g. Gemini thought_signature) for KV cache & tool roundtrips.
+		msgs = append(msgs, infer.ChatMessage{Role: "assistant", Content: resp.Content, ReasoningContent: resp.ReasoningContent, ExtraContent: resp.ExtraContent, ToolCalls: resp.ToolCalls})
+		newFrames = append(newFrames, frame.StoredFramePayload{Role: "assistant", Text: resp.Content, ReasoningContent: resp.ReasoningContent, ExtraContent: resp.ExtraContent, ToolCalls: resp.ToolCalls})
 
 		usedPrimeSearch = usedPrimeSearch || slices.ContainsFunc(resp.ToolCalls, func(c infer.ToolCall) bool { return isPrimeSearch(c.Function.Name) })
 		results := make([]tool.ToolResult, len(resp.ToolCalls))
