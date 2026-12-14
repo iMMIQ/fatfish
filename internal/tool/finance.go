@@ -548,12 +548,20 @@ func (t *QuoteTool) fetchOne(ctx context.Context, raw, period string, days int, 
 			}
 			return nil, qErr
 		}
-		if withKlines && len(sn.Candles) == 0 {
+		if withKlines && klineNeedsFallback(sn.Candles, days) {
 			if strings.HasPrefix(sym, "us") && strings.Contains(sn.Code, ".") && !strings.HasPrefix(sym, "us.") && "us"+sn.Code != sym {
-				sn.Candles = t.fetchTencentKlines(ctx, "us"+sn.Code, period, days)
+				if alt := t.fetchTencentKlines(ctx, "us"+sn.Code, period, days); len(alt) > len(sn.Candles) {
+					sn.Candles = alt
+				}
 			}
-			if len(sn.Candles) == 0 && secid != "" {
-				sn.Candles = t.fetchEastmoneyKlines(ctx, secid, period, days)
+			if klineNeedsFallback(sn.Candles, days) && secid != "" {
+				if alt := t.fetchEastmoneyKlines(ctx, secid, period, days); len(alt) > len(sn.Candles) {
+					sn.Candles = alt
+				} else if strings.HasPrefix(secid, "105.") {
+					if alt2 := t.fetchEastmoneyKlines(ctx, "106."+secid[4:], period, days); len(alt2) > len(sn.Candles) {
+						sn.Candles = alt2
+					}
+				}
 			}
 		}
 		return sn, nil
@@ -612,14 +620,14 @@ func parseTencentQuoteDetail(raw, sym string) *quoteSnapshot {
 		sn.Market, sn.Volume = "cn", volStr("手")
 		sn.Turnover = pick(amt >= 1e4, formatCNScale(amt*1e4, "", "元"), pick(amt > 0, fmt.Sprintf("%.0f万元", amt), ""))
 		sn.TurnoverRate, sn.PB = withAffix(field(38), "", "%"), cleanNonZero(field(46))
-		sn.FloatMktCap, sn.TotalMktCap, sn.ExtraNote = withAffix(field(44), "", "亿"), withAffix(field(45), "", "亿"), withAffix(field(49), "量比=", "")
+		sn.FloatMktCap, sn.TotalMktCap, sn.ExtraNote = formatMktCapYi(field(44), "", ""), formatMktCapYi(field(45), "", ""), withAffix(field(49), "量比=", "")
 	case "100":
 		sn.Market, sn.Volume, sn.Turnover = "hk", volStr("股"), formatCNScale(amt, "", "港元")
-		sn.FloatMktCap, sn.TotalMktCap = withAffix(field(44), "", "亿HKD"), withAffix(field(45), "", "亿HKD")
+		sn.FloatMktCap, sn.TotalMktCap = formatMktCapYi(field(44), "", "HKD"), formatMktCapYi(field(45), "", "HKD")
 	case "200":
 		isIdx := strings.HasPrefix(sym, "us.") || strings.HasPrefix(sn.Code, ".")
 		sn.Market, sn.Volume, sn.Turnover = "us", volStr(pick(isIdx, "", "股")), pick(isIdx, "", formatCNScale(amt, "$", ""))
-		sn.TurnoverRate, sn.TotalMktCap = withAffix(field(38), "", "%"), withAffix(field(45), "$", "亿")
+		sn.TurnoverRate, sn.TotalMktCap = withAffix(field(38), "", "%"), formatMktCapYi(field(45), "$", "")
 	}
 	sn.Status = inferMarketStatusLabel(sn.Market, time.Now())
 	return sn
@@ -704,7 +712,7 @@ func parseEastmoneyQuote(raw []byte, displaySym string) (*quoteSnapshot, error) 
 		Price: price, High: gf(d, "f44"), Low: gf(d, "f45"), Open: gf(d, "f46"), PrevClose: prev,
 		Change: gf(d, "f169"), ChangePct: gf(d, "f170"), Volume: pick(gf(d, "f47") > 0, formatCompactVol(gf(d, "f47")), ""),
 		Turnover: formatCNScale(gf(d, "f48"), "", ""), PE: fv("f162", "%.2f", 1, true), PB: fv("f167", "%.2f", 1, true),
-		TurnoverRate: fv("f168", "%.2f%%", 1, false), TotalMktCap: fv("f116", "%.1f亿", 1e8, false),
+		TurnoverRate: fv("f168", "%.2f%%", 1, false), TotalMktCap: formatCNScale(gf(d, "f116"), "", ""),
 		Timestamp: now.Format("2006-01-02 15:04"), Status: inferMarketStatusLabel(mkt, now),
 	}, nil
 }
@@ -1206,12 +1214,44 @@ func quotedSlice(raw string) string {
 	return ""
 }
 func formatCNScale(v float64, prefix, suffix string) string {
-	if v >= 1e8 {
+	if v >= 1e12 {
+		return fmt.Sprintf("%s%.2f万亿%s", prefix, v/1e12, suffix)
+	} else if v >= 1e8 {
 		return fmt.Sprintf("%s%.2f亿%s", prefix, v/1e8, suffix)
 	} else if v >= 1e4 {
 		return fmt.Sprintf("%s%.1f万%s", prefix, v/1e4, suffix)
 	}
 	return ""
+}
+func formatMktCapYi(raw, prefix, suffix string) string {
+	clean := cleanNonZero(raw)
+	if clean == "" {
+		return ""
+	}
+	v := parseFloatSafe(clean)
+	if v <= 0 {
+		return ""
+	}
+	if v >= 1e4 {
+		return fmt.Sprintf("%s%.2f万亿%s", prefix, v/1e4, suffix)
+	}
+	return fmt.Sprintf("%s%s亿%s", prefix, strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.1f", v), "0"), "."), suffix)
+}
+func klineNeedsFallback(cds []Candle, wantDays int) bool {
+	if len(cds) == 0 {
+		return true
+	}
+	if wantDays >= 5 && len(cds) < min(wantDays, 5) {
+		return true
+	}
+	if len(cds) >= 2 {
+		t0, e0 := time.Parse("2006-01-02", cds[len(cds)-2].Label)
+		t1, e1 := time.Parse("2006-01-02", cds[len(cds)-1].Label)
+		if e0 == nil && e1 == nil && t1.Sub(t0) > 180*24*time.Hour {
+			return true
+		}
+	}
+	return false
 }
 func inferMarketStatusLabel(market string, now time.Time) string {
 	if s, ok := fixedMarketStatus[market]; ok {

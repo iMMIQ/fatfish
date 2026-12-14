@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"strings"
 	"testing"
 	"time"
 
@@ -335,5 +336,37 @@ func TestKVCacheMultiImageTrimAndCalibratorNoCompounding(t *testing.T) {
 	}, time.UTC, nil, "trig", 1, 10)
 	if len(turnP.Images) != 1 || turnP.Images[0].MediaID != "m_r2" {
 		t.Fatalf("expected newest recent background image m_r2, got %+v", turnP.Images)
+	}
+
+	// Visual cue ("评价一下照片") from same sender must recover photos sent 17m ago (up to 3 images).
+	turnVis := FormatUserTurnWithLimits([]model.Message{
+		{
+			ChannelID: ch, PlatformMsgID: "p1", SenderID: "u1", SenderName: "A",
+			Parts:     []model.Part{{Kind: model.PartImage, MediaID: "m_p1", SHA256: "sha_p1", MimeType: "image/jpeg"}},
+			CreatedAt: tNow.Add(-17 * time.Minute),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "p2", SenderID: "u1", SenderName: "A",
+			Parts:     []model.Part{{Kind: model.PartImage, MediaID: "m_p2", SHA256: "sha_p2", MimeType: "image/jpeg"}},
+			CreatedAt: tNow.Add(-17 * time.Minute),
+		},
+		{
+			ChannelID: ch, PlatformMsgID: "trig_vis", SenderID: "u1", SenderName: "A", MentionedBot: true,
+			Parts:     []model.Part{{Kind: model.PartText, Text: "评价一下照片"}},
+			CreatedAt: tNow,
+		},
+	}, time.UTC, nil, "trig_vis", 1, 10)
+	if len(turnVis.Images) != 2 {
+		t.Fatalf("expected both 17m-old same-sender photos attached on visual cue, got %+v", turnVis.Images)
+	}
+
+	// Line-boundary snapshot truncation must drop whole lines rather than chopping mid-entry.
+	lines := strings.Join([]string{
+		"- Alice(10001): 熟人常客 | 互动风格: 直率吐槽 | 梗: 一条完整成员信息",
+		"- Bob(10002): 活跃群友 | 互动风格: 温和冷静 | 梗: 第二条会被整行丢弃而不是半截截断",
+	}, "\n")
+	clipped := truncateLinesToTokens(lines, 35)
+	if strings.Contains(clipped, "Bob") || strings.HasSuffix(clipped, "...") {
+		t.Fatalf("expected clean line-boundary drop without mid-entry ellipsis, got %q", clipped)
 	}
 }

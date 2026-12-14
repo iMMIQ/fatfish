@@ -34,6 +34,9 @@ var (
 	leakedShortTranscriptLineRe = regexp.MustCompile(`^\s*\[\d{1,2}:\d{2}\]\s+([^\s:：\n]{1,18})\s*[:：]\s*(.*)$`)
 	leakedSyntheticEventRe      = regexp.MustCompile(`^\[(戳了[^\]]*|戳一戳|撤回了[^\]]*|图片[^\]]*|语音[^\]]*|卡片[^\]]*|文件[^\]]*|合并转发[^\]]*)\]$`)
 	leakedBracketMentionRe      = regexp.MustCompile(`^\s*\[@[^\]\n]{1,40}\]\s*`)
+	leakedQuoteClosedRe         = regexp.MustCompile(`^\s*\[引用\s*[:：][^\]\n]{1,220}\]\s*`)
+	leakedQuoteUnclosedRe       = regexp.MustCompile(`^\s*\[引用\s*[:：][^:：\n]{1,40}(?:\(你自己)?[:：]\s*`)
+	leakedPseudoToolTagRe       = regexp.MustCompile(`(?i)\[\[\s*[a-z_][a-z0-9_]*\s*[:：][^\]\n]{0,120}\]\]`)
 	leakedMetaSkipLineRe        = regexp.MustCompile(`^(?:不是|没|没有)(?:点名|叫|艾特|@)我[，,\s]*(?:不插话|不插嘴|跳过|闭嘴|先潜水|不回复)[。！!]*$`)
 	emptyBracketOnlyRe          = regexp.MustCompile(`^[\[\]【】\(\)\s]+$`)
 
@@ -135,7 +138,15 @@ func SanitizeReplyMarkdown(text string) string {
 				}
 				ln = rest
 			}
-			if ln = leakedBracketMentionRe.ReplaceAllString(ln, ""); leakedMetaSkipLineRe.MatchString(strings.TrimSpace(ln)) {
+			origEmpty := strings.TrimSpace(ln) == ""
+			ln = leakedBracketMentionRe.ReplaceAllString(ln, "")
+			if leakedQuoteClosedRe.MatchString(ln) {
+				ln = leakedQuoteClosedRe.ReplaceAllString(ln, "")
+			} else if leakedQuoteUnclosedRe.MatchString(ln) {
+				ln = leakedQuoteUnclosedRe.ReplaceAllString(ln, "")
+			}
+			ln = leakedPseudoToolTagRe.ReplaceAllString(ln, "")
+			if tr := strings.TrimSpace(ln); (!origEmpty && tr == "") || leakedSyntheticEventRe.MatchString(tr) || leakedMetaSkipLineRe.MatchString(tr) {
 				continue
 			}
 			if m := mdHeadingLineRe.FindStringSubmatch(ln); len(m) == 2 {

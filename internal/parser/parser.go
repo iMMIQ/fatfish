@@ -153,7 +153,29 @@ func cloneResult(r *Result) *Result {
 	return &cp
 }
 
-var groupAuthorPfx = map[string]string{"bilibili": "UP: ", "weixin": "公众号: "}
+var (
+	groupAuthorPfx = map[string]string{"bilibili": "UP: ", "weixin": "公众号: "}
+	previewMDHead  = regexp.MustCompile(`(?m)^\s*#{1,6}\s+`)
+	previewMDQuote = regexp.MustCompile(`(?m)^\s*>\s*`)
+	previewMDBold  = regexp.MustCompile(`\*\*([^*\n]+?)\*\*`)
+	previewMDCode  = regexp.MustCompile("`([^`\n]+?)`")
+)
+
+func cleanPreviewMarkdown(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = previewMDHead.ReplaceAllString(s, "")
+	s = previewMDQuote.ReplaceAllString(s, "")
+	s = previewMDBold.ReplaceAllString(s, "$1")
+	s = previewMDCode.ReplaceAllString(s, "$1")
+	// Also collapse inline "# Heading" / "## Heading" / "> Quote" that extractors flattened onto one line.
+	s = strings.ReplaceAll(s, " ## ", " · ")
+	s = strings.ReplaceAll(s, " ### ", " · ")
+	s = strings.ReplaceAll(s, " > ", " · ")
+	return strings.TrimSpace(s)
+}
 
 // CompactForContext formats a bounded plain-text summary for L0 persistence, FTS5, and LLM context.
 func (r *Result) CompactForContext(maxRunes int) string {
@@ -192,7 +214,11 @@ func (r *Result) FormatForGroupText() string {
 	head := strings.TrimSpace(tag + " " + util.ClipRunes(r.Title, 90))
 	meta := joinNonEmpty(" | ", prefixed(groupAuthorPfx[r.Platform], r.Author), r.Stats, pick(r.Platform == "github", "", r.PublishedAt))
 	if r.Platform != "bilibili" {
-		return joinNonEmpty("\n", head, meta, util.ClipRunes(r.Summary, 200))
+		sum := r.Summary
+		if r.Platform == "github" || r.Platform == "huggingface" {
+			sum = cleanPreviewMarkdown(sum)
+		}
+		return joinNonEmpty("\n", head, meta, util.ClipRunes(sum, 200))
 	}
 	out := joinNonEmpty("\n", head, meta, prefixed("提示: ", util.ClipRunes(r.ArgueMsg, 120)),
 		cmp.Or(prefixed("要点: ", util.ClipRunes(r.AISummary, 200)), util.ClipRunes(r.Summary, 200)))

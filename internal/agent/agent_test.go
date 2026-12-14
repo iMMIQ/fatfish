@@ -972,3 +972,24 @@ func TestWebReaderFallbackAndPerHostErrorCircuit(t *testing.T) {
 		t.Fatalf("expected 3rd call to bad.example.com to short-circuit after 2 failures, got calls=%d text=%q", failCalls.Load(), out.Text)
 	}
 }
+
+func TestSkipChinesePseudoTagAndCyrillicGuard(t *testing.T) {
+	if clean, skipped := ExtractSkipMarker("[跳过]"); !skipped || clean != "" {
+		t.Fatalf("expected [跳过] to parse as skipped, got clean=%q skipped=%v", clean, skipped)
+	}
+	if clean, skipped := ExtractSkipMarker("[[跳过]]"); !skipped || clean != "" {
+		t.Fatalf("expected [[跳过]] to parse as skipped, got clean=%q skipped=%v", clean, skipped)
+	}
+	if got := stripBracketResidue(leakedPseudoTagRe.ReplaceAllString("[[send_media: m_0014]]", "")); got != "" {
+		t.Fatalf("expected leaked pseudo tag to strip cleanly, got %q", got)
+	}
+	if !hasStrayCyrillic("这价位给的芯片要 конкретно看SKU，别盲买", "为什么不买华为") {
+		t.Fatalf("expected stray Cyrillic token in Chinese reply to be detected")
+	}
+	if hasStrayCyrillic("Привет 世界，这是一句俄语翻译", "帮我翻译 Привет") {
+		t.Fatalf("should NOT flag Cyrillic when user input contains Cyrillic")
+	}
+	if hasStrayCyrillic("正常中文回复没问题", "为什么不买华为") {
+		t.Fatalf("should NOT flag normal Chinese reply")
+	}
+}

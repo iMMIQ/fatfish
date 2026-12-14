@@ -238,3 +238,35 @@ func TestGateIOAndBinanceCryptoParsers(t *testing.T) {
 		t.Fatalf("unexpected Gate.io OHLCV mapping: %+v", c)
 	}
 }
+
+func TestTrillionMarketCapAndKlineFallback(t *testing.T) {
+	// Trillion-dollar US stock must format as 万亿 instead of raw 5-decimal 亿 (avoids 10x LLM misreads).
+	rawNVDA := `v_usNVDA="200~英伟达~NVDA.OQ~127.53~125.57~125.35~270000000~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~2026-12-11 16:00:02~1.96~1.56~128.92~123.88~0~0~34705000000~1.14~13.70~0~0~0~0~0~30607.20000~0~0~242.98~123.88";`
+	nvda := parseTencentQuoteDetail(rawNVDA, "usNVDA")
+	if nvda == nil || nvda.TotalMktCap != "$3.06万亿" {
+		t.Fatalf("expected NVDA TotalMktCap=$3.06万亿, got %+v", nvda)
+	}
+	if got := formatMktCapYi("6282.5000", "", ""); got != "6282.5亿" {
+		t.Fatalf("expected 6282.5亿, got %q", got)
+	}
+	if got := formatCNScale(3.06072e12, "$", ""); got != "$3.06万亿" {
+		t.Fatalf("expected $3.06万亿, got %q", got)
+	}
+
+	// Tencent bare usNVDA returns 2 stale bars spanning 15 years — must trigger kline fallback.
+	stale := []Candle{
+		{Label: "2011-06-02", Open: 19.02, Close: 19.02},
+		{Label: "2026-12-11", Open: 125.35, Close: 127.53},
+	}
+	if !klineNeedsFallback(stale, 20) {
+		t.Fatalf("expected klineNeedsFallback=true for 2 stale bars")
+	}
+	okBars := []Candle{
+		{Label: "2026-12-07", Close: 120}, {Label: "2026-12-08", Close: 122},
+		{Label: "2026-12-09", Close: 124}, {Label: "2026-12-10", Close: 125},
+		{Label: "2026-12-11", Close: 127},
+	}
+	if klineNeedsFallback(okBars, 20) {
+		t.Fatalf("expected klineNeedsFallback=false for 5 contiguous recent bars")
+	}
+}

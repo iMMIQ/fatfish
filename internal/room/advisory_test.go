@@ -2,6 +2,7 @@ package room
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -417,5 +418,40 @@ policy:
 	b3Prefix, _ := json.Marshal(r3.Messages[:len(r2.Messages)])
 	if string(b2Full) != string(b3Prefix) {
 		t.Fatalf("KV prefix diverged after advisory turn!\n2: %s\n3: %s", b2Full, b3Prefix)
+	}
+}
+
+func TestSanitizeLeakedMarkersAndRoomGuards(t *testing.T) {
+	// Standalone fake poke line must be dropped while keeping real text.
+	if got := SanitizeReplyMarkdown("[戳了你]\n\n凌晨四点半还戳我 没睡？"); got != "凌晨四点半还戳我 没睡？" {
+		t.Fatalf("expected standalone [戳了你] dropped, got %q", got)
+	}
+	// Closed & unclosed [引用: ...] echoes must be stripped without dropping following content.
+	if got := SanitizeReplyMarkdown("[引用: 大肥鱼(你自己): 忙着呢] 我人云亦云？"); got != "我人云亦云？" {
+		t.Fatalf("expected closed quote echo stripped, got %q", got)
+	}
+	if got := SanitizeReplyMarkdown("[引用: 大肥鱼(你自己： 44%还得撑好几小时"); got != "44%还得撑好几小时" {
+		t.Fatalf("expected unclosed quote echo stripped, got %q", got)
+	}
+	// Paragraph blank lines must stay intact.
+	if got := SanitizeReplyMarkdown("第一段\n\n第二段"); got != "第一段\n\n第二段" {
+		t.Fatalf("expected paragraph blank line preserved, got %q", got)
+	}
+	// Kicked-from-group error detection.
+	if !isRemovedFromGroupErr(errors.New(`transport: EventRet: {"result": 110, "errMsg": "发送失败，你已被移出该群，请重新加群。"}`)) {
+		t.Fatalf("expected result 110 removed-from-group error to be detected")
+	}
+	// Plus-one vulgar filter & explicit skip allowance.
+	if !isUnsafePlusOnePhrase("我还是玩自己长在前面的尾巴吧") {
+		t.Fatalf("expected vulgar plus-one phrase to be blocked")
+	}
+	if isUnsafePlusOnePhrase("恭喜你发现了infra的本质") {
+		t.Fatalf("normal tech joke should be allowed in plus-one")
+	}
+	if !allowGracefulSkipOnExplicit(model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "睡吧睡吧我亲爱的宝贝"}}}) {
+		t.Fatalf("expected goodbye message to allow graceful skip")
+	}
+	if allowGracefulSkipOnExplicit(model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "去掉新加坡营收还剩多少？"}}}) {
+		t.Fatalf("real question must NOT allow graceful skip on explicit mention")
 	}
 }

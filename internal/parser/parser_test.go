@@ -334,4 +334,14 @@ func TestExtractWeixinImagesTwitterArticleAndGenericClean(t *testing.T) {
 	if genRes.CoverURL != "https://img.example.com/news_cover.jpg" || len(genRes.Images) != 1 {
 		t.Fatalf("expected cover + 1 article image, got cover=%q imgs=%+v", genRes.CoverURL, genRes.Images)
 	}
+
+	// 4. GitHub/HuggingFace group preview strips raw Markdown headings/quotes/bold/backticks
+	gh := &Result{
+		Platform: "github", Title: "demo/repo Release v1.0", Author: "demo", Stats: "Tag v1.0",
+		Summary: "## Release 1.0 > Requirements: **Android 9+** (`arm64-v8a`)",
+	}
+	ghTxt := gh.FormatForGroupText()
+	if strings.Contains(ghTxt, "##") || strings.Contains(ghTxt, "**") || strings.Contains(ghTxt, "`") || strings.Contains(ghTxt, " > ") {
+		t.Fatalf("expected cleaned markdown in github preview, got %q", ghTxt)
+	}
 }

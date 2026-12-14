@@ -145,18 +145,23 @@ func (b *Builder) BuildPinnedSnapshot(in SnapshotInput) string {
 			sections = append(sections, "["+title+"]\n"+sec)
 		}
 	}
+	addLines := func(title, body string, budget int) {
+		if sec := truncateLinesToTokens(body, budget); sec != "" {
+			sections = append(sections, "["+title+"]\n"+sec)
+		}
+	}
 	add("Session Time", strings.TrimSpace(in.SessionTime), 0)
 	add("Your Identity", strings.TrimSpace(in.BotIdentity), 0)
-	add("Channel Lore", joinLines(in.Lore, func(l model.LoreEntry) string { return "- " + l.Term + ": " + l.Meaning }), cfg.PinnedSnapshotBudgets.Lore)
-	add("Pinned Notes", joinLines(in.PinnedNotes, func(n model.Note) string { return "- " + n.Key + ": " + n.Content }), cfg.PinnedSnapshotBudgets.Notes)
-	add("Recent Channel Highlights", strings.Join(in.RecentHighlights, "\n"), cmp.Or(max(cfg.PinnedSnapshotBudgets.Highlights, 0), 220))
+	addLines("Channel Lore", joinLines(in.Lore, func(l model.LoreEntry) string { return "- " + l.Term + ": " + l.Meaning }), cfg.PinnedSnapshotBudgets.Lore)
+	addLines("Pinned Notes", joinLines(in.PinnedNotes, func(n model.Note) string { return "- " + n.Key + ": " + n.Content }), cfg.PinnedSnapshotBudgets.Notes)
+	addLines("Recent Channel Highlights", strings.Join(in.RecentHighlights, "\n"), cmp.Or(max(cfg.PinnedSnapshotBudgets.Highlights, 0), 220))
 	if s := strings.TrimSpace(in.PreviousSummary); s != "" {
 		add("Previous Segment Summary", s, min(250, cmp.Or(max(cfg.SummaryTokenBudget/2, 0), 250)))
 	}
 	if len(in.MemberCards) > 0 {
 		sorted := slices.Clone(in.MemberCards)
 		slices.Sort(sorted)
-		add("Active Members", strings.Join(sorted, "\n"), cfg.PinnedSnapshotBudgets.Profiles)
+		addLines("Active Members", strings.Join(sorted, "\n"), cfg.PinnedSnapshotBudgets.Profiles)
 	}
 	add("Current Journey", strings.TrimSpace(in.TravelStatus), cmp.Or(max(cfg.PinnedSnapshotBudgets.Travel, 0), 200))
 	return "[Channel Memory Snapshot]\n" + cmp.Or(strings.Join(sections, "\n\n"), "(empty)")
@@ -365,13 +370,23 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 		trigIdx = len(msgs) - 1
 	}
 	var trigTime time.Time
-	if trigIdx >= 0 {
-		trigTime = msgs[trigIdx].CreatedAt
+	var trigHasOwnVisual, explicitTextOnly, visualCue bool
+	var trigSenderID string
+	if trigIdx >= 0 && trigIdx < len(msgs) {
+		tm := msgs[trigIdx]
+		trigTime = tm.CreatedAt
+		trigSenderID, trigHasOwnVisual = tm.SenderID, hasOwnVisual(tm)
+		visualCue = !trigHasOwnVisual && mentionsVisualCue(tm.TextOnly())
+		explicitTextOnly = !trigHasOwnVisual && (tm.MentionedBot || tm.RepliedToBot || tm.ReplyToMsgID != "") && !visualCue
 	}
 	if len(msgs) > 1 && trigIdx > 0 && !trigTime.IsZero() {
 		filtered, newTrigIdx := make([]model.Message, 0, len(msgs)), -1
 		for i, m := range msgs {
-			if i >= trigIdx || isExplicitTrig(m) || m.CreatedAt.IsZero() || trigTime.Sub(m.CreatedAt) <= 15*time.Minute {
+			bgLimit := 15 * time.Minute
+			if visualCue && trigSenderID != "" && m.SenderID == trigSenderID && hasOwnVisual(m) {
+				bgLimit = 30 * time.Minute
+			}
+			if i >= trigIdx || isExplicitTrig(m) || m.CreatedAt.IsZero() || trigTime.Sub(m.CreatedAt) <= bgLimit {
 				if i == trigIdx {
 					newTrigIdx = len(filtered)
 				}
@@ -381,28 +396,36 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 		msgs, trigIdx = filtered, newTrigIdx
 	}
 	isTriggerAt := func(i int) bool { return i == trigIdx || isExplicitTrig(msgs[i]) }
-	var trigHasOwnVisual, explicitTextOnly bool
-	var trigSenderID string
-	if trigIdx >= 0 && trigIdx < len(msgs) {
-		tm := msgs[trigIdx]
-		trigSenderID, trigHasOwnVisual = tm.SenderID, hasOwnVisual(tm)
-		explicitTextOnly = !trigHasOwnVisual && (tm.MentionedBot || tm.RepliedToBot || tm.ReplyToMsgID != "") && !mentionsVisualCue(tm.TextOnly())
-	}
 	type imgSlot struct{ msgIdx, partIdx int }
 	selectedBg := make(map[imgSlot]bool)
 	if maxBgImgs > 0 && !trigHasOwnVisual {
-		ageLimit := 5 * time.Minute
-		if explicitTextOnly {
-			ageLimit = 2 * time.Minute
+		bgLimit := maxBgImgs
+		if visualCue {
+			bgLimit = max(maxBgImgs, 3)
+			if maxTotalImgs > 0 {
+				bgLimit = min(bgLimit, maxTotalImgs)
+			}
 		}
-		for i := len(msgs) - 1; i >= 0 && len(selectedBg) < maxBgImgs; i-- {
+		for i := len(msgs) - 1; i >= 0 && len(selectedBg) < bgLimit; i-- {
 			m := msgs[i]
 			if isTriggerAt(i) || m.SenderRole == "ignored_bot" ||
-				(explicitTextOnly && (trigSenderID == "" || m.SenderID != trigSenderID)) ||
-				(!trigTime.IsZero() && !m.CreatedAt.IsZero() && trigTime.Sub(m.CreatedAt) > ageLimit) {
+				(explicitTextOnly && (trigSenderID == "" || m.SenderID != trigSenderID)) {
 				continue
 			}
-			for j := len(m.Parts) - 1; j >= 0 && len(selectedBg) < maxBgImgs; j-- {
+			ageLimit := 5 * time.Minute
+			if explicitTextOnly {
+				ageLimit = 2 * time.Minute
+			} else if visualCue {
+				if trigSenderID != "" && m.SenderID == trigSenderID {
+					ageLimit = 30 * time.Minute
+				} else {
+					ageLimit = 15 * time.Minute
+				}
+			}
+			if !trigTime.IsZero() && !m.CreatedAt.IsZero() && trigTime.Sub(m.CreatedAt) > ageLimit {
+				continue
+			}
+			for j := len(m.Parts) - 1; j >= 0 && len(selectedBg) < bgLimit; j-- {
 				if p := m.Parts[j]; p.Kind == model.PartImage && p.SHA256 != "" && p.MimeType != "" {
 					selectedBg[imgSlot{i, j}] = true
 				}
@@ -709,4 +732,29 @@ func truncateToTokens(s string, maxTokens int) string {
 		}
 	}
 	return s
+}
+func truncateLinesToTokens(s string, maxTokens int) string {
+	s = strings.TrimSpace(s)
+	if maxTokens <= 0 || s == "" || EstimateTextTokens(s) <= maxTokens {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	var kept []string
+	used := 0
+	for _, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		lt := EstimateTextTokens(ln) + 1
+		if used+lt > maxTokens {
+			if len(kept) == 0 {
+				return truncateToTokens(ln, maxTokens)
+			}
+			break
+		}
+		kept = append(kept, ln)
+		used += lt
+	}
+	return strings.Join(kept, "\n")
 }

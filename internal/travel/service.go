@@ -51,6 +51,7 @@ type (
 		guideLookup                              CityGuideLookup
 		dispatcher                               Dispatcher
 		chanFilter                               ChannelFilter
+		proactiveStagger                         time.Duration // optional override for tests; 0 uses default 15..35s stagger
 		cachedState                              atomic.Pointer[model.TravelState] // lock-free clock state for Room PolicyEnv
 	}
 	statusView struct {
@@ -983,11 +984,33 @@ func (s *Service) maybeDispatchProactive(ctx context.Context, st *model.TravelSt
 		basePrompt = fmt.Sprintf("你刚乘坐%s落地 %s·%s%s（当地天气：%s）。按群友平时随口冒泡的语气发 1~2 条很短的话（比如吐槽航班/天气/刚出机场的体感，像真人发群消息，绝不要写“大家好我到了XX”之类的导游腔）；若觉得此刻不适合打扰群里可直接输出 [[skip]]。",
 			transportModeZH(st.TransportMode), city.CountryZH, city.NameZH, areaHint, emptyOr(st.WeatherSummary, "未知"))
 	}
+	events := make([]model.SystemTriggerEvent, 0, len(targets))
 	for _, ch := range targets {
-		disp.DispatchSystem(model.SystemTriggerEvent{
+		events = append(events, model.SystemTriggerEvent{
 			ChannelID: ch, Kind: "travel", CreatorID: "travel", CreatedAt: now,
 			Prompt: basePrompt + s.channelHint(ctx, ch, city.ID, true),
 		})
+	}
+	if len(events) == 1 || s.proactiveStagger < 0 {
+		for _, ev := range events {
+			disp.DispatchSystem(ev)
+		}
+	} else {
+		// Stagger multi-channel arrival broadcasts to avoid concurrent LLM 429 bursts.
+		disp.DispatchSystem(events[0])
+		baseDelay := s.proactiveStagger
+		if baseDelay == 0 {
+			baseDelay = 15 * time.Second
+		}
+		rest := events[1:]
+		go func() {
+			for _, ev := range rest {
+				jitter := time.Duration(rand.IntN(int(max(baseDelay, time.Millisecond))))
+				t := time.NewTimer(baseDelay + jitter)
+				<-t.C
+				disp.DispatchSystem(ev)
+			}
+		}()
 	}
 	st.LastProactiveAt = now
 	return true, false
@@ -1021,7 +1044,7 @@ func (s *Service) resolveProactiveChannels(ctx context.Context, configured []str
 			if lastHuman, ok, lerr := s.store.LatestHumanMessageTime(ctx, c.ChannelID); lerr == nil && ok {
 				lastActive = lastHuman
 			}
-			if !lastActive.IsZero() && refNow.Sub(lastActive) > 14*24*time.Hour {
+			if !lastActive.IsZero() && refNow.Sub(lastActive) > 48*time.Hour {
 				continue
 			}
 		}

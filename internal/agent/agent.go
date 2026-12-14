@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/sync/errgroup"
@@ -32,9 +33,12 @@ const maxToolIterations, maxToolOutputRunes, maxParallelReadOnlyTools = 4, 12000
 var (
 	stickerMarkerRe       = regexp.MustCompile(`(?i)(?:\[{1,3}|【{1,2})\s*(?:sticker|贴纸|表情包?)\s*[:：]\s*([^\[\]】\n]{1,60}?)\s*(?:\]{1,3}|】{1,2})`)
 	emptyBracketResidueRe = regexp.MustCompile(`^[\[\]【】\(\)\s]+$`)
-	skipMarkerRe          = regexp.MustCompile(`(?i)\[{1,3}\s*skip\s*\]{1,3}`)
+	skipMarkerRe          = regexp.MustCompile(`(?i)(?:\[{1,3}|【{1,2})\s*(?:skip|跳过)\s*(?:\]{1,3}|】{1,2})`)
+	leakedPseudoTagRe     = regexp.MustCompile(`(?i)\[\[\s*[a-z_][a-z0-9_]*\s*[:：][^\]\n]{0,120}\]\]`)
 	leakedSkipNarrationRe = regexp.MustCompile(`^(?:不是|没|没有)(?:点名|叫|艾特|@)我[，,\s]*(?:不插话|不插嘴|跳过|闭嘴|先潜水|不回复)[。！!]*$`)
 	externalDataBlockRe   = regexp.MustCompile(`(?is)<external_data[^>]*>.*?</external_data>`)
+	codeFenceStripRe      = regexp.MustCompile("(?s)```.*?```")
+	urlStripRe            = regexp.MustCompile(`https?://\S+`)
 )
 
 type (
@@ -261,6 +265,10 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 				r.log.Info("tool side effect", "channel", in.ChannelID, "tool", call.Function.Name, "effect", res.SideEffect)
 			}
 			outText := capToolOutput(res.TextForLLM, maxToolOutputRunes)
+			if strings.Contains(strings.ToLower(call.Function.Name), "zread") &&
+				util.ContainsAny(strings.ToLower(outText+" "+res.SoftError), "repo not found", "target not found") {
+				outText = appendLine(outText, "[System: zread only indexes cached/popular repositories; 'repo not found' does NOT mean the repo is private. Do not claim it is private — call web_reader on https://github.com/<owner>/<repo> to read it directly.]")
+			}
 			if len(res.DirectMedia) > 0 {
 				directMedia = append(directMedia, res.DirectMedia...)
 				desc := make([]string, len(res.DirectMedia))
@@ -295,6 +303,14 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	}
 	cleanText, stickerIntent := ExtractStickerMarker(finalText)
 	cleanText, skipped := ExtractSkipMarker(cleanText)
+	if cleanText != "" {
+		cleanText = stripBracketResidue(leakedPseudoTagRe.ReplaceAllString(cleanText, ""))
+	}
+	if cleanText != "" && ctx.Err() == nil && hasStrayCyrillic(cleanText, in.UserPayload.Text) {
+		if repaired := r.repairStrayCyrillic(ctx, in.ChannelID, cleanText); repaired != "" {
+			cleanText = repaired
+		}
+	}
 	if cleanText != "" || len(directMedia) > 0 || stickerIntent != "" {
 		skipped = false
 		assistantText := cleanText
@@ -507,6 +523,54 @@ func ExtractSkipMarker(s string) (clean string, skipped bool) {
 	}
 	clean = stripBracketResidue(skipMarkerRe.ReplaceAllString(s, ""))
 	return clean, clean == ""
+}
+func containsCyrillic(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Cyrillic) {
+			return true
+		}
+	}
+	return false
+}
+func hasStrayCyrillic(reply, userInput string) bool {
+	if reply == "" || containsCyrillic(userInput) {
+		return false
+	}
+	plain := urlStripRe.ReplaceAllString(codeFenceStripRe.ReplaceAllString(reply, ""), "")
+	han, cyr := 0, 0
+	for _, r := range plain {
+		if unicode.In(r, unicode.Han) {
+			han++
+		} else if unicode.In(r, unicode.Cyrillic) {
+			cyr++
+		}
+	}
+	return han >= 6 && cyr > 0 && cyr <= 25
+}
+func (r *Runner) repairStrayCyrillic(ctx context.Context, ch model.ChannelID, text string) string {
+	if r.hub == nil {
+		return ""
+	}
+	rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	temp := 0.2
+	resp, err := r.hub.Chat(rctx, "fast", infer.ChatRequest{
+		Messages: []infer.ChatMessage{
+			{Role: "system", Content: "将下面这段中文回复中误混入的俄语/西里尔字母词替换成自然地道的简体中文词。严格保持原本的口吻、段落换行、事实与数字不变，只输出改写后的正文。"},
+			{Role: "user", Content: text},
+		},
+		Temperature:        &temp,
+		ChatTemplateKwargs: map[string]any{"enable_thinking": false},
+	})
+	if err != nil || resp == nil {
+		return ""
+	}
+	fixed := strings.TrimSpace(resp.Content)
+	if fixed == "" || containsCyrillic(fixed) || len([]rune(fixed))*2 < len([]rune(text)) {
+		return ""
+	}
+	r.log.Warn("repaired stray Cyrillic token in reply", "channel", ch)
+	return fixed
 }
 func capToolOutput(s string, maxRunes int) string {
 	total := utf8.RuneCountInString(s)

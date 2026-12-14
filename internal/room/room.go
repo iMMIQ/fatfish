@@ -307,7 +307,7 @@ type Room struct {
 	plusOnePhrase, lastHumanShortPhrase                               string
 	threadAdvisoryDomain                                              AdvisoryDomain
 	percLocalSeq, lastSegID                                           int64
-	recentLinks, botCommandPhrases, lastReactByUser, recentBotPhrases ttlSet
+	recentLinks, botCommandPhrases, lastReactByUser, recentBotPhrases, recentPlusOnePhrases ttlSet
 	recentReactEmojis, recentTailEmojis                               []string
 	seenInSegment                                                     map[string]bool
 	memberCache                                                       map[string]memberCacheItem
@@ -484,7 +484,9 @@ func (r *Room) engageMuteWithErr(ctx context.Context, cfg *config.Config, cause 
 	hits := r.consecRiskHits.Add(1)
 	fullSec, rlSec, maxPerMin := posOr(cfg.Policy.MuteBackoffSec, 1800), posOr(cfg.Policy.RateLimitBackoffSec, 75), posOr(cfg.Policy.MaxMsgsPerMin, 8)
 	recentOut, sec, reason := r.outCount(now, nil), fullSec, "risk_mute"
-	if r.ch.IsGroup() && recentOut >= max(maxPerMin-3, 5) {
+	if r.ch.IsGroup() && isRemovedFromGroupErr(cause) {
+		reason, sec = "removed_from_group", 30*24*3600
+	} else if r.ch.IsGroup() && recentOut >= max(maxPerMin-3, 5) {
 		reason, sec = "rate_limit", pick(hits == 1, rlSec, pick(hits == 2, min(max(300, rlSec), fullSec), fullSec))
 	} else if r.ch.IsGroup() && hits == 1 && cause != nil {
 		if msg := cause.Error(); strings.Contains(msg, "sendMsg") && strings.Contains(msg, "120") &&
@@ -1030,6 +1032,12 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	}
 
 	now := time.Now()
+	// Receiving a live inbound group message proves the bot is back in the group; clear any long-term removed_from_group mute.
+	if isGroup && r.muteUntilNano.Load() > now.Add(24*time.Hour).UnixNano() {
+		r.muteUntilNano.Store(0)
+		_ = r.mgr.Store.SetChannelMuteUntil(ctx, r.ch, time.Time{})
+		r.mgr.Logger.Info("cleared long-term removed-group mute on fresh inbound message", "channel", r.ch)
+	}
 	if prev, ok := r.memberCache[msg.SenderID]; !ok || prev.displayName != msg.SenderName || prev.role != msg.SenderRole || now.Sub(prev.updatedAt) >= 5*time.Minute {
 		_ = r.mgr.Store.UpsertMember(ctx, model.Member{ChannelID: r.ch, MemberID: msg.SenderID, DisplayName: msg.SenderName, Role: msg.SenderRole, UpdatedAt: msg.CreatedAt})
 		r.memberCache[msg.SenderID] = memberCacheItem{displayName: msg.SenderName, role: msg.SenderRole, updatedAt: now}
@@ -1712,8 +1720,10 @@ func isLikelyBotCommandPhrase(txt string) bool {
 
 func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.Config) plusOneAction {
 	txt, now := strings.TrimSpace(msg.PlainText()), time.Now()
+	norm := strings.ToLower(txt)
 	if runes := []rune(txt); len(runes) < 2 || len(runes) > 24 || strings.Contains(txt, "\n") ||
-		isLikelyBotCommandPhrase(txt) || r.isObservedBotCommand(txt, now) || r.isRecentBotPhrase(txt, now) {
+		isLikelyBotCommandPhrase(txt) || r.isObservedBotCommand(txt, now) || r.isRecentBotPhrase(txt, now) ||
+		r.recentPlusOnePhrases.has(norm, now, 3*time.Hour) || isUnsafePlusOnePhrase(txt) {
 		r.plusOnePhrase, r.plusOneUsers = "", make(map[string]struct{})
 		return plusOneNone
 	}
@@ -1729,6 +1739,7 @@ func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.C
 	r.plusOnePhrase, r.plusOneUsers = "", make(map[string]struct{})
 	if roll < cfg.Policy.PlusOne.RepeatProb {
 		r.lastPlusOne = now
+		r.recentPlusOnePhrases.set(norm, now, 64, 3*time.Hour)
 		r.pushPending(cloneMessage(*msg))
 		if r.mgr.Transport != nil && r.outboundRemaining(now, cfg.Policy.MaxMsgsPerMin) >= 2 {
 			expEpoch, botName := r.epoch.Load(), r.botDisplayName(cfg)
@@ -1745,6 +1756,7 @@ func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.C
 	}
 	if cfg.Policy.PlusOne.BreakProb > 0 && roll < cfg.Policy.PlusOne.RepeatProb+cfg.Policy.PlusOne.BreakProb {
 		r.lastPlusOne = now
+		r.recentPlusOnePhrases.set(norm, now, 64, 3*time.Hour)
 		return plusOneBreak
 	}
 	return plusOneNone
@@ -1997,7 +2009,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 
 	if out.Skipped && out.Text == "" && len(out.DirectMedia) == 0 && out.StickerIntent == "" {
-		if (trig.kind == "mention" || trig.kind == "dm") && !trig.soloMonologue {
+		if (trig.kind == "mention" || trig.kind == "dm") && !trig.soloMonologue && !allowGracefulSkipOnExplicit(trig.msg) {
 			r.mgr.Logger.Warn("overrode unexpected skip on explicit trigger", "channel", r.ch, "trigger", trig.kind, "seg_id", seg.ID)
 			out.Skipped = false
 			if r.mgr.Stickers != nil && cfg.Sticker.Enabled {
@@ -2199,7 +2211,17 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 				hit, serr := r.mgr.Stickers.PickOne(sCtx, sticker.SearchOptions{ChannelID: r.ch, Query: plan.StickerIntent, ContextQuery: ctxQ})
 				sCancel()
 				if serr != nil || hit == nil {
-					deliveryErr, status = cmp.Or(serr, errors.New("sticker: no matching sticker found")), model.DeliveryFailed
+					if isExplicitTriggerKind(trig.kind) && waitReady(0) {
+						fbText := pick(util.ContainsAny(plan.StickerIntent, "疑惑", "问号", "歪头", "懵"), "？", "👀")
+						if pid, err := r.sendText(ctx, cfg, 0, fbText, firstOpts); err != nil {
+							fail(err)
+						} else {
+							r.mgr.Logger.Warn("sticker-only turn missed match, fell back to text", "channel", r.ch, "intent", plan.StickerIntent, "fallback", fbText, "err", serr)
+							recordSent("text", pid, fbText, "", model.Part{Kind: model.PartText, Text: fbText})
+						}
+					} else {
+						deliveryErr, status = cmp.Or(serr, errors.New("sticker: no matching sticker found")), model.DeliveryFailed
+					}
 				} else if waitReady(0) {
 					if raw, err := r.mgr.Stickers.ReadStickerFile(hit.Sticker); err != nil {
 						fail(err)
@@ -2697,8 +2719,36 @@ var (
 	dismissalSuffixes  = strings.Fields("闭嘴 闭嘴吧 别插嘴 别插话 退下吧")
 	complaintCommonKWs = strings.Fields("不要贴 很睿智 好睿智 想飞吗 真想飞 飞机票")
 	complaintNickKWs   = strings.Fields("好烦 太烦 真烦 烦死 闭嘴 屏蔽 禁言 踢了 踢掉 踢出去 不想理 拉黑 吵死 刷屏 乱入 拱火 别理 滚 爬 关掉 关了 别贴 老是贴 贴表情")
-	complaintEngageKWs = strings.Fields("好烦啊 太烦了 能不能禁言 给他踢了 把它踢了 给它踢了 都屏蔽了 已屏蔽 屏蔽了 随机乱入 草泥马 cnm 别插嘴 别插话 吵死了 别贴表情 老是给他发 发表情消息 送你飞 猪鼻吧")
+	complaintEngageKWs = strings.Fields("好烦啊 太烦了 能不能禁言 给他踢了 把它踢了 给它踢了 都屏蔽了 已屏蔽 屏蔽了 随机乱入 草泥马 cnm 别插嘴 别插话 吵死了 别贴表情 老是给他发 发表情消息 送你飞 猪鼻吧 发错群了 谁问你了")
+	unsafePlusOneKWs   = strings.Fields("前面的尾巴 鸡巴 几把 操你 草泥马 艹你 肏 死妈 尼玛 傻逼 猪鼻 弱智 智障 强奸 围奸 黄片 约炮 卖淫 卖银 性爱 做爱 口交 自慰 射精 高潮 阳痿 奶子 屁股 裸照 色图 涩图 瑟图 裸奔 吃屎 去死 自杀 紫砂 重开")
+	explicitSkipOKKWs  = strings.Fields("晚安 睡吧 睡了 早点睡 拜拜 好的 嗯嗯 哈哈 哈哈哈")
 )
+
+func isRemovedFromGroupErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return util.ContainsAny(low, "已被移出该群", "移出该群", "不在该群", "not in group") ||
+		(strings.Contains(low, "sendmsg") && (strings.Contains(low, `"result": 110`) || strings.Contains(low, `"result":110`)))
+}
+func isUnsafePlusOnePhrase(txt string) bool {
+	low := strings.ToLower(strings.TrimSpace(txt))
+	return low == "" || util.ContainsAny(low, unsafePlusOneKWs...)
+}
+func allowGracefulSkipOnExplicit(msg model.Message) bool {
+	plain := strings.TrimSpace(msg.PlainText())
+	if strings.Contains(plain, "邀请你加入群聊") {
+		return true
+	}
+	txt := strings.TrimSpace(msg.TextOnly())
+	if txt == "" || strings.ContainsAny(txt, "?？") || len([]rune(txt)) > 14 {
+		return false
+	}
+	clean := strings.ToLower(strings.TrimRight(txt, "。！!~～，, "))
+	return slices.Contains(explicitSkipOKKWs, clean) ||
+		strings.HasPrefix(clean, "睡吧睡吧") || strings.HasPrefix(clean, "晚安")
+}
 
 func shouldSkipDuplicateReaction(emoji string, recent []string) bool {
 	return emoji != "" && len(recent) > 0 && (recent[len(recent)-1] == emoji || (emoji == "182" && slices.Contains(recent, "182")))

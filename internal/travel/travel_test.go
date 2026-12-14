@@ -137,6 +137,7 @@ func TestTravelStateMachineWeatherDiaryIsolationAndVisuals(t *testing.T) {
 	fontPath := filepath.Join("..", "..", "assets", "fonts", "NotoSansSC-Regular.ttf")
 	svc := NewService(st, hub, cfg, shLoc, "你是大肥鱼，嘴硬短句群友。", fontPath, []string{"127.0.0.1"}, nil)
 	svc.weatherURL = weatherSrv.URL
+	svc.proactiveStagger = -1
 	disp := &captureDispatcher{}
 	svc.SetHooks(disp, allowAllFilter{})
 
@@ -308,6 +309,17 @@ func TestResolveProactiveChannelsSkipsDormantAndMuted(t *testing.T) {
 	targets := svc.resolveProactiveChannels(ctx, []string{"*"}, nil, now)
 	if len(targets) != 1 || targets[0] != chActive {
 		t.Fatalf("expected only chActive for wildcard proactive travel, got %v", targets)
+	}
+	// Wildcard proactive travel must also skip channels silent for >48h (e.g. 72h).
+	ch3d := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "44444")
+	_, _ = st.EnsureChannel(ctx, ch3d)
+	_ = st.AppendMessage(ctx, &model.Message{
+		ChannelID: ch3d, SenderID: "u4", SenderName: "Dan",
+		Parts: []model.Part{{Kind: model.PartText, Text: "3d ago"}}, CreatedAt: now.Add(-72 * time.Hour),
+	})
+	targets2 := svc.resolveProactiveChannels(ctx, []string{"*"}, nil, now)
+	if len(targets2) != 1 || targets2[0] != chActive {
+		t.Fatalf("expected >48h inactive channel skipped for wildcard proactive travel, got %v", targets2)
 	}
 }
 
