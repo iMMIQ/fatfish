@@ -4,7 +4,7 @@ A clean-sheet, **Pure Go (`CGO_ENABLED=0`)** multimodal group & personal AI assi
 
 ## Highlights
 
-- **Zero-CGO Single Binary**: Static Go binary + `debian:bookworm-slim` + `poppler-utils` + bundled TrueType `.ttf` CJK font.
+- **Zero-CGO Single Binary**: Static Go binary + minimal `alpine:3.23` non-root (`UID 65532`) runtime with `rsvg-convert`, `graphviz`, `poppler-utils`, and bundled TrueType `.ttf` CJK font.
 - **KV Prefix Cache First**: Frozen lexicographical OpenAI tool schemas (with SQLite `mcp_tool_cache`), Segment-Pinned Memory Snapshots (`msg[1]` frozen once per segment), canonical SHA-256 JPEG/PNG BlobStore, 80%→50% whole-turn batch trim, and an Adaptive Token Budget Calibrator.
 - **Dual-Pool SQLite + Zero-RAM CJK FTS5 + `float16` Vector Engine**: `writeDB (1 conn, 8 MiB)` + `readDB (3 conns, 12 MiB)` + pure-Go CJK bigram FTS5 + flat `float16` vector search with document-only tunable mean-centering and MMR diversity.
 - **Per-Channel Actor & `expr` Policy Engine**: Non-blocking OneBot v11 WebSocket ingress, bounded image/ASR perception waits, hot-reloadable `expr` rules, thread continuation, `+1` repeater, smart reply decoration, epoch cancellation, and delivery ledger.
@@ -20,6 +20,17 @@ cp configs/fatfish.example.yaml configs/fatfish.yaml
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o fatfish ./cmd/fatfish
 ./fatfish check -c configs/fatfish.yaml
 ./fatfish serve -c configs/fatfish.yaml
+
+# Or build & run hardened non-root container (multi-arch BuildKit supported)
+docker buildx build --load -t fatfish:latest .
+docker run -d --name fatfish --restart unless-stopped \
+  --memory 512m --stop-timeout 20 \
+  --cap-drop=ALL --security-opt=no-new-privileges:true \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  -p 127.0.0.1:6185:6185 \
+  -v "$PWD/configs/fatfish.yaml:/app/configs/fatfish.yaml:ro" \
+  -v "$PWD/data:/app/data" \
+  fatfish:latest
 ```
 
 ## Documentation

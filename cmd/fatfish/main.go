@@ -1,11 +1,15 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"runtime/debug"
+	"time"
 
 	"go.yaml.in/yaml/v4"
 
@@ -34,6 +38,8 @@ func main() {
 		err = cmdDistill(args)
 	case "reindex":
 		err = cmdReindex(args)
+	case "healthcheck":
+		err = cmdHealthcheck(args)
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -55,8 +61,9 @@ Usage:
   fatfish serve   -c fatfish.yaml
   fatfish check   -c fatfish.yaml
   fatfish ingest  -c fatfish.yaml [--messages history.jsonl] [--stickers ./dir --pack default]
-  fatfish distill -c fatfish.yaml [--channel <id>] [--limit 20] [--concurrency 2]
-  fatfish reindex -c fatfish.yaml [--eval queries.yaml] [--enrich] [--tag]`)
+  fatfish distill     -c fatfish.yaml [--channel <id>] [--limit 20] [--concurrency 2]
+  fatfish reindex     -c fatfish.yaml [--eval queries.yaml] [--enrich] [--tag]
+  fatfish healthcheck [-url http://127.0.0.1:6185/healthz] [-timeout 3s]`)
 }
 
 func withApp(name string, args []string, live bool, bindFlags func(*flag.FlagSet), fn func(*app.App, context.Context) error) error {
@@ -197,4 +204,27 @@ func cmdReindex(args []string) error {
 		logStep("sticker vector reindex", "Sticker dual-vector index rebuilt (%d stickers, alpha=%.2f)", serr, sn, alpha)
 		return nil
 	})
+}
+
+func cmdHealthcheck(args []string) error {
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	targetURL := fs.String("url", cmp.Or(os.Getenv("FATFISH_HEALTHCHECK_URL"), "http://127.0.0.1:6185/healthz"), "healthz endpoint URL")
+	timeout := fs.Duration("timeout", 3*time.Second, "HTTP request timeout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cli := &http.Client{
+		Timeout:   max(*timeout, 100*time.Millisecond),
+		Transport: &http.Transport{Proxy: nil},
+	}
+	resp, err := cli.Get(*targetURL)
+	if err != nil {
+		return fmt.Errorf("healthcheck %s: %w", *targetURL, err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck %s: status %d", *targetURL, resp.StatusCode)
+	}
+	return nil
 }

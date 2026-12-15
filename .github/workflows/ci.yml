@@ -28,3 +28,37 @@ jobs:
 
       - name: Static Zero-CGO Build (amd64)
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o fatfish ./cmd/fatfish
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build & Smoke-Test Main Image
+        run: |
+          docker buildx build --load -t fatfish:ci .
+          docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --entrypoint sh fatfish:ci -c '
+              set -e
+              test "$(id -u)" = "65532"
+              test "$(stat -c %u /app/data)" = "65532"
+              /app/fatfish --help >/dev/null
+              rsvg-convert --version >/dev/null
+              dot -V >/dev/null 2>&1
+              pdftotext -v >/dev/null 2>&1
+              test -s /app/assets/fonts/NotoSansSC-Regular.ttf
+              test ! -e /app/assets/fonts/.uuid
+            '
+
+      - name: Build & Smoke-Test Sidecar Image
+        run: |
+          docker buildx build --load -t fatfish-sidecar:ci ./sidecar
+          docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --entrypoint sh fatfish-sidecar:ci -c '
+              set -e
+              test "$(id -u)" = "65532"
+              python3 -c "import yt_dlp, PIL"
+              ffmpeg -version >/dev/null
+            '

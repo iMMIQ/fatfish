@@ -1,0 +1,53 @@
+# Git & VCS
+.git
+.gitignore
+.github
+
+# Local secrets & production configs (never enter build context)
+.env
+.env.*
+fatfish
+fatfish.yaml
+fatfish.yml
+configs/*.yaml
+configs/*.yml
+!configs/fatfish.example.yaml
+configs/personas/*.md
+configs/personas/local/
+*.local.yaml
+*.local.yml
+*.local.md
+
+# Local build outputs, runtime data & fontconfig artifacts
+bin/
+dist/
+data/
+blobs/
+stickers/
+*.db
+*.db-*
+*.sqlite*
+*.vec
+*.jsonl
+*.exe
+*.test
+*.out
+coverage.txt
+*.uuid
+
+# Unrelated repo trees & docs (keep example persona for runtime COPY)
+sidecar/
+docs/
+scripts/
+*.md
+!configs/personas/example.md
+Dockerfile*
+docker-compose*.yml
+
+# OS & editor junk
+.DS_Store
+.idea/
+.vscode/
+*.swp
+__pycache__/
+*.pyc

@@ -2,7 +2,7 @@
 """Lightweight HTTP sidecar for social media extraction and bounded media fetch."""
 from __future__ import annotations
 
-import base64, concurrent.futures as cf, gzip, hashlib, html, http.server, io, json, os, re, shutil, subprocess, tempfile, threading, time, zlib
+import base64, concurrent.futures as cf, gzip, hashlib, html, http.server, io, json, os, re, shutil, signal, subprocess, tempfile, threading, time, zlib
 import urllib.error, urllib.parse as up, urllib.request as ur
 from datetime import datetime
 from html.parser import HTMLParser
@@ -870,6 +870,7 @@ class SidecarHandler(http.server.BaseHTTPRequestHandler):
 
 def main() -> None:
     srv = SidecarHTTPServer((os.environ.get("HOST", "0.0.0.0"), int(os.environ.get("PORT", "6186"))))
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
     try: srv.serve_forever()
     except KeyboardInterrupt: pass
     finally: srv.server_close()

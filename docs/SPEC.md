@@ -106,7 +106,7 @@ fatfish/
 │   └── app/                        # Dependency wiring, signal handling, graceful drain
 ├── web/                            # Embedded templates + htmx.min.js + minimal CSS
 ├── assets/fonts/                   # Bundled TrueType (.ttf) CJK font for chart rendering
-├── Dockerfile                      # Multi-stage debian-slim + poppler-utils + .ttf font
+├── Dockerfile                      # Multi-stage BuildKit alpine:3.23 nonroot + rsvg-convert/graphviz/poppler-utils + .ttf font
 ├── .gitignore
 └── go.mod
 ```
@@ -681,6 +681,7 @@ type Tool[Args any] interface {
 - `fatfish ingest --messages <file.jsonl> [--stickers <dir>]` — Generic platform-agnostic importer (zero coupling to any legacy bot).
 - `fatfish distill -c fatfish.yaml [--channel <id>] [--limit 20] [--concurrency 2]` — Resumable offline L0 → L1/L2 memory distillation.
 - `fatfish reindex -c fatfish.yaml [--eval queries.yaml]` — Rebuild dual-vector `float16` indices, corpus centering vectors, and FTS5 tables.
+- `fatfish healthcheck [-url http://127.0.0.1:6185/healthz] [-timeout 3s]` — Zero-dependency HTTP liveness probe for container `HEALTHCHECK` (bypasses proxy env vars).
 
 ### 11.2 Embedded Admin Console (`internal/console`, `:6185`)
 - **Zero-build frontend**: Go 1.23 `net/http` ServeMux + `embed.FS` + `html/template` + vendored `htmx.min.js` (~14 KB).
@@ -698,9 +699,9 @@ type Tool[Args any] interface {
 3. Stop scheduler, close MCP connections, flush `PRAGMA wal_checkpoint(PASSIVE)`, close `readDB` and `writeDB`.
 
 ### 11.4 Container Packaging (`Dockerfile`)
-- Stage 1: `golang:1.26-bookworm`, `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" ./cmd/fatfish`
-- Stage 2: `debian:bookworm-slim` (or Alpine runtime) + `ca-certificates` + `tzdata` + `poppler-utils` (`pdftotext`) + bundled `.ttf` CJK font (`assets/fonts/`).
-- Target image size: **~55–65 MB**; runtime RSS target: **60–100 MiB**.
+- Multi-stage BuildKit build with `.dockerignore` and native cross-compilation (`FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder`) using `/go/pkg/mod` and `/root/.cache/go-build` cache mounts and `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" ./cmd/fatfish`.
+- Runtime stage (`alpine:3.23`, reusable standalone via `--target runtime-base`): `ca-certificates` + `tzdata` + `rsvg-convert` + `graphviz` + `poppler-utils` (`pdftotext`) + bundled `.ttf` CJK font (`assets/fonts/`), running as `nonroot` (`UID/GID 65532`), `STOPSIGNAL SIGTERM`, `GOMEMLIMIT=360MiB`, and built-in `HEALTHCHECK` (`fatfish healthcheck`).
+- Supports read-only rootfs (`--read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m`), `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, and `--stop-timeout 20`; runtime RSS target: **60–150 MiB** under `512m` memory limit.
 
 ---
 
