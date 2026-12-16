@@ -135,7 +135,7 @@ type (
 
 const defaultEmbedCacheEntries, maxCachedEmbedFloats = 512, 1 << 18
 
-var allRoles = []string{"primary", "primary_fallback", "fast", "distill", "embed", "rerank", "asr", "translate", "image", "decision"}
+var allRoles = []string{"primary", "primary_fallback", "fast", "distill", "embed", "rerank", "asr", "translate", "image", "decision", "decision_fallback"}
 
 // Hub manages all OpenAI-compatible & local inference clients, circuit breakers, and GPU concurrency limits.
 type Hub struct {
@@ -197,7 +197,7 @@ func (h *Hub) endpoint(role string) (ep config.ModelEndpointConfig, cb *CircuitB
 	eps := map[string]config.ModelEndpointConfig{
 		"primary": cfg.Primary, "primary_fallback": cfg.PrimaryFallback, "fast": cfg.Fast,
 		"distill": cfg.Distill, "embed": cfg.Embed, "rerank": cfg.Rerank, "asr": cfg.ASR,
-		"translate": cfg.Translate, "image": cfg.Image, "decision": cfg.Decision,
+		"translate": cfg.Translate, "image": cfg.Image, "decision": cfg.Decision, "decision_fallback": cfg.DecisionFallback,
 	}
 	ep, ok := eps[role]
 	if !ok {
@@ -696,8 +696,8 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 	}
 	ep, cb, err := h.endpoint("rerank")
 	if err != nil {
-		if h.CanDecide() && len(docs) <= 32 {
-			return h.rerankWithDecision(ctx, query, docs)
+		if h.canDecideExcludingHost("") && len(docs) <= 32 {
+			return h.rerankWithDecision(ctx, query, docs, "")
 		}
 		return nil, err
 	}
@@ -712,9 +712,12 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 	for batch := range slices.Chunk(docs, clampBatch(ep.MaxBatch)) {
 		parsed, err := doJSON[wireResp](ctx, h, ep, cb, true, "rerank", "/rerank", map[string]any{"model": ep.Model, "query": query, "documents": batch}, endpointTimeout(ep, 15*time.Second), 8<<20, nil)
 		if err != nil {
-			if offset == 0 && h.CanDecide() && len(docs) <= 32 {
-				if fb, fbErr := h.rerankWithDecision(ctx, query, docs); fbErr == nil {
-					return fb, nil
+			if offset == 0 && len(docs) <= 32 {
+				skipHost := endpointHost(ep.BaseURL)
+				if h.canDecideExcludingHost(skipHost) {
+					if fb, fbErr := h.rerankWithDecision(ctx, query, docs, skipHost); fbErr == nil {
+						return fb, nil
+					}
 				}
 			}
 			return nil, err
@@ -789,11 +792,11 @@ func (h *Hub) Translate(ctx context.Context, text, targetLang string) (string, e
 	return strings.TrimSpace(resp.Content), nil
 }
 func (h *Hub) ProbeEndpoint(ctx context.Context, role string) error {
-	if role == "decision" {
-		_, err := h.Decide(ctx, DecisionRequest{
+	if role == "decision" || role == "decision_fallback" {
+		_, err := h.decideOnce(ctx, role, DecisionRequest{
 			InputText: "ping",
 			Questions: map[string]DecisionQuestion{"ok": NoulQ("Is this input non-empty?")},
-			Timeout:   5 * time.Second,
+			Timeout:   8 * time.Second,
 		})
 		return err
 	}

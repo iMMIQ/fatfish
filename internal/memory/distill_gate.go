@@ -107,9 +107,10 @@ func (s *Service) gateDistillExtraction(
 	}
 
 	resp, err := s.hub.Decide(ctx, infer.DecisionRequest{
-		InputText: util.ClipRunes(transcript, 6500),
-		Questions: qs,
-		Timeout:   10 * time.Second,
+		InputText:       util.ClipRunes(transcript, 6500),
+		Questions:       qs,
+		Timeout:         10 * time.Second,
+		FallbackTimeout: 20 * time.Second,
 	})
 	if err != nil {
 		s.log.Debug("distill decision gate failed, keeping heuristic filters", "channel", ch, "err", err)

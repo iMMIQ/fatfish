@@ -10,16 +10,18 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/util"
 )
 
 const defaultDecisionModel = "gemini-decision-2"
 
-// DecisionInputPart represents one text or inline media block in a Gemini Decisions API input array.
+// DecisionInputPart represents one text or inline media block in a Decisions API input array.
 type DecisionInputPart struct {
 	Type     string `json:"type"` // "text" | "image"
 	Text     string `json:"text,omitempty"`
@@ -34,12 +36,14 @@ type DecisionQuestion struct {
 	Criteria     any    `json:"criteria,omitempty"` // map[string]string for choice/noul; []string for score
 }
 
-// DecisionRequest configures a single-pass Gemini Decisions API evaluation.
+// DecisionRequest configures a single-pass Decisions API evaluation.
 type DecisionRequest struct {
-	InputText  string
-	InputParts []DecisionInputPart
-	Questions  map[string]DecisionQuestion
-	Timeout    time.Duration
+	InputText       string
+	InputParts      []DecisionInputPart
+	Questions       map[string]DecisionQuestion
+	Timeout         time.Duration
+	FallbackTimeout time.Duration
+	skipHost        string
 }
 
 // DecisionAnswer holds the calibrated probability, chosen option, or weighted rubric score for one question.
@@ -53,19 +57,22 @@ type DecisionAnswer struct {
 	Confidence    float64            `json:"confidence"`
 }
 
-// DecisionUsage tracks input token usage returned by the Gemini Decisions API (output is always 0).
+// DecisionUsage tracks input token usage returned by Gemini Decisions or System One (output is always 0).
 type DecisionUsage struct {
 	TotalTokens       int `json:"total_tokens"`
 	TotalInputTokens  int `json:"total_input_tokens"`
 	TotalOutputTokens int `json:"total_output_tokens"`
+	InputTokens       int `json:"input_tokens,omitempty"`
+	OutputTokens      int `json:"output_tokens,omitempty"`
 }
 
 // DecisionResponse holds all evaluated answers, usage stats, and latency telemetry.
 type DecisionResponse struct {
-	Answers   map[string]DecisionAnswer `json:"answers"`
-	Usage     DecisionUsage             `json:"usage"`
-	ModelUsed string                    `json:"-"`
-	LatencyMs int64                     `json:"-"`
+	Answers      map[string]DecisionAnswer `json:"answers"`
+	Usage        DecisionUsage             `json:"usage"`
+	ModelUsed    string                    `json:"-"`
+	FallbackUsed bool                      `json:"-"`
+	LatencyMs    int64                     `json:"-"`
 }
 
 // TextPart creates a text input part for DecisionRequest.InputParts.
@@ -144,8 +151,8 @@ func (r *DecisionResponse) Score(key string) (score float64, probs map[string]fl
 	return ans.Score, ans.Probabilities, ans.Confidence, true
 }
 
-// HasDecision reports whether models.decision is enabled and configured.
-func (h *Hub) HasDecision() bool {
+// HasDecisionPrimary reports whether models.decision is enabled and configured.
+func (h *Hub) HasDecisionPrimary() bool {
 	if h == nil {
 		return false
 	}
@@ -153,12 +160,74 @@ func (h *Hub) HasDecision() bool {
 	return err == nil
 }
 
-// CanDecide reports whether models.decision is configured and its circuit breaker is closed/half-open.
-func (h *Hub) CanDecide() bool {
-	return h.HasDecision() && !h.IsCircuitOpen("decision")
+// HasDecisionFallback reports whether models.decision_fallback is enabled and configured.
+func (h *Hub) HasDecisionFallback() bool {
+	if h == nil {
+		return false
+	}
+	_, _, err := h.endpoint("decision_fallback")
+	return err == nil
 }
 
-// Decide evaluates 1..1000 closed-set questions over a shared text/multimodal input via POST /v1beta/decisions.
+// HasDecision reports whether either models.decision or models.decision_fallback is configured.
+func (h *Hub) HasDecision() bool {
+	return h.HasDecisionPrimary() || h.HasDecisionFallback()
+}
+
+// CanDecide reports whether at least one decision endpoint is configured and not circuit-open.
+func (h *Hub) CanDecide() bool {
+	return h.canDecideExcludingHost("")
+}
+
+func (h *Hub) canDecideExcludingHost(skipHost string) bool {
+	if h == nil {
+		return false
+	}
+	for _, role := range []string{"decision", "decision_fallback"} {
+		ep, _, err := h.endpoint(role)
+		if err != nil || h.IsCircuitOpen(role) {
+			continue
+		}
+		if skipHost != "" && decisionProtocol(ep) == "systemone" && endpointHost(ep.BaseURL) == skipHost {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func endpointHost(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Host)
+}
+
+func decisionProtocol(ep config.ModelEndpointConfig) string {
+	switch strings.ToLower(strings.TrimSpace(ep.Protocol)) {
+	case "systemone":
+		return "systemone"
+	case "gemini":
+		return "gemini"
+	}
+	u := strings.ToLower(strings.TrimSpace(ep.BaseURL))
+	if isGeminiOpenAICompat(ep.BaseURL, ep.Model) || strings.Contains(u, "/v1beta") {
+		return "gemini"
+	}
+	return "systemone"
+}
+
+func systemOneEndpointURL(baseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if strings.HasSuffix(strings.ToLower(trimmed), "/systemone") {
+		return trimmed
+	}
+	return trimmed + "/systemone"
+}
+
+// Decide evaluates 1..1000 closed-set questions over a shared text/multimodal input.
+// When primary models.decision fails or is circuit-open, it transparently fails over to models.decision_fallback.
 func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionResponse, error) {
 	if len(req.Questions) == 0 {
 		return nil, errors.New("infer: decision requires at least one question")
@@ -166,7 +235,44 @@ func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionRespons
 	if len(req.InputParts) == 0 && strings.TrimSpace(req.InputText) == "" {
 		return nil, errors.New("infer: decision input is required")
 	}
-	ep, cb, err := h.endpoint("decision")
+
+	var primaryErr error
+	hasPrimary := false
+	if ep, _, err := h.endpoint("decision"); err == nil {
+		if req.skipHost == "" || decisionProtocol(ep) != "systemone" || endpointHost(ep.BaseURL) != req.skipHost {
+			hasPrimary = true
+			resp, err := h.decideOnce(ctx, "decision", req)
+			if err == nil {
+				return resp, nil
+			}
+			primaryErr = err
+		}
+	}
+
+	if ctx.Err() == nil {
+		if ep, _, err := h.endpoint("decision_fallback"); err == nil {
+			if req.skipHost == "" || decisionProtocol(ep) != "systemone" || endpointHost(ep.BaseURL) != req.skipHost {
+				fbResp, fbErr := h.decideOnce(ctx, "decision_fallback", req)
+				if fbErr == nil {
+					fbResp.FallbackUsed = true
+					return fbResp, nil
+				}
+				if hasPrimary {
+					return nil, fmt.Errorf("infer: decision primary failed (%v); fallback failed: %w", primaryErr, fbErr)
+				}
+				return nil, fbErr
+			}
+		}
+	}
+
+	if primaryErr != nil {
+		return nil, primaryErr
+	}
+	return nil, errors.New("infer: no decision endpoint available")
+}
+
+func (h *Hub) decideOnce(ctx context.Context, role string, req DecisionRequest) (*DecisionResponse, error) {
+	ep, cb, err := h.endpoint(role)
 	if err != nil {
 		return nil, err
 	}
@@ -183,17 +289,61 @@ func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionRespons
 		return nil, err
 	}
 
-	modelName := cmp.Or(strings.TrimSpace(ep.Model), defaultDecisionModel)
-	var inputPayload any = req.InputText
-	if len(req.InputParts) > 0 {
-		inputPayload = req.InputParts
+	proto := decisionProtocol(ep)
+	modelName := strings.TrimSpace(ep.Model)
+	if proto == "gemini" {
+		modelName = cmp.Or(modelName, defaultDecisionModel)
 	}
-	body := map[string]any{
-		"model":     modelName,
-		"input":     inputPayload,
-		"questions": req.Questions,
+
+	var payload []byte
+	var fullURL string
+	if proto == "systemone" {
+		stateText := req.InputText
+		var images []string
+		if len(req.InputParts) > 0 {
+			var texts []string
+			for _, p := range req.InputParts {
+				switch p.Type {
+				case "text":
+					if t := strings.TrimSpace(p.Text); t != "" {
+						texts = append(texts, t)
+					}
+				case "image":
+					if p.Data != "" {
+						mime := cmp.Or(strings.TrimSpace(p.MimeType), "image/jpeg")
+						images = append(images, "data:"+mime+";base64,"+p.Data)
+					}
+				}
+			}
+			if len(texts) > 0 {
+				stateText = strings.Join(texts, "\n")
+			}
+		}
+		body := map[string]any{
+			"state":     stateText,
+			"questions": req.Questions,
+		}
+		if modelName != "" {
+			body["model"] = modelName
+		}
+		if len(images) > 0 {
+			body["images"] = images
+		}
+		payload, err = json.Marshal(body)
+		fullURL = systemOneEndpointURL(ep.BaseURL)
+	} else {
+		var inputPayload any = req.InputText
+		if len(req.InputParts) > 0 {
+			inputPayload = req.InputParts
+		}
+		body := map[string]any{
+			"model":     modelName,
+			"input":     inputPayload,
+			"questions": req.Questions,
+		}
+		payload, err = json.Marshal(body)
+		fullURL = geminiNativeBaseURL(ep.BaseURL) + "/decisions"
 	}
-	payload, err := json.Marshal(body)
 	if err != nil {
 		if cb != nil {
 			cb.AbortProbe()
@@ -201,11 +351,15 @@ func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionRespons
 		return nil, err
 	}
 
-	timeout := cmp.Or(max(req.Timeout, 0), endpointTimeout(ep, 5*time.Second))
+	var timeout time.Duration
+	if role == "decision_fallback" {
+		timeout = cmp.Or(max(req.FallbackTimeout, 0), endpointTimeout(ep, 10*time.Second))
+	} else {
+		timeout = cmp.Or(max(req.Timeout, 0), endpointTimeout(ep, 5*time.Second))
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	fullURL := geminiNativeBaseURL(ep.BaseURL) + "/decisions"
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, fullURL, bytes.NewReader(payload))
 	if err != nil {
 		if cb != nil {
@@ -215,7 +369,17 @@ func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionRespons
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	if ep.APIKey != "" {
-		httpReq.Header.Set("x-goog-api-key", ep.APIKey)
+		if proto == "systemone" {
+			httpReq.Header.Set("Authorization", "Bearer "+ep.APIKey)
+		} else {
+			httpReq.Header.Set("x-goog-api-key", ep.APIKey)
+		}
+	}
+
+	// Mark local System One fallback calls as foreground work so background distill yields the local GPU.
+	if proto == "systemone" || role == "decision_fallback" {
+		h.fgActive.Add(1)
+		defer h.fgActive.Add(-1)
 	}
 
 	start := time.Now()
@@ -228,7 +392,7 @@ func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionRespons
 				cb.Record(err)
 			}
 		}
-		return nil, fmt.Errorf("infer: decision: %w", err)
+		return nil, fmt.Errorf("infer: %s: %w", role, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -236,10 +400,17 @@ func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionRespons
 		if cb != nil {
 			cb.Record(err)
 		}
-		return nil, fmt.Errorf("infer: decision read: %w", err)
+		return nil, fmt.Errorf("infer: %s read: %w", role, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		apiErr := fmt.Errorf("infer: decision HTTP %d: %s", resp.StatusCode, util.ClipRunes(string(raw), 320))
+		bodyText := util.ClipRunes(string(raw), 320)
+		apiErr := fmt.Errorf("infer: %s HTTP %d: %s", role, resp.StatusCode, bodyText)
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			low := strings.ToLower(bodyText)
+			if util.ContainsAny(low, "service_unavailable", "insufficient unified memory", "loaded-model capacity", "resource lock is busy", "overloaded") {
+				apiErr = fmt.Errorf("%w: %v", ErrCapacityUnavailable, apiErr)
+			}
+		}
 		if cb != nil {
 			if resp.StatusCode == http.StatusBadRequest {
 				cb.AbortProbe()
@@ -255,15 +426,16 @@ func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionRespons
 		if cb != nil {
 			cb.Record(err)
 		}
-		return nil, fmt.Errorf("infer: decode decision response: %w", err)
+		return nil, fmt.Errorf("infer: decode %s response: %w", role, err)
 	}
 	if len(out.Answers) == 0 {
-		emptyErr := errors.New("infer: decision returned no answers")
+		emptyErr := fmt.Errorf("infer: %s returned no answers", role)
 		if cb != nil {
 			cb.Record(emptyErr)
 		}
 		return nil, emptyErr
 	}
+	normalizeDecisionResponse(&out)
 	if cb != nil {
 		cb.Record(nil)
 	}
@@ -272,9 +444,27 @@ func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionRespons
 	return &out, nil
 }
 
+func normalizeDecisionResponse(out *DecisionResponse) {
+	if out.Usage.TotalInputTokens == 0 && out.Usage.InputTokens > 0 {
+		out.Usage.TotalInputTokens = out.Usage.InputTokens
+	}
+	if out.Usage.TotalOutputTokens == 0 && out.Usage.OutputTokens > 0 {
+		out.Usage.TotalOutputTokens = out.Usage.OutputTokens
+	}
+	if out.Usage.TotalTokens == 0 && out.Usage.TotalInputTokens > 0 {
+		out.Usage.TotalTokens = out.Usage.TotalInputTokens + out.Usage.TotalOutputTokens
+	}
+	for k, ans := range out.Answers {
+		if ans.Type == "noul" && ans.Confidence == 0 {
+			ans.Confidence = max(ans.Noul, 1-ans.Noul)
+			out.Answers[k] = ans
+		}
+	}
+}
+
 // rerankWithDecision scores <=32 candidate documents against query in one Decisions API pass
-// as a cloud resilience fallback when the local reranker is unavailable or circuit-open.
-func (h *Hub) rerankWithDecision(ctx context.Context, query string, docs []string) ([]RerankResult, error) {
+// as a resilience fallback when the local reranker is unavailable or circuit-open.
+func (h *Hub) rerankWithDecision(ctx context.Context, query string, docs []string, skipHost string) ([]RerankResult, error) {
 	if len(docs) == 0 || len(docs) > 32 {
 		return nil, errors.New("infer: decision rerank requires 1..32 docs")
 	}
@@ -295,18 +485,19 @@ func (h *Hub) rerankWithDecision(ctx context.Context, query string, docs []strin
 		qs["d"+idx] = ScoreQ("Rate how relevant candidate ["+idx+"] is to the Query.", rubric)
 	}
 	resp, err := h.Decide(ctx, DecisionRequest{
-		InputText: b.String(),
-		Questions: qs,
-		Timeout:   6 * time.Second,
+		InputText:       b.String(),
+		Questions:       qs,
+		Timeout:         6 * time.Second,
+		FallbackTimeout: 10 * time.Second,
+		skipHost:        skipHost,
 	})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]RerankResult, 0, len(docs))
+	out := make([]RerankResult, len(docs))
 	for i := range docs {
-		if sc, _, _, ok := resp.Score("d" + strconv.Itoa(i)); ok {
-			out = append(out, RerankResult{Index: i, Score: min(max(sc/3.0, 0), 1)})
-		}
+		sc, _, _, _ := resp.Score("d" + strconv.Itoa(i))
+		out[i] = RerankResult{Index: i, Score: sc / 3.0}
 	}
 	return out, nil
 }

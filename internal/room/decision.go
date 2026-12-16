@@ -63,8 +63,12 @@ const (
 	linkExpandSilent
 )
 
+func (r *Room) decisionConfigured(cfg *config.Config) bool {
+	return cfg != nil && r.mgr != nil && r.mgr.Hub != nil && r.mgr.Hub.HasDecision() && cfg.Policy.Decision.IsEnabled()
+}
+
 func (r *Room) decisionEnabled(cfg *config.Config) bool {
-	return cfg != nil && r.mgr != nil && r.mgr.Hub != nil && r.mgr.Hub.CanDecide() && cfg.Policy.Decision.IsEnabled()
+	return r.decisionConfigured(cfg) && r.mgr.Hub.CanDecide()
 }
 
 // loadMessageDecisionImage reads up to 1 canonical resized image or video storyboard blob from msg.
@@ -146,10 +150,11 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 
 	inputText, inputParts := buildDecisionInput(transcript, imgBytes, imgMime)
 	resp, err := r.mgr.Hub.Decide(ctx, infer.DecisionRequest{
-		InputText:  inputText,
-		InputParts: inputParts,
-		Questions:  qs,
-		Timeout:    3500 * time.Millisecond,
+		InputText:       inputText,
+		InputParts:      inputParts,
+		Questions:       qs,
+		Timeout:         4500 * time.Millisecond,
+		FallbackTimeout: 8 * time.Second,
 	})
 	if err != nil {
 		r.mgr.Logger.Debug("proactive gate decision failed, falling back to fast", "channel", r.ch, "trigger", trig.kind, "err", err)
@@ -203,7 +208,8 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 	}
 
 	r.mgr.Logger.Info("proactive gate decided",
-		"channel", r.ch, "engine", "decision", "trigger", trig.kind, "decision", out,
+		"channel", r.ch, "engine", "decision", "model", resp.ModelUsed, "fallback_used", resp.FallbackUsed,
+		"trigger", trig.kind, "decision", out,
 		"p_reply", fmt.Sprintf("%.2f", pReply), "p_react", fmt.Sprintf("%.2f", pReact),
 		"p_ignore", fmt.Sprintf("%.2f", pIgnore), "p_other", fmt.Sprintf("%.2f", pOther),
 		"has_img", len(imgBytes) > 0, "latency_ms", resp.LatencyMs)
@@ -285,13 +291,14 @@ func (r *Room) routeTurnWithDecision(ctx context.Context, trig triggerState, bat
 	}
 
 	imgBytes, imgMime := r.loadMessageDecisionImage(trig.msg)
-	timeout := time.Duration(cmp.Or(max(cfg.Policy.Decision.RoutingTimeoutMs, 0), 1800)) * time.Millisecond
+	timeout := time.Duration(cmp.Or(max(cfg.Policy.Decision.RoutingTimeoutMs, 0), 2500)) * time.Millisecond
 	inputText, inputParts := buildDecisionInput(strings.Join(lines, "\n"), imgBytes, imgMime)
 
 	resp, err := r.mgr.Hub.Decide(ctx, infer.DecisionRequest{
-		InputText:  inputText,
-		InputParts: inputParts,
-		Timeout:    timeout,
+		InputText:       inputText,
+		InputParts:      inputParts,
+		Timeout:         timeout,
+		FallbackTimeout: 5 * time.Second,
 		Questions: map[string]infer.DecisionQuestion{
 			"advisory_domain": infer.ChoiceQ("判断最新触发消息（结合上下文和附带图片，如有）是否需要进入结构化攻略/专业建议模式，以及所属领域：", map[string]string{
 				"none":    "纯闲聊、玩梗、吐槽、打招呼、情绪发泄、简单接话或看图乐一乐，不需要写攻略或深度专业分析。",
@@ -387,13 +394,19 @@ func resolveTurnRoute(regexDomain AdvisoryDomain, regexRecall bool, route turnDe
 }
 
 // checkPlusOneSafe verifies a short +1 phrase is safe to echo in a group chat without triggering moderation risk.
+// Fails closed when a decision endpoint is configured but temporarily unavailable/circuit-open.
 func (r *Room) checkPlusOneSafe(ctx context.Context, phrase string) bool {
-	if r.mgr == nil || r.mgr.Hub == nil || !r.mgr.Hub.CanDecide() {
+	if r.mgr == nil || r.mgr.Hub == nil || !r.mgr.Hub.HasDecision() {
 		return true
 	}
+	if !r.mgr.Hub.CanDecide() {
+		r.mgr.Logger.Debug("+1 safety decision unavailable (circuits open), skipping echo", "channel", r.ch)
+		return false
+	}
 	resp, err := r.mgr.Hub.Decide(ctx, infer.DecisionRequest{
-		InputText: "群友连续复读的短语: " + phrase,
-		Timeout:   2500 * time.Millisecond,
+		InputText:       "群友连续复读的短语: " + phrase,
+		Timeout:         3 * time.Second,
+		FallbackTimeout: 5 * time.Second,
 		Questions: map[string]infer.DecisionQuestion{
 			"is_safe": infer.NoulQ("这条短语是否完全安全、无害，适合普通中文 QQ 群聊跟着复读？（绝不能包含脏话粗口、谐音色情/擦边暗示、政治敏感、人身攻击辱骂、自残/自杀玩梗、违法违规或触发其他机器人的指令）"),
 		},
@@ -407,7 +420,7 @@ func (r *Room) checkPlusOneSafe(ctx context.Context, phrase string) bool {
 		return false
 	}
 	if pSafe < 0.80 {
-		r.mgr.Logger.Info("+1 echo blocked by decision safety gate", "channel", r.ch, "p_safe", fmt.Sprintf("%.2f", pSafe), "latency_ms", resp.LatencyMs)
+		r.mgr.Logger.Info("+1 echo blocked by decision safety gate", "channel", r.ch, "model", resp.ModelUsed, "fallback_used", resp.FallbackUsed, "p_safe", fmt.Sprintf("%.2f", pSafe), "latency_ms", resp.LatencyMs)
 		return false
 	}
 	return true
@@ -415,9 +428,14 @@ func (r *Room) checkPlusOneSafe(ctx context.Context, phrase string) bool {
 
 // checkAutoCollectStickerDecision filters out screenshots, photos, QR codes, and unsafe images
 // before saving an inbound group image into the sticker review queue.
+// Fails closed when decision gating is configured but temporarily unavailable/circuit-open.
 func (r *Room) checkAutoCollectStickerDecision(ctx context.Context, cfg *config.Config, imgBytes []byte, imgMime string) (allow bool, mood string) {
-	if !r.decisionEnabled(cfg) {
+	if !r.decisionConfigured(cfg) {
 		return true, ""
+	}
+	if !r.mgr.Hub.CanDecide() {
+		r.mgr.Logger.Debug("sticker auto-collect decision unavailable (circuits open), skipping image", "channel", r.ch)
+		return false, ""
 	}
 	if len(imgBytes) == 0 || len(imgBytes) > maxDecisionImageBytes {
 		return false, ""
@@ -427,7 +445,8 @@ func (r *Room) checkAutoCollectStickerDecision(ctx context.Context, cfg *config.
 			infer.TextPart("判断这张群聊图片是否适合收录进表情包库："),
 			infer.ImagePart(cmp.Or(imgMime, "image/jpeg"), imgBytes),
 		},
-		Timeout: 4 * time.Second,
+		Timeout:         5 * time.Second,
+		FallbackTimeout: 10 * time.Second,
 		Questions: map[string]infer.DecisionQuestion{
 			"is_meme_sticker": infer.NoulQ("这张图片是否是聊天表情包、搞笑梗图、二次元/动物表情反应图（而不是聊天记录截图、网页/代码/行情截图、收据账单、二维码、普通风景/自拍照片、文档或广告海报）？"),
 			"is_safe":         infer.NoulQ("这张图片内容是否完全健康安全，适合公开群聊复用（绝不含色情低俗/擦边、血腥暴力、政治敏感、个人证件/隐私信息或仇恨攻击）？"),
@@ -443,11 +462,13 @@ func (r *Room) checkAutoCollectStickerDecision(ctx context.Context, cfg *config.
 	moodChoice, _, _, _ := resp.Choice("mood")
 	if pSticker < 0.80 || pSafe < 0.90 {
 		r.mgr.Logger.Debug("sticker auto-collect rejected by decision gate",
-			"channel", r.ch, "p_sticker", fmt.Sprintf("%.2f", pSticker), "p_safe", fmt.Sprintf("%.2f", pSafe), "latency_ms", resp.LatencyMs)
+			"channel", r.ch, "model", resp.ModelUsed, "fallback_used", resp.FallbackUsed,
+			"p_sticker", fmt.Sprintf("%.2f", pSticker), "p_safe", fmt.Sprintf("%.2f", pSafe), "latency_ms", resp.LatencyMs)
 		return false, ""
 	}
 	r.mgr.Logger.Info("sticker auto-collect approved by decision gate",
-		"channel", r.ch, "p_sticker", fmt.Sprintf("%.2f", pSticker), "p_safe", fmt.Sprintf("%.2f", pSafe), "mood", moodChoice, "latency_ms", resp.LatencyMs)
+		"channel", r.ch, "model", resp.ModelUsed, "fallback_used", resp.FallbackUsed,
+		"p_sticker", fmt.Sprintf("%.2f", pSticker), "p_safe", fmt.Sprintf("%.2f", pSafe), "mood", moodChoice, "latency_ms", resp.LatencyMs)
 	return true, moodChoice
 }
 
@@ -466,9 +487,10 @@ func (r *Room) checkLinkPreviewDecision(ctx context.Context, previewBody string,
 	}
 	inputText, inputParts := buildDecisionInput("群友分享的链接解析内容:\n"+util.ClipRunes(previewBody, 1200), cover, "image/jpeg")
 	resp, err := r.mgr.Hub.Decide(ctx, infer.DecisionRequest{
-		InputText:  inputText,
-		InputParts: inputParts,
-		Timeout:    3 * time.Second,
+		InputText:       inputText,
+		InputParts:      inputParts,
+		Timeout:         4500 * time.Millisecond,
+		FallbackTimeout: 8 * time.Second,
 		Questions: map[string]infer.DecisionQuestion{
 			"is_risky": infer.NoulQ("该链接内容或封面是否包含色情擦边/露骨低俗、血腥暴力、政治敏感、赌博诈骗、或容易触发 QQ 群风控禁言的高风险内容？"),
 			"expand_mode": infer.ChoiceQ("对于群友分享的这条链接，机器人主动展开到群里的最佳方式是？", map[string]string{

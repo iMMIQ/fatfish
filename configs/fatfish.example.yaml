@@ -85,8 +85,16 @@ models:
     timeout_sec: 60
   decision:
     enabled: false # Optional Gemini Decisions API model (e.g. gemini-decision-2) for multimodal gating, routing, safety & eval judge
+    protocol: "gemini" # "auto" | "gemini" | "systemone"
     model: "gemini-decision-2" # Inherits primary base_url/proxy_url/api_key if omitted
     timeout_sec: 5
+  decision_fallback:
+    enabled: false # Optional local System One fallback (e.g. vllm-d3-mini on local orinfer)
+    protocol: "systemone"
+    base_url: "http://127.0.0.1:8088/v1"
+    api_key: "${LOCAL_INFER_API_KEY}"
+    model: "vllm-d3-mini"
+    timeout_sec: 10
 
 persona:
   file: "configs/personas/example.md"

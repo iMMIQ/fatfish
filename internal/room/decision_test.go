@@ -246,3 +246,32 @@ func TestDecisionSafetyStickerAndLinkGates(t *testing.T) {
 		t.Fatalf("expected linkExpandCardOnly, got %v", act)
 	}
 }
+
+func TestDecisionSafetyAndStickerFailClosedWhenCircuitsOpen(t *testing.T) {
+	r, cfg, cleanup := newDecisionTestRoom(t, func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("decision endpoint down"))
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	// Trip the decision circuit breaker (3 consecutive failures).
+	for range 3 {
+		if r.checkPlusOneSafe(ctx, "hello") {
+			t.Fatalf("expected +1 safety gate to fail closed on error")
+		}
+	}
+	if r.mgr.Hub.CanDecide() {
+		t.Fatalf("expected decision circuit open after 3 failures")
+	}
+	if !r.mgr.Hub.HasDecision() {
+		t.Fatalf("expected HasDecision to remain true when circuit is open")
+	}
+	// With circuit open, both +1 safety and sticker auto-collect must fail closed.
+	if r.checkPlusOneSafe(ctx, "unscreened phrase") {
+		t.Fatalf("expected checkPlusOneSafe to fail closed when decision circuit is open")
+	}
+	if allow, _ := r.checkAutoCollectStickerDecision(ctx, cfg, []byte{1, 2, 3}, "image/jpeg"); allow {
+		t.Fatalf("expected checkAutoCollectStickerDecision to fail closed when decision circuit is open")
+	}
+}

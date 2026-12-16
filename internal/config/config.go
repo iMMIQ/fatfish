@@ -68,11 +68,13 @@ type (
 		Rerank          ModelEndpointConfig `yaml:"rerank"`
 		ASR             ModelEndpointConfig `yaml:"asr"`
 		Translate       ModelEndpointConfig `yaml:"translate"`
-		Image           ModelEndpointConfig `yaml:"image"`
-		Decision        ModelEndpointConfig `yaml:"decision"`
+		Image            ModelEndpointConfig `yaml:"image"`
+		Decision         ModelEndpointConfig `yaml:"decision"`
+		DecisionFallback ModelEndpointConfig `yaml:"decision_fallback"`
 	}
 	ModelEndpointConfig struct {
 		Enabled             *bool    `yaml:"enabled,omitempty"`
+		Protocol            string   `yaml:"protocol,omitempty"` // Optional protocol selector for decision endpoints: "auto" | "gemini" | "systemone"
 		BaseURL             string   `yaml:"base_url"`
 		ProxyURL            string   `yaml:"proxy_url,omitempty"`
 		APIKey              string   `yaml:"api_key"`
@@ -448,6 +450,7 @@ func applyCustomDefaults(cfg *Config) {
 	m.Embed.TimeoutSec, m.Rerank.TimeoutSec = cmp.Or(max(m.Embed.TimeoutSec, 0), 15), cmp.Or(max(m.Rerank.TimeoutSec, 0), 15)
 	m.ASR.TimeoutSec, m.Translate.TimeoutSec = cmp.Or(max(m.ASR.TimeoutSec, 0), 15), cmp.Or(max(m.Translate.TimeoutSec, 0), 30)
 	m.Decision.TimeoutSec = cmp.Or(max(m.Decision.TimeoutSec, 0), 5)
+	m.DecisionFallback.TimeoutSec = cmp.Or(max(m.DecisionFallback.TimeoutSec, 0), 10)
 	inRange := func(dst *int, lo, hi, def int) {
 		if *dst < lo || *dst > hi {
 			*dst = def

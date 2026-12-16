@@ -358,8 +358,11 @@ func (a *App) Check(ctx context.Context) error {
 	if cfg.Models.Translate.IsEnabled() {
 		roles = append(roles, "translate")
 	}
-	if a.Hub.HasDecision() {
+	if a.Hub.HasDecisionPrimary() {
 		roles = append(roles, "decision")
+	}
+	if a.Hub.HasDecisionFallback() {
+		roles = append(roles, "decision_fallback")
 	}
 	for _, role := range roles {
 		reportCheck(fmt.Sprintf("inference endpoint %-9s", role), "reachable", a.Hub.ProbeEndpoint(ctx, role))

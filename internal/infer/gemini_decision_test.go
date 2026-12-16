@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/iMMIQ/fatfish/internal/config"
 )
@@ -137,5 +139,132 @@ func TestHubDecideCircuitBreakerAndRerankFallback(t *testing.T) {
 	}
 	if len(res) != 2 || res[1].Score <= res[0].Score {
 		t.Fatalf("unexpected rerank fallback scores: %+v", res)
+	}
+}
+
+func TestHubDecideSystemOneFallbackAndIndependentTimeout(t *testing.T) {
+	var primaryCalls, fallbackCalls atomic.Int32
+	var gotAuth, gotPath string
+	var gotBody map[string]any
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls.Add(1)
+		// Exceed primary timeout (60ms) to verify independent FallbackTimeout budget.
+		time.Sleep(150 * time.Millisecond)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer primarySrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "vllm-d3-mini",
+			"answers": {
+				"is_meme": {"type":"noul","noul":0.91},
+				"domain": {"type":"choice","choice":"tech","probabilities":{"none":0.06,"tech":0.94},"confidence":0.67}
+			},
+			"usage": {"input_tokens": 512, "output_tokens": 0}
+		}`))
+	}))
+	defer fallbackSrv.Close()
+
+	hub := NewHub(config.ModelsConfig{
+		Decision: config.ModelEndpointConfig{
+			Enabled:    boolPtr(true),
+			Protocol:   "gemini",
+			BaseURL:    primarySrv.URL + "/v1beta",
+			APIKey:     "cloud-key",
+			Model:      "gemini-decision-2",
+			TimeoutSec: 5,
+		},
+		DecisionFallback: config.ModelEndpointConfig{
+			Enabled:    boolPtr(true),
+			Protocol:   "systemone",
+			BaseURL:    fallbackSrv.URL + "/v1",
+			APIKey:     "local-key",
+			Model:      "vllm-d3-mini",
+			TimeoutSec: 5,
+		},
+	})
+
+	resp, err := hub.Decide(context.Background(), DecisionRequest{
+		InputParts: []DecisionInputPart{
+			TextPart("check this image"),
+			ImagePart("image/png", []byte{0x89, 0x50, 0x4e, 0x47}),
+		},
+		Questions: map[string]DecisionQuestion{
+			"is_meme": NoulQ("Is this a meme?"),
+			"domain":  ChoiceQ("Domain?", map[string]string{"none": "casual", "tech": "tech"}),
+		},
+		Timeout:         60 * time.Millisecond,
+		FallbackTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Decide fallback failed: %v", err)
+	}
+	if primaryCalls.Load() != 1 || fallbackCalls.Load() != 1 {
+		t.Fatalf("calls primary=%d fallback=%d, want 1/1", primaryCalls.Load(), fallbackCalls.Load())
+	}
+	if !resp.FallbackUsed || resp.ModelUsed != "vllm-d3-mini" {
+		t.Fatalf("unexpected metadata: FallbackUsed=%v ModelUsed=%q", resp.FallbackUsed, resp.ModelUsed)
+	}
+	if gotPath != "/v1/systemone" || gotAuth != "Bearer local-key" {
+		t.Fatalf("fallback request path=%q auth=%q", gotPath, gotAuth)
+	}
+	if gotBody["state"] != "check this image" {
+		t.Fatalf("unexpected systemone state: %#v", gotBody["state"])
+	}
+	imgs, ok := gotBody["images"].([]any)
+	if !ok || len(imgs) != 1 || !strings.HasPrefix(imgs[0].(string), "data:image/png;base64,") {
+		t.Fatalf("unexpected systemone images: %#v", gotBody["images"])
+	}
+	p, conf, ok := resp.Noul("is_meme")
+	if !ok || p < 0.90 || conf < 0.90 {
+		t.Fatalf("expected normalized noul confidence: p=%v conf=%v ok=%v", p, conf, ok)
+	}
+	if resp.Usage.TotalInputTokens != 512 || resp.Usage.TotalTokens != 512 {
+		t.Fatalf("unexpected normalized usage: %+v", resp.Usage)
+	}
+}
+
+func TestHubRerankSkipsSameHostSystemOneFallback(t *testing.T) {
+	var systemOneCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/rerank":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("local server down"))
+		case "/v1/systemone":
+			systemOneCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"answers":{"d0":{"type":"score","score":2.0}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	hub := NewHub(config.ModelsConfig{
+		Rerank: config.ModelEndpointConfig{
+			BaseURL: srv.URL + "/v1",
+			Model:   "local-reranker",
+		},
+		DecisionFallback: config.ModelEndpointConfig{
+			Enabled:  boolPtr(true),
+			Protocol: "systemone",
+			BaseURL:  srv.URL + "/v1",
+			Model:    "vllm-d3-mini",
+		},
+	})
+
+	if _, err := hub.Rerank(context.Background(), "query", []string{"doc1", "doc2"}); err == nil {
+		t.Fatalf("expected Rerank to fail instead of looping back to same-host systemone fallback")
+	}
+	if systemOneCalls.Load() != 0 {
+		t.Fatalf("expected 0 same-host systemone calls, got %d", systemOneCalls.Load())
 	}
 }
