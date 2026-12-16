@@ -3,7 +3,10 @@ package travel
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
@@ -706,5 +709,286 @@ func TestDailyMoodHintKeywordsAndDedupFallback(t *testing.T) {
 	kws := svc.CurrentCityKeywords()
 	if !strings.Contains(strings.Join(kws, ","), "东京") || !strings.Contains(strings.Join(kws, ","), "tokyo") {
 		t.Fatalf("unexpected current city keywords: %v", kws)
+	}
+}
+
+func TestRailFerryTopologyHubLayoverAndCalendarAurora(t *testing.T) {
+	// 1. HubTier and CostTier metadata loaded from cities.tsv
+	tokyo, _ := CityByID("tokyo")
+	jeju, _ := CityByID("jeju")
+	berlin, _ := CityByID("berlin")
+	zurich, _ := CityByID("zurich")
+	if tokyo.HubTier != 2 || jeju.HubTier != 0 || zurich.CostTier != 5 {
+		t.Fatalf("unexpected hub/cost tiers: tokyo=%+v jeju=%+v zurich=%+v", tokyo, jeju, zurich)
+	}
+
+	// 2. Real-world rail/ferry topology checks (no fake ocean trains!)
+	cases := [][3]string{
+		{"stockholm", "helsinki", "ferry"},
+		{"athens", "santorini", "ferry"},
+		{"london", "paris", "train"},
+		{"lisbon", "porto", "train"},
+		{"edinburgh", "amsterdam", "flight"},
+		{"athens", "dubrovnik", "flight"},
+	}
+	for _, tc := range cases {
+		a, _ := CityByID(tc[0])
+		b, _ := CityByID(tc[1])
+		mode, _, _ := EstimateTransit(a, b)
+		if mode != tc[2] {
+			t.Fatalf("EstimateTransit(%s->%s) = %s, want %s", tc[0], tc[1], mode, tc[2])
+		}
+	}
+
+	// 3. Long-haul secondary island -> Europe assigns a realistic connecting hub (no Jeju direct to Berlin!).
+	mode, dur, dist, layover, _ := PlanTransit(jeju, berlin, false)
+	if mode != "flight" || layover.ID == "" || layover.HubTier < 2 || dist < 8000 || dur < 12*time.Hour {
+		t.Fatalf("expected jeju->berlin to connect via Tier-2 hub, got mode=%s dur=%v dist=%.0f layover=%+v", mode, dur, dist, layover)
+	}
+
+	// 4. Calendar cues: December Berlin Christmas market + Sunday German shop closure.
+	sunDec := time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC) // Sunday
+	if cue := LocalCalendarCue(berlin, sunDec); !strings.Contains(cue, "周日") || !strings.Contains(cue, "圣诞集市") {
+		t.Fatalf("expected Berlin Dec Sunday calendar cues, got %q", cue)
+	}
+
+	// 5. Midnight fallback diary MUST NOT say morning "刚起" and never dump raw vibe tags.
+	marrakech, _ := CityByID("marrakech")
+	midnight := time.Date(2026, 12, 16, 0, 10, 0, 0, time.UTC)
+	line := fallbackDiaryLineAvoid(&model.TravelState{Status: "staying"}, marrakech, "diary", midnight, "")
+	if strings.Contains(line, "刚起") || strings.Contains(line, "大早上") {
+		t.Fatalf("midnight fallback diary should not claim morning wake-up: %q", line)
+	}
+
+	// 6. NOAA Aurora Kp fetch & cue.
+	auroraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[["time_tag","Kp","a_running","station_count"],["2026-12-16 00:00:00.000","5.33","56","8"]]`))
+	}))
+	defer auroraSrv.Close()
+	kp, err := FetchAuroraKp(context.Background(), auroraSrv.Client(), auroraSrv.URL)
+	if err != nil || kp < 5.0 {
+		t.Fatalf("expected Kp >= 5.0, got %.2f err=%v", kp, err)
+	}
+	tromso, _ := CityByID("tromso")
+	if ac := AuroraCue(tromso, time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC), 0, kp); !strings.Contains(ac, "极光") {
+		t.Fatalf("expected aurora sighting cue for clear Tromso night, got %q", ac)
+	}
+}
+
+func TestPrebookTrailLuggageTTLCachePhotoAndErrandBoomerang(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir(), 1280, 10)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	chA := model.MakeChannelID("onebot", "100001", model.ChannelGroup, "501")
+	chB := model.MakeChannelID("onebot", "100001", model.ChannelGroup, "502")
+	_, _ = st.EnsureChannel(ctx, chA)
+	_, _ = st.EnsureChannel(ctx, chB)
+
+	// Build a valid tiny PNG for mock Gemini image generation.
+	imgObj := image.NewRGBA(image.Rect(0, 0, 32, 24))
+	for y := range 24 {
+		for x := range 32 {
+			imgObj.Set(x, y, color.RGBA{R: 180, G: 110, B: 70, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, imgObj)
+	pngB64 := base64.StdEncoding.EncodeToString(pngBuf.Bytes())
+
+	var imgCalls, diaryTurn int
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, ":generateContent") {
+			imgCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{{
+					"finishReason": "STOP",
+					"content": map[string]any{
+						"parts": []map[string]any{{
+							"inlineData": map[string]any{"mimeType": "image/png", "data": pngB64},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		allText := ""
+		for _, m := range body.Messages {
+			allText += m.Content + "\n"
+		}
+		if strings.Contains(allText, "输出紧凑 JSON") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message":       map[string]any{"content": `{"base_area":"克罗伊茨贝格老楼小公寓","spots":["东区画廊","哈克庭院","御林广场"],"day_plans":["先倒时差顺便逛楼下","去东区画廊溜达","逛圣诞集市喝热红酒"],"carry_status":""}`},
+					"finish_reason": "stop",
+				}},
+			})
+			return
+		}
+		diaryTurn++
+		msg := "街角咖啡摊买了一杯热可可，风挺凉但喝完舒服多了"
+		if diaryTurn == 1 {
+			msg = "落地逛杂货店顺手淘了把轻便折叠伞，顺路躲了会儿阵雨\n[[state: 刚买了把折叠伞]]\n[[item: +柏林二手折叠伞]]"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message":       map[string]any{"content": msg},
+				"finish_reason": "stop",
+			}},
+		})
+	}))
+	defer apiSrv.Close()
+
+	weatherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"current": map[string]any{"temperature_2m": 15.0, "apparent_temperature": 14.0, "weather_code": 1, "wind_speed_10m": 10.0},
+			"daily":   map[string]any{"sunrise": []string{"2026-12-16T07:30"}, "sunset": []string{"2026-12-16T17:30"}},
+		})
+	}))
+	defer weatherSrv.Close()
+
+	enabled := true
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: apiSrv.URL, APIKey: "k", Model: "test-chat", TimeoutSec: 10},
+		Image:   config.ModelEndpointConfig{Enabled: &enabled, BaseURL: apiSrv.URL, APIKey: "k", Model: "gemini-3.1-flash-image", TimeoutSec: 10},
+	})
+
+	shLoc, _ := time.LoadLocation("Asia/Shanghai")
+	cfg := config.TravelConfig{
+		Enabled:                 true,
+		HomeCity:                "hangzhou",
+		RouteStyle:              "realistic",
+		StayMinDays:             3,
+		StayMaxDays:             4,
+		JournalIntervalHours:    4,
+		WeatherIntervalHours:    3,
+		JournalModel:            "primary",
+		AllowSuggestions:        true,
+		ProactiveEnabled:        true,
+		ProactiveChannels:       []string{"*"},
+		ProactiveQuietStartHour: 23,
+		ProactiveQuietEndHour:   9,
+		ProactiveMinGapHours:    12,
+	}
+	fontPath := filepath.Join("..", "..", "assets", "fonts", "NotoSansSC-Regular.ttf")
+	svc := NewService(st, hub, cfg, shLoc, "嘴硬短句群友", fontPath, []string{"127.0.0.1"}, nil)
+	svc.weatherURL, svc.fxURL, svc.auroraURL = weatherSrv.URL, "disabled", "disabled"
+	svc.SetDisableLiveBuzz(true)
+	svc.proactiveStagger = -1
+	disp := &captureDispatcher{}
+	svc.SetHooks(disp, allowAllFilter{})
+
+	// 1. Arrive in Berlin -> writes diary with [[state]] + [[item]] -> verify luggage & TTL.
+	if _, _, err := svc.ForceTravel(ctx, "berlin", true); err != nil {
+		t.Fatalf("force arrive berlin: %v", err)
+	}
+	curSt, _ := st.GetTravelState(ctx)
+	if items := parseLuggage(curSt.LuggageJSON); len(items) != 1 || items[0] != "柏林二手折叠伞" {
+		t.Fatalf("expected luggage item recorded, got %v", items)
+	}
+	if curSt.CarryStatusTTL != 3 {
+		t.Fatalf("expected CarryStatusTTL=3, got %d", curSt.CarryStatusTTL)
+	}
+	// After 3 more diary entries without new state, stale CarryStatus auto-expires!
+	for range 3 {
+		_, _ = svc.TriggerDiaryNow(ctx)
+	}
+	curSt, _ = st.GetTravelState(ctx)
+	if sp := parseStayProfile(curSt.StayJSON); sp != nil && sp.CarryStatus != "" {
+		t.Fatalf("expected CarryStatus to auto-expire after TTL, still %q", sp.CarryStatus)
+	}
+
+	// 2. Pre-booking next city within 36h before departure & trail in SnapshotForChannel.
+	now := time.Now()
+	curSt.ArrivedAt = now.Add(-48 * time.Hour)
+	curSt.DepartAt = now.Add(20 * time.Hour)
+	curSt.PlannedNextCityID = ""
+	_ = svc.saveState(ctx, curSt)
+	if err := svc.Tick(ctx, now); err != nil {
+		t.Fatalf("tick prebook: %v", err)
+	}
+	curSt, _ = st.GetTravelState(ctx)
+	if curSt.PlannedNextCityID == "" || curSt.PlannedNextCityID == "berlin" {
+		t.Fatalf("expected PlannedNextCityID pre-booked within 36h, got %q", curSt.PlannedNextCityID)
+	}
+	// Member suggestion >6h before departure rebooks PlannedNextCityID responsively!
+	if _, _, err := svc.SuggestNext(ctx, chA, "u1", "Alice", "vienna", "去听音乐会"); err != nil {
+		t.Fatalf("suggest vienna: %v", err)
+	}
+	curSt, _ = st.GetTravelState(ctx)
+	if curSt.PlannedNextCityID != "vienna" {
+		t.Fatalf("expected member suggestion to rebook PlannedNextCityID=vienna, got %q", curSt.PlannedNextCityID)
+	}
+	snapA := svc.SnapshotForChannel(ctx, chA, now, shLoc)
+	if !strings.Contains(snapA, "刚走过:") || !strings.Contains(snapA, "已定下站: 维也纳") || !strings.Contains(snapA, "柏林二手折叠伞") {
+		t.Fatalf("expected trail, planned next stop, and luggage in snapshot:\n%s", snapA)
+	}
+
+	// 3. Candid photo album: generates once, caches on 2nd call, embeds into postcard PNG!
+	raw1, mime1, cap1, cached1, err := svc.TakeOrGetPhoto(ctx, "街头")
+	if err != nil || len(raw1) == 0 || cached1 || imgCalls != 1 || mime1 == "" || cap1 == "" {
+		t.Fatalf("first photo gen failed: len=%d mime=%q cap=%q cached=%v calls=%d err=%v", len(raw1), mime1, cap1, cached1, imgCalls, err)
+	}
+	raw2, _, _, cached2, err := svc.TakeOrGetPhoto(ctx, "街头")
+	if err != nil || !cached2 || len(raw2) == 0 || imgCalls != 1 {
+		t.Fatalf("expected second same-scene photo to hit cache without extra image call: cached=%v calls=%d err=%v", cached2, imgCalls, err)
+	}
+	postPNG, err := svc.RenderBoardingPassPNG(ctx)
+	if err != nil {
+		t.Fatalf("render postcard with embedded photo: %v", err)
+	}
+	if _, err := png.Decode(bytes.NewReader(postPNG)); err != nil {
+		t.Fatalf("decode photo-embedded postcard PNG: %v", err)
+	}
+
+	// 4. Channel-scoped errand boomerang dispatches ONLY to chA (never chB) and marks errand completed!
+	sg, _, err := svc.AddErrand(ctx, chA, "u2", "Bob", "帮看圣诞集市热红酒好不好喝")
+	if err != nil {
+		t.Fatalf("add errand: %v", err)
+	}
+	// Backdate errand creation by 15h so it is due for boomerang during daytime CST.
+	dayCST := time.Date(now.Year(), now.Month(), now.Day(), 15, 0, 0, 0, shLoc)
+	if dayCST.Before(now) {
+		dayCST = dayCST.Add(24 * time.Hour)
+	}
+	_ = st.AddTravelSuggestion(ctx, &model.TravelSuggestion{
+		ChannelID: chA, MemberID: "u2", MemberName: "Bob", CityID: "berlin", CityName: "柏林",
+		Kind: "errand", Note: "顺路试试烤肠", Status: "pending", CreatedAt: dayCST.Add(-16 * time.Hour),
+	})
+	_ = sg
+	curSt.ArrivedAt = dayCST.Add(-30 * time.Hour)
+	curSt.DepartAt = dayCST.Add(48 * time.Hour)
+	curSt.LastJournalAt = dayCST
+	curSt.WeatherUpdatedAt = dayCST
+	_ = svc.saveState(ctx, curSt)
+	if err := svc.Tick(ctx, dayCST); err != nil {
+		t.Fatalf("tick errand boomerang: %v", err)
+	}
+	evs := disp.Events()
+	foundA, leakedB := false, false
+	for _, ev := range evs {
+		if ev.ChannelID == chA && strings.Contains(ev.Prompt, "顺路试试烤肠") {
+			foundA = true
+		}
+		if ev.ChannelID == chB && strings.Contains(ev.Prompt, "顺路试试烤肠") {
+			leakedB = true
+		}
+	}
+	if !foundA || leakedB {
+		t.Fatalf("expected channel-scoped errand boomerang for chA only, foundA=%v leakedB=%v events=%+v", foundA, leakedB, evs)
+	}
+	// Explicit CompleteChannelErrands clears remaining pending errands in chA.
+	nDone, _, err := svc.CompleteChannelErrands(ctx, chA)
+	if err != nil || nDone < 1 {
+		t.Fatalf("expected CompleteChannelErrands to mark remaining errand done, n=%d err=%v", nDone, err)
 	}
 }

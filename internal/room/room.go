@@ -374,7 +374,7 @@ type triggerState struct {
 	extraTriggers                          []model.Message
 	kind                                   string
 	proactive, reactAllowed, soloMonologue bool
-	botSleeping, botInFlight, isLateNight  bool
+	botSleeping, botInFlight, isLateNight, travelPresenceOK bool
 	recentReactEmojis                      []string
 	advisoryDomain                         AdvisoryDomain
 	enqueuedAt                             time.Time
@@ -1186,10 +1186,10 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	}
 
 	hour := now.In(cfg.Location()).Hour()
-	isNight, isLateNight, botLocalHour, botSleeping, botInTransit, botInFlight := isNightHour(hour), hour >= 1 && hour < 6, hour, false, false, false
+	isNight, isLateNight, botLocalHour, botSleeping, botInTransit, botInFlight, travelPresenceOK := isNightHour(hour), hour >= 1 && hour < 6, hour, false, false, false, false
 	if r.mgr.Travel != nil {
 		if p := r.mgr.Travel.BotPresence(now); p.OK {
-			botLocalHour, botSleeping, botInTransit, botInFlight = p.LocalHour, p.Sleeping, p.InTransit, p.InFlight
+			travelPresenceOK, botLocalHour, botSleeping, botInTransit, botInFlight = true, p.LocalHour, p.Sleeping, p.InTransit, p.InFlight
 		}
 	}
 	threadMax, threadWindowSec := r.mgr.Policy.ThreadMaxTurns(r.ch), pol.ThreadContinuationSec
@@ -1247,7 +1247,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 				r.pendingTrigger.extraTriggers = appendCapped(r.pendingTrigger.extraTriggers, 3, cloneMessage(*msg))
 				return secDur(posOr(pol.InputDebounceSec, 0.8)), true
 			}
-			if wait, merged := r.tryMergeSameSenderBurst(msg, pol, botSleeping, botInFlight, isLateNight, now); merged {
+			if wait, merged := r.tryMergeSameSenderBurst(msg, pol, botSleeping, botInFlight, isLateNight, travelPresenceOK, now); merged {
 				return wait, true
 			}
 		}
@@ -1277,20 +1277,21 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	r.pendingTrigger = &triggerState{
 		msg: cloneMessage(*msg), extraTriggers: extraTriggers, kind: trigKind, proactive: proactive,
 		soloMonologue: soloMonologue, botSleeping: botSleeping, botInFlight: botInFlight, isLateNight: isLateNight,
-		advisoryDomain: activeAdvDomain, enqueuedAt: time.Now(), enqMsgCnt: r.msgCount.Load(),
+		travelPresenceOK: travelPresenceOK, advisoryDomain: activeAdvDomain, enqueuedAt: time.Now(), enqMsgCnt: r.msgCount.Load(),
 	}
 	r.maybeSupersedeInFlightTurn(msg.SenderID, trigKind, now)
+	extraWait := presenceExtraDelay(isGroup, activeAdvDomain != AdvisoryDomainNone || (pol.Advisory.IsEnabled() && DetectAdvisoryDomainWithPrev(msg.TextOnly(), trigKind, false, activeAdvDomain) != AdvisoryDomainNone), pol.ExplicitDebounceSec, botSleeping, botInFlight)
 	switch {
 	case msg.MentionedBot && plain == "":
-		return secDur(pol.MentionWaitSec), true
+		return secDur(pol.MentionWaitSec) + extraWait, true
 	case msg.MentionedBot || msg.RepliedToBot:
-		return secDur(max(pol.ExplicitDebounceSec, 0)), true
+		return secDur(max(pol.ExplicitDebounceSec, 0)) + extraWait, true
 	case plusOneBreakTriggered:
 		return 0, true
 	case pokedForPolicy:
-		return secDur(posOr(pol.ExplicitDebounceSec, 0.8)), true
+		return secDur(posOr(pol.ExplicitDebounceSec, 0.8)) + extraWait, true
 	default:
-		return secDur(pol.InputDebounceSec), true
+		return secDur(pol.InputDebounceSec) + extraWait, true
 	}
 }
 
@@ -2768,6 +2769,21 @@ var directTriggerTags = map[string]string{
 	"bystander":      "[触发: 群友接茬]",
 }
 
+func presenceExtraDelay(isGroup, advisory bool, explicitDebounceSec float64, botSleeping, botInFlight bool) time.Duration {
+	// Skip artificial pacing in private chats, advisory/tool questions, or fast test configs.
+	if !isGroup || advisory || explicitDebounceSec < 0.4 {
+		return 0
+	}
+	switch {
+	case botSleeping:
+		return time.Duration(2500+rand.Intn(2500)) * time.Millisecond // 2.5..5.0s sleepy wake-up lag
+	case botInFlight:
+		return time.Duration(2000+rand.Intn(2200)) * time.Millisecond // 2.0..4.2s spotty inflight Wi-Fi lag
+	default:
+		return 0
+	}
+}
+
 func buildPresenceEphemeralHint(trig triggerState, advisory bool) string {
 	if advisory || trig.kind == "cron" || trig.kind == "travel" {
 		return ""
@@ -2775,7 +2791,7 @@ func buildPresenceEphemeralHint(trig triggerState, advisory bool) string {
 	switch {
 	case trig.botInFlight:
 		return "[瞬时状态: 你正在航班上信号不太稳，回话尽量简短随口]"
-	case trig.botSleeping || trig.isLateNight:
+	case trig.botSleeping || (!trig.travelPresenceOK && trig.isLateNight):
 		return "[瞬时状态: 现在是你当地深夜/刚被吵醒，带一点犯困迷糊感，简短回一句就行]"
 	default:
 		return ""
@@ -3116,7 +3132,7 @@ func (r *Room) maybeSupersedeInFlightTurn(senderID, newTrigKind string, now time
 
 // tryMergeSameSenderBurst cancels an early in-flight explicit turn when the same user rapidly sends
 // a follow-up message or image without re-@mentioning, so both messages are answered together.
-func (r *Room) tryMergeSameSenderBurst(msg *model.Message, pol config.PolicyConfig, botSleeping, botInFlight, isLateNight bool, now time.Time) (time.Duration, bool) {
+func (r *Room) tryMergeSameSenderBurst(msg *model.Message, pol config.PolicyConfig, botSleeping, botInFlight, isLateNight, travelPresenceOK bool, now time.Time) (time.Duration, bool) {
 	if !r.turnActive || r.turnCancel == nil || msg.SenderID == "" || r.turnTriggerSender != msg.SenderID ||
 		!isExplicitTriggerKind(r.turnTriggerKind) || !sinceRecent(r.turnEnqueuedAt, now, 3500*time.Millisecond) || r.turnSuperseded >= 1 {
 		return 0, false
@@ -3128,7 +3144,7 @@ func (r *Room) tryMergeSameSenderBurst(msg *model.Message, pol config.PolicyConf
 	orig := cloneMessage(r.turnTriggerMsg)
 	r.pendingTrigger = &triggerState{
 		msg: cloneMessage(*msg), extraTriggers: []model.Message{orig}, kind: r.turnTriggerKind,
-		botSleeping: botSleeping, botInFlight: botInFlight, isLateNight: isLateNight,
+		botSleeping: botSleeping, botInFlight: botInFlight, isLateNight: isLateNight, travelPresenceOK: travelPresenceOK,
 		advisoryDomain: r.threadAdvisoryDomain, enqueuedAt: now, enqMsgCnt: r.msgCount.Load(),
 	}
 	r.turnCancel()

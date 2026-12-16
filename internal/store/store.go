@@ -76,6 +76,13 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 		`ALTER TABLE travel_state ADD COLUMN next_journal_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE travel_state ADD COLUMN stay_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE travel_state ADD COLUMN trips_since_home INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE travel_state ADD COLUMN planned_next_city_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE travel_state ADD COLUMN transit_layover_city_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE travel_state ADD COLUMN transit_delay_min INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE travel_state ADD COLUMN luggage_json TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE travel_state ADD COLUMN trip_arc_json TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE travel_state ADD COLUMN last_journal_facet TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE travel_state ADD COLUMN carry_status_ttl INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE travel_visits ADD COLUMN highlight TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE travel_suggestions ADD COLUMN kind TEXT NOT NULL DEFAULT 'next_city'`,
 	} {
@@ -448,6 +455,11 @@ func (s *Store) PruneOrphanBlobs(ctx context.Context, minAge time.Duration) (int
 		}
 	} else {
 		return 0, err
+	}
+	if shas, err := queryCol[string](ctx, s.readDB, `SELECT DISTINCT sha256 FROM travel_photos WHERE sha256 != ''`); err == nil {
+		for _, sha := range shas {
+			refs[sha] = true
+		}
 	}
 	if payloads, err := queryCol[string](ctx, s.readDB, `SELECT f.payload_json FROM frames f JOIN segments s ON f.segment_id = s.id WHERE s.closed_at = 0`); err == nil {
 		var fp struct {

@@ -212,6 +212,20 @@ func (s *Server) routes() http.Handler {
 	p.HandleFunc("GET /api/travel/map.png", s.serveTravelPNG((*travel.Service).RenderMapPNG))
 	p.HandleFunc("GET /api/travel/ticket.png", s.serveTravelPNG((*travel.Service).RenderBoardingPassPNG))
 	p.HandleFunc("GET /api/travel/passport.png", s.serveTravelPNG((*travel.Service).RenderPassportPNG))
+	p.HandleFunc("GET /api/travel/photo", func(w http.ResponseWriter, r *http.Request) {
+		if d.Travel == nil {
+			http.Error(w, "travel unavailable", http.StatusNotFound)
+			return
+		}
+		raw, mime, _ := d.Travel.CachedStayPhotoBytes(r.Context())
+		if len(raw) == 0 {
+			http.Error(w, "no cached stay photo", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", mime)
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(raw)
+	})
 	p.HandleFunc("POST /api/travel/go", badgeAction(d.Travel != nil, "travel", http.StatusBadRequest, "", func(r *http.Request) (string, error) {
 		instant := r.FormValue("instant") == "1"
 		if _, target, err := d.Travel.ForceTravel(r.Context(), formTrim(r, "city"), instant); err != nil {

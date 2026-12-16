@@ -42,6 +42,40 @@ var (
 	dryWinterTropicalIDs = map[string]bool{
 		"bangkok": true, "chiang_mai": true, "phuket": true, "siem_reap": true, "manila": true, "male": true, "colombo": true, "hanoi": true, "ho_chi_minh": true,
 	}
+	// Explicit mainland rail networks so oceans/straits/disconnected corridors never generate fake train legs.
+	cityRailNets = map[string][]string{
+		"hangzhou": {"cn"}, "shanghai": {"cn"}, "beijing": {"cn"}, "chengdu": {"cn"}, "chongqing": {"cn"},
+		"xian": {"cn"}, "harbin": {"cn"}, "kunming": {"cn"}, "xiamen": {"cn"}, "hong_kong": {"cn"},
+		"tokyo": {"jp"}, "kyoto": {"jp"}, "osaka": {"jp"}, "fukuoka": {"jp"},
+		"seoul": {"kr"}, "busan": {"kr"},
+		"london": {"uk", "eurostar"}, "edinburgh": {"uk"},
+		"paris": {"eu", "eurostar"}, "amsterdam": {"eu", "eurostar"},
+		"nice": {"eu"}, "lisbon": {"iberia"}, "porto": {"iberia"}, "madrid": {"iberia", "eu"}, "barcelona": {"eu"},
+		"rome": {"eu"}, "florence": {"eu"}, "venice": {"eu"}, "milan": {"eu"},
+		"zurich": {"eu"}, "interlaken": {"eu"}, "vienna": {"eu"}, "prague": {"eu"}, "budapest": {"eu"},
+		"berlin": {"eu"}, "munich": {"eu"}, "krakow": {"eu"},
+		"copenhagen": {"eu", "nordic"}, "stockholm": {"nordic"}, "oslo": {"nordic"},
+		"helsinki": {"fi"}, "rovaniemi": {"fi"},
+		"new_york": {"us_ne"}, "montreal": {"ca_e"}, "toronto": {"ca_e"},
+	}
+	// Classic real-world ferry corridors (symmetric unordered pairs).
+	classicFerryPairs = map[string]bool{
+		"helsinki|stockholm": true, "stockholm|tallinn": true, "helsinki|tallinn": true,
+		"athens|santorini": true, "busan|fukuoka": true, "copenhagen|oslo": true,
+	}
+	// Macro-regional adjacency graph for smooth continental/around-the-world circulation.
+	regionAdjacency = map[string][]string{
+		"east_asia":     {"se_asia", "oceania", "middle_east", "north_america"},
+		"se_asia":       {"east_asia", "south_asia", "oceania", "middle_east"},
+		"south_asia":    {"se_asia", "middle_east", "east_asia"},
+		"middle_east":   {"europe", "africa", "south_asia", "east_asia"},
+		"europe":        {"middle_east", "africa", "polar", "north_america"},
+		"polar":         {"europe", "north_america", "south_america"},
+		"africa":        {"europe", "middle_east", "south_america"},
+		"north_america": {"europe", "south_america", "oceania", "east_asia", "polar"},
+		"south_america": {"north_america", "polar", "europe", "africa"},
+		"oceania":       {"se_asia", "east_asia", "north_america"},
+	}
 	railStationNames = map[string]string{
 		"hangzhou": "杭州东", "shanghai": "上海虹桥", "beijing": "北京南", "chengdu": "成都东", "chongqing": "重庆北",
 		"xian": "西安北", "harbin": "哈尔滨西", "kunming": "昆明南", "xiamen": "厦门北", "hong_kong": "香港西九龙",
@@ -75,10 +109,22 @@ func init() {
 		}
 		lat, _ := strconv.ParseFloat(f[6], 64)
 		lon, _ := strconv.ParseFloat(f[7], 64)
+		hubTier, costTier := 1, 3
+		if len(f) >= 14 {
+			if v, err := strconv.Atoi(strings.TrimSpace(f[13])); err == nil {
+				hubTier = v
+			}
+		}
+		if len(f) >= 15 {
+			if v, err := strconv.Atoi(strings.TrimSpace(f[14])); err == nil && v >= 1 && v <= 5 {
+				costTier = v
+			}
+		}
 		c := model.TravelCity{
 			ID: f[0], Name: f[1], NameZH: f[2], Country: f[3], CountryZH: f[4],
 			Region: f[5], Lat: lat, Lon: lon, Timezone: f[8], Currency: f[9],
 			AirportCode: f[10], Tags: strings.Split(f[11], ","), Vibe: f[12],
+			HubTier: hubTier, CostTier: costTier,
 		}
 		builtinCities = append(builtinCities, c)
 		cityByID[c.ID] = c
@@ -137,24 +183,48 @@ func HaversineKm(lat1, lon1, lat2, lon2 float64) float64 {
 	return earthR * 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
 }
 
+func sharesRailNetwork(aID, bID string) bool {
+	na, nb := cityRailNets[aID], cityRailNets[bID]
+	for _, x := range na {
+		if slices.Contains(nb, x) {
+			return true
+		}
+	}
+	return false
+}
+
+func isClassicFerryPair(aID, bID string) bool {
+	if aID > bID {
+		aID, bID = bID, aID
+	}
+	return classicFerryPairs[aID+"|"+bID]
+}
+
 // EstimateTransit calculates a realistic transport mode ("train" | "ferry" | "flight"),
-// travel duration, and great-circle distance between two cities.
+// travel duration, and great-circle distance between two cities using real rail/ferry topology.
 func EstimateTransit(from, to model.TravelCity) (mode string, dur time.Duration, distKm float64) {
 	distKm = HaversineKm(from.Lat, from.Lon, to.Lat, to.Lon)
 	if distKm < 1 {
 		return "train", 45 * time.Minute, 0
 	}
-	sameMainlandRail := from.Region == to.Region &&
-		!islandCityIDs[from.ID] && !islandCityIDs[to.ID] &&
-		(from.Region == "east_asia" || from.Region == "europe") &&
-		(from.Country == to.Country || from.Region == "europe")
-
 	var hours float64
 	switch {
-	case sameMainlandRail && distKm <= 950:
-		mode, hours = "train", max(distKm/190.0+0.75, 1.2)
+	case isClassicFerryPair(from.ID, to.ID):
+		mode = "ferry"
+		if distKm <= 260 {
+			hours = max(distKm/48.0+0.9, 2.5) // fast ferry / hydrofoil / Aegean ferry
+		} else {
+			hours = min(max(distKm/32.0+1.2, 9.5), 16.5) // Baltic/Nordic overnight cruise ferry
+		}
+	case sharesRailNetwork(from.ID, to.ID) && distKm <= 950:
+		mode = "train"
+		speed := 185.0
+		if from.Country == "China" || from.Country == "Japan" || from.Country == "South Korea" {
+			speed = 230.0
+		}
+		hours = max(distKm/speed+0.75, 1.2)
 	case distKm <= 280 && (islandCityIDs[from.ID] || islandCityIDs[to.ID]) && from.Country == to.Country:
-		mode, hours = "ferry", distKm/55.0+0.8
+		mode, hours = "ferry", distKm/50.0+0.8
 	default:
 		mode, hours = "flight", distKm/810.0+1.8
 		if distKm > 8500 {
@@ -163,6 +233,137 @@ func EstimateTransit(from, to model.TravelCity) (mode string, dur time.Duration,
 		hours = min(max(hours, 1.8), 17.5)
 	}
 	return mode, time.Duration(math.Round(hours*60)) * time.Minute, math.Round(distKm)
+}
+
+// SelectLayoverHub chooses a realistic intermediate Tier-2 international airport hub when a long-haul
+// flight connects secondary/non-hub cities or ultra-long thin routes without plausible direct service.
+func SelectLayoverHub(from, to model.TravelCity, mode string, distKm float64) (model.TravelCity, bool) {
+	if mode != "flight" || distKm < 3800 {
+		return model.TravelCity{}, false
+	}
+	needsLayover := from.HubTier == 0 || to.HubTier == 0 || (distKm >= 9200 && (from.HubTier < 2 || to.HubTier < 2))
+	if !needsLayover {
+		return model.TravelCity{}, false
+	}
+	var best model.TravelCity
+	bestScore := math.MaxFloat64
+	for _, c := range builtinCities {
+		if c.HubTier < 2 || c.ID == from.ID || c.ID == to.ID {
+			continue
+		}
+		d1 := HaversineKm(from.Lat, from.Lon, c.Lat, c.Lon)
+		d2 := HaversineKm(c.Lat, c.Lon, to.Lat, to.Lon)
+		if d1 < 220 || d2 < 220 {
+			continue
+		}
+		detour := (d1 + d2) / max(distKm, 1)
+		if detour > 1.36 {
+			continue
+		}
+		// Prefer hubs either near origin (feeder hop -> long-haul, e.g. Jeju->Seoul->Berlin) or mid-route super-hubs.
+		score := detour
+		if c.Region == from.Region && d1 <= 1600 {
+			score -= 0.08
+		}
+		if c.ID == "doha" || c.ID == "dubai" || c.ID == "istanbul" || c.ID == "singapore" || c.ID == "hong_kong" || c.ID == "seoul" || c.ID == "tokyo" {
+			score -= 0.04
+		}
+		if score < bestScore {
+			bestScore, best = score, c
+		}
+	}
+	return best, best.ID != ""
+}
+
+// PlanTransit calculates mode, total duration (including layover & occasional realistic minor delay),
+// distance, optional connecting hub city, and delay minutes.
+func PlanTransit(from, to model.TravelCity, allowRandomDelay bool) (mode string, dur time.Duration, distKm float64, layover model.TravelCity, delayMin int) {
+	mode, dur, distKm = EstimateTransit(from, to)
+	if hub, ok := SelectLayoverHub(from, to, mode, distKm); ok {
+		layover = hub
+		_, d1, k1 := EstimateTransit(from, hub)
+		_, d2, k2 := EstimateTransit(hub, to)
+		// Total connecting journey: leg1 + ~2h transfer + leg2, capped reasonably.
+		dur = min(d1+d2+2*time.Hour, 22*time.Hour)
+		distKm = math.Round(k1 + k2)
+	}
+	if allowRandomDelay && mode != "ferry" {
+		prob := 0.12
+		if mode == "train" && (from.Country == "Germany" || to.Country == "Germany") {
+			prob = 0.28 // DB realistic bonus
+		}
+		if rand.Float64() < prob {
+			delayMin = 15 + rand.IntN(36) // 15..50 min
+			dur += time.Duration(delayMin) * time.Minute
+		}
+	}
+	return mode, dur, distKm, layover, delayMin
+}
+
+// AdjacentRegions returns macro-regions geographically adjacent to region for coherent around-the-world flow.
+func AdjacentRegions(region string) []string { return regionAdjacency[region] }
+
+// CostTierHintZH returns a compact grounded local price perception cue.
+func CostTierHintZH(tier int) string {
+	switch tier {
+	case 1:
+		return "物价便宜随便吃逛不心疼"
+	case 2:
+		return "物价亲民性价比不错"
+	case 4:
+		return "消费偏高点单会暗自换算人民币"
+	case 5:
+		return "物价贵到肉疼常去超市或便利店省钱"
+	default:
+		return ""
+	}
+}
+
+// LocalCalendarCue returns real-world seasonal festivals, local weekly shop rhythms, and date-grounded cues.
+func LocalCalendarCue(city model.TravelCity, localNow time.Time) string {
+	var cues []string
+	m, d, wd := localNow.Month(), localNow.Day(), localNow.Weekday()
+
+	// Weekly local rhythm
+	switch {
+	case wd == time.Sunday && (city.Country == "Germany" || city.Country == "Austria" || city.Country == "Switzerland"):
+		cues = append(cues, "今天周日，德奥瑞这边超市和大部分商铺全天关门，街上很安静")
+	case wd == time.Friday && (city.Country == "Morocco" || city.Country == "Egypt" || city.Country == "Jordan" || city.Country == "UAE" || city.Country == "Qatar") && localNow.Hour() >= 11 && localNow.Hour() <= 15:
+		cues = append(cues, "周五午间主麻日，老城不少小店暂时歇业")
+	case (wd == time.Saturday || wd == time.Sunday) && (city.Country == "Japan" || city.Country == "South Korea" || city.Country == "China"):
+		cues = append(cues, "赶上周末，热门街区和咖啡馆排队人偏多")
+	case wd >= time.Monday && wd <= time.Friday && (localNow.Hour() == 8 || localNow.Hour() == 18):
+		cues = append(cues, "正好撞上本地打工人通勤早晚高峰")
+	}
+
+	// Seasonal festivals & real-world calendar phenomena
+	switch {
+	case m == time.December && d <= 26 && city.Region == "europe" && city.Country != "Greece" && city.Country != "Croatia":
+		cues = append(cues, "正值12月圣诞季，广场上有圣诞集市、彩灯和热红酒摊")
+	case m == time.December && d >= 24 && d <= 26 && (city.Region == "europe" || city.Region == "north_america" || city.Region == "oceania"):
+		cues = append(cues, "圣诞假期不少店提前打烊关门")
+	case (m == time.December && d >= 30) || (m == time.January && d <= 2):
+		cues = append(cues, "跨年/新年假期氛围浓，部分餐厅和景点调休")
+	case (m == time.January || m == time.February) && (city.ID == "harbin" || city.ID == "sapporo"):
+		cues = append(cues, "正值冰雪季，满街冰雕雪灯游客扎堆")
+	case (m == time.March && d >= 22) || (m == time.April && d <= 15):
+		if city.Country == "Japan" || city.Country == "South Korea" {
+			cues = append(cues, "正值樱花季，公园河边全是赏花野餐的人")
+		}
+	case m == time.April && d >= 12 && d <= 16 && city.Country == "Thailand":
+		cues = append(cues, "撞上泰国泼水节宋干节，出门随时被水枪滋一身")
+	case m == time.June && d >= 18 && d <= 25 && (city.Country == "Sweden" || city.Country == "Finland" || city.Country == "Norway" || city.Country == "Iceland"):
+		cues = append(cues, "北欧仲夏节前后，天几乎不黑街上全在过节")
+	case (m == time.September && d >= 18) || (m == time.October && d <= 5):
+		if city.ID == "munich" {
+			cues = append(cues, "撞上慕尼黑十月啤酒节，地铁里全是穿传统背带裤的")
+		}
+	case (m == time.October && d >= 20) || (m == time.November && d <= 25):
+		if city.Country == "Japan" || city.Country == "South Korea" || city.ID == "beijing" || city.ID == "hangzhou" {
+			cues = append(cues, "秋叶/红叶正盛，街边银杏和枫树很好看")
+		}
+	}
+	return strings.Join(cues, "；")
 }
 
 // LocalSeasonZH returns a clear hemisphere- and latitude-aware seasonal description for prompt grounding.

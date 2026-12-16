@@ -225,7 +225,7 @@
   <div class="grid">
     <div class="card"><div class="muted">Current Location</div><div class="kpi">{{$ov.CurrentCity.CountryZH}}·{{$ov.CurrentCity.NameZH}}</div><div class="muted">{{$ov.CurrentCity.Name}} ({{$ov.CurrentCity.AirportCode}}) · {{if $ov.Enabled}}<span class="badge ok">enabled</span>{{else}}<span class="badge warn">disabled</span>{{end}}</div></div>
     <div class="card"><div class="muted">Local Clock &amp; Jet Lag</div><div class="kpi kpi-sm">{{$ov.LocalTimeStr}}</div><div class="muted">{{$ov.TimezoneDelta}}</div></div>
-    <div class="card"><div class="muted">Status &amp; Weather</div><div class="kpi kpi-sm">{{if eq $ov.State.Status "in_transit"}}In Transit{{if $ov.NextCity}} → {{$ov.NextCity.NameZH}}{{end}}{{else}}Staying (Day {{$ov.DaysOnRoad}}){{end}}</div><div class="muted">{{if $ov.State.WeatherSummary}}{{$ov.State.WeatherSummary}}{{else}}Weather pending{{end}}</div></div>
+    <div class="card"><div class="muted">Status &amp; Weather</div><div class="kpi kpi-sm">{{if eq $ov.State.Status "in_transit"}}In Transit{{if $ov.LayoverCity}} via {{$ov.LayoverCity.NameZH}}{{end}}{{if $ov.NextCity}} → {{$ov.NextCity.NameZH}}{{end}}{{else}}Staying (Day {{$ov.DaysOnRoad}}){{if $ov.PlannedNextCity}} · Next: {{$ov.PlannedNextCity.NameZH}}{{end}}{{end}}</div><div class="muted">{{if $ov.State.WeatherSummary}}{{$ov.State.WeatherSummary}}{{else}}Weather pending{{end}}</div></div>
     <div class="card"><div class="muted">Footprints &amp; Distance</div><div class="kpi">{{$ov.CitiesVisited}} <span class="muted">cities / {{$ov.CountriesCount}} countries</span></div><div class="muted">{{printf "%.0f" $ov.State.TotalDistanceKm}} km · Leg #{{$ov.State.LegCount}}</div></div>
   </div>
   <div class="card">
@@ -253,10 +253,16 @@
       {{if $ov.StayProfile}}
         <p><strong>Base Area:</strong> {{$ov.StayProfile.BaseArea}}</p>
         {{if $ov.StayProfile.LocalFX}}<p><strong>FX Reference:</strong> {{$ov.StayProfile.LocalFX}}</p>{{end}}
+        {{if $ov.StayProfile.LocalBuzz}}<p><strong>Local Buzz:</strong> {{$ov.StayProfile.LocalBuzz}}</p>{{end}}
         {{if $ov.StayProfile.CarryStatus}}<p><strong>Carry Status:</strong> {{$ov.StayProfile.CarryStatus}}</p>{{end}}
+        {{if $ov.Luggage}}<p><strong>Luggage:</strong> {{range $i, $it := $ov.Luggage}}{{if $i}}、{{end}}{{$it}}{{end}}</p>{{end}}
         {{if $ov.StayProfile.DayPlans}}<p class="muted"><strong>Loose Day Arc:</strong></p><ul>{{range $ov.StayProfile.DayPlans}}<li>{{.}}</li>{{end}}</ul>{{end}}
       {{else}}
         <p class="muted">No active stay profile yet.</p>
+      {{end}}
+      {{if $ov.HasCachedPhoto}}
+        <p class="muted"><strong>Latest Snapshot:</strong> {{$ov.CachedPhotoCaption}}</p>
+        <img src="/api/travel/photo?t={{.CacheBust}}" alt="Latest Travel Snapshot" class="img-card" />
       {{end}}
     </div>
   </div>

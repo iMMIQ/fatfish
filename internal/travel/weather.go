@@ -284,3 +284,52 @@ func WeatherDeltaHint(st *model.TravelState) (hint string, significant bool) {
 	}
 	return strings.Join(notes, "，"), significant
 }
+
+// FetchAuroraKp fetches the latest planetary geomagnetic Kp index from NOAA SWPC (free, no key).
+func FetchAuroraKp(ctx context.Context, cli *http.Client, baseURL string) (float64, error) {
+	if cli == nil || baseURL == "disabled" {
+		return 0, fmt.Errorf("travel: aurora client disabled")
+	}
+	u := cmp.Or(strings.TrimSpace(baseURL), "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json")
+	aCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	raw, _, code, err := netutil.FetchLimited(aCtx, cli, u, 128<<10, travelWeatherHeaders)
+	if err != nil || code != http.StatusOK || !gjson.ValidBytes(raw) {
+		return 0, cmp.Or(err, fmt.Errorf("travel: aurora http %d", code))
+	}
+	arr := gjson.ParseBytes(raw).Array()
+	for i := len(arr) - 1; i >= 1; i-- {
+		row := arr[i].Array()
+		if len(row) >= 2 {
+			if kp, perr := strconv.ParseFloat(strings.TrimSpace(row[1].String()), 64); perr == nil && kp >= 0 {
+				return kp, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("travel: aurora empty payload")
+}
+
+// AuroraCue returns a realistic aurora visibility cue for high-latitude cities on clear dark nights.
+func AuroraCue(city model.TravelCity, localNow time.Time, weatherCode int, kp float64) string {
+	if city.Lat < 60 || kp < 3.8 {
+		return ""
+	}
+	m, h := localNow.Month(), localNow.Hour()
+	// Aurora requires dark sky (roughly Sep..Mar at high latitudes, evening/night hours) and non-overcast sky.
+	if m >= time.May && m <= time.August {
+		return ""
+	}
+	if h >= 5 && h < 18 {
+		return ""
+	}
+	if weatherCode > 2 && weatherCode >= 0 {
+		if kp >= 5.0 {
+			return fmt.Sprintf("今晚地磁爆发(Kp=%.1f)但云层太厚看不见极光，有点遗憾", kp)
+		}
+		return ""
+	}
+	if kp >= 5.0 {
+		return fmt.Sprintf("今晚地磁强爆发(Kp=%.1f)且夜空通透，高纬极光肉眼可见", kp)
+	}
+	return fmt.Sprintf("今晚地磁活跃(Kp=%.1f)且天色晴朗，半夜有机会撞见极光", kp)
+}

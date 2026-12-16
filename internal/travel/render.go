@@ -1,6 +1,7 @@
 package travel
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"hash/fnv"
@@ -20,6 +21,11 @@ type OverviewData struct {
 	StayProfile                                  *TravelStayProfile
 	CurrentCity                                  model.TravelCity
 	NextCity                                     *model.TravelCity
+	PlannedNextCity                              *model.TravelCity
+	LayoverCity                                  *model.TravelCity
+	Luggage                                      []string
+	HasCachedPhoto                               bool
+	CachedPhotoCaption                           string
 	LocalTimeStr, TimezoneDelta, SnapshotPreview string
 	CitiesVisited, CountriesCount, DaysOnRoad    int
 	Visits                                       []model.TravelVisit
@@ -40,6 +46,7 @@ func (s *Service) Overview(ctx context.Context) (*OverviewData, error) {
 		State:           st,
 		StayProfile:     parseStayProfile(st.StayJSON),
 		CurrentCity:     cur,
+		Luggage:         parseLuggage(st.LuggageJSON),
 		LocalTimeStr:    localNow.Format("2006-01-02 15:04") + " " + weekdayZH(localNow.Weekday()) + " " + periodZH(localNow.Hour()),
 		TimezoneDelta:   formatTimezoneDelta(now, groupLoc, curLoc),
 		DaysOnRoad:      max(1, int(now.Sub(st.StartedAt).Hours()/24)+1),
@@ -47,6 +54,20 @@ func (s *Service) Overview(ctx context.Context) (*OverviewData, error) {
 	}
 	if nc.ID != "" {
 		d.NextCity = &nc
+	}
+	if st.PlannedNextCityID != "" {
+		if pc, ok := CityByID(st.PlannedNextCityID); ok {
+			d.PlannedNextCity = &pc
+		}
+	}
+	if st.TransitLayoverCityID != "" {
+		if lc, ok := CityByID(st.TransitLayoverCityID); ok {
+			d.LayoverCity = &lc
+		}
+	}
+	if raw, _, ph := s.CachedStayPhotoBytes(ctx); len(raw) > 0 && ph != nil {
+		d.HasCachedPhoto = true
+		d.CachedPhotoCaption = ph.Caption
 	}
 	d.CitiesVisited, d.CountriesCount, _ = s.store.CountTravelStats(ctx)
 	d.Visits, _ = s.store.ListTravelVisits(ctx, 40, false)
@@ -170,12 +191,29 @@ func (s *Service) RenderMapPNG(ctx context.Context) ([]byte, error) {
 	cx, cy := proj(cur.Lat, cur.Lon)
 	if inTransit {
 		headerRight = fmt.Sprintf("移动中: %s → %s (%s)", cur.NameZH, nc.NameZH, transportModeZH(st.TransportMode))
-		b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#F59E0B" stroke-width="2.3" stroke-dasharray="6,4" stroke-linecap="round"/>`, arcPath(cur.Lat, cur.Lon, nc.Lat, nc.Lon, proj)))
 		prog := 0.5
 		if dur := st.TransitETA.Sub(st.DepartAt).Seconds(); dur > 0 {
 			prog = max(0.05, min(0.95, now.Sub(st.DepartAt).Seconds()/dur))
 		}
-		lx, ly := proj(slerpLatLon(cur.Lat, cur.Lon, nc.Lat, nc.Lon, prog))
+		var lx, ly float64
+		if layover, ok := CityByID(st.TransitLayoverCityID); ok && st.TransitLayoverCityID != "" {
+			headerRight = fmt.Sprintf("转机中: %s → %s → %s", cur.NameZH, layover.NameZH, nc.NameZH)
+			b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#F59E0B" stroke-width="2.3" stroke-dasharray="6,4" stroke-linecap="round"/>`, arcPath(cur.Lat, cur.Lon, layover.Lat, layover.Lon, proj)))
+			b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#F59E0B" stroke-width="2.3" stroke-dasharray="6,4" stroke-linecap="round"/>`, arcPath(layover.Lat, layover.Lon, nc.Lat, nc.Lon, proj)))
+			hx, hy := proj(layover.Lat, layover.Lon)
+			b.Circle(hx, hy, 4.0, "#FBBF24", "#0F1A36", 1.2)
+			tryLabel("经"+layover.NameZH, hx+8, hy+4, "#FDE68A", "600")
+			if prog < 0.45 {
+				lx, ly = proj(slerpLatLon(cur.Lat, cur.Lon, layover.Lat, layover.Lon, prog/0.45))
+			} else if prog > 0.55 {
+				lx, ly = proj(slerpLatLon(layover.Lat, layover.Lon, nc.Lat, nc.Lon, (prog-0.55)/0.45))
+			} else {
+				lx, ly = hx, hy
+			}
+		} else {
+			b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#F59E0B" stroke-width="2.3" stroke-dasharray="6,4" stroke-linecap="round"/>`, arcPath(cur.Lat, cur.Lon, nc.Lat, nc.Lon, proj)))
+			lx, ly = proj(slerpLatLon(cur.Lat, cur.Lon, nc.Lat, nc.Lon, prog))
+		}
 		nx, ny := proj(nc.Lat, nc.Lon)
 		b.Circle(nx, ny, 4.5, "#F59E0B", "#0F1A36", 1)
 		tryLabel(nc.NameZH, nx+8, ny+4, "#FBBF24", "700")
@@ -369,9 +407,17 @@ func (s *Service) renderTransitTicketPNG(ctx context.Context, now time.Time, st 
 	b.Line(238, 142, 414, 142, accent, 2.2, "5,4")
 	b.Circle(238, 142, 4, "#F8FAFC", "", 0)
 	b.Circle(414, 142, 4.5, accent, "", 0)
-	b.Rect(284, 129, 84, 26, "#1E293B", accent, 1.2, 13)
-	b.Text(326, 146, 11, accent, "middle", "700", modeBadge)
-	b.Text(326, 174, 12, "#94A3B8", "middle", "", fmt.Sprintf("%.0f km", legDist))
+	centerBadge := modeBadge
+	if layover, ok := CityByID(st.TransitLayoverCityID); ok && st.TransitLayoverCityID != "" {
+		centerBadge = "VIA " + cmp.Or(layover.AirportCode, layover.NameZH)
+	}
+	b.Rect(278, 129, 96, 26, "#1E293B", accent, 1.2, 13)
+	b.Text(326, 146, 11, accent, "middle", "700", centerBadge)
+	distLabel := fmt.Sprintf("%.0f km", legDist)
+	if st.TransitDelayMin > 0 {
+		distLabel += fmt.Sprintf(" · 晚点+%dm", st.TransitDelayMin)
+	}
+	b.Text(326, 174, 12, "#94A3B8", "middle", "", distLabel)
 
 	// Metadata row
 	b.Line(48, 224, 604, 224, "#293A59", 1.0, "")
@@ -422,7 +468,7 @@ func (s *Service) renderPostcardPNG(ctx context.Context, now time.Time, st *mode
 	// Center postcard divider
 	b.Line(556, 56, 556, 384, "#D6CBB8", 1.3, "")
 
-	// Left side: editorial travel note
+	// Left side: editorial travel note (with optional cached candid snapshot thumbnail)
 	b.Text(52, 66, 11, "#9A3412", "", "700", fmt.Sprintf("POSTCARD  ·  在途明信片  ·  DAY %d", stayDay))
 	b.Text(52, 112, 34, "#1C1917", "", "700", cur.CountryZH+" · "+cur.NameZH)
 	sub := cur.Name + " (" + cur.AirportCode + ") · " + LocalSeasonZH(cur.Lat, localNow.Month())
@@ -433,10 +479,18 @@ func (s *Service) renderPostcardPNG(ctx context.Context, now time.Time, st *mode
 	}
 
 	b.Line(52, 194, 524, 194, "#E7DFD1", 1.0, "")
-	qLines, _ := svgrender.WrapText("“"+note+"”", 472, 17, 5)
-	b.TextLines(52, 232, 17, 29, "#1E293B", "", qLines)
+	if photoRaw, photoMime, _ := s.CachedStayPhotoBytes(ctx); len(photoRaw) > 0 {
+		// Scenic Polaroid-style photo inset + compact editorial note alongside it.
+		b.Rect(52, 206, 204, 152, "#FFFFFF", "#D6CBB8", 1.2, 6)
+		b.Image(58, 212, 192, 140, photoMime, photoRaw, 4)
+		qLines, _ := svgrender.WrapText("“"+note+"”", 256, 15, 5)
+		b.TextLines(272, 226, 15, 25, "#1E293B", "", qLines)
+	} else {
+		qLines, _ := svgrender.WrapText("“"+note+"”", 472, 17, 5)
+		b.TextLines(52, 232, 17, 29, "#1E293B", "", qLines)
+	}
 	if stay != nil && stay.CarryStatus != "" {
-		b.Text(52, 378, 12, "#78716C", "", "", svgrender.FirstLine("随身记事: "+stay.CarryStatus, 476, 12))
+		b.Text(52, 384, 12, "#78716C", "", "", svgrender.FirstLine("随身记事: "+stay.CarryStatus, 476, 12))
 	}
 
 	// Right side: postage stamp + circular postmark + real local conditions

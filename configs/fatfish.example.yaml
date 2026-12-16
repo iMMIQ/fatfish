@@ -98,7 +98,7 @@ frame:
     notes: 140
     profiles: 220
     highlights: 220
-    travel: 200
+    travel: 260
   max_images_per_request: 6
   max_background_images: 2
   image_token_reserve: 1600

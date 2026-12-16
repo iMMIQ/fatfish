@@ -495,40 +495,64 @@ type TravelCity struct {
 	AirportCode string   `json:"airport_code"`
 	Tags        []string `json:"tags"`
 	Vibe        string   `json:"vibe"`
+	HubTier     int      `json:"hub_tier"`  // 2=intercontinental hub, 1=regional hub, 0=secondary/island destination
+	CostTier    int      `json:"cost_tier"` // 1=budget .. 5=ultra-expensive
 }
 
 // TravelState persists the bot's global, cross-channel consistent world-travel state machine.
 type TravelState struct {
-	Status             string    `json:"status"` // "staying" | "in_transit"
-	CurrentCityID      string    `json:"current_city_id"`
-	NextCityID         string    `json:"next_city_id,omitempty"`
-	TransportMode      string    `json:"transport_mode,omitempty"` // "flight" | "train" | "ferry"
-	ArrivedAt          time.Time `json:"arrived_at"`
-	DepartAt           time.Time `json:"depart_at"`
-	TransitETA         time.Time `json:"transit_eta,omitempty"`
-	WeatherSummary     string    `json:"weather_summary,omitempty"`
-	WeatherCode        int       `json:"weather_code"`
-	WeatherTempC       float64   `json:"weather_temp_c"`
-	WeatherHumidity    int       `json:"weather_humidity,omitempty"`
-	WeatherTempMaxC    float64   `json:"weather_temp_max_c,omitempty"`
-	WeatherTempMinC    float64   `json:"weather_temp_min_c,omitempty"`
-	SunriseLocal       string    `json:"sunrise_local,omitempty"`
-	SunsetLocal        string    `json:"sunset_local,omitempty"`
-	PrevWeatherCode    int       `json:"prev_weather_code"`
-	PrevWeatherTempC   float64   `json:"prev_weather_temp_c,omitempty"`
-	RainStreak         int       `json:"rain_streak,omitempty"`
-	PrevTZOffsetSec    int       `json:"prev_tz_offset_sec,omitempty"`
-	PendingArrivalPost bool      `json:"pending_arrival_post,omitempty"`
-	NextJournalAt      time.Time `json:"next_journal_at,omitempty"`
-	StayJSON           string    `json:"stay_json,omitempty"`
-	TripsSinceHome     int       `json:"trips_since_home,omitempty"`
-	WeatherUpdatedAt   time.Time `json:"weather_updated_at,omitempty"`
-	LastJournalAt      time.Time `json:"last_journal_at,omitempty"`
-	LastProactiveAt    time.Time `json:"last_proactive_at,omitempty"`
-	LegCount           int       `json:"leg_count"`
-	TotalDistanceKm    float64   `json:"total_distance_km"`
-	StartedAt          time.Time `json:"started_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	Status               string    `json:"status"` // "staying" | "in_transit"
+	CurrentCityID        string    `json:"current_city_id"`
+	NextCityID           string    `json:"next_city_id,omitempty"`
+	PlannedNextCityID    string    `json:"planned_next_city_id,omitempty"`
+	TransitLayoverCityID string    `json:"transit_layover_city_id,omitempty"`
+	TransitDelayMin      int       `json:"transit_delay_min,omitempty"`
+	TransportMode        string    `json:"transport_mode,omitempty"` // "flight" | "train" | "ferry"
+	ArrivedAt            time.Time `json:"arrived_at"`
+	DepartAt             time.Time `json:"depart_at"`
+	TransitETA           time.Time `json:"transit_eta,omitempty"`
+	WeatherSummary       string    `json:"weather_summary,omitempty"`
+	WeatherCode          int       `json:"weather_code"`
+	WeatherTempC         float64   `json:"weather_temp_c"`
+	WeatherHumidity      int       `json:"weather_humidity,omitempty"`
+	WeatherTempMaxC      float64   `json:"weather_temp_max_c,omitempty"`
+	WeatherTempMinC      float64   `json:"weather_temp_min_c,omitempty"`
+	SunriseLocal         string    `json:"sunrise_local,omitempty"`
+	SunsetLocal          string    `json:"sunset_local,omitempty"`
+	PrevWeatherCode      int       `json:"prev_weather_code"`
+	PrevWeatherTempC     float64   `json:"prev_weather_temp_c,omitempty"`
+	RainStreak           int       `json:"rain_streak,omitempty"`
+	PrevTZOffsetSec      int       `json:"prev_tz_offset_sec,omitempty"`
+	PendingArrivalPost   bool      `json:"pending_arrival_post,omitempty"`
+	NextJournalAt        time.Time `json:"next_journal_at,omitempty"`
+	StayJSON             string    `json:"stay_json,omitempty"`
+	LuggageJSON          string    `json:"luggage_json,omitempty"`
+	TripArcJSON          string    `json:"trip_arc_json,omitempty"`
+	LastJournalFacet     string    `json:"last_journal_facet,omitempty"`
+	CarryStatusTTL       int       `json:"carry_status_ttl,omitempty"`
+	TripsSinceHome       int       `json:"trips_since_home,omitempty"`
+	WeatherUpdatedAt     time.Time `json:"weather_updated_at,omitempty"`
+	LastJournalAt        time.Time `json:"last_journal_at,omitempty"`
+	LastProactiveAt      time.Time `json:"last_proactive_at,omitempty"`
+	LegCount             int       `json:"leg_count"`
+	TotalDistanceKm      float64   `json:"total_distance_km"`
+	StartedAt            time.Time `json:"started_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
+}
+
+// TravelPhoto caches a generated candid travel snapshot for cross-channel consistency and postcard embedding.
+type TravelPhoto struct {
+	ID        int64     `json:"id"`
+	CityID    string    `json:"city_id"`
+	CityName  string    `json:"city_name"`
+	SceneKey  string    `json:"scene_key"` // "day_street" | "sunset_view" | "night_street" | "food" | "transit_window"
+	Caption   string    `json:"caption"`
+	Prompt    string    `json:"prompt"`
+	SHA256    string    `json:"sha256"`
+	MimeType  string    `json:"mime_type"`
+	LocalHour int       `json:"local_hour"`
+	Weather   string    `json:"weather,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // TravelJournalEntry records a short, persona-voiced micro-diary entry along the journey.

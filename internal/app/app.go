@@ -99,6 +99,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 			a.Logger.Info("mounted read-only reference kb", "path", cfg.KB.Path, "books", meta["total_books"], "chunks", meta["total_chunks"])
 		}
 		a.Travel.SetGuideLookup(kbGuideAdapter{svc: a.KB})
+		a.Travel.SetSearchModel(cfg.Tools.GoogleSearchModel)
 	}
 	if enableTransport && (cfg.Transport.OneBot.WSListen != "" || cfg.Transport.OneBot.WSURL != "") {
 		a.Trans = onebot.New(cfg.Transport.OneBot, a.Logger)
@@ -222,6 +223,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		a.Memory.SetIgnoredBots(newCfg.Policy.IgnoredBots)
 		a.Stickers.UpdateConfig(newCfg.Sticker)
 		a.Travel.UpdateConfig(newCfg.Travel, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath, newCfg.Tools.SSRFAllowHosts)
+		a.Travel.SetSearchModel(newCfg.Tools.GoogleSearchModel)
 		if a.KB != nil {
 			a.KB.UpdatePath(newCfg.KB.Path)
 		}
@@ -384,6 +386,14 @@ func (k kbGuideAdapter) LookupCityGuides(ctx context.Context, city model.TravelC
 		return nil
 	}
 	var out []string
+	seen := make(map[string]bool, 6)
+	addChunk := func(c kb.Chunk) {
+		key := c.Breadcrumb + "|" + c.Content
+		if !seen[key] && strings.TrimSpace(c.Content) != "" {
+			seen[key] = true
+			out = append(out, c.Breadcrumb+": "+c.Content)
+		}
+	}
 	queries := [][2]string{
 		{"neighborhood", "住宿 片区 街区"},
 		{"food", "美食 小吃 咖啡"},
@@ -394,13 +404,26 @@ func (k kbGuideAdapter) LookupCityGuides(ctx context.Context, city model.TravelC
 			Query: q[1], Entity: city.NameZH, Category: q[0], Limit: 1,
 		})
 		if err == nil && len(chunks) > 0 {
-			out = append(out, chunks[0].Breadcrumb+": "+chunks[0].Content)
+			addChunk(chunks[0])
 		}
 	}
-	if len(out) == 0 {
-		if chunks, err := k.svc.Search(ctx, kb.SearchOptions{Query: city.NameZH + " " + city.CountryZH, Entity: city.NameZH, Limit: 2}); err == nil {
-			for _, c := range chunks {
-				out = append(out, c.Breadcrumb+": "+c.Content)
+	// Many Lonely Planet books index entity at the country/list level while city details live in chunk body text
+	// (e.g., Berlin/Paris/Lisbon/New York). Fall back to content-wide city search when entity hits are sparse.
+	if len(out) < 2 {
+		for _, q := range []string{
+			city.NameZH + " 街区 美食 咖啡 交通",
+			city.Name + " " + city.CountryZH,
+		} {
+			if chunks, err := k.svc.Search(ctx, kb.SearchOptions{Query: q, Limit: 2}); err == nil {
+				for _, c := range chunks {
+					if strings.Contains(c.Content, city.NameZH) || strings.Contains(c.Breadcrumb, city.NameZH) ||
+						(city.Name != "" && strings.Contains(strings.ToLower(c.Content), strings.ToLower(city.Name))) {
+						addChunk(c)
+					}
+				}
+			}
+			if len(out) >= 3 {
+				break
 			}
 		}
 	}

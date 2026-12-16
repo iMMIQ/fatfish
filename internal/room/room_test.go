@@ -1923,7 +1923,7 @@ policy:
 	r.turnTriggerMsg = model.Message{PlatformMsgID: "m1", SenderID: "u1", Parts: []model.Part{{Kind: model.PartText, Text: "帮我看下这个"}}}
 	r.turnEnqueuedAt = now.Add(-1 * time.Second)
 	r.turnPhase.Store(turnPhaseGenerating)
-	_, merged := r.tryMergeSameSenderBurst(&model.Message{PlatformMsgID: "m2", SenderID: "u1", Parts: []model.Part{{Kind: model.PartImage, MediaID: "m_0001"}}}, cfgMgr.Get().Policy, false, false, false, now)
+	_, merged := r.tryMergeSameSenderBurst(&model.Message{PlatformMsgID: "m2", SenderID: "u1", Parts: []model.Part{{Kind: model.PartImage, MediaID: "m_0001"}}}, cfgMgr.Get().Policy, false, false, false, false, now)
 	if !merged || !canceled || r.pendingTrigger == nil || len(r.pendingTrigger.extraTriggers) != 1 || r.pendingTrigger.extraTriggers[0].PlatformMsgID != "m1" {
 		t.Fatalf("expected same-sender burst to merge m1+m2, merged=%v canceled=%v pt=%+v", merged, canceled, r.pendingTrigger)
 	}
@@ -1943,15 +1943,30 @@ policy:
 		t.Fatalf("expected bystander mode tag, got %q", tag)
 	}
 
-	// 4. Presence EphemeralHint emits sleep/flight cues for casual turns and stays empty for advisory.
-	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", botSleeping: true}, false); !strings.Contains(h, "深夜") {
+	// 4. Presence EphemeralHint emits sleep/flight cues for casual turns, respects bot local timezone, and stays empty for advisory.
+	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", botSleeping: true, travelPresenceOK: true}, false); !strings.Contains(h, "深夜") {
 		t.Fatalf("expected sleeping ephemeral hint, got %q", h)
+	}
+	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", isLateNight: true, botSleeping: false, travelPresenceOK: true}, false); h != "" {
+		t.Fatalf("expected NO group-timezone late-night hint when travel local clock is awake, got %q", h)
+	}
+	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", isLateNight: true, botSleeping: false, travelPresenceOK: false}, false); !strings.Contains(h, "深夜") {
+		t.Fatalf("expected fallback group late-night hint when travel is inactive, got %q", h)
 	}
 	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", botInFlight: true}, false); !strings.Contains(h, "航班") {
 		t.Fatalf("expected in-flight ephemeral hint, got %q", h)
 	}
 	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", botSleeping: true}, true); h != "" {
 		t.Fatalf("expected empty presence hint in advisory mode, got %q", h)
+	}
+	if d := presenceExtraDelay(true, false, 0.8, true, false); d < 2500*time.Millisecond || d > 5000*time.Millisecond {
+		t.Fatalf("expected sleepy group delay 2.5..5.0s, got %v", d)
+	}
+	if d := presenceExtraDelay(true, true, 0.8, true, false); d != 0 {
+		t.Fatalf("expected zero extra delay in advisory mode, got %v", d)
+	}
+	if d := presenceExtraDelay(false, false, 0.8, true, false); d != 0 {
+		t.Fatalf("expected zero extra delay in private chat, got %v", d)
 	}
 }
 
