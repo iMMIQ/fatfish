@@ -89,6 +89,8 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	a.Frames = frame.NewBuilder(a.Store, cfg.Frame)
 	a.Memory = memory.NewService(a.Store, a.Hub, cfg.Models.Embed.Dim, a.Logger)
 	a.Memory.SetIgnoredBots(cfg.Policy.IgnoredBots)
+	a.Memory.SetEpisodeCenterAlpha(cfg.Frame.EpisodeCenterAlpha)
+	a.Memory.SetLocation(cfg.Location())
 	a.Stickers = sticker.NewEngine(a.Store, a.Hub, cfg.Sticker, cfg.Models.Embed.Dim, a.Logger)
 	a.Travel = travel.NewService(a.Store, a.Hub, cfg.Travel, cfg.Location(), cfg.PersonaText, cfg.Tools.ChartFontPath, cfg.Tools.SSRFAllowHosts, a.Logger)
 	if cfg.KB.Enabled && cfg.KB.Path != "" {
@@ -113,6 +115,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		}
 	}), cfg.Location(), cfg.Tools.MaxSchedulesPerChannel, cfg.Tools.MinCronIntervalMinutes, cfg.Models.Embed.Dim, a.Logger)
 	a.Sched.SetMediaQuotas(cfg.Frame.RoomMediaMiB, cfg.Frame.TotalMediaMiB)
+	a.Sched.SetFTSRetentionDays(cfg.Frame.FTSRetentionDays)
 
 	linkParser := parser.NewService(parser.OptionsFromConfig(cfg, a.Logger))
 	a.Store.Blobs().SetAnimatedMaxFrames(cfg.Frame.AnimatedMaxFrames)
@@ -132,9 +135,11 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	}
 	interactTool := tool.NewInteractTool(a.Trans, cfg.Tools.AllowRelayChannels)
 
+	recallTool := tool.NewRecallTool(a.Memory)
+	recallTool.SetLocation(cfg.Location())
 	// Register built-in tools (SPEC 10.2) + optional travel / KB tools.
 	regErrs := []error{
-		tool.Register[tool.RecallArgs](a.Registry, tool.NewRecallTool(a.Memory)),
+		tool.Register[tool.RecallArgs](a.Registry, recallTool),
 		tool.Register[tool.NoteArgs](a.Registry, tool.NewNoteTool(a.Store)),
 		tool.Register[tool.ProfileArgs](a.Registry, tool.NewProfileTool(a.Memory, a.Store)),
 		tool.Register[tool.WebSearchArgs](a.Registry, webSearchTool),
@@ -222,6 +227,9 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		a.Store.Blobs().SetAnimatedMaxFrames(newCfg.Frame.AnimatedMaxFrames)
 		inspectVideoTool.UpdateConfig(newCfg.Frame.MaxInboundVideoMiB, newCfg.Frame.VideoNativeURL)
 		a.Memory.SetIgnoredBots(newCfg.Policy.IgnoredBots)
+		a.Memory.SetEpisodeCenterAlpha(newCfg.Frame.EpisodeCenterAlpha)
+		a.Memory.SetLocation(newCfg.Location())
+		recallTool.SetLocation(newCfg.Location())
 		a.Stickers.UpdateConfig(newCfg.Sticker)
 		a.Travel.UpdateConfig(newCfg.Travel, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath, newCfg.Tools.SSRFAllowHosts)
 		a.Travel.SetSearchModel(newCfg.Tools.GoogleSearchModel)
@@ -229,6 +237,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 			a.KB.UpdatePath(newCfg.KB.Path)
 		}
 		a.Sched.SetMediaQuotas(newCfg.Frame.RoomMediaMiB, newCfg.Frame.TotalMediaMiB)
+		a.Sched.SetFTSRetentionDays(newCfg.Frame.FTSRetentionDays)
 		a.Sched.UpdateConfig(newCfg.Location(), newCfg.Tools.MaxSchedulesPerChannel, newCfg.Tools.MinCronIntervalMinutes)
 		a.Registry.UpdateDefaultTimeout(time.Duration(newCfg.Tools.DefaultTimeoutSec) * time.Second)
 		a.Rooms.UpdateHTTPConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL)

@@ -1656,7 +1656,7 @@ func (r *Room) perceiveVideoPart(ctx context.Context, senderID string, p *model.
 
 const maxInboundFileBytes int64 = 10 << 20
 
-var memoryRecallCues = []string{"上次", "之前", "以前", "谁说", "谁推荐", "记得", "还记得", "推荐过", "避坑", "黑榜", "红黑榜", "踩过坑", "买过", "去过", "聊过", "发过", "笔记", "备忘"}
+var memoryRecallCues = []string{"上次", "之前", "以前", "谁说", "谁推荐", "记得", "还记得", "推荐过", "避坑", "黑榜", "红黑榜", "踩过坑", "买过", "去过", "聊过", "发过", "笔记", "备忘", "啥意思", "什么意思", "黑话", "什么梗", "啥梗", "谁懂", "谁常驻", "群里有谁"}
 
 func hasMemoryRecallCue(text string) bool {
 	return strings.TrimSpace(text) != "" && util.ContainsAny(text, memoryRecallCues...)
@@ -2411,19 +2411,31 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			userPayload.Text = modeTag
 		}
 	}
-	// Pre-turn zero-extra-turn memory recall on explicit advisory or history-cue turns.
-	// Appended strictly to the current user frame so [msg 0..1] KV cache prefix is never mutated.
-	if r.mgr.Memory != nil && isExplicitTriggerKind(trig.kind) && (advisoryMode || hasMemoryRecallCue(trig.msg.TextOnly())) {
+	ephemeralHint := buildPresenceEphemeralHint(trig, advisoryMode)
+	// Pre-turn zero-extra-turn memory recall on explicit or thread-continuation advisory/history-cue turns.
+	// Attached to EphemeralHint (not persisted into FrozenFrames) so [msg 0..1] KV prefix is untouched
+	// and auto-recalled snippets never pollute future turns while staying cached across same-turn tool loops.
+	if r.mgr.Memory != nil && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread") && (advisoryMode || hasMemoryRecallCue(trig.msg.TextOnly())) {
 		if qText := strings.TrimSpace(trig.msg.TextOnly()); qText != "" {
-			if recalled := r.mgr.Memory.QuickRecallForTurn(ctx, r.ch, qText, 3); recalled != "" {
-				userPayload.Text = strings.TrimSpace(userPayload.Text) + "\n[相关群记忆参考]\n" + recalled
+			qr := r.mgr.Memory.QuickRecallWithMeta(ctx, r.ch, qText, 3)
+			if qr.Text != "" {
+				block := "[相关群记忆参考]\n" + qr.Text
+				if ephemeralHint != "" {
+					ephemeralHint += "\n" + block
+				} else {
+					ephemeralHint = block
+				}
 			}
+			r.mgr.Logger.Info("quick recall completed", "channel", r.ch, "trigger", trig.kind,
+				"latency_ms", qr.LatencyMs, "embed_timeout", qr.EmbedTimedOut,
+				"profiles", qr.ProfileHits, "notes", qr.NoteHits, "lore", qr.LoreHits, "episodes", qr.EpisodeHits,
+				"injected", qr.Text != "")
 		}
 	}
 
 	turnIn := agent.TurnInput{
 		ChannelID: r.ch, Epoch: startEpoch, Segment: seg, PersonaText: cfg.PersonaText,
-		UserPayload: userPayload, EphemeralHint: buildPresenceEphemeralHint(trig, advisoryMode),
+		UserPayload: userPayload, EphemeralHint: ephemeralHint,
 		SenderID: trig.msg.SenderID, SenderName: trig.msg.SenderName, IsAdmin: cfg.IsAdmin(trig.msg.SenderID),
 		TriggerMsgID: trig.msg.PlatformMsgID, TriggerKind: trig.kind, AdvisoryMode: advisoryMode,
 	}
@@ -3027,26 +3039,25 @@ func (m *Manager) summarizeClosedSegment(seg *store.SegmentRecord) {
 	if m.Memory == nil || m.shutdownCtx.Err() != nil {
 		return
 	}
+	// Run ordered, checkpoint-advancing incremental distillation (non-blocking if hourly distill
+	// already holds the channel lock) instead of carving out-of-band range episodes that cause
+	// partial-overlap window skips.
 	role, distillTimeout := "fast", 60*time.Second
 	if cfg := m.Config.Get(); cfg != nil && cfg.Models.Distill.IsEnabled() && (m.Hub == nil || !m.Hub.IsCircuitOpen("distill")) {
 		role, distillTimeout = "distill", intSec(posOr(cfg.Models.Distill.TimeoutSec, 180))
 	}
-	endTS := pick(seg.LastActiveAt.Before(seg.CreatedAt), time.Now(), seg.LastActiveAt)
-	fCtx, fCancel := context.WithTimeout(m.shutdownCtx, 15*time.Second)
-	segMsgs, merr := m.Store.MessagesInRange(fCtx, seg.ChannelID, seg.CreatedAt.Add(-time.Minute), endTS.Add(time.Minute), 200)
-	fCancel()
-	if merr != nil || len(segMsgs) < 3 {
-		return
-	}
-	runDistill := func(r string, timeout time.Duration) error {
-		return withTimeout(m.shutdownCtx, timeout, func(c context.Context) error {
-			_, err := m.Memory.DistillWindow(c, seg.ChannelID, segMsgs, r)
-			return err
+	runDistill := func(r string, timeout time.Duration) (int, error) {
+		var n int
+		err := withTimeout(m.shutdownCtx, timeout, func(c context.Context) error {
+			var derr error
+			n, derr = m.Memory.TryDistillIncrementalWithRole(c, seg.ChannelID, r, 2)
+			return derr
 		})
+		return n, err
 	}
-	if derr := runDistill(role, distillTimeout); derr != nil {
+	if _, derr := runDistill(role, distillTimeout); derr != nil {
 		if role == "distill" && m.shutdownCtx.Err() == nil {
-			if fbErr := runDistill("fast", 60*time.Second); fbErr == nil {
+			if _, fbErr := runDistill("fast", 60*time.Second); fbErr == nil {
 				m.Logger.Info("online segment distill fell back to fast", "channel", seg.ChannelID, "segment", seg.ID, "distill_err", derr)
 				return
 			} else {

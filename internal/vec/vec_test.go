@@ -174,3 +174,31 @@ func TestWeightedRRFAndMMREquivalence(t *testing.T) {
 		t.Fatalf("unexpected multi-step MMR order: %+v", got)
 	}
 }
+
+func TestApplyCenteringInPlaceAndPercentiles(t *testing.T) {
+	idx := NewFlatF16Index(4, 0)
+	// Seed 24 anisotropic vectors sharing a large constant bias [10, 0, 0, 0].
+	for i := range 24 {
+		v := []float32{10, 0, 0, 0}
+		v[1+(i%3)] = 1.0
+		NormalizeInPlace(v)
+		if !idx.UpsertPreencoded(fmt.Sprintf("ep:%d", i), EncodeFloat16(v)) {
+			t.Fatalf("UpsertPreencoded failed at %d", i)
+		}
+	}
+	rawP50, _, _, pairs := idx.PairwiseSimilarityPercentiles(24)
+	if pairs == 0 || rawP50 < 0.90 {
+		t.Fatalf("expected high uncentered baseline p50>=0.90, got p50=%.3f pairs=%d", rawP50, pairs)
+	}
+	if !idx.ApplyCenteringInPlace(0.95, 10) || !idx.IsCentered() {
+		t.Fatalf("expected ApplyCenteringInPlace to succeed and mark index centered")
+	}
+	cenP50, _, _, _ := idx.PairwiseSimilarityPercentiles(24)
+	if cenP50 >= rawP50-0.25 {
+		t.Fatalf("expected centering to sharply reduce pairwise baseline p50 (raw=%.3f -> centered=%.3f)", rawP50, cenP50)
+	}
+	hits := idx.Search([]float32{0, 0, 1, 0}, 3, nil)
+	if len(hits) != 3 || hits[0].Score <= 0.3 {
+		t.Fatalf("expected strong centered retrieval for axis-2 query, got %+v", hits)
+	}
+}

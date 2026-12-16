@@ -108,13 +108,13 @@ Rules:
    - gear (long-term devices/tools/memberships, <=14 chars)
    - preference (stable lifestyle/food/chat preferences, <=14 chars)
 3. STRICTLY EXCLUDE & DROP: medical/medication/mental-health/physical symptoms, adult/NSFW/vulgar content, specific stock/crypto prices/positions/losses, ephemeral dates/trips/interviews/shopping plans, one-off opinions, sarcasm/trolling/boasting.
-4. Keep at most 8 enduring facts (prefer distinct slots over repeating one topic). Promote a tentative observation to corroborated=true ONLY if multiple observations support it OR it is a concrete, serious, non-joking core trait (base/occupation/expertise/gear).
+4. Keep at most 8 enduring facts (prefer distinct slots over repeating one topic). Promote a tentative observation to corroborated=true ONLY if multiple observations support it OR it is a concrete, serious, non-joking core trait (base/occupation/expertise/gear). For every output fact, list the supporting input fact tags in source_ids (e.g. ["F1","F4"]) so provenance and timestamps are preserved.
 5. summary: ONE concise neutral Chinese bio phrase (<=32 chars) capturing who they are in this group (leave empty if insufficient solid facts).
 6. recent_events (<=2): ONLY still-relevant concrete 1~2 week updates/plans (<=16 chars), else empty array.
 7. signature_jokes (<=2): ONLY recurring, clean, recognizable personal memes/catchphrases (<=16 chars). Drop one-off quips, profanity, and NSFW jokes; return [] if none stand out.
 8. style_note (<=12 chars): stable general chat vibe across episodes (NOT a one-episode topic).
 9. relation_note (<=12 chars): stable relationship with the bot ONLY if relation history exists, else "".
-10. Output ONLY compact valid JSON (use 「」 instead of "): {"summary":"...","facts":[{"slot":"base","text":"...","confidence":0.85,"corroborated":true}],"recent_events":[{"event":"...","days":10}],"signature_jokes":["..."],"style_note":"...","relation_note":"..."}`
+10. Output ONLY compact valid JSON (use 「」 instead of "): {"summary":"...","facts":[{"slot":"base","text":"...","confidence":0.85,"corroborated":true,"source_ids":["F1"]}],"recent_events":[{"event":"...","days":10}],"signature_jokes":["..."],"style_note":"...","relation_note":"..."}`
 )
 
 // NormalizeFactSlot maps aliases to canonical typed slots; returns "" if unrecognized.
@@ -684,10 +684,11 @@ func deriveBehaviorTag(st model.MemberBehaviorStats) string {
 type ProfileConsolidation struct {
 	Summary string `json:"summary"`
 	Facts   []struct {
-		Slot         string  `json:"slot"`
-		Text         string  `json:"text"`
-		Confidence   float64 `json:"confidence"`
-		Corroborated bool    `json:"corroborated"`
+		Slot         string   `json:"slot"`
+		Text         string   `json:"text"`
+		Confidence   float64  `json:"confidence"`
+		Corroborated bool     `json:"corroborated"`
+		SourceIDs    []string `json:"source_ids,omitempty"`
 	} `json:"facts"`
 	RecentEvents []struct {
 		Event string `json:"event"`
@@ -732,9 +733,12 @@ func (s *Service) ConsolidateProfile(ctx context.Context, ch model.ChannelID, me
 	if p.Summary != "" {
 		fmt.Fprintf(&sb, "Existing Summary: %s\n", p.Summary)
 	}
+	factByTag := make(map[string]model.ProfileFact, len(p.Facts))
 	if len(p.Facts) > 0 {
 		sb.WriteString("Existing Confirmed & Tentative Facts:\n")
-		for _, f := range p.Facts {
+		for i, f := range p.Facts {
+			tag := fmt.Sprintf("F%d", i+1)
+			factByTag[tag] = f
 			state := "confirmed"
 			if f.Tentative {
 				state = "tentative"
@@ -747,7 +751,7 @@ func (s *Service) ConsolidateProfile(ctx context.Context, ch model.ChannelID, me
 			if f.UpdatedAt > 0 {
 				ageDays = max(0, int(time.Since(time.UnixMilli(f.UpdatedAt)).Hours()/24))
 			}
-			fmt.Fprintf(&sb, "- [%s|%s%s|ev=%d|age=%dd] %s\n", cmp.Or(f.Slot, InferFactSlot("", f.Text)), state, ser, len(f.EvidenceEpisodes), ageDays, f.Text)
+			fmt.Fprintf(&sb, "- [%s|%s|%s%s|ev=%d|age=%dd] %s\n", tag, cmp.Or(f.Slot, InferFactSlot("", f.Text)), state, ser, len(f.EvidenceEpisodes), ageDays, f.Text)
 		}
 	}
 	if len(p.RecentEvents) > 0 {
@@ -827,27 +831,43 @@ func (s *Service) ConsolidateProfile(ctx context.Context, ch model.ChannelID, me
 		conf := min(max(cf.Confidence, 0.55), 0.92)
 		tent := !cf.Corroborated
 		evIDs := []int64{}
-		// Carry over evidence episodes and timestamp from matching existing facts.
+		// Carry over evidence episodes and true timestamp from explicit source_ids first,
+		// falling back to lexical matching so consolidation never wipes provenance or resets decay clocks.
 		var latestUpd int64
-		for _, old := range p.Facts {
-			if factsMatchSafely(old, slot, txt) || factBigramDice(strings.ToLower(old.Text), strings.ToLower(txt)) >= 0.40 {
-				for _, id := range old.EvidenceEpisodes {
-					if !slices.Contains(evIDs, id) {
-						evIDs = append(evIDs, id)
-					}
+		matchedSources := 0
+		mergeFrom := func(old model.ProfileFact) {
+			matchedSources++
+			for _, id := range old.EvidenceEpisodes {
+				if !slices.Contains(evIDs, id) {
+					evIDs = append(evIDs, id)
 				}
-				if old.UpdatedAt > latestUpd {
-					latestUpd = old.UpdatedAt
-				}
-				if !old.Tentative {
-					tent = false
+			}
+			if old.UpdatedAt > latestUpd {
+				latestUpd = old.UpdatedAt
+			}
+			if !old.Tentative {
+				tent = false
+			}
+		}
+		usedTags := make(map[string]bool, len(cf.SourceIDs))
+		for _, rawTag := range cf.SourceIDs {
+			tag := strings.ToUpper(strings.Trim(strings.TrimSpace(rawTag), "[]"))
+			if old, ok := factByTag[tag]; ok && !usedTags[tag] {
+				usedTags[tag] = true
+				mergeFrom(old)
+			}
+		}
+		if matchedSources == 0 {
+			for _, old := range p.Facts {
+				if factsMatchSafely(old, slot, txt) || factBigramDice(strings.ToLower(old.Text), strings.ToLower(txt)) >= 0.40 {
+					mergeFrom(old)
 				}
 			}
 		}
 		if latestUpd <= 0 {
 			latestUpd = nowMs
 		}
-		if len(evIDs) >= 2 {
+		if len(evIDs) >= 2 || matchedSources >= 2 {
 			tent = false
 		}
 		newFacts = append(newFacts, model.ProfileFact{
@@ -973,7 +993,8 @@ func (s *Service) ConsolidateChannelProfiles(ctx context.Context, opts Consolida
 			})
 		}
 	} else {
-		targets, err = s.store.ListProfilesPendingConsolidation(ctx, ch, cmp.Or(max(opts.MinPendingObs, 0), 4), cmp.Or(max(opts.MaxProfiles, 0), 10))
+		staleCutoff := time.Now().AddDate(0, 0, -7).UnixMilli()
+		targets, err = s.store.ListProfilesNeedingConsolidation(ctx, ch, cmp.Or(max(opts.MinPendingObs, 0), 4), staleCutoff, cmp.Or(max(opts.MaxProfiles, 0), 10))
 	}
 	if err != nil {
 		return 0, err
@@ -1171,7 +1192,8 @@ func (s *Service) DeleteProfileJoke(ctx context.Context, ch model.ChannelID, mem
 	return deleted, err
 }
 
-// SearchProfiles searches channel-scoped member profiles by member alias/name mention or trait/slot keywords.
+// SearchProfiles searches channel-scoped member profiles via profiles_fts (with fallback scan)
+// and formats only the winning Top-K member cards to keep pre-turn lookup latency sub-millisecond.
 func (s *Service) SearchProfiles(ctx context.Context, ch model.ChannelID, query string, limit int) []string {
 	q := strings.TrimSpace(query)
 	if s == nil || s.store == nil || len([]rune(q)) < 2 {
@@ -1180,7 +1202,15 @@ func (s *Service) SearchProfiles(ctx context.Context, ch model.ChannelID, query 
 	if limit <= 0 || limit > 8 {
 		limit = 3
 	}
-	profs, err := s.store.ListAllProfiles(ctx, ch)
+	ftsIDs, _ := s.store.SearchProfilesFTS(ctx, ch, q, 24)
+	var profs []model.MemberProfile
+	var err error
+	if len(ftsIDs) > 0 {
+		profs, err = s.store.GetProfilesByIDs(ctx, ch, ftsIDs)
+	} else {
+		// Fallback for newly migrated DBs before RebuildFTS or short alias queries.
+		profs, err = s.store.ListAllProfiles(ctx, ch)
+	}
 	if err != nil || len(profs) == 0 {
 		return nil
 	}
@@ -1195,17 +1225,13 @@ func (s *Service) SearchProfiles(ctx context.Context, ch model.ChannelID, query 
 	hasPersonIntent := util.ContainsAny(qLow, profileLookupIntentCues...)
 	nowMs := time.Now().UnixMilli()
 
-	type scoredCard struct {
+	type scoredProf struct {
 		score float64
-		card  string
+		prof  model.MemberProfile
 	}
-	var hits []scoredCard
+	var hits []scoredProf
 	for _, p := range profs {
 		if ignored[p.MemberID] || !isPlausibleMemberID(p.MemberID) {
-			continue
-		}
-		card := FormatMemberCard(p, names[p.MemberID])
-		if card == "" {
 			continue
 		}
 		score := 0.0
@@ -1220,7 +1246,7 @@ func (s *Service) SearchProfiles(ctx context.Context, ch model.ChannelID, query 
 				break
 			}
 		}
-		// 2. Fact / summary / active event keyword match.
+		// 2. Summary / confirmed facts / active events / recurring jokes / style keyword match.
 		var hayParts []string
 		if p.Summary != "" {
 			hayParts = append(hayParts, p.Summary)
@@ -1235,6 +1261,17 @@ func (s *Service) SearchProfiles(ctx context.Context, ch model.ChannelID, query 
 				hayParts = append(hayParts, ev.Text)
 			}
 		}
+		for _, j := range p.Jokes {
+			if (j.Hits >= 2 || j.Hits == 0) && strings.TrimSpace(j.Text) != "" && !isBadJokeOrStyle(j.Text) {
+				hayParts = append(hayParts, j.Text)
+			}
+		}
+		if st := strings.TrimSpace(p.StyleNote); st != "" && !isBadJokeOrStyle(st) {
+			hayParts = append(hayParts, st)
+		}
+		if bt := strings.TrimSpace(p.BehaviorTag); bt != "" {
+			hayParts = append(hayParts, bt)
+		}
 		hay := strings.ToLower(strings.Join(hayParts, " "))
 		if hay != "" && len(qToks) > 0 {
 			matched := 0
@@ -1248,18 +1285,23 @@ func (s *Service) SearchProfiles(ctx context.Context, ch model.ChannelID, query 
 			}
 		}
 		if score >= 1.5 || (hasPersonIntent && score >= 1.0) {
-			hits = append(hits, scoredCard{score: score, card: card})
+			hits = append(hits, scoredProf{score: score, prof: p})
 		}
 	}
 	if len(hits) == 0 {
 		return nil
 	}
-	slices.SortFunc(hits, func(a, b scoredCard) int {
-		return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(a.card, b.card))
+	slices.SortFunc(hits, func(a, b scoredProf) int {
+		return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(a.prof.MemberID, b.prof.MemberID))
 	})
 	out := make([]string, 0, min(len(hits), limit))
-	for _, h := range hits[:min(len(hits), limit)] {
-		out = append(out, h.card)
+	for _, h := range hits {
+		if card := FormatMemberCard(h.prof, names[h.prof.MemberID]); card != "" {
+			out = append(out, card)
+			if len(out) >= limit {
+				break
+			}
+		}
 	}
 	return out
 }

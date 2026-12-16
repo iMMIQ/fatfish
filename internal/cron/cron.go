@@ -50,7 +50,7 @@ type (
 		maxPerChannel, minIntervalMin, embedDim                            int
 		log                                                                *slog.Logger
 		mu                                                                 sync.RWMutex
-		roomMediaMiB, totalMediaMiB                                        int
+		roomMediaMiB, totalMediaMiB, ftsRetentionDays                      int
 		priceFetcher                                                       PriceFetcher
 		lastDigestDayKey                                                   string
 		nextSchedWake, nextSchedChecked                                    time.Time
@@ -76,6 +76,9 @@ func (s *Scheduler) SetMediaQuotas(roomMiB, totalMiB int) {
 	s.withLock(func() {
 		s.roomMediaMiB, s.totalMediaMiB = posOr(roomMiB, s.roomMediaMiB), posOr(totalMiB, s.totalMediaMiB)
 	})
+}
+func (s *Scheduler) SetFTSRetentionDays(days int) {
+	s.withLock(func() { s.ftsRetentionDays = max(days, 0) })
 }
 func (s *Scheduler) UpdateConfig(loc *time.Location, maxPerChannel, minIntervalMin int) {
 	s.withLock(func() {
@@ -449,13 +452,43 @@ func (s *Scheduler) runMaintenance(ctx context.Context, now time.Time) {
 	if n, err := s.store.PruneStaleLore(ctx, 120, 30); err == nil && n > 0 {
 		s.log.Info("pruned stale lore entries", "count", n)
 	}
-	if n, err := s.store.PruneHistoricalData(ctx, now); err == nil && n > 0 {
+	s.maintainLore(ctx)
+	ftsDays := rlockGet(&s.mu, &s.ftsRetentionDays)
+	if n, err := s.store.PruneHistoricalDataWithRetention(ctx, now, ftsDays); err == nil && n > 0 {
 		s.log.Info("pruned historical telemetry/frames", "rows", n)
 	}
 	s.maintainProfiles(ctx, now)
 	s.backfillEmbeddings(ctx)
 	if err := s.store.Checkpoint(ctx, "TRUNCATE"); err != nil {
 		s.log.Warn("wal checkpoint failed", "err", err)
+	}
+}
+
+func (s *Scheduler) maintainLore(ctx context.Context) {
+	ml, ok := s.memHooks.(interface {
+		MaintainChannelLore(context.Context, model.ChannelID, string) (int, int, error)
+	})
+	if !ok {
+		return
+	}
+	role := "distill"
+	if s.circuitOpen("distill") {
+		role = "" // Run zero-LLM hygiene pruning only when local distill is unavailable.
+	}
+	totalPruned, totalCons := 0, 0
+	for _, chID := range s.allowedChannels(ctx) {
+		if ctx.Err() != nil {
+			break
+		}
+		pr, cons, err := ml.MaintainChannelLore(ctx, chID, role)
+		totalPruned += pr
+		totalCons += cons
+		if err != nil && (errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable)) {
+			role = ""
+		}
+	}
+	if totalPruned > 0 || totalCons > 0 {
+		s.log.Info("lore maintenance completed", "pruned", totalPruned, "consolidated_channels", totalCons)
 	}
 }
 
@@ -561,6 +594,11 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 		if embs, err := s.hub.Embed(ctx, []string{dayKey + " " + report}); err == nil && len(embs) == 1 && len(embs[0]) == s.embedDim {
 			vec.NormalizeInPlace(embs[0])
 			embedBlob = vec.EncodeFloat16(embs[0])
+			if up, ok := s.memHooks.(interface {
+				UpsertDailyDigestVec(model.ChannelID, string, []float32)
+			}); ok {
+				up.UpsertDailyDigestVec(ch, dayKey, embs[0])
+			}
 		}
 	}
 	digest := model.DailyDigest{ChannelID: ch, DayKey: dayKey, Report: report, StatsJSON: string(statsBytes), CreatedAt: time.Now()}

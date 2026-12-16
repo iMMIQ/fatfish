@@ -25,6 +25,13 @@ import (
 	"github.com/iMMIQ/fatfish/internal/vec"
 )
 
+type episodeMeta struct {
+	channelID    model.ChannelID
+	startTS      int64
+	endTS        int64
+	participants []string
+}
+
 // Service manages strictly channel-scoped L0/L1/L2 memory, vector search, and offline/online distillation.
 type Service struct {
 	store         *store.Store
@@ -32,15 +39,64 @@ type Service struct {
 	log           *slog.Logger
 	dim           int
 	mu            sync.RWMutex
+	loc           *time.Location
+	epCenterAlpha float32
 	epIndices     map[model.ChannelID]*vec.FlatF16Index
+	epMeta        map[int64]episodeMeta
 	epLoadedCnt   int
 	epLoadedMaxID int64
+	digestIndices map[model.ChannelID]*vec.FlatF16Index
+	dgLoadedCnt   int
+	dgLoadedMaxTS int64
 	ignoredBots   atomic.Pointer[map[string]bool]
 	profileShards [64]sync.Mutex
+	distillShards [32]sync.Mutex
 }
 
 func NewService(st *store.Store, hub *infer.Hub, dim int, logger *slog.Logger) *Service {
-	return &Service{store: st, hub: hub, log: cmp.Or(logger, slog.Default()), dim: cmp.Or(max(dim, 0), 2048), epIndices: make(map[model.ChannelID]*vec.FlatF16Index)}
+	return &Service{
+		store:         st,
+		hub:           hub,
+		log:           cmp.Or(logger, slog.Default()),
+		dim:           cmp.Or(max(dim, 0), 2048),
+		epCenterAlpha: 0.60,
+		epIndices:     make(map[model.ChannelID]*vec.FlatF16Index),
+		epMeta:        make(map[int64]episodeMeta),
+		digestIndices: make(map[model.ChannelID]*vec.FlatF16Index),
+	}
+}
+func (s *Service) SetEpisodeCenterAlpha(alpha float64) {
+	if s == nil {
+		return
+	}
+	a := float32(min(max(alpha, 0), 0.95))
+	s.mu.Lock()
+	s.epCenterAlpha = a
+	s.mu.Unlock()
+}
+func (s *Service) SetLocation(loc *time.Location) {
+	if s == nil || loc == nil {
+		return
+	}
+	s.mu.Lock()
+	s.loc = loc
+	s.mu.Unlock()
+}
+func (s *Service) location() *time.Location {
+	if s == nil {
+		return time.Local
+	}
+	s.mu.RLock()
+	loc := s.loc
+	s.mu.RUnlock()
+	return cmp.Or(loc, time.Local)
+}
+func (s *Service) distillLock(ch model.ChannelID) *sync.Mutex {
+	h := uint64(14695981039346656037)
+	for i := range len(ch) {
+		h = (h ^ uint64(ch[i])) * 1099511628211
+	}
+	return &s.distillShards[h%uint64(len(s.distillShards))]
 }
 func (s *Service) profileLock(ch model.ChannelID, memberID string) *sync.Mutex {
 	h := uint64(14695981039346656037)
@@ -74,23 +130,91 @@ func getOrNewIndex(m map[model.ChannelID]*vec.FlatF16Index, ch model.ChannelID, 
 	m[ch] = vec.NewFlatF16Index(dim, 0)
 	return m[ch]
 }
-func (s *Service) upsertEpisodeVecLocked(ch model.ChannelID, id int64, rawVec []float32) {
-	getOrNewIndex(s.epIndices, ch, s.dim).Upsert(episodeKey(id), rawVec)
-	s.epLoadedCnt, s.epLoadedMaxID = s.epLoadedCnt+1, max(s.epLoadedMaxID, id)
+func extractParticipantIDs(ps []model.EpisodeParticipant) []string {
+	if len(ps) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ps))
+	for _, p := range ps {
+		if id := strings.TrimSpace(p.MemberID); id != "" && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
-// LoadIndex streams float16 episode vectors from SQLite into RAM outside the write lock and swaps in O(1).
+func (s *Service) upsertEpisodeVecLocked(ep *model.Episode, rawVec []float32) {
+	getOrNewIndex(s.epIndices, ep.ChannelID, s.dim).Upsert(episodeKey(ep.ID), rawVec)
+	if s.epMeta == nil {
+		s.epMeta = make(map[int64]episodeMeta)
+	}
+	s.epMeta[ep.ID] = episodeMeta{
+		channelID:    ep.ChannelID,
+		startTS:      ep.StartTS.UnixMilli(),
+		endTS:        ep.EndTS.UnixMilli(),
+		participants: extractParticipantIDs(ep.Participants),
+	}
+	s.epLoadedCnt, s.epLoadedMaxID = s.epLoadedCnt+1, max(s.epLoadedMaxID, ep.ID)
+}
+
+func (s *Service) UpsertDailyDigestVec(ch model.ChannelID, dayKey string, rawVec []float32) {
+	if s == nil || len(rawVec) != s.dim || strings.TrimSpace(dayKey) == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.digestIndices == nil {
+		s.digestIndices = make(map[model.ChannelID]*vec.FlatF16Index)
+	}
+	getOrNewIndex(s.digestIndices, ch, s.dim).Upsert(dayKey, rawVec)
+	s.dgLoadedCnt++
+	s.mu.Unlock()
+}
+
+// LoadIndex streams float16 episode & daily-digest vectors plus lightweight episode metadata
+// from SQLite into RAM outside the write lock, applies per-channel Doc-Centering, and swaps in O(1).
 func (s *Service) LoadIndex(ctx context.Context) (int, error) {
-	newIndices, loaded, maxID := make(map[model.ChannelID]*vec.FlatF16Index), 0, int64(0)
-	if _, err := s.store.StreamEpisodeEmbeds(ctx, func(id int64, ch model.ChannelID, blob []byte) {
-		if len(blob) == s.dim*2 && getOrNewIndex(newIndices, ch, s.dim).UpsertPreencoded(episodeKey(id), blob) {
-			loaded, maxID = loaded+1, max(maxID, id)
+	s.mu.RLock()
+	alpha := s.epCenterAlpha
+	s.mu.RUnlock()
+
+	newIndices := make(map[model.ChannelID]*vec.FlatF16Index)
+	newMeta := make(map[int64]episodeMeta)
+	loaded, maxID := 0, int64(0)
+	if _, err := s.store.StreamEpisodeIndexRows(ctx, func(r store.EpisodeIndexRow) {
+		if len(r.EmbedF16) == s.dim*2 && getOrNewIndex(newIndices, r.ChannelID, s.dim).UpsertPreencoded(episodeKey(r.ID), r.EmbedF16) {
+			newMeta[r.ID] = episodeMeta{
+				channelID:    r.ChannelID,
+				startTS:      r.StartTS.UnixMilli(),
+				endTS:        r.EndTS.UnixMilli(),
+				participants: extractParticipantIDs(r.Participants),
+			}
+			loaded, maxID = loaded+1, max(maxID, r.ID)
 		}
 	}); err != nil {
 		return 0, err
 	}
+	if alpha > 0 {
+		for _, idx := range newIndices {
+			idx.ApplyCenteringInPlace(alpha, 20)
+		}
+	}
+
+	newDgIndices := make(map[model.ChannelID]*vec.FlatF16Index)
+	dgLoaded := 0
+	if _, derr := s.store.StreamDailyDigestEmbeds(ctx, func(ch model.ChannelID, dayKey string, blob []byte) {
+		if len(blob) == s.dim*2 && getOrNewIndex(newDgIndices, ch, s.dim).UpsertPreencoded(dayKey, blob) {
+			dgLoaded++
+		}
+	}); derr == nil && alpha > 0 {
+		for _, idx := range newDgIndices {
+			idx.ApplyCenteringInPlace(alpha, 15)
+		}
+	}
+	_, dgMaxTS, _ := s.store.DailyDigestEmbedStats(ctx)
+
 	s.mu.Lock()
-	s.epIndices, s.epLoadedCnt, s.epLoadedMaxID = newIndices, loaded, maxID
+	s.epIndices, s.epMeta, s.epLoadedCnt, s.epLoadedMaxID = newIndices, newMeta, loaded, maxID
+	s.digestIndices, s.dgLoadedCnt, s.dgLoadedMaxTS = newDgIndices, dgLoaded, dgMaxTS
 	s.mu.Unlock()
 	return loaded, nil
 }
@@ -118,15 +242,16 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 		}
 	}
 	var (
-		rawLore  []model.LoreEntry
-		notes    []model.Note
-		names    map[string]string
-		profiles []model.MemberProfile
-		recentEp []model.Episode
-		digests  []model.DailyDigest
+		rawLore   []model.LoreEntry
+		notes     []model.Note
+		names     map[string]string
+		profiles  []model.MemberProfile
+		recentEp  []model.Episode
+		digests   []model.DailyDigest
+		latestSeg *store.SegmentRecord
 	)
 	util.RunParallel(
-		func() { rawLore, _ = s.store.ListLore(ctx, ch, 30) },
+		func() { rawLore, _ = s.store.ListLore(ctx, ch, 50) },
 		func() { notes, _ = s.store.ListNotes(ctx, ch, true) },
 		func() { names, _ = s.store.GetMemberNames(ctx, ch) },
 		func() {
@@ -137,14 +262,24 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 			}
 		},
 		func() {
-			if recentEp, _ = s.store.RecentEpisodesSince(ctx, ch, now.Add(-48*time.Hour), 3); len(recentEp) == 0 {
+			if recentEp, _ = s.store.RecentEpisodesSince(ctx, ch, now.Add(-48*time.Hour), 5); len(recentEp) == 0 {
 				digests, _ = s.store.ListDailyDigests(ctx, ch, 1)
 			}
 		},
+		func() { latestSeg, _ = s.store.LatestClosedSegment(ctx, ch) },
 	)
+	nowMs := now.UnixMilli()
+	// Rank channel lore by 60-day time-decayed effective score so active recent slang beats ancient stale terms.
+	slices.SortFunc(rawLore, func(a, b model.LoreEntry) int {
+		return cmp.Or(
+			cmp.Compare(loreEffectiveScore(b, nowMs), loreEffectiveScore(a, nowMs)),
+			cmp.Compare(b.Confidence, a.Confidence),
+			cmp.Compare(b.UpdatedAt.UnixMilli(), a.UpdatedAt.UnixMilli()),
+		)
+	})
 	var lore []model.LoreEntry
 	for _, l := range rawLore {
-		if !isValidLoreTerm(l.Term) || isLowQualityProfileNoise(l.Term+" "+l.Meaning) || l.Confidence < 0.45 {
+		if !isValidLoreTerm(l.Term) || isLowQualityLoreMeaning(l.Meaning) || l.Confidence < 0.45 {
 			continue
 		}
 		if (l.Confidence < 0.60 && (len(lore) >= 5 || (len(lore) >= 3 && lore[2].Confidence >= 0.60))) || len(lore) == 15 {
@@ -179,7 +314,27 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 	cards := fmtLines(profiles, func(p model.MemberProfile) string {
 		return FormatMemberCardWithFamiliarity(p, names[p.MemberID], familiarityLabelWithBot(actCounts[p.MemberID], botCounts[p.MemberID]))
 	})
-	highlights := fmtLines(recentEp, func(ep model.Episode) string {
+	// Deduplicate RecentHighlights against the immediately preceding closed segment summary
+	// so [Previous Segment Summary] and [Recent Channel Highlights] do not repeat the same conversation.
+	filteredRecent := recentEp
+	if latestSeg != nil && strings.TrimSpace(latestSeg.SummaryText) != "" && len(recentEp) > 0 {
+		segStart := latestSeg.CreatedAt.Add(-2 * time.Minute)
+		segEnd := latestSeg.LastActiveAt.Add(2 * time.Minute)
+		if segEnd.Before(segStart) {
+			segEnd = latestSeg.ClosedAt.Add(2 * time.Minute)
+		}
+		filteredRecent = make([]model.Episode, 0, len(recentEp))
+		for _, ep := range recentEp {
+			overlapsPrevSeg := !ep.EndTS.Before(segStart) && !ep.StartTS.After(segEnd)
+			if !overlapsPrevSeg {
+				filteredRecent = append(filteredRecent, ep)
+			}
+		}
+	}
+	if len(filteredRecent) > 3 {
+		filteredRecent = filteredRecent[:3]
+	}
+	highlights := fmtLines(filteredRecent, func(ep model.Episode) string {
 		return fmt.Sprintf("- [%s] %s: %s", ep.EndTS.In(now.Location()).Format("01-02 15:04"), ep.Topic, util.ClipRunes(ep.Summary, 90))
 	})
 	if len(highlights) == 0 && len(digests) > 0 && now.Sub(digests[0].CreatedAt) <= 72*time.Hour && strings.TrimSpace(digests[0].Report) != "" {
@@ -389,59 +544,125 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallResult,
 	switch strings.ToLower(strings.TrimSpace(opts.Mode)) {
 	case "recent", "":
 		msgs, err := s.store.RecentMessages(ctx, opts.ChannelID, opts.Limit)
-		return RecallResult{Summary: formatMessages(msgs)}, err
+		return RecallResult{Summary: s.formatMessagesLoc(msgs)}, err
 	case "raw":
 		msgs, err := s.store.SearchMessagesFTS(ctx, opts.ChannelID, opts.Query, s.resolveSenders(ctx, opts.ChannelID, opts.Sender), opts.SinceMs, opts.UntilMs, opts.Limit)
 		if err != nil || len(msgs) == 0 {
 			return RecallResult{Summary: "(no matching raw messages in this channel)"}, err
 		}
-		return RecallResult{Summary: formatMessages(msgs)}, nil
+		// For keyword searches, expand top matched anchors with +-2 surrounding messages
+		// so short group-chat fragments retain full conversational context.
+		if strings.TrimSpace(opts.Query) != "" {
+			anchorLimit := min(len(msgs), 6)
+			seqs := make([]int64, 0, anchorLimit)
+			for _, m := range msgs[:anchorLimit] {
+				if m.Seq > 0 {
+					seqs = append(seqs, m.Seq)
+				}
+			}
+			if groups, gerr := s.store.MessagesAroundSeqs(ctx, opts.ChannelID, seqs, 2); gerr == nil && len(groups) > 0 {
+				var blocks []string
+				totalLines := 0
+				for _, g := range groups {
+					if totalLines >= 45 {
+						break
+					}
+					if remaining := 45 - totalLines; len(g) > remaining {
+						g = g[:remaining]
+					}
+					if blk := s.formatMessagesLoc(g); blk != "" {
+						blocks = append(blocks, blk)
+						totalLines += len(g)
+					}
+				}
+				if len(blocks) > 0 {
+					return RecallResult{Summary: strings.Join(blocks, "\n---\n")}, nil
+				}
+			}
+		}
+		return RecallResult{Summary: s.formatMessagesLoc(msgs)}, nil
 	case "memory":
 		return s.recallHybridMemory(ctx, opts)
 	}
 	return RecallResult{}, fmt.Errorf("memory: unsupported recall mode %q (use recent|raw|memory)", opts.Mode)
 }
 
-// QuickRecallForTurn performs a strictly bounded (<85ms) pre-turn memory recall across
-// channel notes and episodes (FTS5 + optional in-memory vector search) to supply zero-extra-turn
-// grounding for advisory or history-cue turns without mutating [msg 0..1].
+// QuickRecallMeta holds the formatted pre-turn recall text plus lightweight observability telemetry.
+type QuickRecallMeta struct {
+	Text          string
+	LatencyMs     int64
+	EmbedTimedOut bool
+	ProfileHits   int
+	NoteHits      int
+	LoreHits      int
+	EpisodeHits   int
+}
+
+// QuickRecallForTurn performs a strictly bounded (<180ms, embed <95ms) pre-turn memory recall across
+// profiles, notes, channel lore, and episodes (FTS5 + centered vector search) for zero-extra-turn grounding.
 func (s *Service) QuickRecallForTurn(ctx context.Context, ch model.ChannelID, query string, maxItems int) string {
+	return s.QuickRecallWithMeta(ctx, ch, query, maxItems).Text
+}
+
+// QuickRecallWithMeta performs bounded pre-turn recall and returns telemetry alongside the recall text.
+func (s *Service) QuickRecallWithMeta(ctx context.Context, ch model.ChannelID, query string, maxItems int) QuickRecallMeta {
+	var meta QuickRecallMeta
+	start := time.Now()
 	q := strings.TrimSpace(query)
 	if s == nil || s.store == nil || len([]rune(q)) < 4 {
-		return ""
+		return meta
 	}
 	if maxItems <= 0 || maxItems > 5 {
 		maxItems = 3
 	}
-	qctx, cancel := context.WithTimeout(ctx, 85*time.Millisecond)
+	qctx, cancel := context.WithTimeout(ctx, 180*time.Millisecond)
 	defer cancel()
 
 	var (
-		ftsEps   []model.Episode
-		notes    []model.Note
-		vecHits  []vec.Hit
-		profHits []string
+		ftsEps        []model.Episode
+		notes         []model.Note
+		loreHits      []model.LoreEntry
+		vecHits       []vec.Hit
+		vecCentered   bool
+		embedTimedOut bool
+		profHits      []string
 	)
 	util.RunParallel(
-		func() { ftsEps, _ = s.store.SearchEpisodesFTS(qctx, ch, q, 5) },
+		func() { ftsEps, _ = s.store.SearchEpisodesFTS(qctx, ch, q, 6) },
 		func() { notes, _ = s.store.ListNotes(qctx, ch, false) },
+		func() { loreHits, _ = s.store.SearchLoreFTS(qctx, ch, q, 3) },
 		func() { profHits = s.SearchProfiles(qctx, ch, q, 2) },
 		func() {
 			s.mu.RLock()
-			hasVecs := s.epIndices[ch] != nil && s.epIndices[ch].Len() > 0
+			idx := s.epIndices[ch]
+			hasVecs := idx != nil && idx.Len() > 0
+			if hasVecs {
+				vecCentered = idx.IsCentered()
+			}
 			s.mu.RUnlock()
 			if s.hub == nil || !hasVecs || s.hub.IsCircuitOpen("embed") {
 				return
 			}
-			if embs, err := s.hub.Embed(qctx, []string{q}); err == nil && len(embs) == 1 && len(embs[0]) == s.dim {
+			ectx, ecancel := context.WithTimeout(qctx, 95*time.Millisecond)
+			defer ecancel()
+			embs, err := s.hub.Embed(ectx, []string{q})
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) || ectx.Err() == context.DeadlineExceeded {
+					embedTimedOut = true
+				}
+				return
+			}
+			if len(embs) == 1 && len(embs[0]) == s.dim {
 				s.mu.RLock()
-				if idx := s.epIndices[ch]; idx != nil {
-					vecHits = idx.Search(embs[0], 5, nil)
+				if cur := s.epIndices[ch]; cur != nil {
+					vecCentered = cur.IsCentered()
+					vecHits = cur.Search(embs[0], 6, nil)
 				}
 				s.mu.RUnlock()
 			}
 		},
 	)
+	meta.EmbedTimedOut = embedTimedOut
 
 	var lines []string
 	// 1. High-precision member profile matches (person-lookup / alias mention).
@@ -450,6 +671,7 @@ func (s *Service) QuickRecallForTurn(ctx context.Context, ch model.ChannelID, qu
 			break
 		}
 		lines = append(lines, "- [群友画像] "+util.ClipRunes(strings.TrimPrefix(card, "- "), 115))
+		meta.ProfileHits++
 	}
 	// 2. High-precision note match (durable channel facts/checklists).
 	qToks := strings.Fields(store.TokenizeCJK(strings.ToLower(q)))
@@ -466,22 +688,46 @@ func (s *Service) QuickRecallForTurn(ctx context.Context, ch model.ChannelID, qu
 		}
 		if matched >= 2 || (len(qToks) <= 2 && matched >= 1 && strings.Contains(hay, strings.ToLower(n.Key))) {
 			lines = append(lines, fmt.Sprintf("- [备忘:%s] %s", n.Key, util.ClipRunes(n.Content, 110)))
+			meta.NoteHits++
+		}
+	}
+	// 3. High-precision channel lore match (surfaces group slang beyond top-5 snapshot entries).
+	qLow := strings.ToLower(q)
+	for _, l := range loreHits {
+		if len(lines) >= maxItems || meta.LoreHits >= 1 {
+			break
+		}
+		if isLowQualityLoreMeaning(l.Meaning) {
+			continue
+		}
+		termLow := strings.ToLower(strings.TrimSpace(l.Term))
+		if termLow != "" && (strings.Contains(qLow, termLow) || factBigramDice(qLow, termLow+" "+strings.ToLower(l.Meaning)) >= 0.22) {
+			lines = append(lines, fmt.Sprintf("- [群黑话:%s] %s", l.Term, util.ClipRunes(l.Meaning, 80)))
+			meta.LoreHits++
 		}
 	}
 
-	// 2. Corroborated episodes from FTS + vector hits (cosine >= 0.56).
+	// 4. Corroborated episodes from FTS + centered vector hits.
+	// Calibrated threshold: doc-centered vectors drop baseline noise from ~0.45 to ~0.0,
+	// so 0.38 is selective for centered indices while uncentered small channels use 0.62.
+	minVecScore := float32(0.62)
+	if vecCentered {
+		minVecScore = 0.38
+	}
+	loc := s.location()
 	seenEp := make(map[int64]bool, maxItems*2)
 	addEp := func(ep model.Episode) {
 		if len(lines) >= maxItems || seenEp[ep.ID] {
 			return
 		}
 		seenEp[ep.ID] = true
-		ts := ep.EndTS.Format("2006-01-02")
+		ts := ep.EndTS.In(loc).Format("2006-01-02")
 		lines = append(lines, fmt.Sprintf("- [%s] %s: %s", ts, util.ClipRunes(ep.Topic, 24), util.ClipRunes(ep.Summary, 110)))
+		meta.EpisodeHits++
 	}
 	var vecIDs []int64
 	for _, h := range vecHits {
-		if h.Score >= 0.56 {
+		if h.Score >= minVecScore {
 			if id, err := parseEpisodeKey(h.ID); err == nil {
 				vecIDs = append(vecIDs, id)
 			}
@@ -517,50 +763,125 @@ func (s *Service) QuickRecallForTurn(ctx context.Context, ch model.ChannelID, qu
 			addEp(ep)
 		}
 	}
-	if len(lines) == 0 {
-		return ""
+	meta.LatencyMs = time.Since(start).Milliseconds()
+	if len(lines) > 0 {
+		meta.Text = util.ClipRunes(strings.Join(lines, "\n"), 480)
 	}
-	return util.ClipRunes(strings.Join(lines, "\n"), 480)
+	return meta
 }
 
 func (s *Service) recallHybridMemory(ctx context.Context, opts RecallOptions) (RecallResult, error) {
+	loc := s.location()
+	qTrim := strings.TrimSpace(opts.Query)
+	senderIDs := s.resolveSenders(ctx, opts.ChannelID, opts.Sender)
+	var senderSet map[string]bool
+	if len(senderIDs) > 0 {
+		senderSet = make(map[string]bool, len(senderIDs))
+		for _, id := range senderIDs {
+			senderSet[id] = true
+		}
+	}
+	var sinceDay, untilDay string
+	if opts.SinceMs > 0 {
+		sinceDay = time.UnixMilli(opts.SinceMs).In(loc).Format("2006-01-02")
+	}
+	if opts.UntilMs > 0 {
+		untilDay = time.UnixMilli(opts.UntilMs).In(loc).Format("2006-01-02")
+	}
+
 	var (
 		ftsEps       []model.Episode
 		memberEps    []model.Episode
 		vecHits      []vec.Hit
+		dgVecHits    []vec.Hit
 		profileLines []string
 		lore         []model.LoreEntry
 		notes        []model.Note
 		digests      []model.DailyDigest
 	)
-	qTrim := strings.TrimSpace(opts.Query)
 	util.RunParallel(
-		func() { ftsEps, _ = s.store.SearchEpisodesFTS(ctx, opts.ChannelID, opts.Query, 20) },
-		func() { lore, _ = s.store.ListLore(ctx, opts.ChannelID, 10) },
-		func() { notes, _ = s.store.ListNotes(ctx, opts.ChannelID, false) },
-		func() { digests, _ = s.store.ListDailyDigests(ctx, opts.ChannelID, 3) },
 		func() {
-			s.mu.RLock()
-			hasVecs := s.epIndices[opts.ChannelID] != nil && s.epIndices[opts.ChannelID].Len() > 0
-			s.mu.RUnlock()
-			if s.hub == nil || qTrim == "" || !hasVecs {
-				return
+			ftsEps, _ = s.store.SearchEpisodesFTSFiltered(ctx, opts.ChannelID, opts.Query, senderIDs, opts.SinceMs, opts.UntilMs, 25)
+		},
+		func() {
+			if qTrim != "" {
+				lore, _ = s.store.SearchLoreFTS(ctx, opts.ChannelID, qTrim, 8)
+			} else {
+				lore, _ = s.store.ListLore(ctx, opts.ChannelID, 10)
 			}
-			if embs, err := s.hub.Embed(ctx, []string{opts.Query}); err == nil && len(embs) == 1 && len(embs[0]) == s.dim {
-				s.mu.RLock()
-				if idx := s.epIndices[opts.ChannelID]; idx != nil {
-					vecHits = idx.Search(embs[0], 20, nil)
-				}
-				s.mu.RUnlock()
+		},
+		func() { notes, _ = s.store.ListNotes(ctx, opts.ChannelID, false) },
+		func() {
+			if opts.SinceMs > 0 || opts.UntilMs > 0 {
+				digests, _ = s.store.ListDailyDigestsInRange(ctx, opts.ChannelID, sinceDay, untilDay, 5)
+			} else {
+				digests, _ = s.store.ListDailyDigests(ctx, opts.ChannelID, 3)
 			}
 		},
 		func() {
-			if ids := s.resolveSenders(ctx, opts.ChannelID, opts.Sender); len(ids) > 0 {
+			s.mu.RLock()
+			hasEpVecs := s.epIndices[opts.ChannelID] != nil && s.epIndices[opts.ChannelID].Len() > 0
+			hasDgVecs := s.digestIndices[opts.ChannelID] != nil && s.digestIndices[opts.ChannelID].Len() > 0
+			s.mu.RUnlock()
+			if s.hub == nil || qTrim == "" || (!hasEpVecs && !hasDgVecs) {
+				return
+			}
+			embs, err := s.hub.Embed(ctx, []string{qTrim})
+			if err != nil || len(embs) != 1 || len(embs[0]) != s.dim {
+				return
+			}
+			qVec := embs[0]
+			s.mu.RLock()
+			if idx := s.epIndices[opts.ChannelID]; idx != nil && idx.Len() > 0 {
+				var epFilter func(id string) bool
+				if opts.SinceMs > 0 || opts.UntilMs > 0 || len(senderSet) > 0 {
+					epFilter = func(key string) bool {
+						id, perr := parseEpisodeKey(key)
+						if perr != nil {
+							return false
+						}
+						m, ok := s.epMeta[id]
+						if !ok {
+							return true
+						}
+						if opts.SinceMs > 0 && m.endTS > 0 && m.endTS < opts.SinceMs {
+							return false
+						}
+						if opts.UntilMs > 0 && m.startTS > 0 && m.startTS > opts.UntilMs {
+							return false
+						}
+						if len(senderSet) > 0 {
+							return slices.ContainsFunc(m.participants, func(pid string) bool { return senderSet[pid] })
+						}
+						return true
+					}
+				}
+				vecHits = idx.Search(qVec, 25, epFilter)
+			}
+			if dgIdx := s.digestIndices[opts.ChannelID]; dgIdx != nil && dgIdx.Len() > 0 {
+				var dgFilter func(dayKey string) bool
+				if sinceDay != "" || untilDay != "" {
+					dgFilter = func(dk string) bool {
+						if sinceDay != "" && dk < sinceDay {
+							return false
+						}
+						if untilDay != "" && dk > untilDay {
+							return false
+						}
+						return true
+					}
+				}
+				dgVecHits = dgIdx.Search(qVec, 4, dgFilter)
+			}
+			s.mu.RUnlock()
+		},
+		func() {
+			if len(senderIDs) > 0 {
 				names, _ := s.store.GetMemberNames(ctx, opts.ChannelID)
-				profs, _ := s.store.GetProfilesByIDs(ctx, opts.ChannelID, ids)
+				profs, _ := s.store.GetProfilesByIDs(ctx, opts.ChannelID, senderIDs)
 				profileLines = fmtLines(profs, func(p model.MemberProfile) string { return FormatMemberCard(p, names[p.MemberID]) })
-				for _, id := range ids[:min(len(ids), 3)] {
-					if eps, err := s.store.ListEpisodesForMember(ctx, opts.ChannelID, id, 6); err == nil {
+				for _, id := range senderIDs[:min(len(senderIDs), 3)] {
+					if eps, err := s.store.ListEpisodesForMember(ctx, opts.ChannelID, id, 8); err == nil {
 						memberEps = append(memberEps, eps...)
 					}
 				}
@@ -576,13 +897,16 @@ func (s *Service) recallHybridMemory(ctx context.Context, opts RecallOptions) (R
 		ftsIDs = append(ftsIDs, k)
 	}
 	for _, ep := range memberEps {
+		if (opts.SinceMs > 0 && ep.EndTS.UnixMilli() < opts.SinceMs) || (opts.UntilMs > 0 && ep.StartTS.UnixMilli() > opts.UntilMs) {
+			continue
+		}
 		k := episodeKey(ep.ID)
 		if _, ok := epMap[k]; !ok {
 			epMap[k] = ep
 			ftsIDs = append(ftsIDs, k)
 		}
 	}
-	fused := vec.WeightedRRF([][]vec.Hit{vec.RankedHits(ftsIDs, 20), vecHits}, []float32{1, 1}, 60, 15)
+	fused := vec.WeightedRRF([][]vec.Hit{vec.RankedHits(ftsIDs, 25), vecHits}, []float32{1, 1.15}, 60, 20)
 	var missing []int64
 	for _, h := range fused {
 		if _, ok := epMap[h.ID]; !ok {
@@ -597,46 +921,168 @@ func (s *Service) recallHybridMemory(ctx context.Context, opts RecallOptions) (R
 		}
 	}
 	candidates := make([]model.Episode, 0, len(fused))
+	candScores := make([]float32, 0, len(fused))
+	now := time.Now()
 	for _, h := range fused {
 		if ep, ok := epMap[h.ID]; ok && (opts.SinceMs <= 0 || ep.EndTS.UnixMilli() >= opts.SinceMs) && (opts.UntilMs <= 0 || ep.StartTS.UnixMilli() <= opts.UntilMs) {
+			ageDays := max(0.0, now.Sub(ep.EndTS).Hours()/24.0)
+			recency := float32(0.82 + 0.18*math.Exp(-math.Ln2*ageDays/90.0))
 			candidates = append(candidates, ep)
+			candScores = append(candScores, h.Score*recency)
 		}
 	}
 	if s.hub != nil && len(candidates) > 1 && qTrim != "" {
-		if rr, err := s.hub.Rerank(ctx, opts.Query, fmtLines(candidates, func(ep model.Episode) string { return ep.Topic + ": " + ep.Summary })); err == nil && len(rr) > 0 {
-			candidates = vec.RerankItems(candidates, rr, func(r infer.RerankResult) (int, float64) { return r.Index, r.Score }, nil)
+		docs := fmtLines(candidates, func(ep model.Episode) string {
+			line := fmt.Sprintf("[%s] %s: %s", ep.EndTS.In(loc).Format("2006-01-02"), ep.Topic, ep.Summary)
+			if len(ep.Notable) > 0 {
+				line += " | " + util.ClipRunes(strings.Join(ep.Notable, "; "), 120)
+			}
+			return line
+		})
+		if rr, err := s.hub.Rerank(ctx, qTrim, docs); err == nil && len(rr) > 0 {
+			type rrItem struct {
+				ep      model.Episode
+				raw     float64
+				blended float64
+			}
+			scored := make([]rrItem, 0, len(rr))
+			var maxRaw float64
+			vec.ApplyRerank(len(candidates), rr, func(r infer.RerankResult) (int, float64) { return r.Index, r.Score }, func(idx int, sc float64) {
+				ep := candidates[idx]
+				ageDays := max(0.0, now.Sub(ep.EndTS).Hours()/24.0)
+				recency := 0.82 + 0.18*math.Exp(-math.Ln2*ageDays/90.0)
+				scored = append(scored, rrItem{ep: ep, raw: sc, blended: sc * recency})
+				maxRaw = max(maxRaw, sc)
+			})
+			if len(scored) > 0 {
+				slices.SortStableFunc(scored, func(a, b rrItem) int { return cmp.Compare(b.blended, a.blended) })
+				candidates = candidates[:0]
+				candScores = candScores[:0]
+				for _, it := range scored {
+					// Relevance floor: drop clearly unrelated tail candidates when stronger matches exist.
+					if maxRaw >= 0.15 && it.raw < 0.06 {
+						continue
+					}
+					candidates = append(candidates, it.ep)
+					candScores = append(candScores, float32(it.blended))
+				}
+			}
 		}
 	}
-	qLow, sections := strings.ToLower(opts.Query), make([]string, 0, 5)
+	// Apply MMR diversity over top episodes so consecutive segments of one incident don't monopolize all slots.
+	if len(candidates) > 3 {
+		s.mu.RLock()
+		idx := s.epIndices[opts.ChannelID]
+		var vecMap map[string][]uint16
+		if idx != nil {
+			ids := make([]string, len(candidates))
+			for i, ep := range candidates {
+				ids[i] = episodeKey(ep.ID)
+			}
+			vecMap = idx.LookupF16Batch(ids)
+		}
+		s.mu.RUnlock()
+		if len(vecMap) > 1 {
+			hits := make([]vec.Hit, len(candidates))
+			byKey := make(map[string]model.Episode, len(candidates))
+			for i, ep := range candidates {
+				k := episodeKey(ep.ID)
+				hits[i] = vec.Hit{ID: k, Score: candScores[i]}
+				byKey[k] = ep
+			}
+			mmr := vec.MMRRerankF16(hits, vecMap, 0.72, min(len(candidates), opts.Limit))
+			reordered := make([]model.Episode, 0, len(mmr))
+			for _, h := range mmr {
+				if ep, ok := byKey[h.ID]; ok {
+					reordered = append(reordered, ep)
+				}
+			}
+			if len(reordered) > 0 {
+				candidates = reordered
+			}
+		}
+	}
+	// Upgrade digests with semantically retrieved daily digests when query vector matched.
+	if len(dgVecHits) > 0 {
+		s.mu.RLock()
+		dgCentered := s.digestIndices[opts.ChannelID] != nil && s.digestIndices[opts.ChannelID].IsCentered()
+		s.mu.RUnlock()
+		dgMin := float32(0.55)
+		if dgCentered {
+			dgMin = 0.30
+		}
+		var dgKeys []string
+		for _, h := range dgVecHits {
+			if h.Score >= dgMin {
+				dgKeys = append(dgKeys, h.ID)
+			}
+		}
+		if len(dgKeys) > 0 {
+			if matched, derr := s.store.GetDailyDigestsByDayKeys(ctx, opts.ChannelID, dgKeys); derr == nil && len(matched) > 0 {
+				byDay := make(map[string]model.DailyDigest, len(matched))
+				for _, d := range matched {
+					byDay[d.DayKey] = d
+				}
+				ordered := make([]model.DailyDigest, 0, len(dgKeys))
+				for _, dk := range dgKeys {
+					if d, ok := byDay[dk]; ok {
+						ordered = append(ordered, d)
+					}
+				}
+				if len(ordered) > 0 {
+					digests = ordered
+				}
+			}
+		}
+	}
+
+	sections := make([]string, 0, 5)
 	addSec := func(title string, lines []string) {
 		if len(lines) > 0 {
 			sections = append(sections, "["+title+"]\n"+strings.Join(lines, "\n"))
 		}
 	}
 	addSec("Episodes", fmtLines(candidates[:min(len(candidates), opts.Limit)], func(ep model.Episode) string {
-		return fmt.Sprintf("- [%s] %s: %s", ep.StartTS.Format("2006-01-02 15:04"), ep.Topic, ep.Summary)
+		line := fmt.Sprintf("- [%s] %s: %s", ep.StartTS.In(loc).Format("2006-01-02 15:04"), ep.Topic, ep.Summary)
+		if len(ep.Notable) > 0 {
+			line += " (金句: " + util.ClipRunes(strings.Join(ep.Notable, " / "), 90) + ")"
+		}
+		return line
 	}))
 	addSec("Member Profiles", profileLines)
 	addSec("Lore", fmtLines(lore, func(l model.LoreEntry) string {
-		if qLow != "" && !strings.Contains(strings.ToLower(l.Term+l.Meaning), qLow) {
+		if isLowQualityLoreMeaning(l.Meaning) {
 			return ""
 		}
 		return "- " + l.Term + ": " + l.Meaning
 	}))
-	addSec("Notes", fmtLines(notes, func(n model.Note) string { return "- " + n.Key + ": " + n.Content }))
-	addSec("Recent Daily Digests", fmtLines(digests, func(d model.DailyDigest) string {
-		return fmt.Sprintf("- [%s] %s", d.DayKey, util.ClipRunes(d.Report, 200))
+	// Filter Notes by relevance when query is present and channel has many notes.
+	selectedNotes := notes
+	if qTrim != "" && len(notes) > 5 {
+		qToks := strings.Fields(store.TokenizeCJK(strings.ToLower(qTrim)))
+		filtered := make([]model.Note, 0, len(notes))
+		for _, n := range notes {
+			hay := strings.ToLower(n.Key + " " + n.Content)
+			if slices.ContainsFunc(qToks, func(tk string) bool { return len([]rune(tk)) >= 2 && strings.Contains(hay, tk) }) {
+				filtered = append(filtered, n)
+			}
+		}
+		selectedNotes = filtered
+	}
+	addSec("Notes", fmtLines(selectedNotes, func(n model.Note) string { return "- " + n.Key + ": " + n.Content }))
+	addSec("Daily Digests", fmtLines(digests[:min(len(digests), 3)], func(d model.DailyDigest) string {
+		return fmt.Sprintf("- [%s] %s", d.DayKey, util.ClipRunes(d.Report, 360))
 	}))
 	if len(sections) > 0 {
 		return RecallResult{Summary: strings.Join(sections, "\n\n")}, nil
 	}
-	if senderIDs, fbLimit := s.resolveSenders(ctx, opts.ChannelID, opts.Sender), min(opts.Limit, 10); qTrim != "" || len(senderIDs) > 0 {
+	if fbLimit := min(opts.Limit, 10); qTrim != "" || len(senderIDs) > 0 {
 		rawMsgs, _ := s.store.SearchMessagesFTS(ctx, opts.ChannelID, opts.Query, senderIDs, opts.SinceMs, opts.UntilMs, fbLimit)
 		if len(rawMsgs) == 0 && len(senderIDs) > 0 && qTrim != "" {
 			rawMsgs, _ = s.store.SearchMessagesFTS(ctx, opts.ChannelID, "", senderIDs, opts.SinceMs, opts.UntilMs, fbLimit)
 		}
 		if len(rawMsgs) > 0 {
-			return RecallResult{Summary: "[Raw Message Fallback]\n" + formatMessages(rawMsgs)}, nil
+			return RecallResult{Summary: "[Raw Message Fallback]\n" + s.formatMessagesLoc(rawMsgs)}, nil
 		}
 	}
 	return RecallResult{Summary: "(no memory records found for this channel)"}, nil
@@ -684,7 +1130,7 @@ const (
 Rules:
 1. Key every participant strictly by numeric member_id shown in u_<id> (output raw <id> without u_ prefix), NEVER nickname. Never extract facts/jokes/events/styles/relations for bots.
 2. CRITICAL ANTI-NICKNAME RULE: Display names in the participant list often contain jokes, fake jobs, or outdated trip dates. NEVER extract any fact, event, or style from a nickname/group card—extract ONLY from what the member actually says in their messages.
-3. candidate_facts: ONLY enduring, socially appropriate traits as short Chinese tags (<=14 chars) tagged with slot in {"base","occupation","expertise","interest","gear","preference"} (e.g. {"slot":"base","fact":"常驻杭州"}, {"slot":"occupation","fact":"从事后端开发"}, {"slot":"gear","fact":"持有希尔顿钻卡"}). STRICTLY FORBIDDEN: ephemeral plans/dates/trips/interviews/shopping, stock/crypto prices/positions/losses, medical/medication/symptoms/body/mental-health/adult privacy, one-off news opinions, bot commands, or sarcasm.
+3. candidate_facts: ONLY enduring, socially appropriate traits as short Chinese tags (<=14 chars) tagged with slot in {"base","occupation","expertise","interest","gear","preference"} (e.g. {"slot":"base","fact":"常驻杭州"}, {"slot":"occupation","fact":"从事后端开发"}, {"slot":"gear","fact":"持有希尔顿钻卡"}). Prefer specific core slots ("base","occupation","expertise","interest","gear"); emit "preference" ONLY for clear recurring lifestyle/food/travel tastes (never one-off reactions or casual remarks). STRICTLY FORBIDDEN: ephemeral plans/dates/trips/interviews/shopping, stock/crypto prices/positions/losses, medical/medication/symptoms/body/mental-health/adult privacy, one-off news opinions, bot commands, or sarcasm.
 4. recent_events (<=3): concrete short-term life updates/plans relevant for 1~2 weeks (<=18 chars, e.g. "准备社招面试", "下周去澳门", "刚从川西回来"), with optional ttl days (7~14).
 5. summary: for travel/hotel/food/airline/visa/tax-refund chats, retain destinations, hotel/shop names, approximate prices, and pros/cons or pitfall warnings.
 6. candidate_jokes & candidate_lore: concise Simplified Chinese (<=16 chars), NO English commentary, profanity, NSFW/vulgar jokes, @mentions, "[Face]", fillers ("好家伙/666/太强了"), or vague meanings like "群内特定成员的昵称". candidate_lore (<=3): ONLY grounded group-specific slang/inside jokes; NO numbers, ordinary words, universal memes ("V我50/赤石/大的要来了/沪爷/补药/二游/同担/Oncall/复读机/亏麻了"), bot command words ("老师/bn/fx"), or bot nicknames.
@@ -723,6 +1169,47 @@ func PartitionWindows(msgs []model.Message, maxGap time.Duration, maxMsgs, minMs
 	return windows
 }
 
+// filterUncoveredSpans splits sorted messages into contiguous slices whose Seq is not covered by any existing episode.
+func filterUncoveredSpans(msgs []model.Message, covered []store.EpisodeSeqRange) [][]model.Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	if len(covered) == 0 {
+		return [][]model.Message{msgs}
+	}
+	var spans [][]model.Message
+	var cur []model.Message
+	ci := 0
+	for _, m := range msgs {
+		for ci < len(covered) && covered[ci].EndSeq < m.Seq {
+			ci++
+		}
+		isCovered := ci < len(covered) && m.Seq >= covered[ci].StartSeq && m.Seq <= covered[ci].EndSeq
+		if isCovered {
+			if len(cur) > 0 {
+				spans = append(spans, cur)
+				cur = nil
+			}
+			continue
+		}
+		cur = append(cur, m)
+	}
+	if len(cur) > 0 {
+		spans = append(spans, cur)
+	}
+	return spans
+}
+
+// PartitionWindowsUncovered strips already-covered seq intervals before partitioning so an existing
+// episode in the middle of a range never causes partially overlapping windows to drop uncovered messages.
+func PartitionWindowsUncovered(msgs []model.Message, covered []store.EpisodeSeqRange, maxGap time.Duration, maxMsgs, minMsgs int) [][]model.Message {
+	var windows [][]model.Message
+	for _, sp := range filterUncoveredSpans(msgs, covered) {
+		windows = append(windows, PartitionWindows(sp, maxGap, maxMsgs, minMsgs)...)
+	}
+	return windows
+}
+
 type DistillOptions struct {
 	ChannelID                           model.ChannelID
 	MaxEpisodes, Concurrency, SinceDays int
@@ -734,6 +1221,30 @@ func isDistillAbort(err error) bool {
 }
 func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int, error) {
 	ch, role := opts.ChannelID, cmp.Or(opts.Role, "distill")
+	lk := s.distillLock(ch)
+	lk.Lock()
+	defer lk.Unlock()
+	return s.distillChannelLocked(ctx, ch, role, opts)
+}
+
+// TryDistillIncrementalWithRole runs ordered incremental distillation only if no other distill
+// is currently active for the channel (non-blocking for online segment-close triggers).
+func (s *Service) TryDistillIncrementalWithRole(ctx context.Context, ch model.ChannelID, role string, maxEpisodes int) (int, error) {
+	lk := s.distillLock(ch)
+	if !lk.TryLock() {
+		return 0, nil
+	}
+	defer lk.Unlock()
+	return s.distillChannelLocked(ctx, ch, cmp.Or(role, "distill"), DistillOptions{
+		ChannelID:   ch,
+		MaxEpisodes: cmp.Or(max(maxEpisodes, 0), 2),
+		Concurrency: 1,
+		Role:        cmp.Or(role, "distill"),
+		SinceDays:   30,
+	})
+}
+
+func (s *Service) distillChannelLocked(ctx context.Context, ch model.ChannelID, role string, opts DistillOptions) (int, error) {
 	afterSeq, err := s.store.GetDistillCheckpoint(ctx, ch)
 	if err != nil {
 		return 0, err
@@ -746,13 +1257,14 @@ func (s *Service) DistillChannel(ctx context.Context, opts DistillOptions) (int,
 	if err != nil {
 		return 0, err
 	}
-	windows := PartitionWindows(msgs, 30*time.Minute, 100, 8)
+	covered, _ := s.store.ListEpisodeSeqRangesSince(ctx, ch, afterSeq+1)
+	windows := PartitionWindowsUncovered(msgs, covered, 30*time.Minute, 100, 8)
 	if opts.MaxEpisodes > 0 {
 		windows = windows[:min(len(windows), opts.MaxEpisodes)]
 	}
 	if len(windows) == 0 {
-		// Advance checkpoint past sealed non-distillable (e.g. image-only) messages older than 2*maxGap
-		// so quiet/media-only channels do not re-scan the same backlog every hour forever.
+		// Advance checkpoint past sealed non-distillable (e.g. image-only or already-covered) messages
+		// older than 2*maxGap so quiet/media-only channels do not re-scan the same backlog forever.
 		if len(msgs) > 0 {
 			cutoff := time.Now().Add(-time.Hour)
 			for k := len(msgs) - 1; k >= 0; k-- {
@@ -848,7 +1360,7 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 	}
 	startSeq, endSeq := win[0].Seq, win[len(win)-1].Seq
 	if startSeq > 0 && endSeq >= startSeq {
-		if dup, err := s.store.HasOverlappingEpisode(ctx, ch, startSeq, endSeq); err == nil && dup {
+		if cov, err := s.store.EpisodeCoverageRatio(ctx, ch, startSeq, endSeq); err == nil && cov >= 0.80 {
 			return nil, nil
 		}
 	}
@@ -924,10 +1436,12 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 		ChannelID: ch, StartSeq: startSeq, EndSeq: endSeq, StartTS: win[0].CreatedAt, EndTS: win[len(win)-1].CreatedAt,
 		Topic: cmp.Or(ext.Topic, "Conversation"), Summary: ext.Summary, Participants: ext.Participants, Notable: ext.NotableQuotes, CreatedAt: time.Now(),
 	}
+	participantSearch := buildEpisodeParticipantNames(ep, validHumanSenders)
+	embedInput := buildEpisodeEmbedText(ep, validHumanSenders)
 	var embedBlob []byte
 	var rawVec []float32
 	if s.hub != nil {
-		if embs, embErr := s.hub.Embed(ctx, []string{ep.Topic + "\n" + ep.Summary}); embErr == nil && len(embs) == 1 && len(embs[0]) == s.dim {
+		if embs, embErr := s.hub.Embed(ctx, []string{embedInput}); embErr == nil && len(embs) == 1 && len(embs[0]) == s.dim {
 			rawVec = embs[0]
 			vec.NormalizeInPlace(rawVec)
 			embedBlob = vec.EncodeFloat16(rawVec)
@@ -935,12 +1449,12 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 			s.log.Warn("episode embed failed during distill; will backfill later", "channel", ch, "start_seq", startSeq, "end_seq", endSeq, "err", embErr)
 		}
 	}
-	if err := s.store.SaveEpisode(ctx, ep, embedBlob); err != nil {
+	if err := s.store.SaveEpisodeWithSearchText(ctx, ep, embedBlob, participantSearch); err != nil {
 		return nil, err
 	}
 	if len(rawVec) == s.dim {
 		s.mu.Lock()
-		s.upsertEpisodeVecLocked(ch, ep.ID, rawVec)
+		s.upsertEpisodeVecLocked(ep, rawVec)
 		s.mu.Unlock()
 	}
 	speechOf := func(id string) string {
@@ -1135,10 +1649,57 @@ func (s *Service) DistillIncremental(ctx context.Context, ch model.ChannelID) (i
 func (s *Service) DistillIncrementalWithRole(ctx context.Context, ch model.ChannelID, role string, maxEpisodes int) (int, error) {
 	return s.DistillChannel(ctx, DistillOptions{ChannelID: ch, MaxEpisodes: cmp.Or(max(maxEpisodes, 0), 5), Concurrency: 1, Role: cmp.Or(role, "distill"), SinceDays: 30})
 }
+
+// RepairChannelGaps discovers historical uncovered seq spans behind the channel's distill_seq
+// checkpoint (e.g. gaps left by older overlapping segment-close runs) and distills them cleanly.
+func (s *Service) RepairChannelGaps(ctx context.Context, ch model.ChannelID, sinceDays, maxWindows int, role string) (int, error) {
+	lk := s.distillLock(ch)
+	lk.Lock()
+	defer lk.Unlock()
+	cpSeq, err := s.store.GetDistillCheckpoint(ctx, ch)
+	if err != nil || cpSeq <= 0 {
+		return 0, err
+	}
+	days := cmp.Or(max(sinceDays, 0), 14)
+	sinceMs := time.Now().AddDate(0, 0, -days).UnixMilli()
+	_, minSeq, _, err := s.store.AuditChannelMsgRange(ctx, ch, sinceMs)
+	if err != nil || minSeq <= 0 || minSeq > cpSeq {
+		return 0, err
+	}
+	msgs, err := s.store.MessagesInSeqRange(ctx, ch, minSeq, cpSeq, 100000)
+	if err != nil || len(msgs) == 0 {
+		return 0, err
+	}
+	covered, _ := s.store.ListEpisodeSeqRangesSince(ctx, ch, minSeq)
+	windows := PartitionWindowsUncovered(msgs, covered, 30*time.Minute, 100, 8)
+	if maxWindows > 0 && len(windows) > maxWindows {
+		windows = windows[:maxWindows]
+	}
+	created := 0
+	for _, win := range windows {
+		if ctx.Err() != nil {
+			return created, ctx.Err()
+		}
+		n, derr := s.distillWindowAdaptive(ctx, ch, win, cmp.Or(role, "distill"), 0)
+		if derr != nil {
+			if isDistillAbort(derr) {
+				return created, derr
+			}
+			s.log.Warn("repair gap window failed", "channel", ch, "start_seq", win[0].Seq, "end_seq", win[len(win)-1].Seq, "err", derr)
+			continue
+		}
+		created += n
+	}
+	return created, nil
+}
+
 func (s *Service) ReloadIndex(ctx context.Context) (int, error) {
-	if cnt, maxID, err := s.store.EpisodeEmbedStats(ctx); err == nil {
+	epCnt, epMaxID, epErr := s.store.EpisodeEmbedStats(ctx)
+	dgCnt, dgMaxTS, dgErr := s.store.DailyDigestEmbedStats(ctx)
+	if epErr == nil && dgErr == nil {
 		s.mu.RLock()
-		same, curCnt := cnt == s.epLoadedCnt && maxID == s.epLoadedMaxID, s.epLoadedCnt
+		same := epCnt == s.epLoadedCnt && epMaxID == s.epLoadedMaxID && dgCnt == s.dgLoadedCnt && dgMaxTS == s.dgLoadedMaxTS
+		curCnt := s.epLoadedCnt
 		s.mu.RUnlock()
 		if same {
 			return curCnt, nil
@@ -1362,7 +1923,17 @@ func (s *Service) BackfillMissingEmbeddings(ctx context.Context, limit int) (int
 		return 0, err
 	}
 	if len(missing) > 0 {
-		embs, eerr := s.hub.Embed(ctx, fmtLines(missing, func(ep model.Episode) string { return ep.Topic + "\n" + ep.Summary }))
+		namesByCh := make(map[model.ChannelID]map[string]string)
+		texts := make([]string, len(missing))
+		for i, ep := range missing {
+			nm, ok := namesByCh[ep.ChannelID]
+			if !ok {
+				nm, _ = s.store.GetMemberNames(ctx, ep.ChannelID)
+				namesByCh[ep.ChannelID] = nm
+			}
+			texts[i] = buildEpisodeEmbedText(&ep, nm)
+		}
+		embs, eerr := s.hub.Embed(ctx, texts)
 		if eerr != nil {
 			return 0, eerr
 		}
@@ -1371,7 +1942,8 @@ func (s *Service) BackfillMissingEmbeddings(ctx context.Context, limit int) (int
 			if i < len(embs) && len(embs[i]) == s.dim {
 				vec.NormalizeInPlace(embs[i])
 				if s.store.UpdateEpisodeEmbed(ctx, ep.ID, vec.EncodeFloat16(embs[i])) == nil {
-					s.upsertEpisodeVecLocked(ep.ChannelID, ep.ID, embs[i])
+					epCopy := ep
+					s.upsertEpisodeVecLocked(&epCopy, embs[i])
 					filled++
 				}
 			}
@@ -1384,6 +1956,7 @@ func (s *Service) BackfillMissingEmbeddings(ctx context.Context, limit int) (int
 				if i < len(dembs) && len(dembs[i]) == s.dim {
 					vec.NormalizeInPlace(dembs[i])
 					if s.store.UpdateDailyDigestEmbed(ctx, d.ChannelID, d.DayKey, vec.EncodeFloat16(dembs[i])) == nil {
+						s.UpsertDailyDigestVec(d.ChannelID, d.DayKey, dembs[i])
 						filled++
 					}
 				}
@@ -1393,14 +1966,56 @@ func (s *Service) BackfillMissingEmbeddings(ctx context.Context, limit int) (int
 	return filled, nil
 }
 
+func buildEpisodeParticipantNames(ep *model.Episode, names map[string]string) string {
+	if ep == nil || len(ep.Participants) == 0 {
+		return ""
+	}
+	var out []string
+	seen := make(map[string]bool, len(ep.Participants))
+	for _, p := range ep.Participants {
+		id := strings.TrimSpace(p.MemberID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if dn := strings.TrimSpace(names[id]); dn != "" && dn != id {
+			out = append(out, util.ClipRunes(dn, 18))
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+func buildEpisodeEmbedText(ep *model.Episode, names map[string]string) string {
+	var b strings.Builder
+	b.WriteString(ep.Topic)
+	b.WriteByte('\n')
+	b.WriteString(ep.Summary)
+	if len(ep.Notable) > 0 {
+		b.WriteString("\n金句: ")
+		b.WriteString(util.ClipRunes(strings.Join(ep.Notable[:min(len(ep.Notable), 3)], " / "), 160))
+	}
+	if pNames := buildEpisodeParticipantNames(ep, names); pNames != "" {
+		b.WriteString("\n参与: ")
+		b.WriteString(util.ClipRunes(pNames, 90))
+	}
+	return b.String()
+}
+
 func episodeKey(id int64) string { return "ep:" + strconv.FormatInt(id, 10) }
 func parseEpisodeKey(k string) (int64, error) {
 	return strconv.ParseInt(strings.TrimPrefix(k, "ep:"), 10, 64)
 }
+func (s *Service) formatMessagesLoc(msgs []model.Message) string {
+	return formatMessagesWithLoc(msgs, s.location())
+}
 func formatMessages(msgs []model.Message) string {
+	return formatMessagesWithLoc(msgs, time.Local)
+}
+func formatMessagesWithLoc(msgs []model.Message, loc *time.Location) string {
+	loc = cmp.Or(loc, time.Local)
 	return strings.Join(fmtLines(msgs, func(m model.Message) string {
 		if txt := strings.TrimSpace(m.PlainText()); txt != "" {
-			return fmt.Sprintf("[%s] %s(%s): %s", m.CreatedAt.Format("2006-01-02 15:04"), m.SenderName, m.SenderID, util.ClipRunes(txt, maxDistillMsgRunes))
+			return fmt.Sprintf("[%s] %s(%s): %s", m.CreatedAt.In(loc).Format("2006-01-02 15:04"), m.SenderName, m.SenderID, util.ClipRunes(txt, maxDistillMsgRunes))
 		}
 		return ""
 	}), "\n")

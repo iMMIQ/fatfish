@@ -64,6 +64,79 @@ func (idx *FlatF16Index) SetMean(mean []float32, alpha float32) {
 		}
 	})
 }
+
+// IsCentered reports whether the index currently applies doc-only centering.
+func (idx *FlatF16Index) IsCentered() bool {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return idx.alpha > 0 && len(idx.mean) == idx.dim
+}
+
+// ApplyCenteringInPlace computes mu_doc directly over already-loaded float16 slots and applies
+// d'_i = norm(d_i - alpha*mu_doc) in place using O(dim) scratch RAM.
+func (idx *FlatF16Index) ApplyCenteringInPlace(alpha float32, minDocs int) bool {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	n, dim := len(idx.ids), idx.dim
+	if alpha <= 0 || dim <= 0 || n < max(minDocs, 2) {
+		return false
+	}
+	lut := &f16ToF32LUT
+	mean := make([]float32, dim)
+	for s := range n {
+		slot := idx.slot(s)
+		for i, bits := range slot {
+			mean[i] += lut[bits]
+		}
+	}
+	invN := float32(1.0 / float64(n))
+	for i := range mean {
+		mean[i] *= invN
+	}
+	buf := make([]float32, dim)
+	for s := range n {
+		slot := idx.slot(s)
+		for i, bits := range slot {
+			buf[i] = lut[bits] - alpha*mean[i]
+		}
+		if NormalizeInPlace(buf) {
+			for i, x := range buf {
+				slot[i] = float16.Fromfloat32(x).Bits()
+			}
+		}
+	}
+	idx.alpha, idx.mean = alpha, mean
+	return true
+}
+
+// PairwiseSimilarityPercentiles samples up to maxDocs evenly from the index and returns
+// (p50, p75, p90, pairCount) of intra-index pairwise dot products for anisotropy diagnostics.
+func (idx *FlatF16Index) PairwiseSimilarityPercentiles(maxDocs int) (p50, p75, p90 float32, pairs int) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	n := len(idx.ids)
+	if n < 2 {
+		return 0, 0, 0, 0
+	}
+	capN := min(n, cmp.Or(max(maxDocs, 0), 80))
+	sampleIdx := make([]int, capN)
+	for i := range capN {
+		sampleIdx[i] = i * (n - 1) / max(capN-1, 1)
+	}
+	dots := make([]float32, 0, capN*5)
+	for i := range capN {
+		a := idx.slot(sampleIdx[i])
+		for j := i + 1; j < min(i+6, capN); j++ {
+			dots = append(dots, DotF16(a, idx.slot(sampleIdx[j])))
+		}
+	}
+	if len(dots) == 0 {
+		return 0, 0, 0, 0
+	}
+	slices.Sort(dots)
+	k := len(dots)
+	return dots[k/2], dots[(k*3)/4], dots[(k*9)/10], k
+}
 func (idx *FlatF16Index) putSlot(id string) []uint16 {
 	s, ok := idx.pos[id]
 	if !ok {

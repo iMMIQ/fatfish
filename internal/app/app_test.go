@@ -35,8 +35,8 @@ console:
 	defer application.Close()
 
 	defs := application.Registry.Definitions()
-	if len(defs) != 13 {
-		t.Fatalf("expected 13 built-in tools, got %d", len(defs))
+	if len(defs) != 14 {
+		t.Fatalf("expected 14 built-in tools, got %d", len(defs))
 	}
 
 	raw := string(application.Registry.FrozenJSON())

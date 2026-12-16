@@ -300,4 +300,23 @@ func TestRefactoredStoreInvariants(t *testing.T) {
 	if err != nil || len(lores) != 1 || lores[0].Meaning != "指代Google" {
 		t.Fatalf("expected high-confidence lore meaning preserved and stop term pruned, got %+v err=%v", lores, err)
 	}
+
+	// 8. PruneHistoricalDataWithRetention trims old messages_fts rows while keeping raw L0 messages intact.
+	oldMsg := &model.Message{
+		ChannelID: ch1, SenderID: "u9", SenderName: "OldUser",
+		Parts:     []model.Part{{Kind: model.PartText, Text: "百年陈酿测试词条"}},
+		CreatedAt: time.Now().AddDate(0, 0, -400),
+	}
+	if err := st.AppendMessage(ctx, oldMsg); err != nil {
+		t.Fatalf("AppendMessage old: %v", err)
+	}
+	if _, err := st.PruneHistoricalDataWithRetention(ctx, time.Now(), 365); err != nil {
+		t.Fatalf("PruneHistoricalDataWithRetention: %v", err)
+	}
+	if hits, err := st.SearchMessagesFTS(ctx, ch1, "百年陈酿", nil, 0, 0, 5); err != nil || len(hits) != 0 {
+		t.Fatalf("expected old messages_fts row trimmed, got hits=%+v err=%v", hits, err)
+	}
+	if raw, err := st.MessagesInSeqRange(ctx, ch1, oldMsg.Seq, oldMsg.Seq, 5); err != nil || len(raw) != 1 {
+		t.Fatalf("expected raw L0 message preserved after FTS trim, got %+v err=%v", raw, err)
+	}
 }

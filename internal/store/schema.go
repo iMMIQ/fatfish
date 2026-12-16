@@ -168,6 +168,10 @@ CREATE TABLE IF NOT EXISTS profiles (
     PRIMARY KEY (channel_id, member_id)
 );
 
+CREATE VIRTUAL TABLE IF NOT EXISTS profiles_fts USING fts5(
+    tokens, channel_id UNINDEXED, member_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'
+);
+
 CREATE TABLE IF NOT EXISTS lore (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     channel_id TEXT NOT NULL,
@@ -176,6 +180,10 @@ CREATE TABLE IF NOT EXISTS lore (
     confidence REAL NOT NULL DEFAULT 0.5,
     updated_at INTEGER NOT NULL,
     UNIQUE (channel_id, term)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS lore_fts USING fts5(
+    tokens, channel_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'
 );
 
 CREATE TABLE IF NOT EXISTS notes (

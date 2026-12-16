@@ -116,6 +116,8 @@ type (
 		MediaRetentionHours   int                   `yaml:"media_retention_hours" default:"24" pos:"1"`
 		RoomMediaMiB          int                   `yaml:"room_media_mib" default:"256" pos:"1"`
 		TotalMediaMiB         int                   `yaml:"total_media_mib" default:"1024" pos:"1"`
+		FTSRetentionDays      int                   `yaml:"fts_retention_days" nonneg:"1"`
+		EpisodeCenterAlpha    float64               `yaml:"episode_center_alpha" default:"0.60"`
 	}
 	PinnedSnapshotBudgets struct {
 		Lore       int `yaml:"lore" default:"120"`

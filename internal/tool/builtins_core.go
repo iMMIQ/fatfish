@@ -27,7 +27,10 @@ type (
 		Until  string `json:"until,omitempty" jsonschema:"description=Optional inclusive end date/time filter (YYYY-MM-DD, YYYY-MM-DD HH:MM, or RFC3339)"`
 		Limit  int    `json:"limit,omitempty" jsonschema:"description=Max items to return (default 15, max 50)"`
 	}
-	RecallTool struct{ funcTool[RecallArgs] }
+	RecallTool struct {
+		funcTool[RecallArgs]
+		loc atomic.Pointer[time.Location]
+	}
 	NoteArgs   struct {
 		Action  string `json:"action" jsonschema:"required,enum=save,enum=list,enum=delete,description=Operation to perform"`
 		Key     string `json:"key,omitempty" jsonschema:"description=Short unique key for save/delete"`
@@ -100,17 +103,32 @@ func sideEffectRes(text, effect string, err error) (ToolResult, error) {
 }
 
 func NewRecallTool(mem *memory.Service) *RecallTool {
-	return &RecallTool{newTool("recall",
+	t := &RecallTool{}
+	t.funcTool = newTool("recall",
 		"Search current channel history, member aliases, date ranges, episodic memories, profiles, lore, notes, and daily digests.", true,
 		func(ctx context.Context, tc ToolContext, a RecallArgs) (ToolResult, error) {
-			res, err := mem.Recall(ctx, memory.RecallOptions{ChannelID: tc.ChannelID, Mode: a.Mode, Query: a.Query, Sender: a.Sender, SinceMs: parseOptionalTimeMs(a.Since, false), UntilMs: parseOptionalTimeMs(a.Until, true), Limit: a.Limit})
+			loc := cmp.Or(t.loc.Load(), time.Local)
+			res, err := mem.Recall(ctx, memory.RecallOptions{
+				ChannelID: tc.ChannelID, Mode: a.Mode, Query: a.Query, Sender: a.Sender,
+				SinceMs: parseOptionalTimeMsLoc(a.Since, false, loc), UntilMs: parseOptionalTimeMsLoc(a.Until, true, loc), Limit: a.Limit,
+			})
 			return ToolResult{TextForLLM: res.Summary}, err
-		})}
+		})
+	return t
+}
+func (t *RecallTool) SetLocation(loc *time.Location) {
+	if t != nil && loc != nil {
+		t.loc.Store(loc)
+	}
 }
 func parseOptionalTimeMs(raw string, endOfDay bool) int64 {
+	return parseOptionalTimeMsLoc(raw, endOfDay, time.Local)
+}
+func parseOptionalTimeMsLoc(raw string, endOfDay bool, loc *time.Location) int64 {
+	loc = cmp.Or(loc, time.Local)
 	if s := strings.TrimSpace(raw); s != "" {
 		for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02T15:04:05", "2006-01-02"} {
-			if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			if t, err := time.ParseInLocation(layout, s, loc); err == nil {
 				if layout == "2006-01-02" && endOfDay {
 					t = t.Add(24*time.Hour - time.Millisecond)
 				}

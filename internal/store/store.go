@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -358,6 +359,52 @@ func (s *Store) MessagesAfterSeqSince(ctx context.Context, ch model.ChannelID, a
 func (s *Store) MessagesInRange(ctx context.Context, ch model.ChannelID, startTS, endTS time.Time, limit int) ([]model.Message, error) {
 	return s.queryMessages(ctx, msgSelect+` WHERE channel_id = ? AND created_at >= ? AND created_at <= ? ORDER BY seq ASC LIMIT ?`, string(ch), startTS.UnixMilli(), endTS.UnixMilli(), defaultLimit(limit, 500))
 }
+func (s *Store) MessagesInSeqRange(ctx context.Context, ch model.ChannelID, startSeq, endSeq int64, limit int) ([]model.Message, error) {
+	return s.queryMessages(ctx, msgSelect+` WHERE channel_id = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?`, string(ch), startSeq, endSeq, defaultLimit(limit, 500))
+}
+func (s *Store) MessagesAroundSeqs(ctx context.Context, ch model.ChannelID, seqs []int64, radius int) ([][]model.Message, error) {
+	if len(seqs) == 0 {
+		return nil, nil
+	}
+	r := int64(max(radius, 0))
+	type span struct{ lo, hi int64 }
+	spans := make([]span, 0, len(seqs))
+	for _, sq := range seqs {
+		if sq > 0 {
+			spans = append(spans, span{lo: max(int64(1), sq-r), hi: sq + r})
+		}
+	}
+	if len(spans) == 0 {
+		return nil, nil
+	}
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.lo, b.lo) })
+	merged := []span{spans[0]}
+	for _, sp := range spans[1:] {
+		last := &merged[len(merged)-1]
+		if sp.lo <= last.hi+1 {
+			last.hi = max(last.hi, sp.hi)
+		} else {
+			merged = append(merged, sp)
+		}
+	}
+	groups := make([][]model.Message, 0, len(merged))
+	for _, sp := range merged {
+		msgs, err := s.MessagesInSeqRange(ctx, ch, sp.lo, sp.hi, int(sp.hi-sp.lo+1))
+		if err != nil {
+			return groups, err
+		}
+		if len(msgs) > 0 {
+			groups = append(groups, msgs)
+		}
+	}
+	return groups, nil
+}
+func (s *Store) AuditChannelMsgRange(ctx context.Context, ch model.ChannelID, sinceMs int64) (count int, minSeq, maxSeq int64, err error) {
+	err = s.readDB.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM messages WHERE channel_id = ? AND created_at >= ?`,
+		string(ch), sinceMs).Scan(&count, &minSeq, &maxSeq)
+	return count, minSeq, maxSeq, err
+}
 func (s *Store) GetMessageByPlatformID(ctx context.Context, ch model.ChannelID, platformMsgID string) (*model.Message, error) {
 	msg, err := selectOnePtr[model.Message](ctx, s.readDB, msgSelect+` WHERE channel_id = ? AND platform_msg_id = ? LIMIT 1`, string(ch), platformMsgID)
 	if err == nil {
@@ -367,15 +414,47 @@ func (s *Store) GetMessageByPlatformID(ctx context.Context, ch model.ChannelID, 
 }
 
 func (s *Store) SearchMessagesFTS(ctx context.Context, ch model.ChannelID, query string, senderIDs []string, sinceMs, untilMs int64, limit int) ([]model.Message, error) {
+	lim := defaultLimit(limit, 20)
 	args := []any{string(ch)}
 	cond := `m.channel_id = ?` +
 		optClause(len(senderIDs) > 0, ` AND m.sender_id IN (?)`, senderIDs, &args) +
 		optClause(sinceMs > 0, ` AND m.created_at >= ?`, sinceMs, &args) +
 		optClause(untilMs > 0, ` AND m.created_at <= ?`, untilMs, &args)
-	if ftsQ := BuildFTSQuery(query, false); ftsQ != "" {
-		return s.queryMessages(ctx, `SELECT `+msgAliasCols+` FROM messages_fts f JOIN messages m ON m.id = f.rowid WHERE f.tokens MATCH ? AND `+cond+` ORDER BY bm25(messages_fts), m.created_at DESC LIMIT ?`, append(append([]any{ftsQ}, args...), defaultLimit(limit, 20))...)
+	ftsSQL := `SELECT ` + msgAliasCols + ` FROM messages_fts f JOIN messages m ON m.id = f.rowid WHERE f.tokens MATCH ? AND ` + cond + ` ORDER BY bm25(messages_fts), m.created_at DESC LIMIT ?`
+	andQ, nToks := BuildFTSQueryFiltered(query, true)
+	orQ, _ := BuildFTSQueryFiltered(query, false)
+	if orQ == "" {
+		orQ = BuildFTSQuery(query, false)
 	}
-	return s.queryMessages(ctx, `SELECT `+msgAliasCols+` FROM messages m WHERE `+cond+` ORDER BY m.created_at DESC LIMIT ?`, append(args, defaultLimit(limit, 20))...)
+	if orQ != "" {
+		var out []model.Message
+		seen := make(map[int64]bool, lim)
+		if andQ != "" && nToks >= 2 && nToks <= 6 {
+			if hits, err := s.queryMessages(ctx, ftsSQL, append(append([]any{andQ}, args...), lim)...); err == nil {
+				for _, m := range hits {
+					seen[m.ID] = true
+					out = append(out, m)
+				}
+			}
+		}
+		if len(out) < lim {
+			hits, err := s.queryMessages(ctx, ftsSQL, append(append([]any{orQ}, args...), lim)...)
+			if err != nil {
+				return out, err
+			}
+			for _, m := range hits {
+				if !seen[m.ID] {
+					seen[m.ID] = true
+					out = append(out, m)
+					if len(out) >= lim {
+						break
+					}
+				}
+			}
+		}
+		return out, nil
+	}
+	return s.queryMessages(ctx, `SELECT `+msgAliasCols+` FROM messages m WHERE `+cond+` ORDER BY m.created_at DESC LIMIT ?`, append(args, lim)...)
 }
 
 // --- Channel-Scoped Media Assets ---
@@ -551,6 +630,13 @@ func (s *Store) GetSegment(ctx context.Context, segID int64) (*SegmentRecord, er
 func (s *Store) LatestClosedSegmentSummary(ctx context.Context, ch model.ChannelID) (string, error) {
 	return queryScalarOrZero[string](ctx, s.readDB, `SELECT summary_text FROM segments WHERE channel_id = ? AND closed_at > 0 AND summary_text != '' ORDER BY id DESC LIMIT 1`, string(ch))
 }
+func (s *Store) LatestClosedSegment(ctx context.Context, ch model.ChannelID) (*SegmentRecord, error) {
+	seg, err := selectOnePtr[SegmentRecord](ctx, s.readDB, segmentSelect+` WHERE channel_id = ? AND closed_at > 0 ORDER BY id DESC LIMIT 1`, string(ch))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return seg, err
+}
 func (s *Store) CloseSegment(ctx context.Context, segID int64, summary string) error {
 	return s.exec(ctx, `UPDATE segments SET summary_text = CASE WHEN ? != '' THEN ? ELSE summary_text END, closed_at = ? WHERE id = ?`, summary, summary, nowMs(), segID)
 }
@@ -657,6 +743,15 @@ func (s *Store) selectEpisodesWithEmbeds(ctx context.Context, query string, args
 	return eps, blobs, nil
 }
 
+type EpisodeSeqRange struct {
+	StartSeq int64 `db:"start_seq"`
+	EndSeq   int64 `db:"end_seq"`
+}
+
+func (s *Store) ListEpisodeSeqRangesSince(ctx context.Context, ch model.ChannelID, minEndSeq int64) ([]EpisodeSeqRange, error) {
+	return selectAll[EpisodeSeqRange](ctx, s.readDB, `SELECT start_seq, end_seq FROM episodes WHERE channel_id = ? AND end_seq >= ? ORDER BY start_seq ASC`, string(ch), minEndSeq)
+}
+
 func (s *Store) HasOverlappingEpisode(ctx context.Context, ch model.ChannelID, startSeq, endSeq int64) (bool, error) {
 	if startSeq <= 0 || endSeq <= 0 {
 		return false, nil
@@ -665,7 +760,41 @@ func (s *Store) HasOverlappingEpisode(ctx context.Context, ch model.ChannelID, s
 	return cnt > 0, err
 }
 
+// EpisodeCoverageRatio computes the fraction [0,1] of [startSeq..endSeq] already covered by existing episodes.
+func (s *Store) EpisodeCoverageRatio(ctx context.Context, ch model.ChannelID, startSeq, endSeq int64) (float64, error) {
+	if startSeq <= 0 || endSeq < startSeq {
+		return 0, nil
+	}
+	ranges, err := selectAll[EpisodeSeqRange](ctx, s.readDB, `SELECT start_seq, end_seq FROM episodes WHERE channel_id = ? AND start_seq <= ? AND end_seq >= ? ORDER BY start_seq ASC`, string(ch), endSeq, startSeq)
+	if err != nil || len(ranges) == 0 {
+		return 0, err
+	}
+	var covered, curLo, curHi int64
+	for _, r := range ranges {
+		lo, hi := max(r.StartSeq, startSeq), min(r.EndSeq, endSeq)
+		if lo > hi {
+			continue
+		}
+		if curHi == 0 {
+			curLo, curHi = lo, hi
+		} else if lo <= curHi+1 {
+			curHi = max(curHi, hi)
+		} else {
+			covered += curHi - curLo + 1
+			curLo, curHi = lo, hi
+		}
+	}
+	if curHi > 0 {
+		covered += curHi - curLo + 1
+	}
+	return float64(covered) / float64(endSeq-startSeq+1), nil
+}
+
 func (s *Store) SaveEpisode(ctx context.Context, ep *model.Episode, embedF16 []byte) error {
+	return s.SaveEpisodeWithSearchText(ctx, ep, embedF16, "")
+}
+
+func (s *Store) SaveEpisodeWithSearchText(ctx context.Context, ep *model.Episode, embedF16 []byte, extraSearchText string) error {
 	ep.CreatedAt = pick(ep.CreatedAt.IsZero(), time.Now(), ep.CreatedAt)
 	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
 		id, err := execInsertID(ctx, tx, `INSERT INTO episodes (channel_id, start_seq, end_seq, start_ts, end_ts, topic, summary, participants_json, notable_json, embed_f16, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -674,11 +803,29 @@ func (s *Store) SaveEpisode(ctx context.Context, ep *model.Episode, embedF16 []b
 			return err
 		}
 		ep.ID = id
-		if toks := TokenizeCJK(ep.Topic + " " + ep.Summary + " " + strings.Join(ep.Notable, " ")); toks != "" {
+		searchText := ep.Topic + " " + ep.Summary + " " + strings.Join(ep.Notable, " ")
+		if extra := strings.TrimSpace(extraSearchText); extra != "" {
+			searchText += " " + extra
+		}
+		if toks := TokenizeCJK(searchText); toks != "" {
 			_, err = tx.ExecContext(ctx, `INSERT INTO episodes_fts (rowid, tokens, channel_id) VALUES (?, ?, ?)`, id, toks, string(ep.ChannelID))
 		}
 		return err
 	})
+}
+
+type EpisodeIndexRow struct {
+	ID           int64                      `db:"id"`
+	ChannelID    model.ChannelID            `db:"channel_id"`
+	StartTS      time.Time                  `db:"start_ts"`
+	EndTS        time.Time                  `db:"end_ts"`
+	Participants []model.EpisodeParticipant `db:"participants_json"`
+	EmbedF16     []byte                     `db:"embed_f16"`
+}
+
+func (s *Store) StreamEpisodeIndexRows(ctx context.Context, fn func(r EpisodeIndexRow)) (int, error) {
+	return streamRows(ctx, s.readDB, func(r EpisodeIndexRow) bool { fn(r); return true },
+		`SELECT id, channel_id, start_ts, end_ts, participants_json, embed_f16 FROM episodes WHERE embed_f16 IS NOT NULL ORDER BY id ASC`)
 }
 
 func (s *Store) UpdateEpisodeEmbed(ctx context.Context, id int64, embedF16 []byte) error {
@@ -710,15 +857,38 @@ func (s *Store) StreamEpisodeEmbeds(ctx context.Context, fn func(id int64, ch mo
 }
 
 func (s *Store) SearchEpisodesFTS(ctx context.Context, ch model.ChannelID, query string, limit int) ([]model.Episode, error) {
-	limit = defaultLimit(limit, 20)
-	ftsQ := BuildFTSQuery(query, false)
+	return s.SearchEpisodesFTSFiltered(ctx, ch, query, nil, 0, 0, limit)
+}
+
+func (s *Store) SearchEpisodesFTSFiltered(ctx context.Context, ch model.ChannelID, query string, memberIDs []string, sinceMs, untilMs int64, limit int) ([]model.Episode, error) {
+	lim := defaultLimit(limit, 20)
+	args := []any{string(ch)}
+	cond := `e.channel_id = ?` +
+		optClause(sinceMs > 0, ` AND e.end_ts >= ?`, sinceMs, &args) +
+		optClause(untilMs > 0, ` AND e.start_ts <= ?`, untilMs, &args)
+	if len(memberIDs) > 0 {
+		mConds := make([]string, 0, min(len(memberIDs), 5))
+		for _, mid := range memberIDs[:min(len(memberIDs), 5)] {
+			if t := strings.TrimSpace(mid); t != "" {
+				mConds = append(mConds, `e.participants_json LIKE ?`)
+				args = append(args, `%"id":"`+t+`"%`)
+			}
+		}
+		if len(mConds) > 0 {
+			cond += ` AND (` + strings.Join(mConds, ` OR `) + `)`
+		}
+	}
+	ftsQ, _ := BuildFTSQueryFiltered(query, false)
 	if ftsQ == "" {
-		eps, _, err := s.ListEpisodes(ctx, ch, limit)
-		return eps, err
+		ftsQ = BuildFTSQuery(query, false)
+	}
+	epColsE := `e.id, e.channel_id, e.start_seq, e.end_seq, e.start_ts, e.end_ts, e.topic, e.summary, e.participants_json, e.notable_json, e.created_at`
+	if ftsQ == "" {
+		return selectAll[model.Episode](ctx, s.readDB, `SELECT `+epColsE+` FROM episodes e WHERE `+cond+` ORDER BY e.end_ts DESC LIMIT ?`, append(args, lim)...)
 	}
 	return selectAll[model.Episode](ctx, s.readDB,
-		`SELECT e.id, e.channel_id, e.start_seq, e.end_seq, e.start_ts, e.end_ts, e.topic, e.summary, e.participants_json, e.notable_json, e.created_at FROM episodes_fts f JOIN episodes e ON e.id = f.rowid WHERE f.tokens MATCH ? AND e.channel_id = ? ORDER BY bm25(episodes_fts), e.end_ts DESC LIMIT ?`,
-		ftsQ, string(ch), limit)
+		`SELECT `+epColsE+` FROM episodes_fts f JOIN episodes e ON e.id = f.rowid WHERE f.tokens MATCH ? AND `+cond+` ORDER BY bm25(episodes_fts), e.end_ts DESC LIMIT ?`,
+		append(append([]any{ftsQ}, args...), lim)...)
 }
 
 func (s *Store) GetEpisodesByIDs(ctx context.Context, ch model.ChannelID, ids []int64) (map[int64]model.Episode, error) {
@@ -747,14 +917,65 @@ func (s *Store) GetProfile(ctx context.Context, ch model.ChannelID, memberID str
 	}
 	return p, err
 }
+func buildProfileFTSText(p *model.MemberProfile, displayName string, aliases []string, nowMs int64) string {
+	var parts []string
+	if dn := strings.TrimSpace(displayName); dn != "" {
+		parts = append(parts, dn)
+	}
+	for _, al := range aliases {
+		if t := strings.TrimSpace(al); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	if s := strings.TrimSpace(p.Summary); s != "" {
+		parts = append(parts, s)
+	}
+	for _, f := range p.Facts {
+		if !f.Tentative && f.Confidence >= 0.5 && strings.TrimSpace(f.Text) != "" {
+			parts = append(parts, f.Text)
+		}
+	}
+	for _, ev := range p.RecentEvents {
+		if strings.TrimSpace(ev.Text) != "" && (ev.ExpiresAt <= 0 || ev.ExpiresAt > nowMs) {
+			parts = append(parts, ev.Text)
+		}
+	}
+	for _, j := range p.Jokes {
+		if (j.Hits >= 2 || j.Hits == 0) && strings.TrimSpace(j.Text) != "" {
+			parts = append(parts, j.Text)
+		}
+	}
+	if st := strings.TrimSpace(p.StyleNote); st != "" {
+		parts = append(parts, st)
+	}
+	if bt := strings.TrimSpace(p.BehaviorTag); bt != "" {
+		parts = append(parts, bt)
+	}
+	return strings.Join(parts, " ")
+}
+
 func (s *Store) SaveProfile(ctx context.Context, p *model.MemberProfile) error {
-	return s.exec(ctx, `INSERT INTO profiles (channel_id, member_id, summary, facts_json, jokes_json, events_json, style_note, style_history_json, relation_note, relation_history_json, boundary_note, dismiss_count, last_dismissed_at, quiet_until, behavior_tag, pending_obs, last_consolidated_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel_id, member_id) DO UPDATE SET summary = excluded.summary, facts_json = excluded.facts_json, jokes_json = excluded.jokes_json, events_json = excluded.events_json, style_note = excluded.style_note, style_history_json = excluded.style_history_json, relation_note = excluded.relation_note, relation_history_json = excluded.relation_history_json, boundary_note = excluded.boundary_note, dismiss_count = excluded.dismiss_count, last_dismissed_at = excluded.last_dismissed_at, quiet_until = excluded.quiet_until, behavior_tag = excluded.behavior_tag, pending_obs = excluded.pending_obs, last_consolidated_at = excluded.last_consolidated_at, updated_at = excluded.updated_at`,
-		string(p.ChannelID), p.MemberID, strings.TrimSpace(p.Summary),
-		mustJSONSlice(p.Facts), mustJSONSlice(p.Jokes), mustJSONSlice(p.RecentEvents),
-		strings.TrimSpace(p.StyleNote), mustJSONSlice(p.StyleHistory),
-		strings.TrimSpace(p.RelationNote), mustJSONSlice(p.RelationHistory),
-		strings.TrimSpace(p.BoundaryNote), p.DismissCount, p.LastDismissedAt, p.QuietUntil,
-		strings.TrimSpace(p.BehaviorTag), p.PendingObs, p.LastConsolidatedAt, nowMs())
+	now := nowMs()
+	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		rowid, err := queryScalar[int64](ctx, tx, `INSERT INTO profiles (channel_id, member_id, summary, facts_json, jokes_json, events_json, style_note, style_history_json, relation_note, relation_history_json, boundary_note, dismiss_count, last_dismissed_at, quiet_until, behavior_tag, pending_obs, last_consolidated_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel_id, member_id) DO UPDATE SET summary = excluded.summary, facts_json = excluded.facts_json, jokes_json = excluded.jokes_json, events_json = excluded.events_json, style_note = excluded.style_note, style_history_json = excluded.style_history_json, relation_note = excluded.relation_note, relation_history_json = excluded.relation_history_json, boundary_note = excluded.boundary_note, dismiss_count = excluded.dismiss_count, last_dismissed_at = excluded.last_dismissed_at, quiet_until = excluded.quiet_until, behavior_tag = excluded.behavior_tag, pending_obs = excluded.pending_obs, last_consolidated_at = excluded.last_consolidated_at, updated_at = excluded.updated_at RETURNING rowid`,
+			string(p.ChannelID), p.MemberID, strings.TrimSpace(p.Summary),
+			mustJSONSlice(p.Facts), mustJSONSlice(p.Jokes), mustJSONSlice(p.RecentEvents),
+			strings.TrimSpace(p.StyleNote), mustJSONSlice(p.StyleHistory),
+			strings.TrimSpace(p.RelationNote), mustJSONSlice(p.RelationHistory),
+			strings.TrimSpace(p.BoundaryNote), p.DismissCount, p.LastDismissedAt, p.QuietUntil,
+			strings.TrimSpace(p.BehaviorTag), p.PendingObs, p.LastConsolidatedAt, now)
+		if err != nil {
+			return err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM profiles_fts WHERE rowid = ?`, rowid)
+		dn, _ := queryScalarOrZero[string](ctx, tx, `SELECT display_name FROM members WHERE channel_id = ? AND member_id = ?`, string(p.ChannelID), p.MemberID)
+		var aliases []string
+		_ = tx.SelectContext(ctx, &aliases, `SELECT alias FROM member_aliases WHERE channel_id = ? AND member_id = ? ORDER BY last_seen DESC LIMIT 6`, string(p.ChannelID), p.MemberID)
+		if toks := TokenizeCJK(buildProfileFTSText(p, dn, aliases, now)); toks != "" {
+			_, err = tx.ExecContext(ctx, `INSERT INTO profiles_fts (rowid, tokens, channel_id, member_id) VALUES (?, ?, ?, ?)`, rowid, toks, string(p.ChannelID), p.MemberID)
+		}
+		return err
+	})
 }
 func (s *Store) ListProfiles(ctx context.Context, ch model.ChannelID, limit int) ([]model.MemberProfile, error) {
 	return selectAll[model.MemberProfile](ctx, s.readDB, profileSelect+` WHERE channel_id = ? ORDER BY updated_at DESC LIMIT ?`, string(ch), defaultLimit(limit, 50))
@@ -765,18 +986,56 @@ func (s *Store) ListAllProfiles(ctx context.Context, ch model.ChannelID) ([]mode
 func (s *Store) ListProfilesPendingConsolidation(ctx context.Context, ch model.ChannelID, minPending, limit int) ([]model.MemberProfile, error) {
 	return selectAll[model.MemberProfile](ctx, s.readDB, profileSelect+` WHERE channel_id = ? AND pending_obs >= ? ORDER BY pending_obs DESC, updated_at DESC LIMIT ?`, string(ch), max(minPending, 1), defaultLimit(limit, 10))
 }
+func (s *Store) ListProfilesNeedingConsolidation(ctx context.Context, ch model.ChannelID, minPending int, staleCutoffMs int64, limit int) ([]model.MemberProfile, error) {
+	return selectAll[model.MemberProfile](ctx, s.readDB,
+		profileSelect+` WHERE channel_id = ? AND (pending_obs >= ? OR (pending_obs >= 2 AND last_consolidated_at < ?)) ORDER BY pending_obs DESC, updated_at DESC LIMIT ?`,
+		string(ch), max(minPending, 1), staleCutoffMs, defaultLimit(limit, 10))
+}
+func (s *Store) SearchProfilesFTS(ctx context.Context, ch model.ChannelID, query string, limit int) ([]string, error) {
+	ftsQ, _ := BuildFTSQueryFiltered(query, false)
+	if ftsQ == "" {
+		ftsQ = BuildFTSQuery(query, false)
+	}
+	if ftsQ == "" {
+		return nil, nil
+	}
+	return queryCol[string](ctx, s.readDB,
+		`SELECT p.member_id FROM profiles_fts f JOIN profiles p ON p.rowid = f.rowid WHERE f.tokens MATCH ? AND p.channel_id = ? ORDER BY bm25(profiles_fts) LIMIT ?`,
+		ftsQ, string(ch), defaultLimit(limit, 15))
+}
 func (s *Store) DeleteProfile(ctx context.Context, ch model.ChannelID, memberID string) error {
-	return s.exec(ctx, `DELETE FROM profiles WHERE channel_id = ? AND member_id = ?`, string(ch), memberID)
+	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		if rowid, err := queryScalar[int64](ctx, tx, `SELECT rowid FROM profiles WHERE channel_id = ? AND member_id = ?`, string(ch), memberID); err == nil && rowid > 0 {
+			_, _ = tx.ExecContext(ctx, `DELETE FROM profiles_fts WHERE rowid = ?`, rowid)
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM profiles WHERE channel_id = ? AND member_id = ?`, string(ch), memberID)
+		return err
+	})
 }
 func (s *Store) DeleteProfilesByIDs(ctx context.Context, ch model.ChannelID, memberIDs []string) (int64, error) {
 	if len(memberIDs) == 0 {
 		return 0, nil
 	}
-	q, args, err := sqlx.In(`DELETE FROM profiles WHERE channel_id = ? AND member_id IN (?)`, string(ch), memberIDs)
-	if err != nil {
-		return 0, err
-	}
-	return execRowsAffected(ctx, s.writeDB, q, args...)
+	var affected int64
+	err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		qSel, argsSel, err := sqlx.In(`SELECT rowid FROM profiles WHERE channel_id = ? AND member_id IN (?)`, string(ch), memberIDs)
+		if err != nil {
+			return err
+		}
+		var rowids []int64
+		if err := tx.SelectContext(ctx, &rowids, qSel, argsSel...); err == nil {
+			for _, rid := range rowids {
+				_, _ = tx.ExecContext(ctx, `DELETE FROM profiles_fts WHERE rowid = ?`, rid)
+			}
+		}
+		q, args, err := sqlx.In(`DELETE FROM profiles WHERE channel_id = ? AND member_id IN (?)`, string(ch), memberIDs)
+		if err != nil {
+			return err
+		}
+		affected, err = execRowsAffected(ctx, tx, q, args...)
+		return err
+	})
+	return affected, err
 }
 func (s *Store) ListChannelMemberAliases(ctx context.Context, ch model.ChannelID) (map[string][]string, error) {
 	type row struct {
@@ -815,8 +1074,66 @@ func (s *Store) GetProfilesByIDs(ctx context.Context, ch model.ChannelID, member
 }
 
 func (s *Store) UpsertLore(ctx context.Context, entry model.LoreEntry) error {
-	return s.exec(ctx, `INSERT INTO lore (channel_id, term, meaning, confidence, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(channel_id, term) DO UPDATE SET meaning = CASE WHEN lore.confidence >= 0.75 AND excluded.confidence < lore.confidence THEN lore.meaning ELSE excluded.meaning END, confidence = MIN(0.95, MAX(lore.confidence, excluded.confidence) + 0.15), updated_at = excluded.updated_at`,
-		string(entry.ChannelID), entry.Term, entry.Meaning, cmp.Or(max(entry.Confidence, 0), 0.45), nowMs())
+	ts := tsOrNow(entry.UpdatedAt)
+	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		var id int64
+		var meaning string
+		if err := tx.QueryRowContext(ctx,
+			`INSERT INTO lore (channel_id, term, meaning, confidence, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(channel_id, term) DO UPDATE SET meaning = CASE WHEN lore.confidence >= 0.75 AND excluded.confidence < lore.confidence THEN lore.meaning ELSE excluded.meaning END, confidence = MIN(0.95, MAX(lore.confidence, excluded.confidence) + 0.15), updated_at = excluded.updated_at RETURNING id, meaning`,
+			string(entry.ChannelID), entry.Term, entry.Meaning, cmp.Or(max(entry.Confidence, 0), 0.45), ts).Scan(&id, &meaning); err != nil {
+			return err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM lore_fts WHERE rowid = ?`, id)
+		if toks := TokenizeCJK(entry.Term + " " + meaning); toks != "" {
+			_, err := tx.ExecContext(ctx, `INSERT INTO lore_fts (rowid, tokens, channel_id) VALUES (?, ?, ?)`, id, toks, string(entry.ChannelID))
+			return err
+		}
+		return nil
+	})
+}
+
+// ReplaceLoreEntry directly saves a curated lore entry (preserving explicit confidence/timestamp during consolidation).
+func (s *Store) ReplaceLoreEntry(ctx context.Context, entry model.LoreEntry) error {
+	ts := tsOrNow(entry.UpdatedAt)
+	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		var id int64
+		if err := tx.QueryRowContext(ctx,
+			`INSERT INTO lore (channel_id, term, meaning, confidence, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(channel_id, term) DO UPDATE SET meaning = excluded.meaning, confidence = excluded.confidence, updated_at = excluded.updated_at RETURNING id`,
+			string(entry.ChannelID), entry.Term, entry.Meaning, cmp.Or(max(entry.Confidence, 0), 0.55), ts).Scan(&id); err != nil {
+			return err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM lore_fts WHERE rowid = ?`, id)
+		if toks := TokenizeCJK(entry.Term + " " + entry.Meaning); toks != "" {
+			_, err := tx.ExecContext(ctx, `INSERT INTO lore_fts (rowid, tokens, channel_id) VALUES (?, ?, ?)`, id, toks, string(entry.ChannelID))
+			return err
+		}
+		return nil
+	})
+}
+
+func (s *Store) DeleteLoreByIDs(ctx context.Context, ids []int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	var total int64
+	err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		for chunk := range slices.Chunk(ids, 200) {
+			for _, id := range chunk {
+				_, _ = tx.ExecContext(ctx, `DELETE FROM lore_fts WHERE rowid = ?`, id)
+			}
+			q, args, err := sqlx.In(`DELETE FROM lore WHERE id IN (?)`, chunk)
+			if err != nil {
+				return err
+			}
+			n, err := execRowsAffected(ctx, tx, q, args...)
+			if err != nil {
+				return err
+			}
+			total += n
+		}
+		return nil
+	})
+	return total, err
 }
 
 func (s *Store) PruneLoreByTerms(ctx context.Context, lowerTerms []string) (int64, error) {
@@ -829,28 +1146,130 @@ func (s *Store) PruneLoreByTerms(ctx context.Context, lowerTerms []string) (int6
 	if len(clean) == 0 {
 		return 0, nil
 	}
-	q, args, err := sqlx.In(`DELETE FROM lore WHERE LOWER(TRIM(term)) IN (?)`, clean)
+	q, args, err := sqlx.In(`SELECT id FROM lore WHERE LOWER(TRIM(term)) IN (?)`, clean)
 	if err != nil {
 		return 0, err
 	}
-	return execRowsAffected(ctx, s.writeDB, q, args...)
+	var ids []int64
+	if err := s.readDB.SelectContext(ctx, &ids, q, args...); err != nil || len(ids) == 0 {
+		return 0, err
+	}
+	return s.DeleteLoreByIDs(ctx, ids)
 }
 
+func loreDecayedScore(conf float64, updatedAtMs, nowMs int64) float64 {
+	if updatedAtMs <= 0 || nowMs <= updatedAtMs {
+		return conf
+	}
+	ageDays := float64(nowMs-updatedAtMs) / (24 * 3600 * 1000)
+	return conf * math.Exp(-math.Ln2*ageDays/60.0)
+}
+
+// PruneStaleLore expires stale low-confidence lore and enforces per-channel caps using 60-day
+// half-life decay plus a protected fresh-candidate pool so immortal old terms never starve new lore.
 func (s *Store) PruneStaleLore(ctx context.Context, maxPerChannel, expireLowConfDays int) (total int64, err error) {
+	now := time.Now()
+	nowMillis := now.UnixMilli()
 	if expireLowConfDays > 0 {
-		if total, err = execRowsAffected(ctx, s.writeDB, `DELETE FROM lore WHERE confidence < 0.55 AND updated_at < ?`, time.Now().AddDate(0, 0, -expireLowConfDays).UnixMilli()); err != nil {
+		cutoff := now.AddDate(0, 0, -expireLowConfDays).UnixMilli()
+		var expiredIDs []int64
+		if err = s.readDB.SelectContext(ctx, &expiredIDs, `SELECT id FROM lore WHERE confidence < 0.55 AND updated_at < ?`, cutoff); err != nil {
 			return 0, err
 		}
+		if len(expiredIDs) > 0 {
+			if total, err = s.DeleteLoreByIDs(ctx, expiredIDs); err != nil {
+				return 0, err
+			}
+		}
 	}
-	if maxPerChannel > 0 {
-		n, err := execRowsAffected(ctx, s.writeDB, `DELETE FROM lore WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY channel_id ORDER BY confidence DESC, updated_at DESC) AS rn FROM lore) WHERE rn > ?)`, maxPerChannel)
-		return total + n, err
+	if maxPerChannel <= 0 {
+		return total, nil
 	}
-	return total, nil
+	type loreSlim struct {
+		ID         int64   `db:"id"`
+		ChannelID  string  `db:"channel_id"`
+		Confidence float64 `db:"confidence"`
+		UpdatedAt  int64   `db:"updated_at"`
+	}
+	rows, err := selectAll[loreSlim](ctx, s.readDB, `SELECT id, channel_id, confidence, updated_at FROM lore`)
+	if err != nil || len(rows) == 0 {
+		return total, err
+	}
+	byCh := make(map[string][]loreSlim)
+	for _, r := range rows {
+		byCh[r.ChannelID] = append(byCh[r.ChannelID], r)
+	}
+	freshCutoff := now.AddDate(0, 0, -14).UnixMilli()
+	var dropIDs []int64
+	for _, list := range byCh {
+		if len(list) <= maxPerChannel {
+			continue
+		}
+		kept := make(map[int64]bool, maxPerChannel)
+		// Reserve up to 25% (max 30) of capacity for fresh (<14d) tentative candidates when cap >= 10
+		// so active channels with ~120 old conf>=0.60 entries never starve newly discovered lore.
+		if maxPerChannel >= 10 {
+			reserveCap := min(maxPerChannel/4, 30)
+			var freshCand []loreSlim
+			for _, it := range list {
+				if it.Confidence < 0.60 && it.UpdatedAt >= freshCutoff {
+					freshCand = append(freshCand, it)
+				}
+			}
+			slices.SortFunc(freshCand, func(a, b loreSlim) int {
+				return cmp.Or(cmp.Compare(b.UpdatedAt, a.UpdatedAt), cmp.Compare(b.ID, a.ID))
+			})
+			for _, it := range freshCand[:min(len(freshCand), reserveCap)] {
+				kept[it.ID] = true
+			}
+		}
+		remSlots := maxPerChannel - len(kept)
+		var others []loreSlim
+		for _, it := range list {
+			if !kept[it.ID] {
+				others = append(others, it)
+			}
+		}
+		slices.SortFunc(others, func(a, b loreSlim) int {
+			sa, sb := loreDecayedScore(a.Confidence, a.UpdatedAt, nowMillis), loreDecayedScore(b.Confidence, b.UpdatedAt, nowMillis)
+			return cmp.Or(cmp.Compare(sb, sa), cmp.Compare(b.UpdatedAt, a.UpdatedAt), cmp.Compare(b.ID, a.ID))
+		})
+		for _, it := range others[:min(len(others), remSlots)] {
+			kept[it.ID] = true
+		}
+		for _, it := range list {
+			if !kept[it.ID] {
+				dropIDs = append(dropIDs, it.ID)
+			}
+		}
+	}
+	if len(dropIDs) == 0 {
+		return total, nil
+	}
+	n, err := s.DeleteLoreByIDs(ctx, dropIDs)
+	return total + n, err
 }
 
 func (s *Store) ListLore(ctx context.Context, ch model.ChannelID, limit int) ([]model.LoreEntry, error) {
 	return selectAll[model.LoreEntry](ctx, s.readDB, `SELECT id, channel_id, term, meaning, confidence, updated_at FROM lore WHERE channel_id = ? ORDER BY confidence DESC, updated_at DESC LIMIT ?`, string(ch), defaultLimit(limit, 30))
+}
+
+func (s *Store) ListAllLore(ctx context.Context, ch model.ChannelID) ([]model.LoreEntry, error) {
+	return selectAll[model.LoreEntry](ctx, s.readDB, `SELECT id, channel_id, term, meaning, confidence, updated_at FROM lore WHERE channel_id = ? ORDER BY confidence DESC, updated_at DESC`, string(ch))
+}
+
+func (s *Store) SearchLoreFTS(ctx context.Context, ch model.ChannelID, query string, limit int) ([]model.LoreEntry, error) {
+	lim := defaultLimit(limit, 10)
+	ftsQ, _ := BuildFTSQueryFiltered(query, false)
+	if ftsQ == "" {
+		ftsQ = BuildFTSQuery(query, false)
+	}
+	if ftsQ == "" {
+		return s.ListLore(ctx, ch, lim)
+	}
+	return selectAll[model.LoreEntry](ctx, s.readDB,
+		`SELECT l.id, l.channel_id, l.term, l.meaning, l.confidence, l.updated_at FROM lore_fts f JOIN lore l ON l.id = f.rowid WHERE f.tokens MATCH ? AND l.channel_id = ? ORDER BY bm25(lore_fts), l.confidence DESC, l.updated_at DESC LIMIT ?`,
+		ftsQ, string(ch), lim)
 }
 
 func (s *Store) checkChannelLimit(ctx context.Context, query string, ch model.ChannelID, limit int, kind string) error {
@@ -1113,6 +1532,32 @@ func (s *Store) DailyDigestsMissingEmbed(ctx context.Context, expectedBytes, lim
 func (s *Store) UpdateDailyDigestEmbed(ctx context.Context, ch model.ChannelID, dayKey string, embedF16 []byte) error {
 	return s.exec(ctx, `UPDATE daily_digests SET embed_f16 = ? WHERE channel_id = ? AND day_key = ?`, embedF16, string(ch), dayKey)
 }
+func (s *Store) DailyDigestEmbedStats(ctx context.Context) (count int, maxCreatedAt int64, err error) {
+	err = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(created_at), 0) FROM daily_digests WHERE embed_f16 IS NOT NULL`).Scan(&count, &maxCreatedAt)
+	return count, maxCreatedAt, err
+}
+func (s *Store) StreamDailyDigestEmbeds(ctx context.Context, fn func(ch model.ChannelID, dayKey string, blob []byte)) (int, error) {
+	type row struct {
+		ChannelID model.ChannelID `db:"channel_id"`
+		DayKey    string          `db:"day_key"`
+		EmbedF16  []byte          `db:"embed_f16"`
+	}
+	return streamRows(ctx, s.readDB, func(r row) bool { fn(r.ChannelID, r.DayKey, r.EmbedF16); return true },
+		`SELECT channel_id, day_key, embed_f16 FROM daily_digests WHERE embed_f16 IS NOT NULL ORDER BY channel_id ASC, day_key ASC`)
+}
+func (s *Store) GetDailyDigestsByDayKeys(ctx context.Context, ch model.ChannelID, dayKeys []string) ([]model.DailyDigest, error) {
+	if len(dayKeys) == 0 {
+		return nil, nil
+	}
+	return selectAll[model.DailyDigest](ctx, s.readDB, `SELECT channel_id, day_key, report, stats_json, created_at FROM daily_digests WHERE channel_id = ? AND day_key IN (?)`, string(ch), dayKeys)
+}
+func (s *Store) ListDailyDigestsInRange(ctx context.Context, ch model.ChannelID, sinceDay, untilDay string, limit int) ([]model.DailyDigest, error) {
+	args := []any{string(ch)}
+	cond := `channel_id = ?` +
+		optClause(sinceDay != "", ` AND day_key >= ?`, sinceDay, &args) +
+		optClause(untilDay != "", ` AND day_key <= ?`, untilDay, &args)
+	return selectAll[model.DailyDigest](ctx, s.readDB, `SELECT channel_id, day_key, report, stats_json, created_at FROM daily_digests WHERE `+cond+` ORDER BY day_key DESC LIMIT ?`, append(args, defaultLimit(limit, 10))...)
+}
 
 // --- MCP Cache, Calibrator, Meta, Pruning & FTS Rebuild ---
 
@@ -1169,6 +1614,12 @@ func (s *Store) SetDistillCheckpoint(ctx context.Context, ch model.ChannelID, se
 }
 
 func (s *Store) PruneHistoricalData(ctx context.Context, now time.Time) (total int64, err error) {
+	return s.PruneHistoricalDataWithRetention(ctx, now, 0)
+}
+
+// PruneHistoricalDataWithRetention cleans telemetry/closed frames and optionally trims old
+// messages_fts entries past ftsRetentionDays while leaving raw L0 messages intact.
+func (s *Store) PruneHistoricalDataWithRetention(ctx context.Context, now time.Time, ftsRetentionDays int) (total int64, err error) {
 	now = pick(now.IsZero(), time.Now(), now)
 	c30, c7 := now.AddDate(0, 0, -30).UnixMilli(), now.AddDate(0, 0, -7).UnixMilli()
 	for _, st := range [4]struct {
@@ -1186,11 +1637,42 @@ func (s *Store) PruneHistoricalData(ctx context.Context, now time.Time) (total i
 		}
 		total += n
 	}
+	if ftsRetentionDays > 0 {
+		ftsCut := now.AddDate(0, 0, -ftsRetentionDays).UnixMilli()
+		var lastPrunedID int64
+		if raw, merr := s.GetMeta(ctx, "fts_pruned_max_msg_id"); merr == nil && raw != "" {
+			lastPrunedID, _ = strconv.ParseInt(raw, 10, 64)
+		}
+		// Contentless FTS5 tables (content='') return NULL on column scans; delete strictly by rowid
+		// advancing a monotonic cursor so large historical tables drain incrementally across maintenance ticks.
+		var oldIDs []int64
+		if err := s.readDB.SelectContext(ctx, &oldIDs, `SELECT id FROM messages WHERE id > ? AND created_at < ? ORDER BY id ASC LIMIT 20000`, lastPrunedID, ftsCut); err == nil && len(oldIDs) > 0 {
+			var ftsDeleted int64
+			if txErr := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+				stmt, serr := tx.PrepareContext(ctx, `DELETE FROM messages_fts WHERE rowid = ?`)
+				if serr != nil {
+					return serr
+				}
+				defer stmt.Close()
+				for _, id := range oldIDs {
+					if res, derr := stmt.ExecContext(ctx, id); derr == nil {
+						if n, _ := res.RowsAffected(); n > 0 {
+							ftsDeleted += n
+						}
+					}
+				}
+				return nil
+			}); txErr == nil {
+				total += ftsDeleted
+				_ = s.SetMeta(ctx, "fts_pruned_max_msg_id", strconv.FormatInt(oldIDs[len(oldIDs)-1], 10))
+			}
+		}
+	}
 	_ = s.exec(ctx, `PRAGMA optimize`)
 	return total, nil
 }
 
-// RebuildFTS rebuilds messages_fts, episodes_fts, and stickers_fts in bounded streaming batches.
+// RebuildFTS rebuilds messages_fts, episodes_fts, stickers_fts, lore_fts, and profiles_fts in bounded streaming batches.
 func (s *Store) RebuildFTS(ctx context.Context) error {
 	type ftsRow struct {
 		ID   int64  `db:"id"`
@@ -1199,15 +1681,17 @@ func (s *Store) RebuildFTS(ctx context.Context) error {
 		B    string `db:"b"`
 		TS   int64  `db:"ts"`
 	}
-	specs := [3]struct {
+	specs := [4]struct {
 		table, sel, ins string
 		bind            func(ftsRow, string) []any
 	}{
 		{"messages_fts", `SELECT id, sender_name || ' ' || plain_text AS text, channel_id AS a, sender_id AS b, created_at AS ts FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?`, insertMsgFTSSQL,
 			func(r ftsRow, toks string) []any { return []any{r.ID, toks, r.A, r.B, r.TS} }},
-		{"episodes_fts", `SELECT id, topic || ' ' || summary || CASE WHEN json_valid(notable_json) AND json_type(notable_json) = 'array' THEN ' ' || COALESCE((SELECT group_concat(value, ' ') FROM json_each(notable_json)), '') ELSE '' END AS text, channel_id AS a FROM episodes WHERE id > ? ORDER BY id ASC LIMIT ?`, `INSERT INTO episodes_fts (rowid, tokens, channel_id) VALUES (?, ?, ?)`,
+		{"episodes_fts", `SELECT e.id, e.topic || ' ' || e.summary || CASE WHEN json_valid(e.notable_json) AND json_type(e.notable_json) = 'array' THEN ' ' || COALESCE((SELECT group_concat(value, ' ') FROM json_each(e.notable_json)), '') ELSE '' END || CASE WHEN json_valid(e.participants_json) AND json_type(e.participants_json) = 'array' THEN ' ' || COALESCE((SELECT group_concat(COALESCE(m.display_name, json_extract(j.value, '$.id')), ' ') FROM json_each(e.participants_json) j LEFT JOIN members m ON m.channel_id = e.channel_id AND m.member_id = json_extract(j.value, '$.id')), '') ELSE '' END AS text, e.channel_id AS a FROM episodes e WHERE e.id > ? ORDER BY e.id ASC LIMIT ?`, `INSERT INTO episodes_fts (rowid, tokens, channel_id) VALUES (?, ?, ?)`,
 			func(r ftsRow, toks string) []any { return []any{r.ID, toks, r.A} }},
 		{"stickers_fts", `SELECT rowid AS id, ocr_text || ' ' || intent_text || ' ' || content_text AS text, pack_id AS a FROM stickers WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`, `INSERT INTO stickers_fts (rowid, tokens, pack_id) VALUES (?, ?, ?)`,
+			func(r ftsRow, toks string) []any { return []any{r.ID, toks, r.A} }},
+		{"lore_fts", `SELECT id, term || ' ' || meaning AS text, channel_id AS a FROM lore WHERE id > ? ORDER BY id ASC LIMIT ?`, `INSERT INTO lore_fts (rowid, tokens, channel_id) VALUES (?, ?, ?)`,
 			func(r ftsRow, toks string) []any { return []any{r.ID, toks, r.A} }},
 	}
 	if err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
@@ -1216,6 +1700,10 @@ func (s *Store) RebuildFTS(ctx context.Context) error {
 				return err
 			}
 		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO profiles_fts(profiles_fts) VALUES('delete-all')`); err != nil {
+			return err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM kv_meta WHERE key = 'fts_pruned_max_msg_id'`)
 		return nil
 	}); err != nil {
 		return err
@@ -1251,6 +1739,47 @@ func (s *Store) RebuildFTS(ctx context.Context) error {
 			if len(batch) < batchSize {
 				break
 			}
+		}
+	}
+	// Rebuild profiles_fts in batches using structured profile filtering (confirmed facts, active events, corroborated jokes).
+	type profFTSRow struct {
+		RowID int64 `db:"rowid"`
+		model.MemberProfile
+	}
+	nowMillis := nowMs()
+	for lastID := int64(0); ; {
+		batch, err := selectAll[profFTSRow](ctx, s.readDB,
+			`SELECT rowid, channel_id, member_id, summary, facts_json, jokes_json, events_json, style_note, behavior_tag FROM profiles WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`,
+			lastID, 500)
+		if err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		lastID = batch[len(batch)-1].RowID
+		if err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+			stmt, err := tx.PrepareContext(ctx, `INSERT INTO profiles_fts (rowid, tokens, channel_id, member_id) VALUES (?, ?, ?, ?)`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			for _, r := range batch {
+				dn, _ := queryScalarOrZero[string](ctx, tx, `SELECT display_name FROM members WHERE channel_id = ? AND member_id = ?`, string(r.ChannelID), r.MemberID)
+				var aliases []string
+				_ = tx.SelectContext(ctx, &aliases, `SELECT alias FROM member_aliases WHERE channel_id = ? AND member_id = ? ORDER BY last_seen DESC LIMIT 6`, string(r.ChannelID), r.MemberID)
+				if toks := TokenizeCJK(buildProfileFTSText(&r.MemberProfile, dn, aliases, nowMillis)); toks != "" {
+					if _, err := stmt.ExecContext(ctx, r.RowID, toks, string(r.ChannelID), r.MemberID); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(batch) < 500 {
+			break
 		}
 	}
 	return nil

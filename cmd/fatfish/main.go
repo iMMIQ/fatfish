@@ -37,6 +37,8 @@ func main() {
 		err = cmdIngest(args)
 	case "distill":
 		err = cmdDistill(args)
+	case "memory":
+		err = cmdMemory(args)
 	case "profiles":
 		err = cmdProfiles(args)
 	case "reindex":
@@ -67,6 +69,7 @@ Usage:
   fatfish check   -c fatfish.yaml
   fatfish ingest  -c fatfish.yaml [--messages history.jsonl] [--stickers ./dir --pack default]
   fatfish distill     -c fatfish.yaml [--channel <id>] [--limit 20] [--concurrency 2]
+  fatfish memory      -c fatfish.yaml [--channel <id>] [--audit] [--repair-gaps] [--consolidate-lore] [--bench-centering] [--since-days 14]
   fatfish profiles    -c fatfish.yaml [--channel <id>] [--audit] [--prune] [--consolidate] [--force] [--dry-run] [--limit 20]
   fatfish reindex     -c fatfish.yaml [--eval queries.yaml] [--enrich] [--tag]
   fatfish eval        -c fatfish.yaml --suite configs/eval.example.yaml [--live] [--judge]
@@ -160,6 +163,152 @@ func cmdDistill(args []string) error {
 			total += n
 		}
 		fmt.Printf("Total distilled episodes: %d\n", total)
+		return nil
+	})
+}
+
+func cmdMemory(args []string) error {
+	var channel, role string
+	var audit, repairGaps, pruneLore, consolidateLore, benchCentering, force bool
+	var sinceDays, limit int
+	return withApp("memory", args, false, func(fs *flag.FlagSet) {
+		fs.StringVar(&channel, "channel", "", "optional canonical channel_id (defaults to all allowed channels)")
+		fs.BoolVar(&audit, "audit", false, "print end-to-end L0/L1/L2 memory health metrics")
+		fs.BoolVar(&repairGaps, "repair-gaps", false, "backfill uncovered >=8-message seq gaps behind distill checkpoint")
+		fs.BoolVar(&pruneLore, "prune-lore", false, "run zero-LLM deterministic lore hygiene & deduplication")
+		fs.BoolVar(&consolidateLore, "consolidate-lore", false, "run local-LLM Sleep Consolidation on channel lore")
+		fs.BoolVar(&benchCentering, "bench-centering", false, "benchmark intra-channel episode cosine percentiles across centering alphas")
+		fs.BoolVar(&force, "force", false, "force lore consolidation regardless of 7d cooldown or size threshold")
+		fs.IntVar(&sinceDays, "since-days", 7, "lookback days for coverage audit / gap repair")
+		fs.IntVar(&limit, "limit", 0, "optional max gap windows per channel when --repair-gaps is set (0 = unlimited)")
+		fs.StringVar(&role, "role", "distill", "model role for gap repair / lore consolidation (distill|fast|primary)")
+	}, func(a *app.App, ctx context.Context) error {
+		if !audit && !repairGaps && !pruneLore && !consolidateLore && !benchCentering {
+			audit = true
+		}
+		var targets []model.ChannelID
+		if channel != "" {
+			targets = []model.ChannelID{model.ChannelID(channel)}
+		} else {
+			chs, err := a.Store.ListChannels(ctx)
+			if err != nil {
+				return err
+			}
+			for _, c := range chs {
+				if a.Policy.ChannelAllowed(c.ChannelID) {
+					targets = append(targets, c.ChannelID)
+				}
+			}
+		}
+		if repairGaps {
+			totalRepaired := 0
+			for _, ch := range targets {
+				n, err := a.Memory.RepairChannelGaps(ctx, ch, sinceDays, limit, role)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "channel %s repair-gaps error: %v\n", ch, err)
+					continue
+				}
+				if n > 0 {
+					fmt.Printf("[OK] Repaired gaps on %s: +%d episode(s)\n", ch, n)
+				}
+				totalRepaired += n
+			}
+			fmt.Printf("[OK] Total gap-repaired episodes: %d\n", totalRepaired)
+		}
+		if pruneLore && !consolidateLore {
+			pruned, merged := 0, 0
+			for _, ch := range targets {
+				rep, err := a.Memory.PruneDirtyLore(ctx, ch)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "channel %s prune-lore error: %v\n", ch, err)
+					continue
+				}
+				pruned += rep.PrunedInvalid
+				merged += rep.MergedDups
+			}
+			fmt.Printf("[OK] Pruned lore across %d channel(s): invalid=%d merged_dups=%d\n", len(targets), pruned, merged)
+		}
+		if consolidateLore {
+			pruned, merged, consChs := 0, 0, 0
+			for _, ch := range targets {
+				rep, err := a.Memory.ConsolidateChannelLore(ctx, ch, role, force)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "channel %s consolidate-lore error: %v\n", ch, err)
+					continue
+				}
+				pruned += rep.PrunedInvalid
+				merged += rep.MergedDups
+				if rep.ConsolidatedTo > 0 {
+					consChs++
+					fmt.Printf("[OK] Consolidated lore on %s: %d -> %d entries\n", ch, rep.TotalBefore, rep.ConsolidatedTo)
+				}
+			}
+			fmt.Printf("[OK] Lore consolidation complete: channels=%d invalid=%d merged_dups=%d\n", consChs, pruned, merged)
+		}
+		if benchCentering {
+			bestCh := model.ChannelID("")
+			bestCnt := 0
+			for _, ch := range targets {
+				eps, _, _ := a.Store.ListEpisodes(ctx, ch, 1000)
+				if len(eps) > bestCnt {
+					bestCnt, bestCh = len(eps), ch
+				}
+			}
+			if bestCh != "" {
+				rows, err := a.Memory.BenchmarkChannelCentering(ctx, bestCh, []float32{0.0, 0.4, 0.5, 0.6, 0.7})
+				if err != nil {
+					return err
+				}
+				fmt.Printf("[BENCH] Episode centering anisotropy on top channel (%d eps sampled):\n", bestCnt)
+				for _, r := range rows {
+					fmt.Printf("  alpha=%.2f  p50=%+.3f  p75=%+.3f  p90=%+.3f  (pairs=%d)\n", r.Alpha, r.P50, r.P75, r.P90, r.Pairs)
+				}
+			}
+		}
+		if audit {
+			_, _ = a.Memory.LoadIndex(ctx)
+			var totMsgs, totGaps, totLost, totEps, totMissEmb, totDg, totNotes, totLore, totLoreConf, totLoreVague, totLoreFresh int
+			var covSum float64
+			covChs := 0
+			var topVecP50, topVecP75, topVecP90 float32
+			topVecEps := 0
+			topCentered := false
+			for _, ch := range targets {
+				rep, err := a.Memory.AuditChannelMemory(ctx, ch, sinceDays)
+				if err != nil {
+					continue
+				}
+				totMsgs += rep.MsgsRecent
+				totGaps += rep.GapCount
+				totLost += rep.GapLostMsgs
+				totEps += rep.EpisodesTotal
+				totMissEmb += rep.EpisodesMissingEmb
+				totDg += rep.DigestsTotal
+				totNotes += rep.NotesTotal
+				totLore += rep.LoreTotal
+				totLoreConf += rep.LoreConfirmed
+				totLoreVague += rep.LoreVague
+				totLoreFresh += rep.LoreFreshCandidates
+				if rep.MsgsRecent >= 50 {
+					covSum += rep.SeqCoveragePct
+					covChs++
+				}
+				if rep.EpisodesTotal > topVecEps && rep.VecP50 != 0 {
+					topVecEps = rep.EpisodesTotal
+					topVecP50, topVecP75, topVecP90, topCentered = rep.VecP50, rep.VecP75, rep.VecP90, rep.VecCentered
+				}
+			}
+			avgCov := 0.0
+			if covChs > 0 {
+				avgCov = covSum / float64(covChs)
+			}
+			fmt.Printf("[MEMORY AUDIT] channels=%d window=%dd msgs=%d avg_seq_cov=%.1f%% gaps(>=8)=%d lost_msgs=%d\n",
+				len(targets), sinceDays, totMsgs, avgCov, totGaps, totLost)
+			fmt.Printf("               episodes=%d missing_embed=%d digests=%d notes=%d vec(centered=%v p50=%.3f p75=%.3f p90=%.3f)\n",
+				totEps, totMissEmb, totDg, totNotes, topCentered, topVecP50, topVecP75, topVecP90)
+			fmt.Printf("               lore=%d confirmed(>=0.6)=%d fresh_cand(<14d)=%d vague=%d\n",
+				totLore, totLoreConf, totLoreFresh, totLoreVague)
+		}
 		return nil
 	})
 }
