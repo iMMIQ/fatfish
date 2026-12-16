@@ -452,9 +452,54 @@ func (s *Scheduler) runMaintenance(ctx context.Context, now time.Time) {
 	if n, err := s.store.PruneHistoricalData(ctx, now); err == nil && n > 0 {
 		s.log.Info("pruned historical telemetry/frames", "rows", n)
 	}
+	s.maintainProfiles(ctx, now)
 	s.backfillEmbeddings(ctx)
 	if err := s.store.Checkpoint(ctx, "TRUNCATE"); err != nil {
 		s.log.Warn("wal checkpoint failed", "err", err)
+	}
+}
+
+func (s *Scheduler) maintainProfiles(ctx context.Context, now time.Time) {
+	pm, ok := s.memHooks.(interface {
+		MaintainChannelProfiles(context.Context, model.ChannelID, string, int, time.Time, *time.Location) (int64, int, int, error)
+	})
+	if !ok {
+		return
+	}
+	role, maxPerChan := "distill", 8
+	canFast := s.hub != nil && !s.circuitOpen("fast")
+	if s.circuitOpen("distill") {
+		if canFast {
+			role, maxPerChan = "fast", 3
+		} else {
+			maxPerChan = 0 // Still run zero-LLM hygiene + behavioral tag refresh.
+		}
+	}
+	var totalPruned int64
+	var totalBehaviors, totalConsolidated int
+	loc := s.location()
+	for _, chID := range s.allowedChannels(ctx) {
+		if ctx.Err() != nil {
+			break
+		}
+		pr, beh, cons, err := pm.MaintainChannelProfiles(ctx, chID, role, maxPerChan, now, loc)
+		totalPruned += pr
+		totalBehaviors += beh
+		totalConsolidated += cons
+		if err != nil {
+			if errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
+				if role == "distill" && s.hub != nil && !s.circuitOpen("fast") {
+					role, maxPerChan = "fast", 3
+				} else {
+					maxPerChan = 0
+				}
+			} else {
+				s.log.Warn("profile maintenance consolidation failed", "channel", chID, "err", err)
+			}
+		}
+	}
+	if totalPruned > 0 || totalBehaviors > 0 || totalConsolidated > 0 {
+		s.log.Info("profile maintenance completed", "pruned", totalPruned, "behavior_tags", totalBehaviors, "consolidated", totalConsolidated, "role", role)
 	}
 }
 

@@ -175,10 +175,57 @@
     </table>
   </div>
   <div class="card">
-    <h3>L2 Member Profiles</h3>
+    <div class="bar">
+      <h3 style="margin:0;">L2 Member Profiles</h3>
+      <form hx-post="/api/memory/profile/prune" hx-target="#profile-prune-status" class="inline">
+        <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
+        <button class="secondary" type="submit">Prune &amp; Refresh Tags</button>
+      </form>
+      <div id="profile-prune-status"></div>
+    </div>
     <table>
-      <thead><tr><th>Member ID</th><th>Corroborated Facts</th><th>Separated Jokes</th></tr></thead>
-      <tbody>{{range .Profiles}}<tr><td>{{.MemberID}}</td><td>{{range .Facts}}<div>{{if .Tentative}}[tentative] {{end}}{{.Text}} ({{printf "%.2f" .Confidence}})</div>{{end}}</td><td class="muted">{{range .Jokes}}<div>{{.Text}}</div>{{end}}</td></tr>{{end}}</tbody>
+      <thead><tr><th>Member</th><th>Summary / Meta</th><th>Facts</th><th>Jokes &amp; Events</th><th>Actions</th></tr></thead>
+      <tbody>{{range .Profiles}}{{$mid := .MemberID}}<tr>
+        <td>
+          <strong>{{index $.MemberNames $mid}}</strong>
+          <div class="muted">{{$mid}}</div>
+          {{if .BehaviorTag}}<span class="badge">{{.BehaviorTag}}</span>{{end}}
+          {{if .BoundaryNote}}<div><span class="badge warn">{{.BoundaryNote}}</span></div>{{end}}
+        </td>
+        <td>
+          {{if .Summary}}<div><strong>{{.Summary}}</strong></div>{{end}}
+          {{if .StyleNote}}<div class="muted">风格: {{.StyleNote}}</div>{{end}}
+          {{if .RelationNote}}<div class="muted">关系: {{.RelationNote}}</div>{{end}}
+        </td>
+        <td>{{range .Facts}}<div>
+          {{if .Slot}}<span class="badge">{{.Slot}}</span> {{end}}{{if .Tentative}}[tentative] {{end}}{{.Text}} <span class="muted">({{printf "%.2f" .Confidence}})</span>
+          <form hx-post="/api/memory/profile/delete-fact" hx-swap="outerHTML" class="inline">
+            <input type="hidden" name="channel" value="{{$.SelectedChannel}}" /><input type="hidden" name="member_id" value="{{$mid}}" /><input type="hidden" name="text" value="{{.Text}}" />
+            <button class="secondary" type="submit" style="padding:1px 6px;font-size:11px;">×</button>
+          </form>
+        </div>{{end}}</td>
+        <td class="muted">
+          {{range .RecentEvents}}<div>[近期] {{.Text}}</div>{{end}}
+          {{range .Jokes}}<div>{{.Text}}{{if gt .Hits 1}} (x{{.Hits}}){{end}}
+            <form hx-post="/api/memory/profile/delete-joke" hx-swap="outerHTML" class="inline">
+              <input type="hidden" name="channel" value="{{$.SelectedChannel}}" /><input type="hidden" name="member_id" value="{{$mid}}" /><input type="hidden" name="text" value="{{.Text}}" />
+              <button class="secondary" type="submit" style="padding:1px 6px;font-size:11px;">×</button>
+            </form>
+          </div>{{end}}
+        </td>
+        <td>
+          <form hx-post="/api/memory/profile/consolidate" hx-swap="outerHTML" class="inline">
+            <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
+            <input type="hidden" name="member_id" value="{{$mid}}" />
+            <button class="secondary" type="submit">Consolidate</button>
+          </form>
+          {{if .BoundaryNote}}<form hx-post="/api/memory/profile/clear-boundary" hx-swap="outerHTML" class="inline">
+            <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
+            <input type="hidden" name="member_id" value="{{$mid}}" />
+            <button class="secondary" type="submit">Clear Quiet</button>
+          </form>{{end}}
+        </td>
+      </tr>{{end}}</tbody>
     </table>
   </div>
   {{end}}

@@ -61,6 +61,16 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 		`ALTER TABLE profiles ADD COLUMN style_note TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE profiles ADD COLUMN events_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE profiles ADD COLUMN relation_note TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE profiles ADD COLUMN summary TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE profiles ADD COLUMN style_history_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE profiles ADD COLUMN relation_history_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE profiles ADD COLUMN boundary_note TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE profiles ADD COLUMN dismiss_count INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE profiles ADD COLUMN last_dismissed_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE profiles ADD COLUMN quiet_until INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE profiles ADD COLUMN behavior_tag TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE profiles ADD COLUMN pending_obs INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE profiles ADD COLUMN last_consolidated_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE schedules ADD COLUMN market_days_only TEXT NOT NULL DEFAULT ''`,
 		`DROP INDEX IF EXISTS idx_messages_dedup`,
 		`ALTER TABLE travel_state ADD COLUMN weather_humidity INTEGER NOT NULL DEFAULT 0`,
@@ -137,7 +147,7 @@ const (
 	segmentSelect    = `SELECT id, channel_id, epoch, scope_hash, pinned_snapshot, summary_text, created_at, last_active_at, closed_at FROM segments`
 	episodeCols      = `id, channel_id, start_seq, end_seq, start_ts, end_ts, topic, summary, participants_json, notable_json, created_at`
 	episodeSelect    = `SELECT ` + episodeCols + ` FROM episodes`
-	profileSelect    = `SELECT channel_id, member_id, facts_json, jokes_json, events_json, style_note, relation_note, updated_at FROM profiles`
+	profileSelect    = `SELECT channel_id, member_id, summary, facts_json, jokes_json, events_json, style_note, style_history_json, relation_note, relation_history_json, boundary_note, dismiss_count, last_dismissed_at, quiet_until, behavior_tag, pending_obs, last_consolidated_at, updated_at FROM profiles`
 	stickerSelect    = `SELECT sticker_id, pack_id, sha256, rel_path, status, ocr_text, intent_text, content_text, intent_f16, content_f16, created_at FROM stickers`
 	scheduleSelect   = `SELECT id, channel_id, creator_id, kind, cron_expr, market_days_only, next_run_at, prompt, enabled, created_at FROM schedules`
 	priceAlertSelect = `SELECT id, channel_id, creator_id, symbol, display_name, market, condition, threshold, cooldown_min, last_triggered_at, prompt, enabled, created_at FROM price_alerts`
@@ -723,6 +733,13 @@ func (s *Store) GetEpisodesByIDs(ctx context.Context, ch model.ChannelID, ids []
 	return out, err
 }
 
+func mustJSONSlice[T any](s []T) string {
+	if len(s) == 0 {
+		return "[]"
+	}
+	return mustJSON(s)
+}
+
 func (s *Store) GetProfile(ctx context.Context, ch model.ChannelID, memberID string) (*model.MemberProfile, error) {
 	p, err := selectOnePtr[model.MemberProfile](ctx, s.readDB, profileSelect+` WHERE channel_id = ? AND member_id = ?`, string(ch), memberID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -731,11 +748,56 @@ func (s *Store) GetProfile(ctx context.Context, ch model.ChannelID, memberID str
 	return p, err
 }
 func (s *Store) SaveProfile(ctx context.Context, p *model.MemberProfile) error {
-	return s.exec(ctx, `INSERT INTO profiles (channel_id, member_id, facts_json, jokes_json, events_json, style_note, relation_note, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel_id, member_id) DO UPDATE SET facts_json = excluded.facts_json, jokes_json = excluded.jokes_json, events_json = excluded.events_json, style_note = excluded.style_note, relation_note = excluded.relation_note, updated_at = excluded.updated_at`,
-		string(p.ChannelID), p.MemberID, mustJSON(p.Facts), mustJSON(p.Jokes), mustJSON(p.RecentEvents), strings.TrimSpace(p.StyleNote), strings.TrimSpace(p.RelationNote), nowMs())
+	return s.exec(ctx, `INSERT INTO profiles (channel_id, member_id, summary, facts_json, jokes_json, events_json, style_note, style_history_json, relation_note, relation_history_json, boundary_note, dismiss_count, last_dismissed_at, quiet_until, behavior_tag, pending_obs, last_consolidated_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel_id, member_id) DO UPDATE SET summary = excluded.summary, facts_json = excluded.facts_json, jokes_json = excluded.jokes_json, events_json = excluded.events_json, style_note = excluded.style_note, style_history_json = excluded.style_history_json, relation_note = excluded.relation_note, relation_history_json = excluded.relation_history_json, boundary_note = excluded.boundary_note, dismiss_count = excluded.dismiss_count, last_dismissed_at = excluded.last_dismissed_at, quiet_until = excluded.quiet_until, behavior_tag = excluded.behavior_tag, pending_obs = excluded.pending_obs, last_consolidated_at = excluded.last_consolidated_at, updated_at = excluded.updated_at`,
+		string(p.ChannelID), p.MemberID, strings.TrimSpace(p.Summary),
+		mustJSONSlice(p.Facts), mustJSONSlice(p.Jokes), mustJSONSlice(p.RecentEvents),
+		strings.TrimSpace(p.StyleNote), mustJSONSlice(p.StyleHistory),
+		strings.TrimSpace(p.RelationNote), mustJSONSlice(p.RelationHistory),
+		strings.TrimSpace(p.BoundaryNote), p.DismissCount, p.LastDismissedAt, p.QuietUntil,
+		strings.TrimSpace(p.BehaviorTag), p.PendingObs, p.LastConsolidatedAt, nowMs())
 }
 func (s *Store) ListProfiles(ctx context.Context, ch model.ChannelID, limit int) ([]model.MemberProfile, error) {
 	return selectAll[model.MemberProfile](ctx, s.readDB, profileSelect+` WHERE channel_id = ? ORDER BY updated_at DESC LIMIT ?`, string(ch), defaultLimit(limit, 50))
+}
+func (s *Store) ListAllProfiles(ctx context.Context, ch model.ChannelID) ([]model.MemberProfile, error) {
+	return selectAll[model.MemberProfile](ctx, s.readDB, profileSelect+` WHERE channel_id = ? ORDER BY updated_at DESC`, string(ch))
+}
+func (s *Store) ListProfilesPendingConsolidation(ctx context.Context, ch model.ChannelID, minPending, limit int) ([]model.MemberProfile, error) {
+	return selectAll[model.MemberProfile](ctx, s.readDB, profileSelect+` WHERE channel_id = ? AND pending_obs >= ? ORDER BY pending_obs DESC, updated_at DESC LIMIT ?`, string(ch), max(minPending, 1), defaultLimit(limit, 10))
+}
+func (s *Store) DeleteProfile(ctx context.Context, ch model.ChannelID, memberID string) error {
+	return s.exec(ctx, `DELETE FROM profiles WHERE channel_id = ? AND member_id = ?`, string(ch), memberID)
+}
+func (s *Store) DeleteProfilesByIDs(ctx context.Context, ch model.ChannelID, memberIDs []string) (int64, error) {
+	if len(memberIDs) == 0 {
+		return 0, nil
+	}
+	q, args, err := sqlx.In(`DELETE FROM profiles WHERE channel_id = ? AND member_id IN (?)`, string(ch), memberIDs)
+	if err != nil {
+		return 0, err
+	}
+	return execRowsAffected(ctx, s.writeDB, q, args...)
+}
+func (s *Store) ListChannelMemberAliases(ctx context.Context, ch model.ChannelID) (map[string][]string, error) {
+	type row struct {
+		MemberID string `db:"member_id"`
+		Alias    string `db:"alias"`
+	}
+	out := make(map[string][]string)
+	_, err := streamRows(ctx, s.readDB, func(r row) bool {
+		if a := strings.TrimSpace(r.Alias); a != "" {
+			out[r.MemberID] = append(out[r.MemberID], a)
+		}
+		return true
+	}, `SELECT member_id, alias FROM member_aliases WHERE channel_id = ? ORDER BY last_seen DESC`, string(ch))
+	return out, err
+}
+func (s *Store) ListEpisodesForMember(ctx context.Context, ch model.ChannelID, memberID string, limit int) ([]model.Episode, error) {
+	if strings.TrimSpace(memberID) == "" {
+		return nil, nil
+	}
+	pat := `%"id":"` + strings.TrimSpace(memberID) + `"%`
+	return selectAll[model.Episode](ctx, s.readDB, episodeSelect+` WHERE channel_id = ? AND participants_json LIKE ? ORDER BY end_ts DESC LIMIT ?`, string(ch), pat, defaultLimit(limit, 8))
 }
 
 func (s *Store) GetProfilesByIDs(ctx context.Context, ch model.ChannelID, memberIDs []string) ([]model.MemberProfile, error) {
@@ -913,6 +975,66 @@ func (s *Store) MemberBotInteractionCounts(ctx context.Context, ch model.Channel
 		return make(map[string]int), nil
 	}
 	return queryMap[string, int](ctx, s.readDB, `SELECT json_extract(plan_json, '$.trigger_user_id') AS k, COUNT(*) AS v FROM deliveries WHERE channel_id = ? AND status = 'sent' AND created_at >= ? AND json_extract(plan_json, '$.trigger_user_id') IN (?) GROUP BY k`, string(ch), since.UnixMilli(), memberIDs)
+}
+
+// MemberBehavioralStats computes zero-LLM deterministic 30-day behavioral metrics per channel member.
+func (s *Store) MemberBehavioralStats(ctx context.Context, ch model.ChannelID, since time.Time, loc *time.Location) (map[string]model.MemberBehaviorStats, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
+	_, tzOff := time.Now().In(loc).Zone()
+	type msgRow struct {
+		SenderID  string `db:"sender_id"`
+		Total     int    `db:"total"`
+		LateNight int    `db:"late_night"`
+		Daytime   int    `db:"daytime"`
+		LongCnt   int    `db:"long_cnt"`
+		QuestCnt  int    `db:"quest_cnt"`
+		LastTS    int64  `db:"last_ts"`
+	}
+	out := make(map[string]model.MemberBehaviorStats)
+	_, err := streamRows(ctx, s.readDB, func(r msgRow) bool {
+		if r.SenderID == "" {
+			return true
+		}
+		out[r.SenderID] = model.MemberBehaviorStats{
+			MemberID:      r.SenderID,
+			MsgCount30d:   r.Total,
+			LateNightMsgs: r.LateNight,
+			DaytimeMsgs:   r.Daytime,
+			LongMsgs:      r.LongCnt,
+			QuestionMsgs:  r.QuestCnt,
+			LastSeenAt:    time.UnixMilli(r.LastTS),
+		}
+		return true
+	}, `SELECT sender_id,
+		COUNT(*) AS total,
+		SUM(CASE WHEN CAST(strftime('%H', (created_at/1000) + ?, 'unixepoch') AS INTEGER) BETWEEN 0 AND 5 THEN 1 ELSE 0 END) AS late_night,
+		SUM(CASE WHEN CAST(strftime('%H', (created_at/1000) + ?, 'unixepoch') AS INTEGER) BETWEEN 8 AND 19 THEN 1 ELSE 0 END) AS daytime,
+		SUM(CASE WHEN LENGTH(plain_text) >= 45 THEN 1 ELSE 0 END) AS long_cnt,
+		SUM(CASE WHEN plain_text LIKE '%?%' OR plain_text LIKE '%？%' OR plain_text LIKE '%推荐%' OR plain_text LIKE '%怎么%' OR plain_text LIKE '%请问%' THEN 1 ELSE 0 END) AS quest_cnt,
+		MAX(created_at) AS last_ts
+		FROM messages WHERE channel_id = ? AND from_bot = 0 AND created_at >= ? GROUP BY sender_id`, tzOff, tzOff, string(ch), since.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	if botMap, berr := queryMap[string, int](ctx, s.readDB, `SELECT json_extract(plan_json, '$.trigger_user_id') AS k, COUNT(*) AS v FROM deliveries WHERE channel_id = ? AND status = 'sent' AND created_at >= ? GROUP BY k`, string(ch), since.UnixMilli()); berr == nil {
+		for id, cnt := range botMap {
+			if st, ok := out[id]; ok {
+				st.BotTurns30d = cnt
+				out[id] = st
+			}
+		}
+	}
+	if aliasMap, aerr := queryMap[string, int](ctx, s.readDB, `SELECT member_id AS k, COUNT(*) AS v FROM member_aliases WHERE channel_id = ? GROUP BY member_id`, string(ch)); aerr == nil {
+		for id, cnt := range aliasMap {
+			if st, ok := out[id]; ok {
+				st.AliasCount = cnt
+				out[id] = st
+			}
+		}
+	}
+	return out, nil
 }
 
 // --- Schedules, Price Alerts & Daily Digests ---

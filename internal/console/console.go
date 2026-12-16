@@ -19,6 +19,7 @@ import (
 
 	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/infer"
+	"github.com/iMMIQ/fatfish/internal/memory"
 	"github.com/iMMIQ/fatfish/internal/model"
 	"github.com/iMMIQ/fatfish/internal/policy"
 	"github.com/iMMIQ/fatfish/internal/room"
@@ -38,6 +39,7 @@ type (
 		Store         *store.Store
 		Hub           *infer.Hub
 		Rooms         *room.Manager
+		Memory        *memory.Service
 		Registry      *tool.Registry
 		Stickers      *sticker.Engine
 		Travel        *travel.Service
@@ -168,6 +170,46 @@ func (s *Server) routes() http.Handler {
 	p.HandleFunc("POST /api/memory/note/delete", require(d.Store != nil, "store", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = d.Store.DeleteNote(r.Context(), model.ChannelID(formTrim(r, "channel")), formTrim(r, "key"))
 		_, _ = w.Write([]byte(`<span class="muted">deleted</span>`))
+	}))
+	p.HandleFunc("POST /api/memory/profile/delete-fact", require(d.Memory != nil, "memory", func(w http.ResponseWriter, r *http.Request) {
+		ch, mid, txt := model.ChannelID(formTrim(r, "channel")), formTrim(r, "member_id"), formTrim(r, "text")
+		if _, err := d.Memory.DeleteProfileFact(r.Context(), ch, mid, txt); err != nil {
+			writeBadge(w, http.StatusInternalServerError, "err", err.Error())
+			return
+		}
+		_, _ = w.Write([]byte(`<span class="muted">removed</span>`))
+	}))
+	p.HandleFunc("POST /api/memory/profile/delete-joke", require(d.Memory != nil, "memory", func(w http.ResponseWriter, r *http.Request) {
+		ch, mid, txt := model.ChannelID(formTrim(r, "channel")), formTrim(r, "member_id"), formTrim(r, "text")
+		if _, err := d.Memory.DeleteProfileJoke(r.Context(), ch, mid, txt); err != nil {
+			writeBadge(w, http.StatusInternalServerError, "err", err.Error())
+			return
+		}
+		_, _ = w.Write([]byte(`<span class="muted">removed</span>`))
+	}))
+	p.HandleFunc("POST /api/memory/profile/clear-boundary", badgeAction(d.Memory != nil, "memory", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+		err := d.Memory.ClearMemberBoundary(r.Context(), model.ChannelID(formTrim(r, "channel")), formTrim(r, "member_id"))
+		return "Boundary cleared", err
+	}))
+	p.HandleFunc("POST /api/memory/profile/consolidate", badgeAction(d.Memory != nil, "memory", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+		p, err := d.Memory.ConsolidateProfile(r.Context(), model.ChannelID(formTrim(r, "channel")), formTrim(r, "member_id"), "distill", false)
+		if err != nil {
+			return "", err
+		}
+		if p == nil {
+			return "Skipped", nil
+		}
+		return fmt.Sprintf("Consolidated (%d facts) — refresh to view", len(p.Facts)), nil
+	}))
+	p.HandleFunc("POST /api/memory/profile/prune", badgeAction(d.Memory != nil, "memory", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+		ch := model.ChannelID(formTrim(r, "channel"))
+		rep, err := d.Memory.PruneDirtyProfiles(r.Context(), ch)
+		if err != nil {
+			return "", err
+		}
+		beh, _ := d.Memory.RefreshChannelBehaviorTags(r.Context(), ch, time.Now(), time.Local)
+		return fmt.Sprintf("Pruned %d orphan/bot rows, %d facts, %d jokes; refreshed %d behavior tags — refresh to view",
+			rep.DeletedProfiles, rep.PrunedFacts, rep.PrunedJokes, beh), nil
 	}))
 	p.HandleFunc("GET /stickers", func(w http.ResponseWriter, r *http.Request) {
 		var review []model.Sticker
@@ -354,7 +396,8 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 		ch := model.ChannelID(selected)
 		data["Notes"], _ = s.deps.Store.ListNotes(ctx, ch, false)
 		data["Episodes"], _, _ = s.deps.Store.ListEpisodes(ctx, ch, 30)
-		data["Profiles"], _ = s.deps.Store.ListProfiles(ctx, ch, 30)
+		data["Profiles"], _ = s.deps.Store.ListProfiles(ctx, ch, 50)
+		data["MemberNames"], _ = s.deps.Store.GetMemberNames(ctx, ch)
 		data["Lore"], _ = s.deps.Store.ListLore(ctx, ch, 50)
 	}
 	s.render(w, "memory", data)

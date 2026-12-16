@@ -340,12 +340,16 @@ type EpisodeParticipant struct {
 	Role     string `json:"role_in_topic"`
 }
 
-// ProfileFact is an corroborated biographical or preference fact scoped to (channel_id, member_id).
+// ProfileFact is a corroborated biographical or preference fact scoped to (channel_id, member_id).
+// Slot restricts facts to useful, socially appropriate categories:
+// "base" | "occupation" | "expertise" | "interest" | "gear" | "preference".
 type ProfileFact struct {
+	Slot             string  `json:"slot,omitempty"`
 	Text             string  `json:"text"`
 	Confidence       float64 `json:"confidence"`
 	EvidenceEpisodes []int64 `json:"evidence_episodes"`
 	Tentative        bool    `json:"tentative,omitempty"`
+	Serious          bool    `json:"serious,omitempty"`
 	UpdatedAt        int64   `json:"updated_at"`
 }
 
@@ -353,6 +357,7 @@ type ProfileFact struct {
 type ProfileJoke struct {
 	Text      string `json:"text"`
 	EpisodeID int64  `json:"episode_id,omitempty"`
+	Hits      int    `json:"hits,omitempty"`
 	UpdatedAt int64  `json:"updated_at"`
 }
 
@@ -364,16 +369,41 @@ type ProfileEvent struct {
 	ExpiresAt int64  `json:"expires_at"`
 }
 
-// MemberProfile holds channel-scoped L2 facts, jokes, recent events, style, and bot-relation note.
+// MemberProfile holds channel-scoped L2 facts, jokes, recent events, synthesized bio summary,
+// stable style/relation notes, explicit boundary guardrails, and behavioral tags.
 type MemberProfile struct {
-	ChannelID    ChannelID      `json:"channel_id"`
-	MemberID     string         `json:"member_id"`
-	Facts        []ProfileFact  `json:"facts" db:"facts_json"`
-	Jokes        []ProfileJoke  `json:"jokes" db:"jokes_json"`
-	RecentEvents []ProfileEvent `json:"recent_events" db:"events_json"`
-	StyleNote    string         `json:"style_note,omitempty"`
-	RelationNote string         `json:"relation_note,omitempty" db:"relation_note"`
-	UpdatedAt    time.Time      `json:"updated_at"`
+	ChannelID          ChannelID      `json:"channel_id"`
+	MemberID           string         `json:"member_id"`
+	Summary            string         `json:"summary,omitempty" db:"summary"`
+	Facts              []ProfileFact  `json:"facts" db:"facts_json"`
+	Jokes              []ProfileJoke  `json:"jokes" db:"jokes_json"`
+	RecentEvents       []ProfileEvent `json:"recent_events" db:"events_json"`
+	StyleNote          string         `json:"style_note,omitempty" db:"style_note"`
+	StyleHistory       []string       `json:"style_history,omitempty" db:"style_history_json"`
+	RelationNote       string         `json:"relation_note,omitempty" db:"relation_note"`
+	RelationHistory    []string       `json:"relation_history,omitempty" db:"relation_history_json"`
+	BoundaryNote       string         `json:"boundary_note,omitempty" db:"boundary_note"`
+	DismissCount       int            `json:"dismiss_count,omitempty" db:"dismiss_count"`
+	LastDismissedAt    int64          `json:"last_dismissed_at,omitempty" db:"last_dismissed_at"`
+	QuietUntil         int64          `json:"quiet_until,omitempty" db:"quiet_until"`
+	BehaviorTag        string         `json:"behavior_tag,omitempty" db:"behavior_tag"`
+	PendingObs         int            `json:"pending_obs,omitempty" db:"pending_obs"`
+	LastConsolidatedAt int64          `json:"last_consolidated_at,omitempty" db:"last_consolidated_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
+}
+
+// MemberBehaviorStats holds zero-LLM SQL activity metrics used to derive deterministic behavior tags.
+type MemberBehaviorStats struct {
+	MemberID       string
+	MsgCount30d    int
+	LateNightMsgs  int
+	DaytimeMsgs    int
+	LongMsgs       int
+	QuestionMsgs   int
+	BotTurns30d    int
+	LastSeenAt     time.Time
+	PrevGapDays    int
+	AliasCount     int
 }
 
 // LoreEntry represents channel-specific slang, memes, or recurring references.

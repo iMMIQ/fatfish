@@ -37,6 +37,8 @@ func main() {
 		err = cmdIngest(args)
 	case "distill":
 		err = cmdDistill(args)
+	case "profiles":
+		err = cmdProfiles(args)
 	case "reindex":
 		err = cmdReindex(args)
 	case "eval":
@@ -65,6 +67,7 @@ Usage:
   fatfish check   -c fatfish.yaml
   fatfish ingest  -c fatfish.yaml [--messages history.jsonl] [--stickers ./dir --pack default]
   fatfish distill     -c fatfish.yaml [--channel <id>] [--limit 20] [--concurrency 2]
+  fatfish profiles    -c fatfish.yaml [--channel <id>] [--audit] [--prune] [--consolidate] [--force] [--dry-run] [--limit 20]
   fatfish reindex     -c fatfish.yaml [--eval queries.yaml] [--enrich] [--tag]
   fatfish eval        -c fatfish.yaml --suite configs/eval.example.yaml [--live] [--judge]
   fatfish healthcheck [-url http://127.0.0.1:6185/healthz] [-timeout 3s]`)
@@ -157,6 +160,150 @@ func cmdDistill(args []string) error {
 			total += n
 		}
 		fmt.Printf("Total distilled episodes: %d\n", total)
+		return nil
+	})
+}
+
+func cmdProfiles(args []string) error {
+	var channel, role string
+	var audit, prune, consolidate, force, dryRun bool
+	var limit, concurrency, minPending int
+	return withApp("profiles", args, false, func(fs *flag.FlagSet) {
+		fs.StringVar(&channel, "channel", "", "optional canonical channel_id (defaults to all allowed channels)")
+		fs.BoolVar(&audit, "audit", false, "print quantitative profile health metrics")
+		fs.BoolVar(&prune, "prune", false, "prune orphan/bot profiles, dirty/stale facts & jokes, and refresh behavioral tags")
+		fs.BoolVar(&consolidate, "consolidate", false, "run LLM Sleep Consolidation on member profiles")
+		fs.BoolVar(&force, "force", false, "consolidate all rich profiles regardless of pending_obs threshold")
+		fs.BoolVar(&dryRun, "dry-run", false, "preview consolidation before/after without writing to DB")
+		fs.IntVar(&limit, "limit", 0, "max profiles to consolidate per channel (0 = unlimited when --force, else 10)")
+		fs.IntVar(&minPending, "min-pending", 4, "minimum pending_obs for incremental consolidation")
+		fs.IntVar(&concurrency, "concurrency", 1, "LLM consolidation worker concurrency")
+		fs.StringVar(&role, "role", "distill", "model role (distill|fast|primary)")
+	}, func(a *app.App, ctx context.Context) error {
+		if !audit && !prune && !consolidate {
+			audit = true
+		}
+		var targets []model.ChannelID
+		if channel != "" {
+			targets = []model.ChannelID{model.ChannelID(channel)}
+		} else {
+			chs, err := a.Store.ListChannels(ctx)
+			if err != nil {
+				return err
+			}
+			for _, c := range chs {
+				if a.Policy.ChannelAllowed(c.ChannelID) {
+					targets = append(targets, c.ChannelID)
+				}
+			}
+		}
+		loc := a.Config.Get().Location()
+		now := time.Now()
+		if prune {
+			var delRows int64
+			var prFacts, prJokes, prEvs, merged, behs int
+			for _, ch := range targets {
+				rep, err := a.Memory.PruneDirtyProfiles(ctx, ch)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "channel %s prune error: %v\n", ch, err)
+					continue
+				}
+				b, _ := a.Memory.RefreshChannelBehaviorTags(ctx, ch, now, loc)
+				delRows += rep.DeletedProfiles
+				prFacts += rep.PrunedFacts
+				prJokes += rep.PrunedJokes
+				prEvs += rep.PrunedEvents
+				merged += rep.MergedDuplicates
+				behs += b
+			}
+			fmt.Printf("[OK] Pruned profiles across %d channel(s): deleted_rows=%d pruned_facts=%d merged_dups=%d pruned_jokes=%d pruned_events=%d refreshed_behavior_tags=%d\n",
+				len(targets), delRows, prFacts, merged, prJokes, prEvs, behs)
+		}
+		if consolidate {
+			totalDone := 0
+			for _, ch := range targets {
+				if dryRun {
+					profs, err := a.Store.ListAllProfiles(ctx, ch)
+					if err != nil {
+						continue
+					}
+					names, _ := a.Store.GetMemberNames(ctx, ch)
+					shown := 0
+					capN := limit
+					if capN <= 0 {
+						capN = 5
+					}
+					for _, p := range profs {
+						if shown >= capN {
+							break
+						}
+						if len(p.Facts) < 3 {
+							continue
+						}
+						after, err := a.Memory.ConsolidateProfile(ctx, ch, p.MemberID, role, true)
+						if err != nil || after == nil {
+							fmt.Fprintf(os.Stderr, "dry-run %s/%s err=%v\n", ch, p.MemberID, err)
+							continue
+						}
+						fmt.Printf("\n=== DRY-RUN %s (%s) ===\nBEFORE: %s\nAFTER : %s\n",
+							names[p.MemberID], p.MemberID, memory.FormatMemberCard(p, names[p.MemberID]), memory.FormatMemberCard(*after, names[p.MemberID]))
+						shown++
+						totalDone++
+					}
+					continue
+				}
+				n, err := a.Memory.ConsolidateChannelProfiles(ctx, memory.ConsolidateOptions{
+					ChannelID:     ch,
+					MinPendingObs: minPending,
+					MaxProfiles:   limit,
+					Concurrency:   concurrency,
+					Role:          role,
+					ForceAll:      force,
+				})
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "channel %s consolidate error: %v\n", ch, err)
+					continue
+				}
+				if n > 0 {
+					fmt.Printf("Consolidated channel %s: %d profile(s)\n", ch, n)
+				}
+				totalDone += n
+			}
+			fmt.Printf("[OK] Total consolidated profiles: %d (dry_run=%v)\n", totalDone, dryRun)
+		}
+		if audit {
+			var tot memory.ProfileAuditReport
+			for _, ch := range targets {
+				rep, err := a.Memory.AuditChannelProfiles(ctx, ch)
+				if err != nil {
+					continue
+				}
+				tot.TotalProfiles += rep.TotalProfiles
+				tot.OrphanProfiles += rep.OrphanProfiles
+				tot.BotProfiles += rep.BotProfiles
+				tot.WithConfirmed += rep.WithConfirmed
+				tot.WithSummary += rep.WithSummary
+				tot.WithBoundary += rep.WithBoundary
+				tot.WithBehaviorTag += rep.WithBehaviorTag
+				tot.ConfirmedFacts += rep.ConfirmedFacts
+				tot.TentativeFacts += rep.TentativeFacts
+				tot.StaleOrDirtyFacts += rep.StaleOrDirtyFacts
+				tot.DirtyJokes += rep.DirtyJokes
+				tot.ExpiredEvents += rep.ExpiredEvents
+			}
+			confCov := 0.0
+			if tot.TotalProfiles > 0 {
+				confCov = float64(tot.WithConfirmed) * 100 / float64(tot.TotalProfiles)
+			}
+			convRate := 0.0
+			if tot.ConfirmedFacts+tot.TentativeFacts > 0 {
+				convRate = float64(tot.ConfirmedFacts) * 100 / float64(tot.ConfirmedFacts+tot.TentativeFacts)
+			}
+			fmt.Printf("[AUDIT] channels=%d profiles=%d orphan=%d bot=%d with_confirmed=%d (%.1f%%) with_summary=%d with_boundary=%d with_behavior=%d\n",
+				len(targets), tot.TotalProfiles, tot.OrphanProfiles, tot.BotProfiles, tot.WithConfirmed, confCov, tot.WithSummary, tot.WithBoundary, tot.WithBehaviorTag)
+			fmt.Printf("        confirmed_facts=%d tentative_facts=%d conv_ratio=%.1f%% stale_or_dirty_facts=%d dirty_jokes=%d expired_events=%d\n",
+				tot.ConfirmedFacts, tot.TentativeFacts, convRate, tot.StaleOrDirtyFacts, tot.DirtyJokes, tot.ExpiredEvents)
+		}
 		return nil
 	})
 }

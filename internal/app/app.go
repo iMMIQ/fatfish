@@ -136,6 +136,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	regErrs := []error{
 		tool.Register[tool.RecallArgs](a.Registry, tool.NewRecallTool(a.Memory)),
 		tool.Register[tool.NoteArgs](a.Registry, tool.NewNoteTool(a.Store)),
+		tool.Register[tool.ProfileArgs](a.Registry, tool.NewProfileTool(a.Memory, a.Store)),
 		tool.Register[tool.WebSearchArgs](a.Registry, webSearchTool),
 		tool.Register[tool.ReadSourceArgs](a.Registry, readSourceTool),
 		tool.Register[tool.InspectVideoArgs](a.Registry, inspectVideoTool),
@@ -203,7 +204,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	if cfg.Console.Enabled {
 		if a.Console, err = console.NewServer(console.Dependencies{
 			Listen: cfg.Console.Listen, Token: tok, Config: a.Config, Store: a.Store,
-			Hub: a.Hub, Rooms: a.Rooms, Registry: a.Registry, Stickers: a.Stickers,
+			Hub: a.Hub, Rooms: a.Rooms, Memory: a.Memory, Registry: a.Registry, Stickers: a.Stickers,
 			Travel: a.Travel, Logs: a.Logs,
 		}); err != nil {
 			return nil, err

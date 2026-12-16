@@ -318,6 +318,7 @@ type Room struct {
 	loreLoadedAt                                                      time.Time
 	seenInSegment                                                     map[string]bool
 	memberCache                                                       map[string]memberCacheItem
+	quietCache                                                        map[string]quietCacheEntry
 	inflightPerc                                                      map[int64]*inflightPerception
 	plusOneUsers                                                      map[string]struct{}
 	pendingMsgs                                                       []model.Message
@@ -337,6 +338,10 @@ type (
 	memberCacheItem struct {
 		displayName, role string
 		updatedAt         time.Time
+	}
+	quietCacheEntry struct {
+		quiet     bool
+		checkedAt time.Time
 	}
 	parsedLink struct {
 		res   *parser.Result
@@ -1170,12 +1175,21 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		}
 		if r.mgr.Memory != nil && isHumanID(msg.SenderID) {
 			uid := msg.SenderID
+			if r.quietCache == nil {
+				r.quietCache = make(map[string]quietCacheEntry)
+			}
+			r.quietCache[uid] = quietCacheEntry{quiet: true, checkedAt: now}
 			r.goTimeout(3*time.Second, func(c context.Context) { _ = r.mgr.Memory.RecordMemberDismissal(c, r.ch, uid) })
 		}
 	}
 
+	memberQuiet := isGroup && !dismissedBot && r.isMemberQuiet(ctx, msg.SenderID, now)
+	if memberQuiet {
+		pokeBystander = false
+	}
+
 	plusOneBreakTriggered, backoffActive := false, !r.proactiveBackoffUntil.IsZero() && now.Before(r.proactiveBackoffUntil)
-	if isGroup && !mentionOnly && !dismissedBot && !backoffActive && pol.PlusOne.Enabled && !msg.MentionedBot && !msg.RepliedToBot && !pokedForPolicy {
+	if isGroup && !mentionOnly && !dismissedBot && !memberQuiet && !backoffActive && pol.PlusOne.Enabled && !msg.MentionedBot && !msg.RepliedToBot && !pokedForPolicy {
 		switch r.tryPlusOne(ctx, msg, cfg) {
 		case plusOneEcho:
 			r.maybeLaunchPerception(msg, cfg, hasLinkCandidate, false, false, r.msgCount.Load())
@@ -1197,16 +1211,16 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		threadMax, threadWindowSec = max(threadMax, pol.Advisory.ThreadMaxTurns), max(threadWindowSec, pol.Advisory.ThreadContinuationSec)
 	}
 	sameActiveThread := r.threadUserID == msg.SenderID && !mentionedOther && !repliedToOther && sinceRecent(r.threadLastAt, now, intSec(threadWindowSec))
-	inThread := !mentionOnly && !dismissedBot && !isPokeOnly && sameActiveThread && r.threadTurns < threadMax && !sinceRecent(r.threadLastAt, now, secDur(pol.ThreadMinIntervalSec))
-	cooldownOK := !backoffActive && !sinceRecent(r.lastProactive, now, intSec(r.mgr.Policy.ProactiveCooldownSec(r.ch)))
+	inThread := !mentionOnly && !dismissedBot && !memberQuiet && !isPokeOnly && sameActiveThread && r.threadTurns < threadMax && !sinceRecent(r.threadLastAt, now, secDur(pol.ThreadMinIntervalSec))
+	cooldownOK := !backoffActive && !memberQuiet && !sinceRecent(r.lastProactive, now, intSec(r.mgr.Policy.ProactiveCooldownSec(r.ch)))
 	hasImage := hasPartKind(msg.Parts, model.PartImage)
-	hitLore := isGroup && !mentionOnly && !dismissedBot && r.matchChannelLore(ctx, textOnly, now)
-	hitTravelCity := isGroup && !mentionOnly && !dismissedBot && r.mgr.Travel != nil && matchAnyKeyword(textOnly, r.mgr.Travel.CurrentCityKeywords())
+	hitLore := isGroup && !mentionOnly && !dismissedBot && !memberQuiet && r.matchChannelLore(ctx, textOnly, now)
+	hitTravelCity := isGroup && !mentionOnly && !dismissedBot && !memberQuiet && r.mgr.Travel != nil && matchAnyKeyword(textOnly, r.mgr.Travel.CurrentCityKeywords())
 	recentBotSec := 99999.0
 	if !r.lastBotReplyAt.IsZero() {
 		recentBotSec = now.Sub(r.lastBotReplyAt).Seconds()
 	}
-	bystanderFollowup := isGroup && !mentionOnly && !dismissedBot && !isPokeOnly && !sameActiveThread &&
+	bystanderFollowup := isGroup && !mentionOnly && !dismissedBot && !memberQuiet && !isPokeOnly && !sameActiveThread &&
 		!mentionedOther && !repliedToOther && !msg.MentionedBot && !msg.RepliedToBot &&
 		recentBotSec >= 2.0 && recentBotSec <= 35.0 && len([]rune(plain)) >= 2 && len([]rune(plain)) <= 45 && !isDismissalPhrase(plain)
 
@@ -2312,7 +2326,9 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	if r.mgr.Registry != nil {
 		toolsHash = r.mgr.Registry.Hash()
 	}
-	activeMembers := uniqueSenders(batch)
+	trigMsgs := append(slices.Clone(trig.extraTriggers), trig.msg)
+	referencedTargets := r.referencedHumanIDs(ctx, trigMsgs, 2)
+	activeMembers := prioritizedMembers(trigMsgs, referencedTargets, batch)
 	seg, closedSeg, err := r.mgr.Frames.EnsureActiveSegmentWithClose(
 		ctx, r.ch, startEpoch, frame.ScopeHash(cfg.PersonaHash, toolsHash, cfg.Models.Primary.Model),
 		func(sctx context.Context) (frame.SnapshotInput, error) {
@@ -2332,8 +2348,11 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	outcome.segID = seg.ID
 	var newMemberDelta []string
 	if seg.ID != lastSegID {
-		seenInSegment, recentTailEmojis = make(map[string]bool, len(activeMembers)), nil
-		for _, id := range activeMembers {
+		// Only mark members whose cards actually survived snapshot budget truncation as seen,
+		// so truncated members are cleanly injected via MemberCardDelta when they speak later.
+		included := extractSnapshotMemberIDs(seg.PinnedSnapshot)
+		seenInSegment, recentTailEmojis = make(map[string]bool, len(included)), nil
+		for _, id := range included {
 			seenInSegment[id] = true
 		}
 	} else {
@@ -2342,6 +2361,21 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 				seenInSegment[m.SenderID] = true
 				if r.mgr.Memory != nil {
 					if delta := r.mgr.Memory.MemberCardDelta(ctx, r.ch, m.SenderID, m.SenderName); delta != "" {
+						newMemberDelta = append(newMemberDelta, delta)
+					}
+				}
+			}
+		}
+		// Also inject profiles for mentioned or replied-to humans (up to 2) not yet seen in this segment.
+		for _, tid := range referencedTargets {
+			if !seenInSegment[tid] {
+				seenInSegment[tid] = true
+				if r.mgr.Memory != nil {
+					var tName string
+					if r.mgr.Store != nil {
+						tName, _ = r.mgr.Store.GetMemberName(ctx, r.ch, tid)
+					}
+					if delta := r.mgr.Memory.MemberCardDelta(ctx, r.ch, tid, tName); delta != "" {
 						newMemberDelta = append(newMemberDelta, delta)
 					}
 				}
@@ -3247,6 +3281,112 @@ func uniqueSenders(msgs []model.Message) []string {
 		}
 	}
 	return out
+}
+
+func prioritizedMembers(trigMsgs []model.Message, referencedIDs []string, batch []model.Message) []string {
+	var out []string
+	add := func(id string) {
+		if isHumanID(id) && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	// 1. Trigger sender(s) first (newest trigger first).
+	for i := len(trigMsgs) - 1; i >= 0; i-- {
+		m := trigMsgs[i]
+		if !m.FromBot && m.SenderRole != "ignored_bot" {
+			add(m.SenderID)
+		}
+	}
+	// 2. Mentioned / replied-to human targets.
+	for _, id := range referencedIDs {
+		add(id)
+	}
+	// 3. Remaining batch speakers in reverse chronological order (most recent first).
+	for i := len(batch) - 1; i >= 0; i-- {
+		m := batch[i]
+		if !m.FromBot && m.SenderRole != "ignored_bot" {
+			add(m.SenderID)
+		}
+	}
+	return out
+}
+
+func (r *Room) referencedHumanIDs(ctx context.Context, msgs []model.Message, limit int) []string {
+	selfID := r.selfID()
+	var out []string
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || id == selfID || !isHumanID(id) || (r.mgr.Policy != nil && r.mgr.Policy.IsIgnoredBot(id)) || slices.Contains(out, id) {
+			return
+		}
+		out = append(out, id)
+	}
+	for i := len(msgs) - 1; i >= 0 && len(out) < limit; i-- {
+		m := msgs[i]
+		for _, p := range m.Parts {
+			if p.Kind == model.PartMention && p.TargetID != "" {
+				add(p.TargetID)
+				if len(out) >= limit {
+					return out
+				}
+			}
+		}
+		if m.ReplyToMsgID != "" && !m.RepliedToBot && r.mgr.Store != nil {
+			if ref, err := r.mgr.Store.GetMessageByPlatformID(ctx, r.ch, m.ReplyToMsgID); err == nil && ref != nil && !ref.FromBot {
+				add(ref.SenderID)
+			}
+		}
+	}
+	return out
+}
+
+func extractSnapshotMemberIDs(pinnedSnapshot string) []string {
+	idx := strings.Index(pinnedSnapshot, "[Active Members]")
+	if idx < 0 {
+		return nil
+	}
+	sec := pinnedSnapshot[idx:]
+	if end := strings.Index(sec, "\n\n["); end > 0 {
+		sec = sec[:end]
+	}
+	var out []string
+	for _, line := range strings.Split(sec, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "- ") {
+			continue
+		}
+		head, _, ok := strings.Cut(strings.TrimPrefix(line, "- "), ":")
+		if !ok {
+			continue
+		}
+		head = strings.TrimSpace(head)
+		id := head
+		if l, r := strings.LastIndex(head, "("), strings.LastIndex(head, ")"); l >= 0 && r > l {
+			id = strings.TrimSpace(head[l+1 : r])
+		}
+		if id != "" && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (r *Room) isMemberQuiet(ctx context.Context, memberID string, now time.Time) bool {
+	if r.mgr.Memory == nil || !isHumanID(memberID) {
+		return false
+	}
+	if entry, ok := r.quietCache[memberID]; ok && now.Sub(entry.checkedAt) < 5*time.Minute {
+		return entry.quiet
+	}
+	quiet := r.mgr.Memory.IsMemberQuiet(ctx, r.ch, memberID, now)
+	if r.quietCache == nil {
+		r.quietCache = make(map[string]quietCacheEntry)
+	}
+	if len(r.quietCache) > 256 {
+		maps.DeleteFunc(r.quietCache, func(_ string, v quietCacheEntry) bool { return now.Sub(v.checkedAt) >= 5*time.Minute })
+	}
+	r.quietCache[memberID] = quietCacheEntry{quiet: quiet, checkedAt: now}
+	return quiet
 }
 
 func summarizeNonTextParts(parts []model.Part) string {

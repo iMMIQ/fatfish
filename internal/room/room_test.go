@@ -1968,6 +1968,23 @@ policy:
 	if d := presenceExtraDelay(false, false, 0.8, true, false); d != 0 {
 		t.Fatalf("expected zero extra delay in private chat, got %v", d)
 	}
+
+	// 5. Priority member ordering & snapshot-included member extraction prevent truncated trigger senders from vanishing.
+	trigM := model.Message{SenderID: "30009", SenderName: "张三"}
+	batchM := []model.Message{
+		{SenderID: "30001", SenderName: "AAA"},
+		{SenderID: "30002", SenderName: "BBB"},
+		trigM,
+	}
+	ordered := prioritizedMembers([]model.Message{trigM}, []string{"30005"}, batchM)
+	if len(ordered) != 4 || ordered[0] != "30009" || ordered[1] != "30005" || ordered[2] != "30002" {
+		t.Fatalf("unexpected prioritizedMembers order: %#v", ordered)
+	}
+	snapText := "[Channel Memory Snapshot]\n\n[Active Members]\n- 张三(30009): 熟人常客\n- 30005: 活跃群友\n\n[Current Journey]\nTokyo"
+	inc := extractSnapshotMemberIDs(snapText)
+	if len(inc) != 2 || inc[0] != "30009" || inc[1] != "30005" {
+		t.Fatalf("unexpected extractSnapshotMemberIDs: %#v", inc)
+	}
 }
 
 func tinyPNGBytes() []byte {

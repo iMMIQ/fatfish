@@ -34,7 +34,14 @@ type (
 		Content string `json:"content,omitempty" jsonschema:"description=Note content for save"`
 		Pinned  *bool  `json:"pinned,omitempty" jsonschema:"description=Pin into segment memory snapshot (default true)"`
 	}
-	NoteTool     struct{ dynFuncTool[NoteArgs] }
+	NoteTool    struct{ dynFuncTool[NoteArgs] }
+	ProfileArgs struct {
+		Action  string `json:"action" jsonschema:"required,enum=view,enum=remember,enum=forget,enum=clear_boundary,description=Profile action: view (inspect member profile), remember (save/correct a durable trait or recent event), forget (remove matching facts/events/jokes), clear_boundary (clear quiet/dismissal flag)"`
+		Member  string `json:"member,omitempty" jsonschema:"description=Optional member nickname or ID (defaults to current sender; non-admins can only edit their own profile)"`
+		Slot    string `json:"slot,omitempty" jsonschema:"enum=base,enum=occupation,enum=expertise,enum=interest,enum=gear,enum=preference,enum=event,description=Fact slot for remember (use event for 1~2 week short-term plans)"`
+		Content string `json:"content,omitempty" jsonschema:"description=Concise trait text for remember (<=20 chars) or keyword to remove for forget"`
+	}
+	ProfileTool struct{ dynFuncTool[ProfileArgs] }
 	ScheduleArgs struct {
 		Action         string  `json:"action" jsonschema:"required,enum=create,enum=list,enum=cancel,description=Action to perform"`
 		Kind           string  `json:"kind,omitempty" jsonschema:"enum=once,enum=cron,enum=price_alert,description=Task kind: once (one-shot reminder), cron (recurring schedule), or price_alert (zero-LLM market price/change trigger)"`
@@ -151,6 +158,80 @@ func NewNoteTool(st *store.Store) *NoteTool {
 				return textf(condStr(deleted, "Deleted note %q.", "Note %q not found."), a.Key)
 			default:
 				return ToolResult{}, fmt.Errorf("unsupported note action %q", a.Action)
+			}
+		})}
+}
+func NewProfileTool(mem *memory.Service, st *store.Store) *ProfileTool {
+	return &ProfileTool{newDynTool("profile",
+		"View, explicitly correct, or forget channel-scoped member profile traits (base, occupation, expertise, interest, gear, preference, or short-term event). Non-admins may only edit their own profile; use when a member explicitly corrects a fact about themselves or asks you to forget something.",
+		func(a ProfileArgs) bool { return normAction(a.Action) == "view" },
+		func(ctx context.Context, tc ToolContext, a ProfileArgs) (ToolResult, error) {
+			if mem == nil || st == nil {
+				return ToolResult{}, errors.New("profile service unavailable")
+			}
+			act := normAction(a.Action)
+			targetID := tc.SenderID
+			if raw := strings.TrimSpace(a.Member); raw != "" && raw != tc.SenderID {
+				ids, _ := st.ResolveMembersByAlias(ctx, tc.ChannelID, raw)
+				if len(ids) == 1 {
+					targetID = ids[0]
+				} else if len(ids) > 1 {
+					return textf("Ambiguous member %q matched %d members; specify exact ID.", raw, len(ids))
+				} else {
+					targetID = raw
+				}
+			}
+			if strings.TrimSpace(targetID) == "" {
+				return ToolResult{}, errors.New("profile requires a valid target member")
+			}
+			if act != "view" && targetID != tc.SenderID && !tc.IsAdmin {
+				return ToolResult{}, errors.New("permission denied: non-admin members can only update or forget their own profile")
+			}
+			switch act {
+			case "view":
+				p, err := st.GetProfile(ctx, tc.ChannelID, targetID)
+				if err != nil {
+					return ToolResult{}, err
+				}
+				name, _ := st.GetMemberName(ctx, tc.ChannelID, targetID)
+				card := memory.FormatMemberCard(*p, name)
+				if card == "" {
+					return textf("(no profile recorded yet for %s in this channel)", cmp.Or(name, targetID))
+				}
+				return ToolResult{TextForLLM: card}, nil
+			case "remember":
+				content := strings.TrimSpace(a.Content)
+				if content == "" {
+					return ToolResult{}, errors.New("profile.remember requires content")
+				}
+				if normAction(a.Slot) == "event" {
+					if err := mem.AddProfileEvent(ctx, tc.ChannelID, targetID, content, 0, 14); err != nil {
+						return ToolResult{}, err
+					}
+					return textf("Recorded recent event for %s: %s", targetID, content)
+				}
+				saved, err := mem.CorrectProfileFact(ctx, tc.ChannelID, targetID, a.Slot, content)
+				if err != nil {
+					return ToolResult{}, err
+				}
+				return textf("Updated profile for %s: %s", targetID, saved)
+			case "forget":
+				content := strings.TrimSpace(a.Content)
+				if content == "" {
+					return ToolResult{}, errors.New("profile.forget requires content keyword")
+				}
+				n, err := mem.ForgetProfileItem(ctx, tc.ChannelID, targetID, content)
+				if err != nil {
+					return ToolResult{}, err
+				}
+				return textf("Removed %d matching profile item(s) for %s.", n, targetID)
+			case "clear_boundary":
+				if err := mem.ClearMemberBoundary(ctx, tc.ChannelID, targetID); err != nil {
+					return ToolResult{}, err
+				}
+				return textf("Cleared quiet boundary for %s.", targetID)
+			default:
+				return ToolResult{}, fmt.Errorf("unsupported profile action %q", a.Action)
 			}
 		})}
 }

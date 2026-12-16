@@ -147,14 +147,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
 );
 
 CREATE TABLE IF NOT EXISTS profiles (
-    channel_id    TEXT NOT NULL,
-    member_id     TEXT NOT NULL,
-    facts_json    TEXT NOT NULL,
-    jokes_json    TEXT NOT NULL,
-    events_json   TEXT NOT NULL DEFAULT '[]',
-    style_note    TEXT NOT NULL DEFAULT '',
-    relation_note TEXT NOT NULL DEFAULT '',
-    updated_at    INTEGER NOT NULL,
+    channel_id           TEXT NOT NULL,
+    member_id            TEXT NOT NULL,
+    summary              TEXT NOT NULL DEFAULT '',
+    facts_json           TEXT NOT NULL,
+    jokes_json           TEXT NOT NULL,
+    events_json          TEXT NOT NULL DEFAULT '[]',
+    style_note           TEXT NOT NULL DEFAULT '',
+    style_history_json   TEXT NOT NULL DEFAULT '[]',
+    relation_note        TEXT NOT NULL DEFAULT '',
+    relation_history_json TEXT NOT NULL DEFAULT '[]',
+    boundary_note        TEXT NOT NULL DEFAULT '',
+    dismiss_count        INTEGER NOT NULL DEFAULT 0,
+    last_dismissed_at    INTEGER NOT NULL DEFAULT 0,
+    quiet_until          INTEGER NOT NULL DEFAULT 0,
+    behavior_tag         TEXT NOT NULL DEFAULT '',
+    pending_obs          INTEGER NOT NULL DEFAULT 0,
+    last_consolidated_at INTEGER NOT NULL DEFAULT 0,
+    updated_at           INTEGER NOT NULL,
     PRIMARY KEY (channel_id, member_id)
 );
 

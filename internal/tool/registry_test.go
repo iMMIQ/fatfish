@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iMMIQ/fatfish/internal/memory"
 	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/transport"
 )
 
@@ -141,5 +143,43 @@ func TestSpecializedWebSearchOverrideBeforeFreeze(t *testing.T) {
 	}
 	if !strings.Contains(schema, `"github"`) || !strings.Contains(schema, `"arxiv"`) {
 		t.Fatalf("expected specialized web_search schema to retain github/arxiv, got %s", schema)
+	}
+}
+
+func TestProfileToolAuthorizationAndSelfCorrection(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	mem := memory.NewService(st, nil, 4, nil)
+	pt := NewProfileTool(mem, st)
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "10000", model.ChannelGroup, "50000")
+	_ = st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: "20001", DisplayName: "Alice", UpdatedAt: time.Now()})
+	_ = st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: "20002", DisplayName: "Bob", UpdatedAt: time.Now()})
+
+	// Non-admin can update their own profile.
+	tcUser := ToolContext{ChannelID: ch, SenderID: "20001", IsAdmin: false}
+	if _, err := pt.Execute(ctx, tcUser, ProfileArgs{Action: "remember", Slot: "base", Content: "深圳"}); err != nil {
+		t.Fatalf("self remember should succeed: %v", err)
+	}
+	// Non-admin MUST be denied editing another member's profile.
+	if _, err := pt.Execute(ctx, tcUser, ProfileArgs{Action: "remember", Member: "Bob", Slot: "base", Content: "火星"}); err == nil {
+		t.Fatal("non-admin editing another member's profile must be rejected")
+	}
+	// Admin can edit another member's profile and non-admin can view it read-only.
+	tcAdmin := ToolContext{ChannelID: ch, SenderID: "20001", IsAdmin: true}
+	if _, err := pt.Execute(ctx, tcAdmin, ProfileArgs{Action: "remember", Member: "Bob", Slot: "occupation", Content: "从事后端开发"}); err != nil {
+		t.Fatalf("admin remember for Bob should succeed: %v", err)
+	}
+	res, err := pt.Execute(ctx, tcUser, ProfileArgs{Action: "view", Member: "Bob"})
+	if err != nil || !strings.Contains(res.TextForLLM, "从事后端开发") {
+		t.Fatalf("expected read-only view of Bob profile, got %q err=%v", res.TextForLLM, err)
+	}
+	// Self forget removes matching entry.
+	fres, err := pt.Execute(ctx, tcUser, ProfileArgs{Action: "forget", Content: "深圳"})
+	if err != nil || !strings.Contains(fres.TextForLLM, "Removed 1") {
+		t.Fatalf("expected self forget to remove 1 item, got %q err=%v", fres.TextForLLM, err)
 	}
 }

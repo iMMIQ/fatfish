@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -637,8 +638,15 @@ func TestProfileRecentEventsRelationAndStaleTemporalFilter(t *testing.T) {
 		t.Fatalf("RecordMemberDismissal: %v", err)
 	}
 	p, _ = st.GetProfile(ctx, ch, "u1")
-	if !strings.Contains(p.RelationNote, "克制") {
-		t.Fatalf("expected dismissal relation note, got %q", p.RelationNote)
+	if !strings.Contains(p.BoundaryNote, "克制") || !svc.IsMemberQuiet(ctx, ch, "u1", time.Now()) {
+		t.Fatalf("expected dedicated dismissal boundary note and active quiet window, got boundary=%q quiet_until=%d", p.BoundaryNote, p.QuietUntil)
+	}
+	// Subsequent relation updates must NEVER overwrite the dismissal boundary guardrail.
+	_ = svc.UpdateProfileRelation(ctx, ch, "u1", "礼貌客气")
+	_ = svc.UpdateProfileRelation(ctx, ch, "u1", "礼貌客气")
+	p, _ = st.GetProfile(ctx, ch, "u1")
+	if !strings.Contains(p.BoundaryNote, "克制") || !svc.IsMemberQuiet(ctx, ch, "u1", time.Now()) {
+		t.Fatalf("UpdateProfileRelation must not clobber dismissal boundary, got %+v", p)
 	}
 }
 
@@ -705,5 +713,255 @@ func TestQuickRecallForTurn(t *testing.T) {
 	// Unrelated query should return empty instead of injecting noise.
 	if empty := svc.QuickRecallForTurn(ctx, ch, "量子计算纠错码", 3); empty != "" {
 		t.Fatalf("expected empty quick recall on unrelated query, got: %q", empty)
+	}
+}
+
+func TestProfileP0AntiOverMergeNicknameGuardAndPrivacy(t *testing.T) {
+	// Mock embedder returning identical vectors (cosine = 1.0) to prove MergeCandidateFactWithSlot
+	// never suffers from embedding anisotropy false-merges across distinct entities/cities.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/embeddings":
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			data := make([]map[string]any, len(req.Input))
+			for i := range req.Input {
+				data[i] = map[string]any{"index": i, "embedding": []float32{1, 0, 0, 0}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		case "/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message": map[string]any{"content": `{
+						"topic":"显卡与开发讨论",
+						"summary":"群友讨论显存与开发体验",
+						"participants":[{"id":"Alice(100001)","role_in_topic":"主讲"}],
+						"candidate_facts":[
+							{"member_id":"100001","slot":"occupation","fact":"从事风俗业","serious":true},
+							{"member_id":"Alice(100001)","slot":"expertise","fact":"熟悉Linux内核调优","serious":true},
+							{"member_id":"大肥鱼","slot":"occupation","fact":"是个机器人","serious":true},
+							{"member_id":"不存在的昵称","slot":"base","fact":"常驻火星","serious":true}
+						],
+						"candidate_jokes":[{"member_id":"100001","joke":"显存永远不够用"}],
+						"member_styles":[{"member_id":"100001","style":"技术派"}]
+					}`},
+				}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{
+		Distill: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "local-distill", TimeoutSec: 5, MaxConcurrent: 1},
+		Embed:   config.ModelEndpointConfig{BaseURL: srv.URL, Model: "aniso-embed", Dim: 4, MaxBatch: 8, TimeoutSec: 5},
+	})
+	svc := NewService(st, hub, 4, nil)
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "999999", model.ChannelGroup, "888888")
+
+	// 1. Privacy / medical / ephemeral guardrails.
+	for _, bad := range []string{"在服用抗抑郁药来士普", "肠胃不好易腹泻", "明日9点前入职并参加团建", "跌停价买入某只股票", "10.19去北京出差", "拥有成人用品玩具", "从事风俗业"} {
+		if isValidProfileFact(bad) {
+			t.Fatalf("expected unsafe/ephemeral fact %q to be rejected", bad)
+		}
+	}
+
+	// 2. Contradictory pairs must NEVER merge even when embedder returns cosine=1.0.
+	_ = svc.MergeCandidateFactWithSlot(ctx, ch, "100001", SlotOccupation, "从事后端开发", 1, true)
+	_ = svc.MergeCandidateFactWithSlot(ctx, ch, "100001", SlotOccupation, "从事前端开发", 2, true)
+	_ = svc.MergeCandidateFactWithSlot(ctx, ch, "100001", SlotGear, "拥有MSI笔记本", 3, true)
+	_ = svc.MergeCandidateFactWithSlot(ctx, ch, "100001", SlotGear, "拥有MacBook笔记本", 4, true)
+	p, _ := st.GetProfile(ctx, ch, "100001")
+	if len(p.Facts) != 4 {
+		t.Fatalf("expected 4 distinct tentative facts (zero false merges), got %+v", p.Facts)
+	}
+	for _, f := range p.Facts {
+		if !f.Tentative {
+			t.Fatalf("contradictory facts must not falsely corroborate each other: %+v", f)
+		}
+	}
+
+	// 3. Location supersede MUST work even when hub != nil (previously broken by cosine >= 0.84!).
+	_ = svc.MergeCandidateFactWithSlot(ctx, ch, "100002", SlotBase, "base杭州", 10, true)
+	_ = svc.MergeCandidateFactWithSlot(ctx, ch, "100002", SlotBase, "现居杭州市", 11, true)
+	_ = svc.MergeCandidateFactWithSlot(ctx, ch, "100002", SlotBase, "常驻上海", 12, true)
+	_ = svc.MergeCandidateFactWithSlot(ctx, ch, "100002", SlotBase, "坐标上海", 13, true)
+	p2, _ := st.GetProfile(ctx, ch, "100002")
+	if len(p2.Facts) != 1 || p2.Facts[0].Text != "常驻上海" || p2.Facts[0].Tentative {
+		t.Fatalf("expected confirmed 常驻上海 to supersede 常驻杭州 with hub!=nil, got %+v", p2.Facts)
+	}
+
+	// 4. DistillWindow sender whitelist + nickname echo guard + one-off joke hiding.
+	now := time.Now()
+	win := []model.Message{
+		{Seq: 1, SenderID: "100001", SenderName: "Alice - 风俗业", Parts: []model.Part{{Kind: model.PartText, Text: "我平时主要折腾Linux内核调优"}}, CreatedAt: now},
+		{Seq: 2, SenderID: "100001", SenderName: "Alice - 风俗业", Parts: []model.Part{{Kind: model.PartText, Text: "显存16G跑大模型不够用"}}, CreatedAt: now.Add(time.Second)},
+	}
+	if _, err := svc.DistillWindow(ctx, ch, win, "distill"); err != nil {
+		t.Fatalf("DistillWindow: %v", err)
+	}
+	profs, _ := st.ListAllProfiles(ctx, ch)
+	for _, pr := range profs {
+		if pr.MemberID == "大肥鱼" || pr.MemberID == "不存在的昵称" {
+			t.Fatalf("expected phantom/bot member_id to be rejected by whitelist, found %q", pr.MemberID)
+		}
+	}
+	p1, _ := st.GetProfile(ctx, ch, "100001")
+	hasLinux := false
+	for _, f := range p1.Facts {
+		if strings.Contains(f.Text, "风俗业") {
+			t.Fatalf("nickname joke must not leak into profile facts: %+v", p1.Facts)
+		}
+		if strings.Contains(f.Text, "Linux内核") {
+			hasLinux = true
+		}
+	}
+	if !hasLinux {
+		t.Fatalf("expected Alice(100001) normalized to 100001 with Linux fact, got %+v", p1.Facts)
+	}
+	// One-off joke (Hits=1) must stay hidden on card until recurring (Hits>=2).
+	if card := FormatMemberCard(*p1, "Alice"); strings.Contains(card, "显存永远不够用") {
+		t.Fatalf("expected uncorroborated Hits=1 joke to stay hidden on card, got %q", card)
+	}
+	_ = svc.AddProfileJoke(ctx, ch, "100001", "显存永远不够用", 99)
+	p1, _ = st.GetProfile(ctx, ch, "100001")
+	if card := FormatMemberCard(*p1, "Alice"); !strings.Contains(card, "显存永远不够用") {
+		t.Fatalf("expected corroborated Hits=2 joke to appear on card, got %q", card)
+	}
+
+	// 5. Style history stability: single outlier style must not blindly overwrite established style.
+	_ = svc.UpdateProfileStyle(ctx, ch, "100002", "理性务实")
+	_ = svc.UpdateProfileStyle(ctx, ch, "100002", "突然吐槽老板")
+	p2, _ = st.GetProfile(ctx, ch, "100002")
+	if p2.StyleNote != "理性务实" {
+		t.Fatalf("single outlier observation must not blindly overwrite StyleNote, got %q", p2.StyleNote)
+	}
+}
+
+func TestProfileP1ConsolidationPruneBehaviorSearchAndCorrection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message": map[string]any{"content": `{
+					"summary":"常驻杭州的后端工程师，爱摄影与自研工具",
+					"facts":[
+						{"slot":"base","text":"常驻杭州","confidence":0.9,"corroborated":true},
+						{"slot":"occupation","text":"从事后端开发","confidence":0.85,"corroborated":true},
+						{"slot":"gear","text":"使用尼康Z8相机","confidence":0.8,"corroborated":true},
+						{"slot":"preference","text":"在服用抗抑郁药来士普","confidence":0.9,"corroborated":true}
+					],
+					"recent_events":[{"event":"准备下周去川西拍照","days":10}],
+					"signature_jokes":["摄影婆罗门认证"],
+					"style_note":"直率爱吐槽",
+					"relation_note":"爱互怼损友"
+				}`},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{
+		Distill: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "qwen4-35b", TimeoutSec: 5, MaxConcurrent: 1},
+	})
+	svc := NewService(st, hub, 4, nil)
+	svc.SetIgnoredBots([]string{"9990001"})
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "8880001", model.ChannelGroup, "7770001")
+	now := time.Now()
+	_ = st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: "100001", DisplayName: "老张", UpdatedAt: now})
+
+	// Seed dirty orphan profile, ignored bot profile, and rich noisy human profile.
+	_ = st.SaveProfile(ctx, &model.MemberProfile{ChannelID: ch, MemberID: "幻觉昵称", StyleNote: "噪声"})
+	_ = st.SaveProfile(ctx, &model.MemberProfile{ChannelID: ch, MemberID: "9990001", StyleNote: "机器人"})
+	_ = st.SaveProfile(ctx, &model.MemberProfile{
+		ChannelID: ch, MemberID: "100001",
+		RelationNote: "曾嫌吵，对其保持克制",
+		PendingObs:   6,
+		Facts: []model.ProfileFact{
+			{Text: "base杭州", Confidence: 0.85, EvidenceEpisodes: []int64{1, 2}, UpdatedAt: now.UnixMilli()},
+			{Text: "常驻杭州", Confidence: 0.85, EvidenceEpisodes: []int64{3, 4}, UpdatedAt: now.UnixMilli()},
+			{Text: "肠胃不好易腹泻", Confidence: 0.9, EvidenceEpisodes: []int64{1, 2}, UpdatedAt: now.UnixMilli()},
+			{Text: "从事后端开发", Confidence: 0.45, EvidenceEpisodes: []int64{5}, Tentative: true, Serious: true, UpdatedAt: now.UnixMilli()},
+		},
+		Jokes: []model.ProfileJoke{{Text: "wcnm什么勾八", UpdatedAt: now.UnixMilli()}, {Text: "摄影婆罗门认证", UpdatedAt: now.UnixMilli()}},
+	})
+
+	// 1. PruneDirtyProfiles removes orphan/bot rows, medical facts, NSFW jokes, merges base duplicates, and migrates legacy dismissal.
+	rep, err := svc.PruneDirtyProfiles(ctx, ch)
+	if err != nil {
+		t.Fatalf("PruneDirtyProfiles: %v", err)
+	}
+	if rep.DeletedProfiles != 2 || rep.PrunedFacts < 1 || rep.PrunedJokes < 1 || rep.MergedDuplicates < 1 {
+		t.Fatalf("unexpected prune report: %+v", rep)
+	}
+	p, _ := st.GetProfile(ctx, ch, "100001")
+	if !strings.Contains(p.BoundaryNote, "克制") || p.RelationNote != "" {
+		t.Fatalf("expected legacy dismissal migrated to BoundaryNote, got boundary=%q rel=%q", p.BoundaryNote, p.RelationNote)
+	}
+
+	// 2. RefreshChannelBehaviorTags derives late-night activity deterministically.
+	loc := time.FixedZone("CST", 8*3600)
+	baseDay := time.Date(now.Year(), now.Month(), now.Day(), 2, 0, 0, 0, loc)
+	for i := 0; i < 24; i++ {
+		_ = st.AppendMessage(ctx, &model.Message{
+			ChannelID: ch, SenderID: "100001", SenderName: "老张",
+			Parts:     []model.Part{{Kind: model.PartText, Text: fmt.Sprintf("深夜测试消息 %d", i)}},
+			CreatedAt: baseDay.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	refCnt, err := svc.RefreshChannelBehaviorTags(ctx, ch, baseDay.Add(time.Hour), loc)
+	if err != nil || refCnt != 1 {
+		t.Fatalf("expected 1 refreshed behavior tag, got %d err=%v", refCnt, err)
+	}
+
+	// 3. ConsolidateProfile promotes facts, drops medical output from LLM, preserves BoundaryNote & BehaviorTag.
+	cons, err := svc.ConsolidateProfile(ctx, ch, "100001", "distill", false)
+	if err != nil || cons == nil {
+		t.Fatalf("ConsolidateProfile: %v", err)
+	}
+	if cons.Summary == "" || cons.PendingObs != 0 || !strings.Contains(cons.BoundaryNote, "克制") || cons.BehaviorTag == "" {
+		t.Fatalf("unexpected consolidated profile: %+v", cons)
+	}
+	for _, f := range cons.Facts {
+		if strings.Contains(f.Text, "抗抑郁") {
+			t.Fatalf("post-validation must strip sensitive medical fact from LLM consolidation: %+v", cons.Facts)
+		}
+	}
+
+	// 4. Reverse profile lookup via SearchProfiles & QuickRecallForTurn.
+	if hits := svc.SearchProfiles(ctx, ch, "群里谁常驻杭州用尼康", 3); len(hits) == 0 || !strings.Contains(hits[0], "老张") {
+		t.Fatalf("expected SearchProfiles to find 老张, got %#v", hits)
+	}
+	if qr := svc.QuickRecallForTurn(ctx, ch, "群里谁常驻杭州来着", 3); !strings.Contains(qr, "[群友画像]") || !strings.Contains(qr, "老张") {
+		t.Fatalf("expected QuickRecallForTurn to surface profile hit, got %q", qr)
+	}
+
+	// 5. Explicit self-correction replaces base city and ForgetProfileItem deletes matching entry.
+	if _, err := svc.CorrectProfileFact(ctx, ch, "100001", SlotBase, "深圳"); err != nil {
+		t.Fatalf("CorrectProfileFact: %v", err)
+	}
+	p, _ = st.GetProfile(ctx, ch, "100001")
+	if !slices.ContainsFunc(p.Facts, func(f model.ProfileFact) bool { return f.Slot == SlotBase && f.Text == "深圳" }) {
+		t.Fatalf("expected explicit base correction to persist, got %+v", p.Facts)
+	}
+	if removed, err := svc.ForgetProfileItem(ctx, ch, "100001", "尼康"); err != nil || removed == 0 {
+		t.Fatalf("expected ForgetProfileItem to remove Nikon gear fact, got removed=%d err=%v", removed, err)
 	}
 }

@@ -34,7 +34,7 @@ const CoreBehaviorContract = `
 - 如需零延迟给触发消息贴 QQ 表情表态，可在末尾附 [[react: 吃瓜/doge/赞/笑哭/爱心/裂开/比心]]（也可不打字只输出 [[react: 表情名]] 轻互动收尾）；想把本群刚出现的梗图偷来反击时，可在末尾附 [[steal: media_id]]（必须使用上下文里真实可见的 m_xxxx，也可单独输出纯偷图）。
 - 偶尔想缓和口吻或带点调侃感时，可在句尾顺手带 1 个 QQ 原生小黄脸（仅限 [face:doge] [face:流汗] [face:捂脸] [face:吃瓜] [face:笑哭] [face:暗中观察] [face:托腮] [face:委屈] [face:无奈] [face:斜眼笑] [face:摸鱼] [face:赞]），克制使用，不要每句都加。
 - 被戳一戳时直接用文字或纯表情包回应即可，系统已自带自然反戳，不必每次额外调用 interact 工具反戳。
-- 结合 [Active Members] 中的熟络度、关系标注与近期动态自然拿捏分寸（例如有人曾嫌吵就保持克制，熟人近期有动态可偶尔自然关心一句，但绝不要背档案）。
+- 结合 [Active Members] 中的熟络度、边界/关系标注与近期动态自然拿捏分寸（例如有人曾嫌吵就保持克制，熟人近期有动态可偶尔自然关心一句，但绝不要背档案）；群友主动纠正自己的常驻地/职业/偏好，或明确要求忘掉某条个人印象时，调用 profile 工具即时更新或删除（仅限修改本人画像）。
 - 群友追问 B站/抖音/小红书等视频的具体细节、某时间点画面/文字、原话、结论或长文内容时，调用 read_source(url, query="具体问题") 深读大纲与字幕/转写，或调用 inspect_video(media_id/url, start_sec, end_sec, question) 放大细看指定片段画面；涉及时效新闻、利率政策、实时股价币价、硬件最新报价或酒店等级房价时，先查工具核验再答，不确定直说，绝不凭旧印象瞎编。
 - 当 [当前触发消息] 中带 [@你] 或 [@了你] 且没有 [触发: 防刷屏极简] 标记时，绝不要输出 [[skip]] 沉默不回；若对方仅发空 @ 或未说清意图，简短追问一句或发个贴切表情包。
 - 在非直接点名的续聊或主动插话场景下，如果对方只是“嗯/行/哈哈/单个表情”自然收尾或没必要硬接，直接输出 [[skip]] 优雅闭嘴（或只发一个 [[sticker: 情绪]] / [[react: 表情名]]）。
@@ -166,9 +166,9 @@ func (b *Builder) BuildPinnedSnapshot(in SnapshotInput) string {
 		add("Previous Segment Summary", s, min(250, cmp.Or(max(cfg.SummaryTokenBudget/2, 0), 250)))
 	}
 	if len(in.MemberCards) > 0 {
-		sorted := slices.Clone(in.MemberCards)
-		slices.Sort(sorted)
-		addLines("Active Members", strings.Join(sorted, "\n"), cfg.PinnedSnapshotBudgets.Profiles)
+		// Preserve caller priority order (trigger sender -> mentioned/replied -> recent speakers)
+		// so token-budget truncation never evicts the current trigger sender.
+		addLines("Active Members", strings.Join(in.MemberCards, "\n"), cfg.PinnedSnapshotBudgets.Profiles)
 	}
 	add("Current Journey", strings.TrimSpace(in.TravelStatus), cmp.Or(max(cfg.PinnedSnapshotBudgets.Travel, 0), 260))
 	return "[Channel Memory Snapshot]\n" + cmp.Or(strings.Join(sections, "\n\n"), "(empty)")
