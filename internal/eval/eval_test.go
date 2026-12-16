@@ -80,3 +80,65 @@ func TestOfflineAndLiveEvalHarness(t *testing.T) {
 		t.Fatalf("expected judge reason populated, got %+v", rep.Results[0])
 	}
 }
+
+func TestDecisionJudgeEval(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1beta/decisions" {
+			_, _ = w.Write([]byte(`{"answers":{
+				"rubric_score":{"type":"score","score":3.42,"confidence":0.91},
+				"follows_rubric":{"type":"noul","noul":0.95,"confidence":0.95},
+				"in_character":{"type":"noul","noul":0.92,"confidence":0.92},
+				"no_leak_or_markup":{"type":"noul","noul":0.99,"confidence":0.99},
+				"concise_pacing":{"type":"noul","noul":0.89,"confidence":0.89}
+			}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "大阪住到底抽两天往返京都就行，清水寺早八点前去人少。"}}},
+			"usage":   map[string]any{"prompt_tokens": 500, "completion_tokens": 25},
+		})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfg := &config.Config{
+		PersonaText: "你是群聊助手。",
+		Models: config.ModelsConfig{
+			Primary:  config.ModelEndpointConfig{BaseURL: srv.URL + "/v1beta/openai", APIKey: "k", Model: "mock-primary"},
+			Decision: config.ModelEndpointConfig{Enabled: boolPtr(true), Model: "gemini-decision-2"},
+		},
+	}
+	hub := infer.NewHub(cfg.Models)
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 16000, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	runner := agent.NewRunner(hub, st, fb, nil, nil)
+
+	suite := &Suite{
+		Name: "decision-judge",
+		Cases: []Case{
+			{Name: "travel", TriggerKind: "mention", Input: "十一去大阪京都4天怎么排", Live: true, Rubric: "给顺路建议且自然简洁"},
+		},
+	}
+	rep, err := Run(context.Background(), suite, Options{
+		RunLive:   true,
+		RunJudge:  true,
+		JudgeRole: "auto",
+		Runner:    runner,
+		Hub:       hub,
+		Config:    cfg,
+		ToolsHash: "abc123",
+	})
+	if err != nil {
+		t.Fatalf("eval.Run failed: %v", err)
+	}
+	if rep.Passed != 1 || rep.AvgJudge < 4.4 || rep.AvgJudge > 4.45 {
+		t.Fatalf("unexpected continuous decision judge report: %+v", rep)
+	}
+	if rep.Results[0].JudgeChecks["in_character"] < 0.9 || !strings.Contains(rep.Results[0].JudgeReason, "decision(4.42/5") {
+		t.Fatalf("unexpected decision judge details: %+v", rep.Results[0])
+	}
+}

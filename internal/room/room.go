@@ -367,6 +367,7 @@ type turnOutcome struct {
 	epoch, segID                              int64
 	trig                                      triggerState
 	committed, proactiveActed, skippedThread  bool
+	proactiveAnnoyed                          bool
 	advisoryDomain                            AdvisoryDomain
 	proactiveReactEmoji, proactiveReactTarget string
 	uncommittedBatch                          []model.Message
@@ -765,16 +766,38 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLink, ip *inflightPerception, e
 
 	previewBody, msgCntAtIngress, botName := strings.Join(previews, "\n---\n"), ip.msgCntAtIngress, r.botDisplayName(cfg)
 	textSentCh := make(chan struct{})
-	var textSentOK, cardSent atomic.Bool
-	if mid, emojiID := trigMsg.PlatformMsgID, strings.TrimSpace(cfg.LinkParser.ReactionEmojiID); mid != "" && emojiID != "" {
+	var textSentOK, cardSent, mediaAllowed atomic.Bool
+	mediaAllowed.Store(true)
+	mid, emojiID := trigMsg.PlatformMsgID, strings.TrimSpace(cfg.LinkParser.ReactionEmojiID)
+	sendLinkReaction := func() {
+		if mid != "" && emojiID != "" {
+			r.post(func() {
+				if expEpoch == r.epoch.Load() {
+					r.noteReaction(trigMsg.SenderName, "链接消息", emojiID, time.Now())
+				}
+			})
+			r.goTimeout(2*time.Second, func(c context.Context) { _ = r.mgr.Transport.SendReaction(c, r.ch, mid, emojiID) })
+		}
+	}
+	if !r.decisionEnabled(cfg) && mid != "" && emojiID != "" {
 		r.noteReaction(trigMsg.SenderName, "链接消息", emojiID, now)
 		r.goTimeout(2*time.Second, func(c context.Context) { _ = r.mgr.Transport.SendReaction(c, r.ch, mid, emojiID) })
+		sendLinkReaction = nil
 	}
 
 	r.mgr.wg.Go(func() {
 		defer close(textSentCh)
 		if !r.stillValid(expEpoch) {
 			return
+		}
+		switch r.checkLinkPreviewDecision(r.mgr.shutdownCtx, previewBody, fresh, cfg) {
+		case linkExpandSilent:
+			return
+		case linkExpandCardOnly:
+			mediaAllowed.Store(false)
+		}
+		if sendLinkReaction != nil {
+			sendLinkReaction()
 		}
 		opts := transport.SendOptions{ReplyToMsgID: pick(cfg.Policy.SmartReplyDecoration && int(r.msgCount.Load()-msgCntAtIngress) > 0, trigMsg.PlatformMsgID, "")}
 		pid, asCard, serr := r.sendLinkPreviewContent(cfg, cardItem, previewBody, opts)
@@ -807,10 +830,10 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLink, ip *inflightPerception, e
 	})
 
 	if videoTarget != nil {
-		r.mgr.wg.Go(func() { r.downloadAndSendLinkVideo(*videoTarget, expEpoch, cfg, botName, textSentCh, &textSentOK) })
+		r.mgr.wg.Go(func() { r.downloadAndSendLinkVideo(*videoTarget, expEpoch, cfg, botName, textSentCh, &textSentOK, &mediaAllowed) })
 	} else if galleryTarget != nil {
 		r.mgr.wg.Go(func() {
-			r.downloadAndSendLinkGallery(*galleryTarget, expEpoch, cfg, botName, textSentCh, &textSentOK, &cardSent)
+			r.downloadAndSendLinkGallery(*galleryTarget, expEpoch, cfg, botName, textSentCh, &textSentOK, &mediaAllowed, &cardSent)
 		})
 	}
 	return 0, false
@@ -916,7 +939,7 @@ func formatLinkMediaNote(kind, title, extra string) string {
 	return pick(strings.TrimSpace(title) != "", fmt.Sprintf("[已发送链接%s: %s%s]", kind, util.ClipSingleLine(title, 48), extra), fmt.Sprintf("[已发送链接%s%s]", kind, extra))
 }
 
-func (r *Room) downloadAndSendLinkVideo(it parsedLink, expEpoch int64, cfg *config.Config, botName string, textSentCh <-chan struct{}, textSentOK *atomic.Bool) {
+func (r *Room) downloadAndSendLinkVideo(it parsedLink, expEpoch int64, cfg *config.Config, botName string, textSentCh <-chan struct{}, textSentOK, mediaAllowed *atomic.Bool) {
 	res, maxMiB := it.res, min(posOr(cfg.LinkParser.MaxVideoMiB, 20), 50)
 	r.deliverLinkMedia(expEpoch, cfg, botName, "video", res.Platform, 15*time.Second, 90*time.Second, textSentCh, textSentOK, func() (func() bool, func(context.Context) (string, error), func(bool) model.Part, int) {
 		dlTimeout := pick(res.Platform == "twitter" && strings.TrimSpace(cfg.LinkParser.ProxyURL) == "" &&
@@ -995,14 +1018,15 @@ func (r *Room) downloadAndSendLinkVideo(it parsedLink, expEpoch int64, cfg *conf
 				}
 			}
 		}
-		return nil, func(c context.Context) (string, error) {
+		check := func() bool { return mediaAllowed == nil || mediaAllowed.Load() }
+		return check, func(c context.Context) (string, error) {
 				return r.mgr.Transport.SendVideo(c, r.ch, videoBytes, transport.SendOptions{})
 			},
 			finalizePart, len(videoBytes) / 1024
 	})
 }
 
-func (r *Room) downloadAndSendLinkGallery(it parsedLink, expEpoch int64, cfg *config.Config, botName string, textSentCh <-chan struct{}, textSentOK, cardSent *atomic.Bool) {
+func (r *Room) downloadAndSendLinkGallery(it parsedLink, expEpoch int64, cfg *config.Config, botName string, textSentCh <-chan struct{}, textSentOK, mediaAllowed, cardSent *atomic.Bool) {
 	res := it.res
 	assets := res.Images[:min(len(res.Images), min(posOr(cfg.LinkParser.MaxGalleryImages, 6), 9))]
 	r.deliverLinkMedia(expEpoch, cfg, botName, "gallery", res.Platform, 10*time.Second, 45*time.Second, textSentCh, textSentOK, func() (func() bool, func(context.Context) (string, error), func(bool) model.Part, int) {
@@ -1033,6 +1057,9 @@ func (r *Room) downloadAndSendLinkGallery(it parsedLink, expEpoch int64, cfg *co
 			return nil, nil, nil, 0
 		}
 		check := func() bool {
+			if mediaAllowed != nil && !mediaAllowed.Load() {
+				return false
+			}
 			if len(imgs) != 1 || !cardSent.Load() {
 				return true
 			}
@@ -1772,7 +1799,7 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTur
 							IsGroup: r.ch.IsGroup(), FromBot: msg.FromBot, IsAdmin: cfg.IsAdmin(msg.SenderID),
 							IsNight: isNightHour(hour), Hour: hour, ImageKB: len(raw) / 1024, Rand: rand.Float64(),
 						}); err == nil && ok {
-							r.autoCollectSticker(gctx, cfg, raw, blob.Ext)
+							r.autoCollectSticker(gctx, cfg, raw, blob.Ext, asset.SHA256, asset.MimeType)
 						}
 					}
 					return nil
@@ -2077,7 +2104,18 @@ func channelInList(list []string, ch model.ChannelID) bool {
 	return slices.ContainsFunc(list, func(s string) bool { return s == id || s == nat || (sk != "" && s == sk) })
 }
 
-func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw []byte, fallbackExt string) {
+func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw []byte, fallbackExt, canonicalSHA, canonicalMime string) {
+	if r.decisionEnabled(cfg) {
+		checkBytes, checkMime := raw, cmp.Or(canonicalMime, "image/jpeg")
+		if blobs := r.blobs(); blobs != nil && canonicalSHA != "" && canonicalMime != "" {
+			if canon, err := os.ReadFile(blobs.PathFor(canonicalSHA, canonicalMime)); err == nil && len(canon) > 0 {
+				checkBytes, checkMime = canon, canonicalMime
+			}
+		}
+		if allow, _ := r.checkAutoCollectStickerDecision(ctx, cfg, checkBytes, checkMime); !allow {
+			return
+		}
+	}
 	sum := sha256.Sum256(raw)
 	ext := cmp.Or(fallbackExt, ".png")
 	if ce, _, ok := store.DetectAnimatedKind(raw); ok {
@@ -2143,8 +2181,25 @@ func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.C
 		if r.mgr.Transport != nil && r.outboundRemaining(now, cfg.Policy.MaxMsgsPerMin) >= 2 {
 			expEpoch, botName, msgCntAtTrig := r.epoch.Load(), r.botDisplayName(cfg), r.msgCount.Load()
 			delay := secDur(1.2 + rand.Float64()*2.0)
+			useDecisionSafe := r.decisionEnabled(cfg)
 			r.mgr.wg.Go(func() {
+				safeCh := make(chan bool, 1)
+				if useDecisionSafe {
+					go func() { safeCh <- r.checkPlusOneSafe(r.mgr.shutdownCtx, txt) }()
+				} else {
+					safeCh <- true
+				}
 				if !sleepOrCtx(r.mgr.shutdownCtx, delay) || !r.stillValid(expEpoch) || r.msgCount.Load() > msgCntAtTrig+1 {
+					return
+				}
+				select {
+				case safe := <-safeCh:
+					if !safe {
+						return
+					}
+				case <-time.After(800 * time.Millisecond):
+					return
+				case <-r.mgr.shutdownCtx.Done():
 					return
 				}
 				if pid, err := r.sendText(r.mgr.shutdownCtx, cfg, 5*time.Second, txt, transport.SendOptions{}); err == nil {
@@ -2242,6 +2297,11 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 		r.recentReactEmojis = appendCapped(r.recentReactEmojis, 3, out.proactiveReactEmoji)
 		r.noteReaction(out.proactiveReactTarget, "消息", out.proactiveReactEmoji, now)
 	}
+	if out.proactiveAnnoyed {
+		if until := now.Add(6 * time.Minute); until.After(r.proactiveBackoffUntil) {
+			r.proactiveBackoffUntil = until
+		}
+	}
 	if out.skippedThread {
 		r.resetThread()
 	}
@@ -2302,7 +2362,10 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		return outcome
 	}
 	if trig.proactive && r.mgr.Hub != nil {
-		decision := r.runProactiveGate(ctx, trig, cfg)
+		decision, annoyed := r.runProactiveGateWithAnnoyed(ctx, trig, cfg)
+		if annoyed {
+			outcome.proactiveAnnoyed = true
+		}
 		if decision == "ignore" {
 			return outcome
 		}
@@ -2320,6 +2383,12 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			}
 			return outcome
 		}
+	}
+
+	var routeCh chan turnDecisionRoute
+	if r.decisionEnabled(cfg) && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread" || trig.kind == "nickname") {
+		routeCh = make(chan turnDecisionRoute, 1)
+		go func() { routeCh <- r.routeTurnWithDecision(ctx, trig, batch, cfg) }()
 	}
 
 	var toolsHash string
@@ -2392,14 +2461,30 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 	userPayload := frame.FormatUserTurnWithTriggers(batch, cfg.Location(), newMemberDelta, trigIDs, cfg.Frame.MaxBackgroundImages, cfg.Frame.MaxImagesPerRequest)
 
-	var advisoryDomain AdvisoryDomain
+	var regexDomain AdvisoryDomain
 	if cfg.Policy.Advisory.IsEnabled() {
-		advisoryDomain = DetectAdvisoryDomainWithPrev(trig.msg.TextOnly(), trig.kind, trig.advisoryDomain != AdvisoryDomainNone, trig.advisoryDomain)
+		regexDomain = DetectAdvisoryDomainWithPrev(trig.msg.TextOnly(), trig.kind, trig.advisoryDomain != AdvisoryDomainNone, trig.advisoryDomain)
 		for _, em := range trig.extraTriggers {
-			if advisoryDomain == AdvisoryDomainNone {
-				advisoryDomain = DetectAdvisoryDomainWithPrev(em.TextOnly(), trig.kind, false, AdvisoryDomainNone)
+			if regexDomain == AdvisoryDomainNone {
+				regexDomain = DetectAdvisoryDomainWithPrev(em.TextOnly(), trig.kind, false, AdvisoryDomainNone)
 			}
 		}
+	}
+	var decRoute turnDecisionRoute
+	if routeCh != nil {
+		select {
+		case decRoute = <-routeCh:
+		case <-ctx.Done():
+		}
+	}
+	advisoryDomain, routedEffort, needQuickRecall := resolveTurnRoute(regexDomain, hasMemoryRecallCue(trig.msg.TextOnly()), decRoute, cfg.Policy.Advisory, cfg.Policy.CasualReasoningEffort)
+	if decRoute.ok {
+		r.mgr.Logger.Info("turn routed via decision",
+			"channel", r.ch, "trigger", trig.kind, "domain", cmp.Or(string(advisoryDomain), "none"),
+			"regex_domain", cmp.Or(string(regexDomain), "none"), "tier", decRoute.tier,
+			"effort", routedEffort, "serious", fmt.Sprintf("%.2f", decRoute.seriousness),
+			"p_recall", fmt.Sprintf("%.2f", decRoute.needRecall), "recall", needQuickRecall,
+			"has_img", decRoute.hasImage, "latency_ms", decRoute.latencyMs)
 	}
 	advisoryMode := advisoryDomain != AdvisoryDomainNone
 	outcome.advisoryDomain = advisoryDomain
@@ -2415,7 +2500,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	// Pre-turn zero-extra-turn memory recall on explicit or thread-continuation advisory/history-cue turns.
 	// Attached to EphemeralHint (not persisted into FrozenFrames) so [msg 0..1] KV prefix is untouched
 	// and auto-recalled snippets never pollute future turns while staying cached across same-turn tool loops.
-	if r.mgr.Memory != nil && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread") && (advisoryMode || hasMemoryRecallCue(trig.msg.TextOnly())) {
+	if r.mgr.Memory != nil && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread") && needQuickRecall {
 		if qText := strings.TrimSpace(trig.msg.TextOnly()); qText != "" {
 			qr := r.mgr.Memory.QuickRecallWithMeta(ctx, r.ch, qText, 3)
 			if qr.Text != "" {
@@ -2441,11 +2526,11 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 	if advisoryMode {
 		adv := cfg.Policy.Advisory
-		turnIn.ReasoningEffort, turnIn.ThinkingType, turnIn.MaxToolIterations = adv.ReasoningEffort, adv.ThinkingType, adv.MaxToolIterations
+		turnIn.ReasoningEffort, turnIn.ThinkingType, turnIn.MaxToolIterations = routedEffort, adv.ThinkingType, adv.MaxToolIterations
 		turnIn.Temperature, turnIn.TopP, turnIn.PresencePenalty, turnIn.FrequencyPenalty = adv.Temperature, adv.TopP, adv.PresencePenalty, adv.FrequencyPenalty
 	} else {
-		if eff := strings.TrimSpace(cfg.Policy.CasualReasoningEffort); eff != "" {
-			turnIn.ReasoningEffort = eff
+		if routedEffort != "" {
+			turnIn.ReasoningEffort = routedEffort
 		}
 		if r.mgr.Hub != nil && r.mgr.Hub.HasPrimaryFallback() {
 			// Cap casual-chat primary latency so upstream tail stalls fail over promptly to primary_fallback.
@@ -2913,6 +2998,11 @@ func buildProactiveGatePrompt(botName, trigKind string, reactAllowed bool, recen
 }
 
 func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *config.Config) string {
+	dec, _ := r.runProactiveGateWithAnnoyed(ctx, trig, cfg)
+	return dec
+}
+
+func (r *Room) runProactiveGateWithAnnoyed(ctx context.Context, trig triggerState, cfg *config.Config) (string, bool) {
 	recent, _ := r.mgr.Store.RecentMessages(ctx, r.ch, 20)
 	budget, botName := posOr(cfg.Policy.GateTokenBudget, 4096), r.botDisplayName(cfg)
 	var lines []string
@@ -2936,27 +3026,31 @@ func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *con
 	if len(lines) == 0 {
 		lines = []string{trig.msg.SenderName + ": " + trig.msg.PlainText()}
 	}
+	transcript := strings.Join(lines, "\n")
+	if dec, annoyed, ok := r.runProactiveGateDecision(ctx, trig, cfg, transcript); ok {
+		return dec, annoyed
+	}
 	res, err := infer.ChatJSON[struct {
 		Action  string `json:"action"`
 		EmojiID string `json:"emoji_id"`
 	}](ctx, r.mgr.Hub, "fast", infer.ChatRequest{
 		Messages: []infer.ChatMessage{
 			{Role: "system", Content: buildProactiveGatePrompt(botName, trig.kind, trig.reactAllowed, trig.recentReactEmojis)},
-			{Role: "user", Content: strings.Join(lines, "\n")},
+			{Role: "user", Content: transcript},
 		},
 		MaxTokens: 128, ChatTemplateKwargs: map[string]any{"enable_thinking": false},
 	})
 	if err == nil {
 		switch strings.ToLower(strings.TrimSpace(res.Action)) {
 		case "reply":
-			return "reply"
+			return "reply", false
 		case "react":
 			if eid := normalizeQQEmojiID(res.EmojiID); eid != "" {
-				return "react:" + eid
+				return "react:" + eid, false
 			}
 		}
 	}
-	return "ignore"
+	return "ignore", false
 }
 
 func (m *Manager) defaultBotName() string {

@@ -83,6 +83,10 @@ models:
     enabled: false # Optional Gemini native image generation/editing model (e.g. gemini-3.1-flash-image)
     model: "gemini-3.1-flash-image" # Inherits primary base_url/proxy_url/api_key if omitted
     timeout_sec: 60
+  decision:
+    enabled: false # Optional Gemini Decisions API model (e.g. gemini-decision-2) for multimodal gating, routing, safety & eval judge
+    model: "gemini-decision-2" # Inherits primary base_url/proxy_url/api_key if omitted
+    timeout_sec: 5
 
 persona:
   file: "configs/personas/example.md"
@@ -168,6 +172,15 @@ policy:
     thread_continuation_sec: 150
     thread_max_turns: 5
     forward_min_chars: 380
+  decision:
+    enabled: true # Used automatically when models.decision is enabled
+    proactive_reply_threshold: 0.62
+    proactive_react_threshold: 0.55
+    night_reply_threshold: 0.80
+    link_reply_threshold: 0.72
+    bystander_reply_threshold: 0.58
+    annoyed_threshold: 0.70
+    routing_timeout_ms: 1800
   rules:
     reply_gate: "mentioned || replied_to_bot || poked || in_thread || (cooldown_ok && !mentioned_other && !replied_to_other && (hit_nickname ? rand < 0.70 : bystander_followup ? rand < 0.60 : (hit_lore || hit_travel_city) ? rand < 0.30 : (!is_night && (burst_users >= 3 ? rand < 0.12 : (has_image ? rand < 0.10 : rand < 0.05)))))"
     drop_stale: "proactive && (new_msgs >= 4 || wait_sec >= 20)"

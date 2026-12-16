@@ -1418,14 +1418,16 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 			uniqueNameToID[low] = id
 		}
 	}
+	transcript := util.ClipRunes(formatMessagesForDistill(distillMsgs, botIDs), maxDistillTranscriptRunes+2000)
 	ext, err := infer.ChatJSON[EpisodeExtraction](ctx, s.hub, role, infer.ChatRequest{
-		Messages:           []infer.ChatMessage{{Role: "system", Content: distillSysPrompt}, {Role: "user", Content: util.ClipRunes(formatMessagesForDistill(distillMsgs, botIDs), maxDistillTranscriptRunes+2000)}},
+		Messages:           []infer.ChatMessage{{Role: "system", Content: distillSysPrompt}, {Role: "user", Content: transcript}},
 		MaxTokens:          2048,
 		ChatTemplateKwargs: map[string]any{"enable_thinking": false},
 	})
 	if err != nil {
 		return nil, err
 	}
+	s.gateDistillExtraction(ctx, ch, transcript, &ext, validHumanSenders, uniqueNameToID, botIDs)
 	// Normalize participant IDs so episode participant lookup stays strictly canonical.
 	for i := range ext.Participants {
 		if norm := normalizeDistillMemberID(ext.Participants[i].MemberID, validHumanSenders, uniqueNameToID); norm != "" {

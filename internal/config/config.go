@@ -69,6 +69,7 @@ type (
 		ASR             ModelEndpointConfig `yaml:"asr"`
 		Translate       ModelEndpointConfig `yaml:"translate"`
 		Image           ModelEndpointConfig `yaml:"image"`
+		Decision        ModelEndpointConfig `yaml:"decision"`
 	}
 	ModelEndpointConfig struct {
 		Enabled             *bool    `yaml:"enabled,omitempty"`
@@ -159,6 +160,7 @@ type (
 		PlusOne                 PlusOneConfig                  `yaml:"plus_one"`
 		Poke                    PokeConfig                     `yaml:"poke"`
 		Advisory                AdvisoryConfig                 `yaml:"advisory"`
+		Decision                DecisionPolicyConfig           `yaml:"decision"`
 		Rules                   PolicyRulesConfig              `yaml:"rules"`
 		Overrides               map[string]PolicyOverrideBlock `yaml:"overrides"`
 	}
@@ -174,6 +176,16 @@ type (
 		ThreadContinuationSec int      `yaml:"thread_continuation_sec,omitempty" default:"150" pos:"1"`
 		ThreadMaxTurns        int      `yaml:"thread_max_turns,omitempty" default:"5" pos:"1"`
 		ForwardMinChars       int      `yaml:"forward_min_chars,omitempty" default:"380" nonneg:"1"`
+	}
+	DecisionPolicyConfig struct {
+		Enabled              *bool   `yaml:"enabled,omitempty"`
+		ProactiveReplyThresh float64 `yaml:"proactive_reply_threshold" default:"0.62" pos:"1"`
+		ProactiveReactThresh float64 `yaml:"proactive_react_threshold" default:"0.55" pos:"1"`
+		NightReplyThresh     float64 `yaml:"night_reply_threshold" default:"0.80" pos:"1"`
+		LinkReplyThresh      float64 `yaml:"link_reply_threshold" default:"0.72" pos:"1"`
+		BystanderReplyThresh float64 `yaml:"bystander_reply_threshold" default:"0.58" pos:"1"`
+		AnnoyedThresh        float64 `yaml:"annoyed_threshold" default:"0.70" pos:"1"`
+		RoutingTimeoutMs     int     `yaml:"routing_timeout_ms" default:"1800" pos:"1"`
 	}
 	PlusOneConfig struct {
 		Enabled     bool    `yaml:"enabled" default:"true"`
@@ -199,6 +211,8 @@ type (
 	PolicyOverrideBlock struct {
 		ProactiveCooldownSec *int              `yaml:"proactive_cooldown_sec,omitempty"`
 		ThreadMaxTurns       *int              `yaml:"thread_max_turns,omitempty"`
+		DecisionReplyThresh  *float64          `yaml:"decision_reply_threshold,omitempty"`
+		DecisionReactThresh  *float64          `yaml:"decision_react_threshold,omitempty"`
 		Rules                PolicyRulesConfig `yaml:"rules"`
 	}
 	LinkParserConfig struct {
@@ -325,6 +339,7 @@ func (m ModelEndpointConfig) IsEnabled() bool {
 func (f FrameConfig) IsVideoEnabled() bool           { return boolOr(f.VideoEnabled, true) }
 func (f FrameConfig) IsVideoASREnabled() bool        { return boolOr(f.VideoASREnabled, true) }
 func (a AdvisoryConfig) IsEnabled() bool             { return boolOr(a.Enabled, true) }
+func (d DecisionPolicyConfig) IsEnabled() bool       { return boolOr(d.Enabled, true) }
 func (c LinkParserConfig) IsSendVideoEnabled() bool  { return boolOr(c.SendVideo, true) }
 func (c LinkParserConfig) IsSendImagesEnabled() bool { return boolOr(c.SendImages, true) }
 func (t ToolsConfig) IsDeepResearchEnabled() bool    { return boolOr(t.DeepResearchEnabled, true) }
@@ -432,6 +447,7 @@ func applyCustomDefaults(cfg *Config) {
 	m.Distill.MaxConcurrent, m.Embed.Dim = cmp.Or(max(m.Distill.MaxConcurrent, 0), 1), cmp.Or(max(m.Embed.Dim, 0), 2048)
 	m.Embed.TimeoutSec, m.Rerank.TimeoutSec = cmp.Or(max(m.Embed.TimeoutSec, 0), 15), cmp.Or(max(m.Rerank.TimeoutSec, 0), 15)
 	m.ASR.TimeoutSec, m.Translate.TimeoutSec = cmp.Or(max(m.ASR.TimeoutSec, 0), 15), cmp.Or(max(m.Translate.TimeoutSec, 0), 30)
+	m.Decision.TimeoutSec = cmp.Or(max(m.Decision.TimeoutSec, 0), 5)
 	inRange := func(dst *int, lo, hi, def int) {
 		if *dst < lo || *dst > hi {
 			*dst = def

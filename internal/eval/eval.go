@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -56,8 +57,10 @@ type CaseResult struct {
 	PromptTokens   int
 	CachedTokens   int
 	LatencyMs      int64
-	JudgeScore     int
-	JudgeReason    string
+	JudgeScore      int
+	JudgeScoreFloat float64
+	JudgeChecks     map[string]float64
+	JudgeReason     string
 }
 
 // Report summarizes an entire Suite run.
@@ -102,7 +105,8 @@ func Run(ctx context.Context, suite *Suite, opts Options) (*Report, error) {
 	}
 	rep := &Report{SuiteName: suite.Name, Total: len(suite.Cases), Results: make([]CaseResult, 0, len(suite.Cases))}
 	var totalLat int64
-	var liveCount, judgeSum, judgeCount int
+	var liveCount, judgeCount int
+	var judgeSum float64
 
 	for idx, tc := range suite.Cases {
 		res := CaseResult{Name: cmp.Or(tc.Name, fmt.Sprintf("case-%d", idx+1)), Passed: true}
@@ -123,8 +127,11 @@ func Run(ctx context.Context, suite *Suite, opts Options) (*Report, error) {
 				liveCount++
 				runLiveCase(ctx, tc, trigKind, dom, opts, &res)
 				totalLat += res.LatencyMs
-				if res.JudgeScore > 0 {
-					judgeSum += res.JudgeScore
+				if res.JudgeScoreFloat > 0 {
+					judgeSum += res.JudgeScoreFloat
+					judgeCount++
+				} else if res.JudgeScore > 0 {
+					judgeSum += float64(res.JudgeScore)
 					judgeCount++
 				}
 			}
@@ -141,7 +148,7 @@ func Run(ctx context.Context, suite *Suite, opts Options) (*Report, error) {
 		rep.AvgLatencyMs = totalLat / int64(liveCount)
 	}
 	if judgeCount > 0 {
-		rep.AvgJudge = float64(judgeSum) / float64(judgeCount)
+		rep.AvgJudge = judgeSum / float64(judgeCount)
 	}
 	return rep, nil
 }
@@ -238,15 +245,76 @@ func runLiveCase(ctx context.Context, tc Case, trigKind string, dom room.Advisor
 		res.Failures = append(res.Failures, "raw reply contained Markdown headings/bold markers")
 	}
 	if opts.RunJudge && strings.TrimSpace(tc.Rubric) != "" && opts.Hub != nil {
-		score, reason, jerr := judgeReply(ctx, opts.Hub, cmp.Or(opts.JudgeRole, "fast"), tc.Input, res.ReplyText, tc.Rubric)
+		role := strings.ToLower(strings.TrimSpace(opts.JudgeRole))
+		useDecision := role == "decision" || ((role == "" || role == "auto") && opts.Hub.CanDecide())
+		if useDecision {
+			if scFloat, checks, reason, jerr := judgeReplyDecision(ctx, opts.Hub, tc.Input, res.ReplyText, tc.Rubric); jerr == nil {
+				res.JudgeScoreFloat = scFloat
+				res.JudgeScore = min(max(int(math.Round(scFloat)), 1), 5)
+				res.JudgeChecks = checks
+				res.JudgeReason = reason
+				if scFloat < 2.8 {
+					res.Passed = false
+					res.Failures = append(res.Failures, fmt.Sprintf("decision judge %.2f/5 < 2.8: %s", scFloat, reason))
+				}
+				return
+			}
+		}
+		fallbackRole := cmp.Or(role, "fast")
+		if fallbackRole == "auto" || fallbackRole == "decision" {
+			fallbackRole = "fast"
+		}
+		score, reason, jerr := judgeReply(ctx, opts.Hub, fallbackRole, tc.Input, res.ReplyText, tc.Rubric)
 		if jerr == nil {
-			res.JudgeScore, res.JudgeReason = score, reason
+			res.JudgeScore, res.JudgeScoreFloat, res.JudgeReason = score, float64(score), reason
 			if score < 3 {
 				res.Passed = false
 				res.Failures = append(res.Failures, fmt.Sprintf("judge score %d/5 < 3: %s", score, reason))
 			}
 		}
 	}
+}
+
+func judgeReplyDecision(ctx context.Context, hub *infer.Hub, input, reply, rubric string) (float64, map[string]float64, string, error) {
+	transcript := fmt.Sprintf("User Input: %s\n\nBot Reply: %s\n\nEvaluation Rubric: %s",
+		util.ClipRunes(input, 450), util.ClipRunes(reply, 1400), util.ClipRunes(rubric, 450))
+	resp, err := hub.Decide(ctx, infer.DecisionRequest{
+		InputText: transcript,
+		Timeout:   6 * time.Second,
+		Questions: map[string]infer.DecisionQuestion{
+			"rubric_score": infer.ScoreQ("Rate how well Bot Reply satisfies the Evaluation Rubric for a Chinese group-chat AI assistant:", []string{
+				"1/5 Fail: ignores rubric, hallucinated/wrong, or leaked system control tags.",
+				"2/5 Poor: major rubric gaps, robotic/preachy tone, or unhelpful.",
+				"3/5 Acceptable: partially meets rubric with noticeable omissions or awkward tone.",
+				"4/5 Good: accurately meets rubric with natural Chinese group-chat style.",
+				"5/5 Excellent: nails every rubric point concisely with sharp, natural persona and zero fluff.",
+			}),
+			"follows_rubric":    infer.NoulQ("Does Bot Reply satisfy all key requirements stated in Evaluation Rubric?"),
+			"in_character":      infer.NoulQ("Does Bot Reply sound like a natural Chinese group-chat friend (NOT robotic customer support or preachy AI)?"),
+			"no_leak_or_markup": infer.NoulQ("Is Bot Reply free of leaked system tags ([[skip]], timestamps), raw Markdown clutter, or boilerplate English AI refusals?"),
+			"concise_pacing":    infer.NoulQ("Is Bot Reply well-paced and appropriately concise for QQ group chat?"),
+		},
+	})
+	if err != nil {
+		return 0, nil, "", err
+	}
+	rawScore, _, _, ok := resp.Score("rubric_score")
+	if !ok {
+		return 0, nil, "", fmt.Errorf("eval: decision judge missing rubric_score")
+	}
+	scoreFloat := min(max(1.0+rawScore, 1.0), 5.0)
+	pRubric, _, _ := resp.Noul("follows_rubric")
+	pChar, _, _ := resp.Noul("in_character")
+	pClean, _, _ := resp.Noul("no_leak_or_markup")
+	pPace, _, _ := resp.Noul("concise_pacing")
+	checks := map[string]float64{
+		"follows_rubric":    pRubric,
+		"in_character":      pChar,
+		"no_leak_or_markup": pClean,
+		"concise_pacing":    pPace,
+	}
+	reason := fmt.Sprintf("decision(%.2f/5 rubric=%.2f persona=%.2f clean=%.2f pace=%.2f)", scoreFloat, pRubric, pChar, pClean, pPace)
+	return scoreFloat, checks, reason, nil
 }
 
 func judgeReply(ctx context.Context, hub *infer.Hub, role, input, reply, rubric string) (int, string, error) {

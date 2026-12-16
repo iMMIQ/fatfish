@@ -1,0 +1,248 @@
+package room
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+
+	"github.com/iMMIQ/fatfish/internal/config"
+	"github.com/iMMIQ/fatfish/internal/infer"
+	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/parser"
+	"github.com/iMMIQ/fatfish/internal/policy"
+	"github.com/iMMIQ/fatfish/internal/store"
+)
+
+func boolPtr(v bool) *bool { return &v }
+
+func newDecisionTestRoom(t *testing.T, handler http.HandlerFunc) (*Room, *config.Config, func()) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	st, err := store.Open(t.TempDir(), 1280, 10)
+	if err != nil {
+		srv.Close()
+		t.Fatalf("open store: %v", err)
+	}
+	cfg := &config.Config{
+		Timezone: "UTC",
+		Models: config.ModelsConfig{
+			Primary:  config.ModelEndpointConfig{BaseURL: srv.URL + "/v1beta/openai", APIKey: "k", Model: "gemini-4-hydrogen"},
+			Fast:     config.ModelEndpointConfig{BaseURL: srv.URL + "/v1", APIKey: "k", Model: "fast-model"},
+			Decision: config.ModelEndpointConfig{Enabled: boolPtr(true), BaseURL: srv.URL + "/v1beta", APIKey: "k", Model: "gemini-decision-2", TimeoutSec: 5},
+		},
+		Policy: config.PolicyConfig{
+			Nicknames:         []string{"fatfish"},
+			GateIncludeImages: true,
+			Decision: config.DecisionPolicyConfig{
+				Enabled:              boolPtr(true),
+				ProactiveReplyThresh: 0.62,
+				ProactiveReactThresh: 0.55,
+				NightReplyThresh:     0.80,
+				LinkReplyThresh:      0.72,
+				BystanderReplyThresh: 0.58,
+				AnnoyedThresh:        0.70,
+				RoutingTimeoutMs:     2000,
+			},
+			Advisory: config.AdvisoryConfig{
+				Enabled:         boolPtr(true),
+				ReasoningEffort: "medium",
+			},
+		},
+	}
+	pol, err := policy.NewEngine(cfg.Policy)
+	if err != nil {
+		_ = st.Close()
+		srv.Close()
+		t.Fatalf("policy engine: %v", err)
+	}
+	mgr := NewManager(Dependencies{
+		Store:  st,
+		Policy: pol,
+		Hub:    infer.NewHub(cfg.Models),
+	})
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "20001")
+	r := newRoom(mgr, ch)
+	return r, cfg, func() {
+		_ = st.Close()
+		srv.Close()
+	}
+}
+
+func TestRunProactiveGateDecisionEmojiDedupAndAnnoyed(t *testing.T) {
+	var mode atomic.Int32
+	var sawMultimodal atomic.Bool
+	r, cfg, cleanup := newDecisionTestRoom(t, func(w http.ResponseWriter, req *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		if parts, ok := body["input"].([]any); ok && len(parts) == 2 {
+			sawMultimodal.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch mode.Load() {
+		case 0: // React with 182 highest, but 182 is in recentReactEmojis -> must pick 271
+			_, _ = w.Write([]byte(`{"answers":{
+				"action":{"type":"choice","choice":"react","probabilities":{"ignore":0.15,"react":0.75,"reply":0.10},"confidence":0.75},
+				"emoji":{"type":"choice","choice":"182","probabilities":{"182":0.60,"271":0.35,"76":0.05},"confidence":0.60},
+				"talking_to_other":{"type":"noul","noul":0.10,"confidence":0.90},
+				"user_annoyed":{"type":"noul","noul":0.05,"confidence":0.95}
+			}}`))
+		case 1: // Annoyed user -> ignore + annoyed=true
+			_, _ = w.Write([]byte(`{"answers":{
+				"action":{"type":"choice","choice":"reply","probabilities":{"ignore":0.10,"react":0.10,"reply":0.80},"confidence":0.80},
+				"talking_to_other":{"type":"noul","noul":0.10,"confidence":0.90},
+				"user_annoyed":{"type":"noul","noul":0.85,"confidence":0.85}
+			}}`))
+		case 2: // Night mode suppresses borderline reply (0.70 < 0.80)
+			_, _ = w.Write([]byte(`{"answers":{
+				"action":{"type":"choice","choice":"reply","probabilities":{"ignore":0.25,"react":0.05,"reply":0.70},"confidence":0.70},
+				"talking_to_other":{"type":"noul","noul":0.10,"confidence":0.90},
+				"user_annoyed":{"type":"noul","noul":0.05,"confidence":0.95}
+			}}`))
+		}
+	})
+	defer cleanup()
+
+	// Store a tiny valid image blob to verify multimodal attachment in gate.
+	png1x1 := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+		0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+		0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+		0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	blob, err := r.blobs().PutImage(png1x1)
+	if err != nil {
+		t.Fatalf("PutImage: %v", err)
+	}
+	trig := triggerState{
+		kind:              "proactive",
+		proactive:         true,
+		reactAllowed:      true,
+		recentReactEmojis: []string{"182"},
+		msg: model.Message{
+			SenderName: "Alice",
+			Parts: []model.Part{
+				{Kind: model.PartText, Text: "look at this cat"},
+				{Kind: model.PartImage, SHA256: blob.SHA256, MimeType: blob.MimeType},
+			},
+		},
+	}
+
+	dec, annoyed, ok := r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: look at this cat")
+	if !ok || annoyed || dec != "react:271" {
+		t.Fatalf("got dec=%q annoyed=%v ok=%v, want react:271", dec, annoyed, ok)
+	}
+	if !sawMultimodal.Load() {
+		t.Fatalf("expected multimodal image payload in proactive gate request")
+	}
+
+	mode.Store(1)
+	dec, annoyed, ok = r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: stop spamming")
+	if !ok || !annoyed || dec != "ignore" {
+		t.Fatalf("expected annoyed suppression, got dec=%q annoyed=%v ok=%v", dec, annoyed, ok)
+	}
+
+	mode.Store(2)
+	trig.isLateNight = true
+	trig.reactAllowed = false
+	dec, annoyed, ok = r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: interesting")
+	if !ok || annoyed || dec != "ignore" {
+		t.Fatalf("expected night threshold to suppress 0.70 reply, got dec=%q", dec)
+	}
+}
+
+func TestResolveTurnRouteHybridBehavior(t *testing.T) {
+	adv := config.AdvisoryConfig{Enabled: boolPtr(true), ReasoningEffort: "medium"}
+
+	// 1. Playful finance banter suppresses regex false positive.
+	dom, eff, recall := resolveTurnRoute(AdvisoryDomainFinance, false, turnDecisionRoute{
+		ok: true, domain: AdvisoryDomainNone, domainProb: 0.88, tier: "none", tierProb: 0.90, seriousness: 0.30, needRecall: 0.05,
+	}, adv, "none")
+	if dom != AdvisoryDomainNone || eff != "none" || recall {
+		t.Fatalf("banter should stay casual: dom=%q eff=%q recall=%v", dom, eff, recall)
+	}
+
+	// 2. Screenshot + short text ("咋办") upgrades to tech advisory even when regex missed.
+	dom, eff, recall = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{
+		ok: true, domain: AdvisoryDomainTech, domainProb: 0.91, tier: "medium", tierProb: 0.85, seriousness: 1.80, needRecall: 0.15, hasImage: true,
+	}, adv, "none")
+	if dom != AdvisoryDomainTech || eff != "medium" || !recall {
+		t.Fatalf("expected tech advisory upgrade: dom=%q eff=%q recall=%v", dom, eff, recall)
+	}
+
+	// 3. Casual moderate factual question upgrades effort from none -> low and respects semantic recall.
+	dom, eff, recall = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{
+		ok: true, domain: AdvisoryDomainNone, domainProb: 0.80, tier: "low", tierProb: 0.82, seriousness: 1.05, needRecall: 0.75,
+	}, adv, "none")
+	if dom != AdvisoryDomainNone || eff != "low" || !recall {
+		t.Fatalf("expected casual low effort + recall: dom=%q eff=%q recall=%v", dom, eff, recall)
+	}
+}
+
+func TestDecisionSafetyStickerAndLinkGates(t *testing.T) {
+	var route atomic.Int32
+	r, cfg, cleanup := newDecisionTestRoom(t, func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch route.Load() {
+		case 0: // unsafe +1
+			_, _ = w.Write([]byte(`{"answers":{"is_safe":{"type":"noul","noul":0.25,"confidence":0.75}}}`))
+		case 1: // safe +1
+			_, _ = w.Write([]byte(`{"answers":{"is_safe":{"type":"noul","noul":0.96,"confidence":0.96}}}`))
+		case 2: // sticker rejected (screenshot)
+			_, _ = w.Write([]byte(`{"answers":{
+				"is_meme_sticker":{"type":"noul","noul":0.12,"confidence":0.88},
+				"is_safe":{"type":"noul","noul":0.99,"confidence":0.99},
+				"mood":{"type":"choice","choice":"speechless","probabilities":{"speechless":0.9},"confidence":0.9}
+			}}`))
+		case 3: // sticker approved
+			_, _ = w.Write([]byte(`{"answers":{
+				"is_meme_sticker":{"type":"noul","noul":0.93,"confidence":0.93},
+				"is_safe":{"type":"noul","noul":0.98,"confidence":0.98},
+				"mood":{"type":"choice","choice":"laugh","probabilities":{"laugh":0.9},"confidence":0.9}
+			}}`))
+		case 4: // risky link -> silent
+			_, _ = w.Write([]byte(`{"answers":{
+				"is_risky":{"type":"noul","noul":0.82,"confidence":0.82},
+				"expand_mode":{"type":"choice","choice":"silent_only","probabilities":{"silent_only":0.85,"card_only":0.10,"expand_media":0.05},"confidence":0.85}
+			}}`))
+		case 5: // mundane link -> card_only
+			_, _ = w.Write([]byte(`{"answers":{
+				"is_risky":{"type":"noul","noul":0.05,"confidence":0.95},
+				"expand_mode":{"type":"choice","choice":"card_only","probabilities":{"silent_only":0.05,"card_only":0.80,"expand_media":0.15},"confidence":0.80}
+			}}`))
+		}
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	route.Store(0)
+	if r.checkPlusOneSafe(ctx, "edgy phrase") {
+		t.Fatalf("expected unsafe +1 phrase blocked")
+	}
+	route.Store(1)
+	if !r.checkPlusOneSafe(ctx, "确实") {
+		t.Fatalf("expected safe +1 phrase allowed")
+	}
+
+	route.Store(2)
+	if allow, _ := r.checkAutoCollectStickerDecision(ctx, cfg, []byte{1, 2, 3}, "image/jpeg"); allow {
+		t.Fatalf("expected screenshot rejected by sticker gate")
+	}
+	route.Store(3)
+	if allow, mood := r.checkAutoCollectStickerDecision(ctx, cfg, []byte{1, 2, 3}, "image/jpeg"); !allow || mood != "laugh" {
+		t.Fatalf("expected meme approved with mood=laugh, got allow=%v mood=%q", allow, mood)
+	}
+
+	links := []parsedLink{{res: &parser.Result{Platform: "generic", Title: "test"}}}
+	route.Store(4)
+	if act := r.checkLinkPreviewDecision(ctx, "risky content", links, cfg); act != linkExpandSilent {
+		t.Fatalf("expected linkExpandSilent, got %v", act)
+	}
+	route.Store(5)
+	if act := r.checkLinkPreviewDecision(ctx, "ad video", links, cfg); act != linkExpandCardOnly {
+		t.Fatalf("expected linkExpandCardOnly, got %v", act)
+	}
+}

@@ -135,7 +135,7 @@ type (
 
 const defaultEmbedCacheEntries, maxCachedEmbedFloats = 512, 1 << 18
 
-var allRoles = []string{"primary", "primary_fallback", "fast", "distill", "embed", "rerank", "asr", "translate", "image"}
+var allRoles = []string{"primary", "primary_fallback", "fast", "distill", "embed", "rerank", "asr", "translate", "image", "decision"}
 
 // Hub manages all OpenAI-compatible & local inference clients, circuit breakers, and GPU concurrency limits.
 type Hub struct {
@@ -197,18 +197,20 @@ func (h *Hub) endpoint(role string) (ep config.ModelEndpointConfig, cb *CircuitB
 	eps := map[string]config.ModelEndpointConfig{
 		"primary": cfg.Primary, "primary_fallback": cfg.PrimaryFallback, "fast": cfg.Fast,
 		"distill": cfg.Distill, "embed": cfg.Embed, "rerank": cfg.Rerank, "asr": cfg.ASR,
-		"translate": cfg.Translate, "image": cfg.Image,
+		"translate": cfg.Translate, "image": cfg.Image, "decision": cfg.Decision,
 	}
 	ep, ok := eps[role]
 	if !ok {
 		return ep, nil, fmt.Errorf("infer: unknown role %q", role)
 	}
-	if (role == "primary_fallback" || role == "image") && ep.Model != "" {
+	if (role == "primary_fallback" || role == "image" || role == "decision") && (ep.Model != "" || (ep.Enabled != nil && *ep.Enabled)) {
 		if strings.TrimSpace(ep.BaseURL) == "" {
 			ep.BaseURL, ep.ProxyURL = cfg.Primary.BaseURL, cmp.Or(strings.TrimSpace(ep.ProxyURL), cfg.Primary.ProxyURL)
 		}
 		ep.APIKey = cmp.Or(strings.TrimSpace(ep.APIKey), cfg.Primary.APIKey)
-		ep.TimeoutSec = cmp.Or(max(ep.TimeoutSec, 0), cfg.Primary.TimeoutSec)
+		if role != "decision" {
+			ep.TimeoutSec = cmp.Or(max(ep.TimeoutSec, 0), cfg.Primary.TimeoutSec)
+		}
 	} else if role == "fast" && !ep.IsEnabled() {
 		ep = cfg.Primary
 	}
@@ -694,6 +696,9 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 	}
 	ep, cb, err := h.endpoint("rerank")
 	if err != nil {
+		if h.CanDecide() && len(docs) <= 32 {
+			return h.rerankWithDecision(ctx, query, docs)
+		}
 		return nil, err
 	}
 	type wireResp struct {
@@ -707,6 +712,11 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 	for batch := range slices.Chunk(docs, clampBatch(ep.MaxBatch)) {
 		parsed, err := doJSON[wireResp](ctx, h, ep, cb, true, "rerank", "/rerank", map[string]any{"model": ep.Model, "query": query, "documents": batch}, endpointTimeout(ep, 15*time.Second), 8<<20, nil)
 		if err != nil {
+			if offset == 0 && h.CanDecide() && len(docs) <= 32 {
+				if fb, fbErr := h.rerankWithDecision(ctx, query, docs); fbErr == nil {
+					return fb, nil
+				}
+			}
 			return nil, err
 		}
 		part, needsSigmoid := make([]RerankResult, 0, len(parsed.Results)), false
@@ -779,6 +789,14 @@ func (h *Hub) Translate(ctx context.Context, text, targetLang string) (string, e
 	return strings.TrimSpace(resp.Content), nil
 }
 func (h *Hub) ProbeEndpoint(ctx context.Context, role string) error {
+	if role == "decision" {
+		_, err := h.Decide(ctx, DecisionRequest{
+			InputText: "ping",
+			Questions: map[string]DecisionQuestion{"ok": NoulQ("Is this input non-empty?")},
+			Timeout:   5 * time.Second,
+		})
+		return err
+	}
 	ep, _, err := h.endpoint(role)
 	if err != nil {
 		return err

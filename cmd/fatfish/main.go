@@ -540,7 +540,7 @@ func cmdEval(args []string) error {
 		fs.StringVar(&suitePath, "suite", "configs/eval.example.yaml", "path to YAML evaluation suite")
 		fs.BoolVar(&live, "live", false, "execute live LLM turns against configured primary endpoint")
 		fs.BoolVar(&judge, "judge", false, "score live replies using LLM-as-a-Judge rubric")
-		fs.StringVar(&judgeRole, "judge-role", "fast", "model role for LLM-as-a-Judge (fast|primary)")
+		fs.StringVar(&judgeRole, "judge-role", "auto", "model role for LLM-as-a-Judge (auto|decision|fast|primary)")
 	}, func(a *app.App, ctx context.Context) error {
 		suite, err := eval.LoadSuite(suitePath)
 		if err != nil {
@@ -569,7 +569,9 @@ func cmdEval(args []string) error {
 				status = "FAIL"
 			}
 			fmt.Printf("  [%s] %-26s domain=%-8s lat=%dms", status, r.Name, cmp.Or(r.DetectedDomain, "-"), r.LatencyMs)
-			if r.JudgeScore > 0 {
+			if r.JudgeScoreFloat > 0 {
+				fmt.Printf(" judge=%.2f/5", r.JudgeScoreFloat)
+			} else if r.JudgeScore > 0 {
 				fmt.Printf(" judge=%d/5", r.JudgeScore)
 			}
 			fmt.Println()

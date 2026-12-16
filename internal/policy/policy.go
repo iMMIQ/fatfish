@@ -176,6 +176,24 @@ func (e *Engine) ThreadMaxTurns(ch model.ChannelID) int {
 	return cmp.Or(max(s.cfg.ThreadMaxTurns, 0), 3)
 }
 
+// DecisionReplyThresh returns the effective proactive decision reply probability threshold for ch.
+func (e *Engine) DecisionReplyThresh(ch model.ChannelID) float64 {
+	s := e.snap.Load()
+	if blk, ok := lookupChannel(s.cfg.Overrides, ch); ok && blk.DecisionReplyThresh != nil && *blk.DecisionReplyThresh > 0 {
+		return *blk.DecisionReplyThresh
+	}
+	return cmp.Or(max(s.cfg.Decision.ProactiveReplyThresh, 0), 0.62)
+}
+
+// DecisionReactThresh returns the effective proactive decision react probability threshold for ch.
+func (e *Engine) DecisionReactThresh(ch model.ChannelID) float64 {
+	s := e.snap.Load()
+	if blk, ok := lookupChannel(s.cfg.Overrides, ch); ok && blk.DecisionReactThresh != nil && *blk.DecisionReactThresh > 0 {
+		return *blk.DecisionReactThresh
+	}
+	return cmp.Or(max(s.cfg.Decision.ProactiveReactThresh, 0), 0.55)
+}
+
 func (e *Engine) rulesFor(ch model.ChannelID) *CompiledRules {
 	s := e.snap.Load()
 	if cr, ok := lookupChannel(s.overrides, ch); ok {

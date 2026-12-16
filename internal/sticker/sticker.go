@@ -211,7 +211,7 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 		return nil, nil
 	}
 	usedSemantic, usedRerank := len(vecHits[0]) > 0 || len(vecHits[1]) > 0, false
-	if rerankQ := cmp.Or(strings.TrimSpace(opts.ContextQuery), opts.Query); e.hub != nil && len(cands) > 1 && rerankQ != "" && !e.hub.IsCircuitOpen("rerank") {
+	if rerankQ := cmp.Or(strings.TrimSpace(opts.ContextQuery), opts.Query); e.hub != nil && len(cands) > 1 && rerankQ != "" && (!e.hub.IsCircuitOpen("rerank") || e.hub.CanDecide()) {
 		docs := make([]string, len(cands))
 		for i, c := range cands {
 			docs[i] = strings.TrimSpace(c.Sticker.IntentText + " | " + c.Sticker.ContentText + " | " + c.Sticker.OCRText)
