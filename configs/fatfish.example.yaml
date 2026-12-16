@@ -116,7 +116,7 @@ frame:
   room_media_mib: 256
   total_media_mib: 1024
   fts_retention_days: 0          # Optional: trim messages_fts older than N days (0 = keep all; raw L0 preserved)
-  episode_center_alpha: 0.60     # Per-channel doc-only centering alpha for episode & digest vectors
+  episode_center_alpha: 0.70     # Per-channel doc-only centering alpha for episode & digest vectors
 
 policy:
   enabled_channels: []

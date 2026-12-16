@@ -59,7 +59,7 @@ func NewService(st *store.Store, hub *infer.Hub, dim int, logger *slog.Logger) *
 		hub:           hub,
 		log:           cmp.Or(logger, slog.Default()),
 		dim:           cmp.Or(max(dim, 0), 2048),
-		epCenterAlpha: 0.60,
+		epCenterAlpha: 0.70,
 		epIndices:     make(map[model.ChannelID]*vec.FlatF16Index),
 		epMeta:        make(map[int64]episodeMeta),
 		digestIndices: make(map[model.ChannelID]*vec.FlatF16Index),
