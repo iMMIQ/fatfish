@@ -612,13 +612,13 @@ func (c *Client) SendText(ctx context.Context, ch model.ChannelID, text string, 
 	return c.sendSegments(ctx, ch, opts.ReplyToMsgID, 0, seg("text", map[string]any{"text": text}))
 }
 func (c *Client) SendImage(ctx context.Context, ch model.ChannelID, imgBytes []byte, _ string, opts transport.SendOptions) (string, error) {
-	return c.sendSegments(ctx, ch, opts.ReplyToMsgID, 0, base64Seg("image", imgBytes))
+	return c.sendSegments(ctx, ch, opts.ReplyToMsgID, time.Duration(max(c.cfg.APITimeoutSec, 45))*time.Second, base64Seg("image", imgBytes))
 }
 func (c *Client) SendVideo(ctx context.Context, ch model.ChannelID, videoBytes []byte, _ transport.SendOptions) (string, error) {
 	if len(videoBytes) == 0 {
 		return "", errors.New("onebot: empty video bytes")
 	}
-	return c.sendSegments(ctx, ch, "", time.Duration(max(c.cfg.APITimeoutSec, 60))*time.Second, base64Seg("video", videoBytes))
+	return c.sendSegments(ctx, ch, "", time.Duration(max(c.cfg.APITimeoutSec, 90))*time.Second, base64Seg("video", videoBytes))
 }
 func (c *Client) SendForward(ctx context.Context, ch model.ChannelID, nodes []transport.ForwardNode, summary string) (string, error) {
 	selfID, msgNodes, hasImages := c.SelfID(), make([]map[string]any, 0, len(nodes)), false

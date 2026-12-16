@@ -374,3 +374,63 @@ func TestDailyDigestExcludesIgnoredBotsAndUniformlySamples(t *testing.T) {
 		t.Fatalf("expected RunIncrementalDistill to abort after 1st circuit-open channel, got %d calls", hooks.calls)
 	}
 }
+
+func TestRunIncrementalDistillSkipsWastedReloadOnCircuitOpenAndEmptyRetry(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "701")
+	_, _ = st.EnsureChannel(ctx, ch)
+
+	sc := NewScheduler(st, nil, &captureDisp{}, time.UTC, 10, 5, 4, nil)
+
+	// Circuit-open abort with 0 new episodes and 0 backfilled embeddings must NOT wastefully reload the index.
+	coHooks := &circuitOpenReloadHooks{}
+	sc.SetMemoryHooks(coHooks, filterWithBots{})
+	if aborted := sc.runIncrementalDistillWithMode(ctx, false); !aborted {
+		t.Fatal("expected aborted=true when DistillIncremental returns ErrCircuitOpen")
+	}
+	if coHooks.reloads != 0 {
+		t.Fatalf("expected 0 reloads on circuit-open abort with no new data, got %d", coHooks.reloads)
+	}
+
+	// Retry run with 0 new episodes and 0 backfills must NOT reload the index again.
+	idleHooks := &idleMemHooks{}
+	sc.SetMemoryHooks(idleHooks, filterWithBots{})
+	if aborted := sc.runIncrementalDistillWithMode(ctx, true); aborted {
+		t.Fatal("expected aborted=false on idle retry")
+	}
+	if idleHooks.reloads != 0 {
+		t.Fatalf("expected 0 reloads on idle retry, got %d", idleHooks.reloads)
+	}
+	// Normal top-of-hour run still reloads once to pick up any external CLI backfill.
+	if aborted := sc.runIncrementalDistillWithMode(ctx, false); aborted {
+		t.Fatal("expected aborted=false on top-of-hour run")
+	}
+	if idleHooks.reloads != 1 {
+		t.Fatalf("expected 1 reload on top-of-hour run, got %d", idleHooks.reloads)
+	}
+}
+
+type circuitOpenReloadHooks struct{ reloads int }
+
+func (h *circuitOpenReloadHooks) ReloadIndex(context.Context) (int, error) {
+	h.reloads++
+	return 100, nil
+}
+func (h *circuitOpenReloadHooks) DistillIncremental(context.Context, model.ChannelID) (int, error) {
+	return 0, infer.ErrCircuitOpen
+}
+
+type idleMemHooks struct{ reloads int }
+
+func (h *idleMemHooks) ReloadIndex(context.Context) (int, error) {
+	h.reloads++
+	return 100, nil
+}
+func (h *idleMemHooks) DistillIncremental(context.Context, model.ChannelID) (int, error) {
+	return 0, nil
+}

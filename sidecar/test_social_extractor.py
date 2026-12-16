@@ -796,6 +796,27 @@ class SidecarTestCase(unittest.TestCase):
         self.assertEqual(ares["frame_count"], 3)
         self.assertTrue(len(base64.b64decode(ares["storyboard_b64"])) > 300)
 
+    def test_ffprobe_timeout_graceful_and_healthz_log_suppressed(self) -> None:
+        import subprocess, types
+        from unittest import mock
+
+        # _ffprobe_info timeout must return (0.0, 0, 0, False) instead of raising 502.
+        with mock.patch.object(se, "FFPROBE_BIN", "/usr/bin/ffprobe"), \
+             mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["ffprobe"], 15)):
+            self.assertEqual(se.Extractor._ffprobe_info("/tmp/fake.mp4"), (0.0, 0, 0, False))
+
+        # SidecarHandler.log_message suppresses /healthz 200 noise while retaining other requests.
+        logged: list[tuple[str, tuple]] = []
+        handler = se.SidecarHandler.__new__(se.SidecarHandler)
+        handler.server = types.SimpleNamespace(quiet_logs=False)
+        with mock.patch.object(se.http.server.BaseHTTPRequestHandler, "log_message", side_effect=lambda fmt, *a: logged.append((fmt, a))):
+            handler.path = "/healthz"
+            handler.log_message('"%s" %s %s', "GET /healthz HTTP/1.1", "200", "-")
+            self.assertEqual(len(logged), 0)
+            handler.path = "/extract"
+            handler.log_message('"%s" %s %s', "POST /extract HTTP/1.1", "200", "-")
+            self.assertEqual(len(logged), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

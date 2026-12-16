@@ -839,7 +839,7 @@ func shouldRenderLinkCard(mode string, res *parser.Result, maxVideoDur int) bool
 func (r *Room) deliverLinkMedia(
 	expEpoch int64, cfg *config.Config, botName, kind, platform string,
 	semWait, sendTimeout time.Duration, textSentCh <-chan struct{}, textSentOK *atomic.Bool,
-	prepare func() (check func() bool, send func(context.Context) (string, error), part model.Part, val int),
+	prepare func() (check func() bool, send func(context.Context) (string, error), finalizePart func(wait bool) model.Part, val int),
 ) {
 	if r.mgr.videoSem != nil {
 		semCtx, cancel := context.WithTimeout(r.mgr.shutdownCtx, semWait)
@@ -860,10 +860,16 @@ func (r *Room) deliverLinkMedia(
 	if !r.stillValid(expEpoch) {
 		return
 	}
-	check, send, part, val := prepare()
+	check, send, finalizePart, val := prepare()
 	if send == nil {
 		return
 	}
+	finalized := false
+	defer func() {
+		if !finalized && finalizePart != nil {
+			finalizePart(false)
+		}
+	}()
 	select {
 	case <-textSentCh:
 	case <-r.stopCh:
@@ -882,6 +888,8 @@ func (r *Room) deliverLinkMedia(
 		}
 		return
 	}
+	finalized = true
+	part := finalizePart(true)
 	botMsg := r.recordBotMessage(r.mgr.shutdownCtx, pid, botName, part)
 	r.post(func() {
 		if expEpoch == r.epoch.Load() {
@@ -897,7 +905,7 @@ func formatLinkMediaNote(kind, title, extra string) string {
 
 func (r *Room) downloadAndSendLinkVideo(it parsedLink, expEpoch int64, cfg *config.Config, botName string, textSentCh <-chan struct{}, textSentOK *atomic.Bool) {
 	res, maxMiB := it.res, min(posOr(cfg.LinkParser.MaxVideoMiB, 20), 50)
-	r.deliverLinkMedia(expEpoch, cfg, botName, "video", res.Platform, 15*time.Second, 60*time.Second, textSentCh, textSentOK, func() (func() bool, func(context.Context) (string, error), model.Part, int) {
+	r.deliverLinkMedia(expEpoch, cfg, botName, "video", res.Platform, 15*time.Second, 90*time.Second, textSentCh, textSentOK, func() (func() bool, func(context.Context) (string, error), func(bool) model.Part, int) {
 		dlTimeout := pick(res.Platform == "twitter" && strings.TrimSpace(cfg.LinkParser.ProxyURL) == "" &&
 			res.Video != nil && strings.Contains(strings.ToLower(res.Video.URL), "twimg.com"), 10*time.Second, 45*time.Second)
 		dlCtx, cancel := context.WithTimeout(r.mgr.shutdownCtx, dlTimeout)
@@ -911,51 +919,80 @@ func (r *Room) downloadAndSendLinkVideo(it parsedLink, expEpoch int64, cfg *conf
 		}
 		if errors.Is(err, parser.ErrVideoTooLarge) {
 			r.mgr.Logger.Info("skipped link video send: exceeds max_video_mib", "channel", r.ch, "platform", res.Platform, "max_mib", maxMiB)
-			return nil, nil, model.Part{}, 0
+			return nil, nil, nil, 0
 		}
 		if err != nil || len(videoBytes) == 0 {
 			if err != nil {
 				r.mgr.Logger.Warn("link video download failed", "channel", r.ch, "platform", res.Platform, "err", err)
 			}
-			return nil, nil, model.Part{}, 0
+			return nil, nil, nil, 0
 		}
-		vPart := model.Part{Kind: model.PartVideo, Text: formatLinkMediaNote("视频", res.Title, ""), DurationMs: res.DurationSec * 1000}
-		// Reuse the already-downloaded bytes to extract a visual storyboard (+ optional ASR) for follow-up Q&A.
+		basePart := model.Part{Kind: model.PartVideo, Text: formatLinkMediaNote("视频", res.Title, ""), DurationMs: res.DurationSec * 1000}
+		finalizePart := func(bool) model.Part { return basePart }
+		// Overlap visual storyboard (+ optional ASR) extraction with OneBot video upload so delivery isn't delayed.
 		if cfg.Frame.IsVideoEnabled() && r.mgr.Parser != nil && r.mgr.Parser.HasSidecar() && r.mgr.Store != nil &&
 			(!res.HasTranscript && strings.TrimSpace(res.AISummary) == "") && (res.DurationSec <= 0 || res.DurationSec <= posOr(cfg.Frame.MaxVideoDurationSec, 180)) {
-			anCtx, anCancel := context.WithTimeout(r.mgr.shutdownCtx, 15*time.Second)
-			wantASR := cfg.Frame.IsVideoASREnabled() && r.mgr.Hub != nil
-			if analysis, aerr := r.mgr.Parser.AnalyzeVideoBytes(anCtx, videoBytes, parser.VideoAnalyzeOptions{
-				MaxFrames: cfg.Frame.VideoGridFrames, MaxDim: cfg.Frame.ImageMaxDim,
-				ExtractAudio: wantASR, MaxAudioDurationSec: cfg.Frame.MaxVideoDurationSec,
-			}); aerr == nil && analysis != nil && len(analysis.StoryboardJPEG) > 0 {
+			anCtx, anCancel := context.WithTimeout(r.mgr.shutdownCtx, 25*time.Second)
+			wantASR := cfg.Frame.IsVideoASREnabled() && r.mgr.Hub != nil && !r.mgr.Hub.IsCircuitOpen("asr")
+			anDone, analyzedPart := make(chan struct{}), basePart
+			go func() {
+				defer close(anDone)
+				defer anCancel()
+				analysis, aerr := r.mgr.Parser.AnalyzeVideoBytes(anCtx, videoBytes, parser.VideoAnalyzeOptions{
+					MaxFrames: cfg.Frame.VideoGridFrames, MaxDim: cfg.Frame.ImageMaxDim,
+					ExtractAudio: wantASR, MaxAudioDurationSec: cfg.Frame.MaxVideoDurationSec,
+				})
+				if aerr != nil {
+					if r.mgr.shutdownCtx.Err() == nil && anCtx.Err() != context.Canceled {
+						r.mgr.Logger.Warn("link video storyboard analyze failed", "channel", r.ch, "platform", res.Platform, "err", aerr)
+					}
+					return
+				}
+				if analysis == nil || len(analysis.StoryboardJPEG) == 0 {
+					return
+				}
 				retention := time.Duration(posOr(cfg.Frame.MediaRetentionHours, 24)) * time.Hour
 				if asset, blob, ok := r.storeVideoStoryboard(anCtx, r.selfID(), analysis.StoryboardJPEG, videoBytes, analysis.FrameCount, analysis.DurationMs, retention); ok {
-					vPart.MediaID, vPart.SHA256, vPart.MimeType = asset.MediaID, asset.SHA256, asset.MimeType
-					vPart.Width, vPart.Height, vPart.FrameCount, vPart.MediaStatus = asset.Width, asset.Height, blob.FrameCount, "ok"
+					analyzedPart.MediaID, analyzedPart.SHA256, analyzedPart.MimeType = asset.MediaID, asset.SHA256, asset.MimeType
+					analyzedPart.Width, analyzedPart.Height, analyzedPart.FrameCount, analyzedPart.MediaStatus = asset.Width, asset.Height, blob.FrameCount, "ok"
 					if analysis.DurationMs > 0 {
-						vPart.DurationMs = analysis.DurationMs
+						analyzedPart.DurationMs = analysis.DurationMs
 					}
 				}
 				if wantASR && len(analysis.AudioBytes) > 0 {
 					if tr, terr := r.mgr.Hub.TranscribeWithTimeout(anCtx, analysis.AudioFilename, analysis.AudioBytes, 15*time.Second); terr == nil && strings.TrimSpace(tr) != "" {
-						vPart.Transcript, vPart.ASRStatus = strings.TrimSpace(tr), "ok"
+						analyzedPart.Transcript, analyzedPart.ASRStatus = strings.TrimSpace(tr), "ok"
 					}
 				}
+			}()
+			finalizePart = func(wait bool) model.Part {
+				if !wait {
+					anCancel()
+					return model.Part{}
+				}
+				select {
+				case <-anDone:
+					return analyzedPart
+				case <-r.stopCh:
+					anCancel()
+					return basePart
+				case <-r.mgr.shutdownCtx.Done():
+					anCancel()
+					return basePart
+				}
 			}
-			anCancel()
 		}
 		return nil, func(c context.Context) (string, error) {
 				return r.mgr.Transport.SendVideo(c, r.ch, videoBytes, transport.SendOptions{})
 			},
-			vPart, len(videoBytes) / 1024
+			finalizePart, len(videoBytes) / 1024
 	})
 }
 
 func (r *Room) downloadAndSendLinkGallery(it parsedLink, expEpoch int64, cfg *config.Config, botName string, textSentCh <-chan struct{}, textSentOK, cardSent *atomic.Bool) {
 	res := it.res
 	assets := res.Images[:min(len(res.Images), min(posOr(cfg.LinkParser.MaxGalleryImages, 6), 9))]
-	r.deliverLinkMedia(expEpoch, cfg, botName, "gallery", res.Platform, 10*time.Second, 45*time.Second, textSentCh, textSentOK, func() (func() bool, func(context.Context) (string, error), model.Part, int) {
+	r.deliverLinkMedia(expEpoch, cfg, botName, "gallery", res.Platform, 10*time.Second, 45*time.Second, textSentCh, textSentOK, func() (func() bool, func(context.Context) (string, error), func(bool) model.Part, int) {
 		dlCtx, cancel := context.WithTimeout(r.mgr.shutdownCtx, 25*time.Second)
 		defer cancel()
 		rawList := make([][]byte, len(assets))
@@ -980,7 +1017,7 @@ func (r *Room) downloadAndSendLinkGallery(it parsedLink, expEpoch int64, cfg *co
 		_ = g.Wait()
 		imgs := slices.DeleteFunc(rawList, func(b []byte) bool { return len(b) == 0 })
 		if len(imgs) == 0 || (len(imgs) == 1 && (res.Video != nil || res.DurationSec > 0)) {
-			return nil, nil, model.Part{}, 0
+			return nil, nil, nil, 0
 		}
 		check := func() bool {
 			if len(imgs) != 1 || !cardSent.Load() {
@@ -1002,7 +1039,8 @@ func (r *Room) downloadAndSendLinkGallery(it parsedLink, expEpoch int64, cfg *co
 			}
 			return r.mgr.Transport.SendForward(c, r.ch, nodes, cmp.Or(res.Title, fmt.Sprintf("图集 (%d张)", len(imgs))))
 		}
-		return check, send, model.Part{Kind: model.PartText, Text: formatLinkMediaNote("图集", res.Title, fmt.Sprintf(" (%d张)", len(imgs)))}, len(imgs)
+		part := model.Part{Kind: model.PartText, Text: formatLinkMediaNote("图集", res.Title, fmt.Sprintf(" (%d张)", len(imgs)))}
+		return check, send, func(bool) model.Part { return part }, len(imgs)
 	})
 }
 
@@ -1493,8 +1531,9 @@ func (r *Room) perceiveVideoPart(ctx context.Context, senderID string, p *model.
 		}
 	}
 	// Backfill ASR only when a quoted video already has a cached storyboard + raw MP4 companion.
+	asrReady := wantASR && r.mgr.Hub != nil && !r.mgr.Hub.IsCircuitOpen("asr")
 	if p.SHA256 != "" {
-		if !wantASR || p.Transcript != "" || p.ASRStatus != "" || r.mgr.Hub == nil {
+		if !asrReady || p.Transcript != "" || p.ASRStatus != "" {
 			return false
 		}
 		rawVid, err := r.mgr.Store.Blobs().ReadVideoCompanion(p.SHA256)
@@ -1539,7 +1578,7 @@ func (r *Room) perceiveVideoPart(ctx context.Context, senderID string, p *model.
 	analysis, aerr := r.mgr.Parser.AnalyzeVideoBytes(ctx, rawVid, parser.VideoAnalyzeOptions{
 		MaxFrames:           posOr(cfg.Frame.VideoGridFrames, 6),
 		MaxDim:              posOr(cfg.Frame.ImageMaxDim, 1280),
-		ExtractAudio:        wantASR,
+		ExtractAudio:        asrReady,
 		MaxAudioDurationSec: posOr(cfg.Frame.MaxVideoDurationSec, 180),
 	})
 	if aerr != nil || analysis == nil || len(analysis.StoryboardJPEG) == 0 {
@@ -2240,6 +2279,9 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		adv := cfg.Policy.Advisory
 		turnIn.ReasoningEffort, turnIn.ThinkingType, turnIn.MaxToolIterations = adv.ReasoningEffort, adv.ThinkingType, adv.MaxToolIterations
 		turnIn.Temperature, turnIn.TopP, turnIn.PresencePenalty, turnIn.FrequencyPenalty = adv.Temperature, adv.TopP, adv.PresencePenalty, adv.FrequencyPenalty
+	} else if r.mgr.Hub != nil && r.mgr.Hub.HasPrimaryFallback() {
+		// Cap casual-chat primary latency so upstream tail stalls fail over promptly to primary_fallback.
+		turnIn.PrimaryTimeout = 35 * time.Second
 	}
 	out, err := r.mgr.Runner.Run(ctx, turnIn)
 	if err != nil {
@@ -2455,23 +2497,30 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 				sCtx, sCancel := context.WithTimeout(ctx, 6*time.Second)
 				hit, serr := r.mgr.Stickers.PickOne(sCtx, sticker.SearchOptions{ChannelID: r.ch, Query: plan.StickerIntent, ContextQuery: ctxQ})
 				sCancel()
+				sendStickerTextFallback := func(warnMsg string, cause error) {
+					fbText := pick(util.ContainsAny(plan.StickerIntent, "疑惑", "问号", "歪头", "懵"), "？", "👀")
+					if pid, err := r.sendText(ctx, cfg, 0, fbText, firstOpts); err != nil {
+						fail(err)
+					} else {
+						r.mgr.Logger.Warn(warnMsg, "channel", r.ch, "intent", plan.StickerIntent, "fallback", fbText, "err", cause)
+						recordSent("text", pid, fbText, "", model.Part{Kind: model.PartText, Text: fbText})
+					}
+				}
 				if serr != nil || hit == nil {
 					if isExplicitTriggerKind(trig.kind) && waitReady(0) {
-						fbText := pick(util.ContainsAny(plan.StickerIntent, "疑惑", "问号", "歪头", "懵"), "？", "👀")
-						if pid, err := r.sendText(ctx, cfg, 0, fbText, firstOpts); err != nil {
-							fail(err)
-						} else {
-							r.mgr.Logger.Warn("sticker-only turn missed match, fell back to text", "channel", r.ch, "intent", plan.StickerIntent, "fallback", fbText, "err", serr)
-							recordSent("text", pid, fbText, "", model.Part{Kind: model.PartText, Text: fbText})
-						}
+						sendStickerTextFallback("sticker-only turn missed match, fell back to text", serr)
 					} else {
 						deliveryErr, status = cmp.Or(serr, errors.New("sticker: no matching sticker found")), model.DeliveryFailed
 					}
 				} else if waitReady(0) {
 					if raw, err := r.mgr.Stickers.ReadStickerFile(hit.Sticker); err != nil {
 						fail(err)
-					} else if pid, err := r.sendStickerImage(ctx, cfg, hit.Sticker, raw, plan.StickerIntent, botName, 12*time.Second); err != nil {
-						fail(err)
+					} else if pid, err := r.sendStickerImage(ctx, cfg, hit.Sticker, raw, plan.StickerIntent, botName, 25*time.Second); err != nil {
+						if isExplicitTriggerKind(trig.kind) && !errors.Is(err, transport.ErrRiskMuted) && ctx.Err() == nil && r.epoch.Load() == plan.Epoch {
+							sendStickerTextFallback("sticker-only image send failed, fell back to text", err)
+						} else {
+							fail(err)
+						}
 					} else {
 						_ = r.mgr.Store.RecordStickerUse(ctx, r.ch, hit.Sticker.StickerID)
 						addSent("sticker", pid, "[sticker:"+hit.Sticker.StickerID+"]", "")
@@ -2991,6 +3040,10 @@ func allowGracefulSkipOnExplicit(msg model.Message) bool {
 	txt := strings.TrimSpace(msg.TextOnly())
 	if txt == "" || strings.ContainsAny(txt, "?？") || len([]rune(txt)) > 14 {
 		return false
+	}
+	if !hasPartKind(msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) &&
+		strings.IndexFunc(txt, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) == -1 {
+		return true
 	}
 	clean := strings.ToLower(strings.TrimRight(txt, "。！!~～，, "))
 	return slices.Contains(explicitSkipOKKWs, clean) ||

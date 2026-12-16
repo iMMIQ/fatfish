@@ -910,11 +910,15 @@ func (s *Service) writeJournal(ctx context.Context, st *model.TravelState, city 
 		callCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
 		if resp, err := s.hub.Chat(callCtx, role, infer.ChatRequest{
-			Messages: []infer.ChatMessage{{Role: "system", Content: sysPrompt}, {Role: "user", Content: ub.String()}}, Temperature: &temp, MaxTokens: 160,
+			Messages: []infer.ChatMessage{{Role: "system", Content: sysPrompt}, {Role: "user", Content: ub.String()}}, Temperature: &temp, MaxTokens: 512,
 		}); err != nil {
 			s.log.Warn("travel journal model call failed, using fallback", "role", role, "err", err)
 		} else if resp != nil {
 			content, newCarryState = extractDiaryAndState(resp.Content)
+			if content == "" {
+				s.log.Warn("travel journal model returned empty content, using fallback",
+					"role", role, "model", resp.ModelUsed, "finish_reason", resp.FinishReason, "comp_tok", resp.Usage.CompletionTokens)
+			}
 		}
 	}
 	if newCarryState != "" && stay != nil && st.Status == "staying" {

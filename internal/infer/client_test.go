@@ -503,3 +503,64 @@ func TestPerEndpointProxyURL(t *testing.T) {
 		t.Fatal("expected invalid proxy_url scheme to fail")
 	}
 }
+
+func TestGeminiMaxTokensHeadroomAndPrimaryTimeoutFailover(t *testing.T) {
+	var seenGeminiMaxTok, seenGLMMaxTok float64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["model"] {
+		case "gemini-4-hydrogen":
+			seenGeminiMaxTok, _ = body["max_tokens"].(float64)
+			if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
+				if m, _ := msgs[0].(map[string]any); m["content"] == "slow-turn" {
+					time.Sleep(250 * time.Millisecond)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "gemini-ok"}}},
+			})
+		default:
+			seenGLMMaxTok, _ = body["max_tokens"].(float64)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "fallback-ok"}}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	hub := NewHub(config.ModelsConfig{
+		Primary:         config.ModelEndpointConfig{BaseURL: srv.URL, Model: "gemini-4-hydrogen", ReasoningEffort: "low", TimeoutSec: 5},
+		PrimaryFallback: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "glm-5.4", TimeoutSec: 5},
+	})
+	if !hub.HasPrimaryFallback() {
+		t.Fatal("expected HasPrimaryFallback=true")
+	}
+
+	// 1. Short MaxTokens on Gemini gets thinking headroom (+1024); non-Gemini keeps exact value.
+	resp, err := hub.Chat(context.Background(), "primary", ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "diary"}}, MaxTokens: 160,
+	})
+	if err != nil || resp.Content != "gemini-ok" {
+		t.Fatalf("gemini chat failed: resp=%+v err=%v", resp, err)
+	}
+	if int(seenGeminiMaxTok) != 160+geminiThinkingTokenHeadroom {
+		t.Fatalf("expected Gemini max_tokens=%d, got %.0f", 160+geminiThinkingTokenHeadroom, seenGeminiMaxTok)
+	}
+	if _, err := hub.Chat(context.Background(), "primary_fallback", ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "diary"}}, MaxTokens: 160,
+	}); err != nil {
+		t.Fatalf("fallback chat failed: %v", err)
+	}
+	if int(seenGLMMaxTok) != 160 {
+		t.Fatalf("expected non-Gemini max_tokens=160, got %.0f", seenGLMMaxTok)
+	}
+
+	// 2. PrimaryTimeout fails over promptly to primary_fallback without cancelling caller ctx.
+	fbResp, err := hub.Chat(context.Background(), "primary", ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "slow-turn"}}, PrimaryTimeout: 60 * time.Millisecond,
+	})
+	if err != nil || !fbResp.FallbackUsed || fbResp.Content != "fallback-ok" {
+		t.Fatalf("expected fast failover on PrimaryTimeout, got resp=%+v err=%v", fbResp, err)
+	}
+}

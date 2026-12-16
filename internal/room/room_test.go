@@ -1834,6 +1834,20 @@ policy:
 	if err != nil || pruned < 1 {
 		t.Fatalf("expected sent sticker blob to be registered in media_assets and prunable, got pruned=%d err=%v", pruned, err)
 	}
+
+	// 4. allowGracefulSkipOnExplicit permits pure emoji-only mentions while still protecting bare mentions and questions.
+	if !allowGracefulSkipOnExplicit(model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "😘😍🥰"}}}) {
+		t.Fatal("expected pure emoji mention to allow graceful skip")
+	}
+	if allowGracefulSkipOnExplicit(model.Message{Parts: []model.Part{{Kind: model.PartText, Text: ""}}}) {
+		t.Fatal("bare empty mention must NOT allow graceful skip")
+	}
+	if allowGracefulSkipOnExplicit(model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "？"}}}) {
+		t.Fatal("question mark mention must NOT allow graceful skip")
+	}
+	if allowGracefulSkipOnExplicit(model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "😘"}, {Kind: model.PartImage, URL: "https://example.com/a.jpg"}}}) {
+		t.Fatal("emoji + image mention must NOT allow graceful skip")
+	}
 }
 
 func tinyPNGBytes() []byte {

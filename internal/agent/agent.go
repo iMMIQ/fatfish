@@ -70,6 +70,7 @@ type (
 		IsAdmin, AdvisoryMode                                    bool
 		Temperature, TopP, PresencePenalty, FrequencyPenalty     *float64
 		MaxToolIterations                                        int
+		PrimaryTimeout                                           time.Duration
 	}
 	// TurnStats summarizes inference telemetry across all iterations of a turn.
 	TurnStats struct {
@@ -141,7 +142,7 @@ func (r *Runner) cachedToolTokens() int {
 	return tok
 }
 func (in TurnInput) chatReq(msgs []infer.ChatMessage, tools []infer.ToolDefinition) infer.ChatRequest {
-	req := infer.ChatRequest{Messages: msgs, Tools: tools, ReasoningEffort: strings.TrimSpace(in.ReasoningEffort), Temperature: in.Temperature, TopP: in.TopP, PresencePenalty: in.PresencePenalty, FrequencyPenalty: in.FrequencyPenalty}
+	req := infer.ChatRequest{Messages: msgs, Tools: tools, ReasoningEffort: strings.TrimSpace(in.ReasoningEffort), Temperature: in.Temperature, TopP: in.TopP, PresencePenalty: in.PresencePenalty, FrequencyPenalty: in.FrequencyPenalty, PrimaryTimeout: in.PrimaryTimeout}
 	if tt := strings.TrimSpace(in.ThinkingType); tt != "" {
 		req.Thinking = map[string]any{"type": tt}
 	}

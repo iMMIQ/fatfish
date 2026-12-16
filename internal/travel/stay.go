@@ -209,7 +209,7 @@ func (s *Service) ensureStayProfile(ctx context.Context, st *model.TravelState, 
 		defer cancel()
 		if resp, err := s.hub.Chat(callCtx, role, infer.ChatRequest{
 			Messages: []infer.ChatMessage{{Role: "system", Content: stayPlanSystemPrompt}, {Role: "user", Content: ub.String()}},
-			Temperature: &temp, MaxTokens: 260,
+			Temperature: &temp, MaxTokens: 512,
 		}); err == nil && resp != nil {
 			if parsed := parseStayJSONLoose(resp.Content); parsed != nil {
 				if v := strings.TrimSpace(parsed.BaseArea); v != "" {
@@ -311,7 +311,7 @@ func (s *Service) distillVisitHighlight(ctx context.Context, city model.TravelCi
 	defer cancel()
 	if resp, err := s.hub.Chat(callCtx, role, infer.ChatRequest{
 		Messages: []infer.ChatMessage{{Role: "system", Content: highlightSystemPrompt}, {Role: "user", Content: ub.String()}},
-		Temperature: &temp, MaxTokens: 80,
+		Temperature: &temp, MaxTokens: 256,
 	}); err == nil && resp != nil {
 		if h := cleanDiaryOutput(resp.Content); h != "" {
 			return util.ClipRunes(h, 40)

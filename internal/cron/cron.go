@@ -194,9 +194,9 @@ func (s *Scheduler) Start(ctx context.Context) {
 	distillRetrySig := make(chan struct{}, 1)
 	var distillRetryCh <-chan time.Time
 	distillRetriesInHour := 0
-	launchDistill := func() {
+	launchDistill := func(isRetry bool) {
 		spawn(&s.distillBusy, func() {
-			if s.runIncrementalDistill(ctx) && ctx.Err() == nil {
+			if s.runIncrementalDistillWithMode(ctx, isRetry) && ctx.Err() == nil {
 				select {
 				case distillRetrySig <- struct{}{}:
 				default:
@@ -239,7 +239,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 		case <-distillTicker.C:
 			distillRetriesInHour, distillRetryCh = 0, nil
 			distillRetryTimer.Stop()
-			launchDistill()
+			launchDistill(false)
 		case <-distillRetrySig:
 			if distillRetriesInHour < 3 && distillRetryCh == nil {
 				distillRetriesInHour++
@@ -249,21 +249,23 @@ func (s *Scheduler) Start(ctx context.Context) {
 			}
 		case <-distillRetryCh:
 			distillRetryCh = nil
-			launchDistill()
+			launchDistill(true)
 		case now := <-maintTicker.C:
 			spawn(&s.maintBusy, func() { s.runMaintenance(ctx, now) })
 		}
 	}
 }
 
-func (s *Scheduler) backfillEmbeddings(ctx context.Context) {
+func (s *Scheduler) backfillEmbeddings(ctx context.Context) int {
 	if bf, ok := s.memHooks.(interface {
 		BackfillMissingEmbeddings(context.Context, int) (int, error)
 	}); ok && !s.circuitOpen("embed") {
 		if filled, err := bf.BackfillMissingEmbeddings(ctx, 20); err == nil && filled > 0 {
 			s.log.Info("backfilled missing memory embeddings", "count", filled)
+			return filled
 		}
 	}
+	return 0
 }
 func (s *Scheduler) allowedChannels(ctx context.Context) (out []model.ChannelID) {
 	if chs, err := s.store.ListChannels(ctx); err == nil {
@@ -275,14 +277,19 @@ func (s *Scheduler) allowedChannels(ctx context.Context) (out []model.ChannelID)
 	}
 	return out
 }
-func (s *Scheduler) runIncrementalDistill(ctx context.Context) bool {
-	if s.memHooks == nil {
-		return false
-	}
+func (s *Scheduler) reloadEpisodeIndex(ctx context.Context) {
 	if n, err := s.memHooks.ReloadIndex(ctx); err == nil {
 		s.log.Info("reloaded episode vector index", "count", n)
 	}
-	s.backfillEmbeddings(ctx)
+}
+func (s *Scheduler) runIncrementalDistill(ctx context.Context) bool {
+	return s.runIncrementalDistillWithMode(ctx, false)
+}
+func (s *Scheduler) runIncrementalDistillWithMode(ctx context.Context, isRetry bool) bool {
+	if s.memHooks == nil {
+		return false
+	}
+	backfilled := s.backfillEmbeddings(ctx)
 	if s.circuitOpen("distill") {
 		if rem := s.hub.CircuitRemaining("distill"); rem > 0 && rem <= 45*time.Second {
 			wait := rem + time.Second
@@ -294,6 +301,9 @@ func (s *Scheduler) runIncrementalDistill(ctx context.Context) bool {
 			}
 		}
 		if s.circuitOpen("distill") {
+			if backfilled > 0 {
+				s.reloadEpisodeIndex(ctx)
+			}
 			s.log.Warn("skipping hourly incremental distill: distill circuit breaker is open")
 			return true
 		}
@@ -305,11 +315,17 @@ func (s *Scheduler) runIncrementalDistill(ctx context.Context) bool {
 		}
 		n, err := s.memHooks.DistillIncremental(ctx, chID)
 		if total += n; errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
+			if total > 0 || backfilled > 0 {
+				s.reloadEpisodeIndex(ctx)
+			}
 			s.log.Warn("stopping hourly incremental distill: distill capacity/circuit unavailable", "channel", chID, "err", err)
 			return true
 		} else if err != nil {
 			s.log.Warn("incremental distill failed", "channel", chID, "err", err)
 		}
+	}
+	if !isRetry || total > 0 || backfilled > 0 {
+		s.reloadEpisodeIndex(ctx)
 	}
 	if total > 0 {
 		s.log.Info("hourly incremental distill finished", "new_episodes", total)

@@ -2,7 +2,7 @@
 """Lightweight HTTP sidecar for social media extraction and bounded media fetch."""
 from __future__ import annotations
 
-import base64, concurrent.futures as cf, gzip, hashlib, html, http.server, io, json, os, re, shutil, signal, subprocess, tempfile, threading, time, zlib
+import base64, concurrent.futures as cf, gzip, hashlib, html, http.server, io, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, zlib
 import urllib.error, urllib.parse as up, urllib.request as ur
 from datetime import datetime
 from html.parser import HTMLParser
@@ -664,10 +664,14 @@ class Extractor:
     @staticmethod
     def _ffprobe_info(path: str) -> tuple[float, int, int, bool]:
         if not FFPROBE_BIN: return 0.0, 0, 0, False
-        proc = subprocess.run(
-            [FFPROBE_BIN, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
-            capture_output=True, text=True, timeout=8, check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [FFPROBE_BIN, "-v", "error", "-probesize", "2000000", "-analyzeduration", "2000000",
+                 "-print_format", "json", "-show_format", "-show_streams", path],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return 0.0, 0, 0, False
         if proc.returncode != 0 or not proc.stdout: return 0.0, 0, 0, False
         try: data = json.loads(proc.stdout)
         except Exception: return 0.0, 0, 0, False
@@ -721,16 +725,22 @@ class Extractor:
             extracted: list[tuple[bytes, float]] = []
             for idx, ts in enumerate(timestamps):
                 out_jpg = os.path.join(td, f"f_{idx}.jpg")
-                cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y"]
+                cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-threads", "2", "-y"]
                 if ts > 0: cmd += ["-ss", f"{ts:.2f}"]
                 cmd += ["-i", in_path, "-frames:v", "1", "-vf", scale_vf, "-q:v", "4", out_jpg]
-                proc = subprocess.run(cmd, capture_output=True, timeout=8, check=False)
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, timeout=12, check=False)
+                except (subprocess.TimeoutExpired, OSError):
+                    continue
                 if proc.returncode == 0 and os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
                     with open(out_jpg, "rb") as ff: extracted.append((ff.read(), ts))
             if not extracted:
                 out_jpg = os.path.join(td, "f_fallback.jpg")
-                proc = subprocess.run([FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-i", in_path, "-frames:v", "1", "-vf", scale_vf, "-q:v", "4", out_jpg], capture_output=True, timeout=8, check=False)
-                if proc.returncode == 0 and os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+                try:
+                    proc = subprocess.run([FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-threads", "2", "-y", "-i", in_path, "-frames:v", "1", "-vf", scale_vf, "-q:v", "4", out_jpg], capture_output=True, timeout=15, check=False)
+                except (subprocess.TimeoutExpired, OSError):
+                    proc = None
+                if proc is not None and proc.returncode == 0 and os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
                     with open(out_jpg, "rb") as ff: extracted.append((ff.read(), t0))
             if not extracted:
                 raise UnsupportedError("failed to extract any video frames")
@@ -748,11 +758,14 @@ class Extractor:
             audio_b64, audio_fname = "", ""
             if extract_audio and has_audio and (dur <= max_audio_dur or (end_sec > start_sec and span <= max_audio_dur)):
                 aud_path = os.path.join(td, "audio.m4a")
-                acmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y"]
+                acmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-threads", "2", "-y"]
                 if t0 > 0: acmd += ["-ss", f"{t0:.2f}"]
                 acmd += ["-i", in_path, "-t", str(min(max_audio_dur, int(span) + 2) if span > 0 else max_audio_dur), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "32k", aud_path]
-                aproc = subprocess.run(acmd, capture_output=True, timeout=15, check=False)
-                if aproc.returncode == 0 and os.path.exists(aud_path) and 0 < os.path.getsize(aud_path) <= (6 << 20):
+                try:
+                    aproc = subprocess.run(acmd, capture_output=True, timeout=20, check=False)
+                except (subprocess.TimeoutExpired, OSError):
+                    aproc = None
+                if aproc is not None and aproc.returncode == 0 and os.path.exists(aud_path) and 0 < os.path.getsize(aud_path) <= (6 << 20):
                     with open(aud_path, "rb") as af:
                         audio_b64, audio_fname = base64.b64encode(af.read()).decode("ascii"), "audio.m4a"
 
@@ -814,7 +827,10 @@ class SidecarHTTPServer(http.server.ThreadingHTTPServer):
 
 class SidecarHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
-        if not getattr(self.server, "quiet_logs", False): super().log_message(fmt, *args)
+        if getattr(self.server, "quiet_logs", False): return
+        if getattr(self, "path", "").split("?", 1)[0] == "/healthz" and len(args) >= 2 and str(args[1]) == "200":
+            return
+        super().log_message(fmt, *args)
     def _send(self, code: int, data: bytes, ct: str, extra: dict[str, str] | None = None) -> None:
         try:
             self.send_response(code); self.send_header("Content-Type", ct); self.send_header("Content-Length", str(len(data)))
@@ -866,7 +882,10 @@ class SidecarHandler(http.server.BaseHTTPRequestHandler):
             else: return self._json(400, {"error": "binary body required for /analyze-animated"})
         except MediaTooLargeError: self._json(413, {"error": "media exceeds max_bytes"})
         except UnsupportedError as exc: self._json(422, {"error": str(exc), "unsupported": True})
-        except Exception as exc: self._json(502, {"error": str(exc)})
+        except Exception as exc:
+            if not getattr(self.server, "quiet_logs", False):
+                sys.stderr.write(f"[sidecar] 502 {path}: {type(exc).__name__}: {exc}\n")
+            self._json(502, {"error": str(exc)})
 
 def main() -> None:
     srv = SidecarHTTPServer((os.environ.get("HOST", "0.0.0.0"), int(os.environ.get("PORT", "6186"))))

@@ -114,6 +114,7 @@ type (
 		Thinking           map[string]any   `json:"thinking,omitempty"`
 		ResponseFormat     map[string]any   `json:"response_format,omitempty"`
 		ChatTemplateKwargs map[string]any   `json:"chat_template_kwargs,omitempty"`
+		PrimaryTimeout     time.Duration    `json:"-"`
 	}
 	ChatUsage    struct{ PromptTokens, CachedTokens, CompletionTokens, TotalTokens int }
 	ChatResponse struct {
@@ -215,6 +216,16 @@ func (h *Hub) endpoint(role string) (ep config.ModelEndpointConfig, cb *CircuitB
 func (h *Hub) ModelKey(role string) string {
 	ep, _, _ := h.endpoint(role)
 	return role + "|" + strings.TrimRight(ep.BaseURL, "/") + "|" + ep.Model
+}
+func (h *Hub) HasPrimaryFallback() bool {
+	if h == nil {
+		return false
+	}
+	_, _, err := h.endpoint("primary_fallback")
+	return err == nil
+}
+func endpointTimeout(ep config.ModelEndpointConfig, fallback time.Duration) time.Duration {
+	return cmp.Or(max(time.Duration(ep.TimeoutSec)*time.Second, 0), fallback)
 }
 func clampBatch(n int) int {
 	if n <= 0 || n > 128 {
@@ -321,12 +332,12 @@ func (h *Hub) doPost(ctx context.Context, ep config.ModelEndpointConfig, cb *Cir
 	}
 	return respBytes, nil
 }
-func doJSON[Resp any](ctx context.Context, h *Hub, ep config.ModelEndpointConfig, cb *CircuitBreaker, fg bool, label, path string, reqBody any, defaultTimeout time.Duration, maxRespBytes int64, onStatus func(int, []byte) error) (out Resp, err error) {
+func doJSON[Resp any](ctx context.Context, h *Hub, ep config.ModelEndpointConfig, cb *CircuitBreaker, fg bool, label, path string, reqBody any, timeout time.Duration, maxRespBytes int64, onStatus func(int, []byte) error) (out Resp, err error) {
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
 		return out, err
 	}
-	respBytes, err := h.doPost(ctx, ep, cb, fg, label, path, "application/json", bytes.NewReader(payload), cmp.Or(max(time.Duration(ep.TimeoutSec)*time.Second, 0), defaultTimeout), maxRespBytes, onStatus)
+	respBytes, err := h.doPost(ctx, ep, cb, fg, label, path, "application/json", bytes.NewReader(payload), timeout, maxRespBytes, onStatus)
 	if err != nil {
 		return out, err
 	}
@@ -440,7 +451,11 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 		return nil
 	}
 	start := time.Now()
-	parsed, err := doJSON[wireResp](ctx, h, ep, cb, role == "translate", "chat "+role, "/chat/completions", req, 60*time.Second, 16<<20, onStatus)
+	timeout := endpointTimeout(ep, 60*time.Second)
+	if role == "primary" && req.PrimaryTimeout > 0 && req.PrimaryTimeout < timeout {
+		timeout = req.PrimaryTimeout
+	}
+	parsed, err := doJSON[wireResp](ctx, h, ep, cb, role == "translate", "chat "+role, "/chat/completions", req, timeout, 16<<20, onStatus)
 	if err != nil {
 		return nil, err
 	}
@@ -457,6 +472,8 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 		Usage: ChatUsage{u.PromptTokens, cmp.Or(u.PromptTokensDetails.CachedTokens, max(0, u.PromptCacheHitTok)), u.CompletionTokens, u.TotalTokens},
 	}, nil
 }
+
+const geminiThinkingTokenHeadroom = 1024
 
 var geminiSkipThoughtSig = json.RawMessage(`{"google":{"thought_signature":"skip_thought_signature_validator"}}`)
 
@@ -475,6 +492,10 @@ func normalizeChatRequest(ep config.ModelEndpointConfig, req *ChatRequest) {
 		// Gemini's OpenAI compatibility endpoint rejects frequency_penalty and vendor-specific thinking blocks.
 		req.FrequencyPenalty = nil
 		req.Thinking = nil
+		// Gemini counts internal thinking tokens against max_tokens; reserve headroom so short utility calls don't truncate empty.
+		if req.MaxTokens > 0 {
+			req.MaxTokens += geminiThinkingTokenHeadroom
+		}
 		needsSig := false
 		for _, m := range req.Messages {
 			for _, tc := range m.ToolCalls {
@@ -600,7 +621,7 @@ func (h *Hub) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 		} `json:"data"`
 	}
 	for batch := range slices.Chunk(missTexts, clampBatch(ep.MaxBatch)) {
-		parsed, err := doJSON[wireResp](ctx, h, ep, cb, true, "embed", "/embeddings", map[string]any{"model": ep.Model, "input": batch}, 15*time.Second, 32<<20, nil)
+		parsed, err := doJSON[wireResp](ctx, h, ep, cb, true, "embed", "/embeddings", map[string]any{"model": ep.Model, "input": batch}, endpointTimeout(ep, 15*time.Second), 32<<20, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -653,7 +674,7 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 	}
 	all, offset := []RerankResult(nil), 0
 	for batch := range slices.Chunk(docs, clampBatch(ep.MaxBatch)) {
-		parsed, err := doJSON[wireResp](ctx, h, ep, cb, true, "rerank", "/rerank", map[string]any{"model": ep.Model, "query": query, "documents": batch}, 15*time.Second, 8<<20, nil)
+		parsed, err := doJSON[wireResp](ctx, h, ep, cb, true, "rerank", "/rerank", map[string]any{"model": ep.Model, "query": query, "documents": batch}, endpointTimeout(ep, 15*time.Second), 8<<20, nil)
 		if err != nil {
 			return nil, err
 		}
