@@ -123,8 +123,8 @@ func (s *Scheduler) CheckPriceAlerts(ctx context.Context, now time.Time) {
 		if err := s.store.MarkPriceAlertTriggered(ctx, a.ID, now, a.CooldownMin > 0); err != nil {
 			s.log.Warn("mark price alert triggered failed", "id", a.ID, "err", err)
 		} else if s.dispatcher != nil {
-			msg := fmt.Sprintf("价格预警 #%d 触发: %s (%s) 现价 %.4g (当日 %+.2f%%)，命中条件 %s %.4g。",
-				a.ID, cmp.Or(q.Name, a.DisplayName), a.Symbol, q.Price, q.ChangePct, spec.labelCN, a.Threshold)
+			msg := fmt.Sprintf("价格预警 #%d 触发: %s (%s) 现价 %.4g (当日 %+.2f%%)，命中条件 %s %.4g。请简短自然播报预警，并顺手调用 quote(symbol=%q, chart_mode=\"kline\") 附走势图、并发查 quote(mode=\"news\", query=%q) 看有无最新异动快讯（若无相关快讯直接报价格与走势即可）。",
+				a.ID, cmp.Or(q.Name, a.DisplayName), a.Symbol, q.Price, q.ChangePct, spec.labelCN, a.Threshold, a.Symbol, cmp.Or(q.Name, a.DisplayName))
 			if a.Prompt != "" {
 				msg += " 备注: " + a.Prompt
 			}

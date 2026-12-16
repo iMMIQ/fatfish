@@ -13,6 +13,7 @@ fatfish.yml
 configs/*.yaml
 configs/*.yml
 !configs/fatfish.example.yaml
+!configs/eval.example.yaml
 *.local.yaml
 *.local.yml
 *.local.md

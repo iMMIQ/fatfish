@@ -1,0 +1,139 @@
+package tool
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/iMMIQ/fatfish/internal/config"
+	"github.com/iMMIQ/fatfish/internal/infer"
+	"github.com/iMMIQ/fatfish/internal/model"
+)
+
+func TestDeepResearchSubAgentIsolationAndSynthesis(t *testing.T) {
+	var step atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		n := step.Add(1)
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{
+							"id":   "tc1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "google_search",
+								"arguments": `{"query":"RTX 5090 benchmark"}`,
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		if strings.Contains(r.URL.Path, "generateContent") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{"parts": []map[string]any{{"text": "RTX 5090 具备 32GB GDDR7 显存，性能较 4090 提升约 30%。"}}},
+					"groundingMetadata": map[string]any{
+						"groundingChunks": []map[string]any{{"web": map[string]any{"title": "TechPowerUp", "uri": "https://www.techpowerup.com/review/"}}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "核心结论：RTX 5090 配备 32GB GDDR7，综合提升约 30%，来源 TechPowerUp。"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: srv.URL + "/v1beta/openai", APIKey: "k", Model: "gemini-4-hydrogen"},
+	})
+	reg := NewRegistry(5 * time.Second)
+	_ = Register[GoogleSearchArgs](reg, NewGoogleSearchTool(hub, "gemini-3.8-flash"))
+	dr := NewDeepResearchTool(hub, reg)
+	_ = Register[DeepResearchArgs](reg, dr)
+	reg.Freeze()
+
+	// Ensure deep_research never exposes itself inside subDefinitions (no infinite recursion) and all new schemas are $ref-free.
+	if err := Register[GenerateImageArgs](reg, NewImageGenTool(hub, nil, 60, 15)); err == nil {
+		t.Fatal("expected registering after Freeze to fail")
+	}
+	reg2 := NewRegistry(5 * time.Second)
+	_ = Register[GoogleSearchArgs](reg2, NewGoogleSearchTool(hub, "gemini-3.8-flash"))
+	_ = Register[DeepResearchArgs](reg2, NewDeepResearchTool(hub, reg2))
+	_ = Register[GenerateImageArgs](reg2, NewImageGenTool(hub, nil, 60, 15))
+	reg2.Freeze()
+	if raw := string(reg2.FrozenJSON()); strings.Contains(raw, "$ref") || strings.Contains(raw, "$defs") {
+		t.Fatalf("new tool schemas must contain zero $ref/$defs, got %s", raw)
+	}
+	for _, d := range dr.subDefinitions() {
+		if d.Function.Name == "deep_research" {
+			t.Fatal("deep_research must never include itself in sub-agent tools")
+		}
+	}
+
+	res, err := dr.Execute(context.Background(), ToolContext{}, DeepResearchArgs{Topic: "对比 RTX 5090 vs 4090"})
+	if err != nil {
+		t.Fatalf("deep_research failed: %v", err)
+	}
+	if !strings.Contains(res.TextForLLM, "32GB GDDR7") || !strings.Contains(res.TextForLLM, "<external_data") {
+		t.Fatalf("unexpected deep_research output: %s", res.TextForLLM)
+	}
+}
+
+func TestImageGenToolAndCooldown(t *testing.T) {
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3, 4}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{{
+				"content": map[string]any{"parts": []map[string]any{
+					{"text": "Fatfish mascot"},
+					{"inlineData": map[string]any{"mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(pngBytes)}},
+				}},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: srv.URL + "/v1beta/openai", APIKey: "k", Model: "gemini-4-hydrogen"},
+		Image:   config.ModelEndpointConfig{Model: "gemini-3.1-flash-image"},
+	})
+	tool := NewImageGenTool(hub, nil, 60, 15)
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "500")
+
+	tcUser := ToolContext{ChannelID: ch, SenderID: "u1", IsAdmin: false}
+	res, err := tool.Execute(context.Background(), tcUser, GenerateImageArgs{Prompt: "cute fat blue fish", AspectRatio: "1:1"})
+	if err != nil {
+		t.Fatalf("first generate_image failed: %v", err)
+	}
+	if len(res.DirectMedia) != 1 || len(res.DirectMedia[0].Data) != len(pngBytes) {
+		t.Fatalf("expected 1 DirectMedia PNG, got %+v", res.DirectMedia)
+	}
+
+	// Second immediate non-admin call in same channel must hit cooldown.
+	if _, err := tool.Execute(context.Background(), tcUser, GenerateImageArgs{Prompt: "another fish"}); err == nil || !strings.Contains(err.Error(), "冷却") {
+		t.Fatalf("expected cooldown rejection for rapid user call, got %v", err)
+	}
+
+	// Admin call bypasses cooldown.
+	tcAdmin := ToolContext{ChannelID: ch, SenderID: "admin", IsAdmin: true}
+	if _, err := tool.Execute(context.Background(), tcAdmin, GenerateImageArgs{Prompt: "admin fish"}); err != nil {
+		t.Fatalf("expected admin call to bypass cooldown, got %v", err)
+	}
+}

@@ -68,24 +68,27 @@ type (
 		Rerank          ModelEndpointConfig `yaml:"rerank"`
 		ASR             ModelEndpointConfig `yaml:"asr"`
 		Translate       ModelEndpointConfig `yaml:"translate"`
+		Image           ModelEndpointConfig `yaml:"image"`
 	}
 	ModelEndpointConfig struct {
-		Enabled          *bool    `yaml:"enabled,omitempty"`
-		BaseURL          string   `yaml:"base_url"`
-		ProxyURL         string   `yaml:"proxy_url,omitempty"`
-		APIKey           string   `yaml:"api_key"`
-		Model            string   `yaml:"model"`
-		Multimodal       bool     `yaml:"multimodal"`
-		Temperature      *float64 `yaml:"temperature,omitempty"`
-		TopP             *float64 `yaml:"top_p,omitempty"`
-		PresencePenalty  *float64 `yaml:"presence_penalty,omitempty"`
-		FrequencyPenalty *float64 `yaml:"frequency_penalty,omitempty"`
-		ReasoningEffort  string   `yaml:"reasoning_effort,omitempty"` // "low" | "medium" | "high"
-		ThinkingType     string   `yaml:"thinking_type,omitempty"`    // "enabled" | "disabled"
-		Dim              int      `yaml:"dim"`
-		MaxBatch         int      `yaml:"max_batch"`
-		TimeoutSec       int      `yaml:"timeout_sec"`
-		MaxConcurrent    int      `yaml:"max_concurrent"`
+		Enabled             *bool    `yaml:"enabled,omitempty"`
+		BaseURL             string   `yaml:"base_url"`
+		ProxyURL            string   `yaml:"proxy_url,omitempty"`
+		APIKey              string   `yaml:"api_key"`
+		Model               string   `yaml:"model"`
+		Multimodal          bool     `yaml:"multimodal"`
+		Temperature         *float64 `yaml:"temperature,omitempty"`
+		TopP                *float64 `yaml:"top_p,omitempty"`
+		PresencePenalty     *float64 `yaml:"presence_penalty,omitempty"`
+		FrequencyPenalty    *float64 `yaml:"frequency_penalty,omitempty"`
+		ReasoningEffort     string   `yaml:"reasoning_effort,omitempty"` // "none" | "low" | "medium" | "high"
+		ThinkingType        string   `yaml:"thinking_type,omitempty"`    // "enabled" | "disabled"
+		ExplicitCache       bool     `yaml:"explicit_cache,omitempty"`   // Optional Gemini explicit context caching
+		ExplicitCacheTTLSec int      `yaml:"explicit_cache_ttl_sec,omitempty"`
+		Dim                 int      `yaml:"dim"`
+		MaxBatch            int      `yaml:"max_batch"`
+		TimeoutSec          int      `yaml:"timeout_sec"`
+		MaxConcurrent       int      `yaml:"max_concurrent"`
 	}
 	PersonaConfig struct {
 		File string `yaml:"file"`
@@ -150,6 +153,7 @@ type (
 		SoftenCasualPunctuation bool                           `yaml:"soften_casual_punctuation" default:"true"`
 		RecallGossipProb        float64                        `yaml:"recall_gossip_prob" default:"0.15"`
 		RecallGossipCooldownSec int                            `yaml:"recall_gossip_cooldown_sec" default:"300" pos:"1"`
+		CasualReasoningEffort   string                         `yaml:"casual_reasoning_effort,omitempty"`
 		PlusOne                 PlusOneConfig                  `yaml:"plus_one"`
 		Poke                    PokeConfig                     `yaml:"poke"`
 		Advisory                AdvisoryConfig                 `yaml:"advisory"`
@@ -259,14 +263,19 @@ type (
 		MaxResults int    `yaml:"max_results" default:"4"`
 	}
 	ToolsConfig struct {
-		DefaultTimeoutSec      int      `yaml:"default_timeout_sec" default:"30" pos:"1"`
-		AllowRelayChannels     []string `yaml:"allow_relay_channels"`
-		MaxSchedulesPerChannel int      `yaml:"max_schedules_per_channel" default:"10" pos:"1"`
-		MinCronIntervalMinutes int      `yaml:"min_cron_interval_minutes" default:"5" pos:"1"`
-		ChartFontPath          string   `yaml:"chart_font_path" default:"./assets/fonts/NotoSansSC-Regular.ttf"`
-		StarlarkMaxSteps       int      `yaml:"starlark_max_steps" default:"500000" pos:"1"`
-		StarlarkTimeoutSec     int      `yaml:"starlark_timeout_sec" default:"3" pos:"1"`
-		SSRFAllowHosts         []string `yaml:"ssrf_allow_hosts"`
+		DefaultTimeoutSec       int      `yaml:"default_timeout_sec" default:"30" pos:"1"`
+		AllowRelayChannels      []string `yaml:"allow_relay_channels"`
+		MaxSchedulesPerChannel  int      `yaml:"max_schedules_per_channel" default:"10" pos:"1"`
+		MinCronIntervalMinutes  int      `yaml:"min_cron_interval_minutes" default:"5" pos:"1"`
+		ChartFontPath           string   `yaml:"chart_font_path" default:"./assets/fonts/NotoSansSC-Regular.ttf"`
+		StarlarkMaxSteps        int      `yaml:"starlark_max_steps" default:"500000" pos:"1"`
+		StarlarkTimeoutSec      int      `yaml:"starlark_timeout_sec" default:"3" pos:"1"`
+		SSRFAllowHosts          []string `yaml:"ssrf_allow_hosts"`
+		OverseasProxyURL        string   `yaml:"overseas_proxy_url,omitempty"`
+		GoogleSearchModel       string   `yaml:"google_search_model,omitempty"`
+		ImageGenCooldownUserSec int      `yaml:"image_gen_cooldown_user_sec,omitempty" default:"60" nonneg:"1"`
+		ImageGenCooldownChanSec int      `yaml:"image_gen_cooldown_chan_sec,omitempty" default:"15" nonneg:"1"`
+		DeepResearchEnabled     *bool    `yaml:"deep_research_enabled,omitempty"`
 	}
 	MCPConfig struct {
 		Servers []MCPServerConfig `yaml:"servers"`
@@ -316,6 +325,7 @@ func (f FrameConfig) IsVideoASREnabled() bool        { return boolOr(f.VideoASRE
 func (a AdvisoryConfig) IsEnabled() bool             { return boolOr(a.Enabled, true) }
 func (c LinkParserConfig) IsSendVideoEnabled() bool  { return boolOr(c.SendVideo, true) }
 func (c LinkParserConfig) IsSendImagesEnabled() bool { return boolOr(c.SendImages, true) }
+func (t ToolsConfig) IsDeepResearchEnabled() bool    { return boolOr(t.DeepResearchEnabled, true) }
 func (c *Config) IsAdmin(userID string) bool {
 	return slices.Contains(c.Transport.OneBot.AdminIDs, userID)
 }

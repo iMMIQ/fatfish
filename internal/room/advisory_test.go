@@ -170,9 +170,12 @@ func TestTravelAdvisoryRegressionSuiteFromProdHistory(t *testing.T) {
 		{name: "mention followup what to eat", text: "那青浦新城吃什么", trigKind: "mention", inAdvisoryThread: true, prevDomain: AdvisoryDomainTravel, want: AdvisoryDomainTravel},
 		{name: "mention followup parking fee", text: "蟠龙天地停车多少钱", trigKind: "mention", inAdvisoryThread: true, prevDomain: AdvisoryDomainTravel, want: AdvisoryDomainTravel},
 
-		// Non-travel general advisory stays General
+		// Non-travel advisory routes cleanly to specialized domains (General / Tech / Finance)
 		{name: "monitor buying stays general", text: "预算3000想买个27寸4K显示器，写代码偶尔打FPS，帮我选选", trigKind: "mention", want: AdvisoryDomainGeneral},
-		{name: "docker debug stays general", text: "Docker 配 Nginx 反代老是 502，宿主机端口通的，咋排查？", trigKind: "reply", want: AdvisoryDomainGeneral},
+		{name: "docker debug routes to tech", text: "Docker 配 Nginx 反代老是 502，宿主机端口通的，咋排查？", trigKind: "reply", want: AdvisoryDomainTech},
+		{name: "earnings preview routes to finance", text: "给点avgo财报前瞻", trigKind: "mention", want: AdvisoryDomainFinance},
+		{name: "finance followup stays finance", text: "那估值贵不贵？", trigKind: "thread", inAdvisoryThread: true, prevDomain: AdvisoryDomainFinance, want: AdvisoryDomainFinance},
+		{name: "tech followup stays tech", text: "还是不行，改完怎么排查", trigKind: "thread", inAdvisoryThread: true, prevDomain: AdvisoryDomainTech, want: AdvisoryDomainTech},
 
 		// Banter / trolling / proactive guards must NOT falsely trigger
 		{name: "banter group travels", text: "群友怎么天天旅游", trigKind: "mention", want: AdvisoryDomainNone},
@@ -253,8 +256,8 @@ func TestSanitizeReplyMarkdownAndGuideTitle(t *testing.T) {
 	}
 
 	// Time-sensitive macro/finance/hotel-tier questions should activate advisory verification mode.
-	if dom := DetectAdvisoryDomainWithPrev("美联储现在还在降息周期吗？", "mention", false, AdvisoryDomainNone); dom != AdvisoryDomainGeneral {
-		t.Fatalf("expected macro rate query to trigger AdvisoryDomainGeneral, got %q", dom)
+	if dom := DetectAdvisoryDomainWithPrev("美联储现在还在降息周期吗？", "mention", false, AdvisoryDomainNone); dom != AdvisoryDomainFinance {
+		t.Fatalf("expected macro rate query to trigger AdvisoryDomainFinance, got %q", dom)
 	}
 	if dom := DetectAdvisoryDomainWithPrev("上海外滩茂悦现在凯悦几级多少钱一晚", "mention", false, AdvisoryDomainNone); dom != AdvisoryDomainTravel {
 		t.Fatalf("expected hotel tier/price query to trigger AdvisoryDomainTravel, got %q", dom)

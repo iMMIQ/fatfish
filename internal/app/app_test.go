@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// TestAllBuiltinSchemasNoRefs verifies all 12 production built-in tools compile, register,
+// TestAllBuiltinSchemasNoRefs verifies all 13 default built-in tools compile, register,
 // sort deterministically, and produce 100% flattened OpenAI schemas with zero $ref/$defs.
 func TestAllBuiltinSchemasNoRefs(t *testing.T) {
 	dir := t.TempDir()
@@ -35,8 +35,8 @@ console:
 	defer application.Close()
 
 	defs := application.Registry.Definitions()
-	if len(defs) != 12 {
-		t.Fatalf("expected 12 built-in tools, got %d", len(defs))
+	if len(defs) != 13 {
+		t.Fatalf("expected 13 built-in tools, got %d", len(defs))
 	}
 
 	raw := string(application.Registry.FrozenJSON())

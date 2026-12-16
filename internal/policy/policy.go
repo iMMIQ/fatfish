@@ -40,6 +40,8 @@ type PolicyEnv struct {
 	Proactive         bool    `expr:"proactive"`
 	HasLink           bool    `expr:"has_link"`
 	HasImage          bool    `expr:"has_image"`
+	HasFile           bool    `expr:"has_file"`
+	HasQuestion       bool    `expr:"has_question"`
 	HitLore           bool    `expr:"hit_lore"`
 	HitTravelCity     bool    `expr:"hit_travel_city"`
 	RecentBotReplySec float64 `expr:"recent_bot_reply_sec"`

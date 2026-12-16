@@ -14,7 +14,7 @@ import (
 type KBSearchArgs struct {
 	Query    string `json:"query" jsonschema:"required,description=Keywords or question to look up (e.g. '3天路线 住宿片区', '环岛动线 交通', '必去景点 历史文化')"`
 	Entity   string `json:"entity,omitempty" jsonschema:"description=Optional destination, city, country, or topic name for precision filtering (e.g. '京都', '冰岛', '厦门', '黄山')"`
-	Category string `json:"category,omitempty" jsonschema:"enum=all,enum=overview,enum=itinerary,enum=neighborhood,enum=sights,enum=transport,enum=food,enum=tips,enum=culture,description=Optional section category filter (default all)"`
+	Category string `json:"category,omitempty" jsonschema:"enum=all,enum=overview,enum=itinerary,enum=neighborhood,enum=sights,enum=transport,enum=food,enum=tips,enum=culture,enum=loyalty,enum=hardware,enum=finance,enum=tech,enum=guide,description=Optional section category filter (default all)"`
 	Limit    int    `json:"limit,omitempty" jsonschema:"description=Max reference chunks to return (default 4, max 6)"`
 }
 

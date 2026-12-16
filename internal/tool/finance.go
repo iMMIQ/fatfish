@@ -76,6 +76,9 @@ func NewQuoteTool(allowHosts []string, renderer *ChartRenderer) *QuoteTool {
 }
 
 func (t *QuoteTool) UpdateAllowHosts(allowHosts []string) { t.httpBox.UpdateAllowHosts(allowHosts) }
+func (t *QuoteTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
+	t.httpBox.UpdateConfig(allowHosts, overseasProxyURL)
+}
 func (t *QuoteTool) httpClient() *http.Client             { return t.httpBox.Get() }
 func (t *QuoteTool) Name() string                         { return "quote" }
 func (t *QuoteTool) ReadOnly() bool                       { return true }
@@ -1107,10 +1110,69 @@ func (t *QuoteTool) execFinanceNews(ctx context.Context, keyword string) (string
 }
 
 func (t *QuoteTool) execFundamentals(ctx context.Context, rawSym string) (string, error) {
-	sym, err := t.resolveSymbol(ctx, rawSym)
-	if err != nil {
-		return "", err
+	rawList := splitSymbols(rawSym)
+	if len(rawList) == 0 {
+		return "", errors.New("quote(mode=fundamentals): symbol is required")
 	}
+	if len(rawList) > 3 {
+		rawList = rawList[:3]
+	}
+	resolved := make([]string, 0, len(rawList))
+	seen := make(map[string]struct{}, len(rawList))
+	var resolveErrs []string
+	for _, r := range rawList {
+		sym, err := t.resolveSymbol(ctx, r)
+		if err != nil {
+			resolveErrs = append(resolveErrs, fmt.Sprintf("%s: %v", r, err))
+			continue
+		}
+		if _, dup := seen[sym]; dup {
+			continue
+		}
+		seen[sym] = struct{}{}
+		resolved = append(resolved, sym)
+	}
+	if len(resolved) == 0 {
+		return "", fmt.Errorf("quote(mode=fundamentals): %s", strings.Join(resolveErrs, "; "))
+	}
+	if len(resolved) == 1 {
+		out, err := t.execSingleFundamentals(ctx, resolved[0])
+		if err != nil {
+			return "", err
+		}
+		if len(resolveErrs) > 0 {
+			out += "\n\n(部分标的解析失败: " + strings.Join(resolveErrs, "; ") + ")"
+		}
+		return out, nil
+	}
+	sections := make([]string, len(resolved))
+	errs := make([]error, len(resolved))
+	var wg sync.WaitGroup
+	for i, sym := range resolved {
+		wg.Go(func() {
+			sections[i], errs[i] = t.execSingleFundamentals(ctx, sym)
+		})
+	}
+	wg.Wait()
+	var okParts []string
+	for i, sym := range resolved {
+		if errs[i] == nil && sections[i] != "" {
+			okParts = append(okParts, sections[i])
+		} else if errs[i] != nil {
+			resolveErrs = append(resolveErrs, fmt.Sprintf("%s: %v", sym, errs[i]))
+		}
+	}
+	if len(okParts) == 0 {
+		return "", fmt.Errorf("quote(mode=fundamentals): %s", strings.Join(resolveErrs, "; "))
+	}
+	out := strings.Join(okParts, "\n\n---\n\n")
+	if len(resolveErrs) > 0 {
+		out += "\n\n(部分标的查询失败: " + strings.Join(resolveErrs, "; ") + ")"
+	}
+	return out, nil
+}
+
+func (t *QuoteTool) execSingleFundamentals(ctx context.Context, sym string) (string, error) {
 	var b strings.Builder
 	if sn, qerr := t.fetchOne(ctx, sym, "day", 0, false); qerr == nil && sn != nil {
 		fmt.Fprintf(&b, "%s (%s) 实时估值: 现价=%s (%+.2f%%)", sn.Name, sn.Symbol, formatNum(sn.Price), sn.ChangePct)

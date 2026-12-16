@@ -37,11 +37,11 @@ type (
 	RateLimiter struct{ lim *rate.Limiter }
 	// SafeClientOptions configures an SSRF-protected HTTP client.
 	SafeClientOptions struct {
-		Timeout             time.Duration
-		AllowHosts          []string
-		UserAgent, ProxyURL string
-		RateLimitPerSec     float64
-		RateBurst           int
+		Timeout                               time.Duration
+		AllowHosts                            []string
+		UserAgent, ProxyURL, OverseasProxyURL string
+		RateLimitPerSec                       float64
+		RateBurst                             int
 	}
 	hostAllowlist struct {
 		addrs    map[netip.Addr]struct{}
@@ -53,8 +53,13 @@ type (
 		userAgent string
 		limiter   *RateLimiter
 	}
+	overseasRoundTripper struct {
+		direct http.RoundTripper
+		proxy  http.RoundTripper
+	}
 	// ClientBox holds a lock-free hot-reloadable SSRF-safe *http.Client.
 	ClientBox struct {
+		mu       sync.Mutex
 		baseOpts SafeClientOptions
 		cur      atomic.Pointer[http.Client]
 	}
@@ -168,22 +173,87 @@ func SharedSafeTransport(allowHosts []string) *http.Transport {
 	return tr
 }
 
-// NewSafeHTTPClient builds an http.Client with post-DNS SSRF blocking, pooling, optional UA & rate limit.
+var overseasHostSuffixes = []string{
+	"google.com", "googleapis.com", "gstatic.com", "googleusercontent.com",
+	"youtube.com", "youtu.be", "ytimg.com",
+	"twitter.com", "x.com", "twimg.com", "t.co", "fxtwitter.com", "vxtwitter.com",
+	"github.com", "githubusercontent.com", "githubassets.com",
+	"bing.com", "arxiv.org", "wikipedia.org", "wikimedia.org",
+	"reddit.com", "redd.it", "huggingface.co", "openai.com", "anthropic.com",
+	"binance.com", "binance.vision", "okx.com", "gateio.ws", "coingecko.com",
+	"er-api.com", "open-meteo.com", "openstreetmap.org",
+	"reuters.com", "bloomberg.com", "wsj.com", "ft.com", "nytimes.com", "bbc.com", "cnbc.com", "yahoo.com",
+	"medium.com", "substack.com", "tiktok.com", "instagram.com", "threads.net", "vimeo.com",
+	"telegram.org", "t.me", "discord.com", "discord.gg",
+}
+
+// IsOverseasHost reports whether host is a known overseas public domain suitable for optional overseas proxy routing.
+// Raw IP literals are never treated as overseas domains so SSRF private-IP checks cannot be bypassed via proxy.
+func IsOverseasHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return false
+	}
+	for _, suf := range overseasHostSuffixes {
+		if h == suf || strings.HasSuffix(h, "."+suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *overseasRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.URL != nil && IsOverseasHost(req.URL.Hostname()) {
+		return o.proxy.RoundTrip(req)
+	}
+	return o.direct.RoundTrip(req)
+}
+
+func parseProxyURL(raw string) (*url.URL, bool) {
+	pu, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || pu.Hostname() == "" {
+		return nil, false
+	}
+	switch strings.ToLower(pu.Scheme) {
+	case "http", "https", "socks5":
+		return pu, true
+	case "socks5h":
+		pu.Scheme = "socks5"
+		return pu, true
+	default:
+		return nil, false
+	}
+}
+
+// NewSafeHTTPClient builds an http.Client with post-DNS SSRF blocking, pooling, optional UA, rate limit & overseas proxy routing.
 func NewSafeHTTPClient(opts SafeClientOptions) *http.Client {
 	opts.Timeout = cmp.Or(max(opts.Timeout, 0), 20*time.Second)
 	dialTimeout := min(opts.Timeout, 10*time.Second)
-	var tr *http.Transport
-	if pu, err := url.Parse(strings.TrimSpace(opts.ProxyURL)); err == nil && (pu.Scheme == "http" || pu.Scheme == "https") && pu.Hostname() != "" {
-		tr = baseTransport((&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext)
+	var rt http.RoundTripper
+	if pu, ok := parseProxyURL(opts.ProxyURL); ok {
+		tr := baseTransport((&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext)
 		tr.Proxy = http.ProxyURL(pu)
-	} else if dialTimeout == 10*time.Second {
-		tr = SharedSafeTransport(opts.AllowHosts)
+		rt = tr
 	} else {
-		tr = newSafeTransport(dialTimeout, opts.AllowHosts)
+		var direct *http.Transport
+		if dialTimeout == 10*time.Second {
+			direct = SharedSafeTransport(opts.AllowHosts)
+		} else {
+			direct = newSafeTransport(dialTimeout, opts.AllowHosts)
+		}
+		if pu, ok := parseProxyURL(opts.OverseasProxyURL); ok {
+			pTr := baseTransport((&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext)
+			pTr.Proxy = http.ProxyURL(pu)
+			rt = &overseasRoundTripper{direct: direct, proxy: pTr}
+		} else {
+			rt = direct
+		}
 	}
-	var rt http.RoundTripper = tr
 	if ua, lim := strings.TrimSpace(opts.UserAgent), NewRateLimiter(opts.RateLimitPerSec, opts.RateBurst); ua != "" || lim != nil {
-		rt = &clientRoundTripper{base: tr, userAgent: ua, limiter: lim}
+		rt = &clientRoundTripper{base: rt, userAgent: ua, limiter: lim}
 	}
 	return &http.Client{Transport: rt, Timeout: opts.Timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 6 {
@@ -209,8 +279,18 @@ func NewClientBox(opts SafeClientOptions) *ClientBox {
 }
 func (b *ClientBox) Get() *http.Client { return b.cur.Load() }
 func (b *ClientBox) UpdateAllowHosts(allowHosts []string) {
+	b.mu.Lock()
+	b.baseOpts.AllowHosts = slices.Clone(allowHosts)
 	opts := b.baseOpts
-	opts.AllowHosts = slices.Clone(allowHosts)
+	b.mu.Unlock()
+	b.cur.Store(NewSafeHTTPClient(opts))
+}
+func (b *ClientBox) UpdateConfig(allowHosts []string, overseasProxyURL string) {
+	b.mu.Lock()
+	b.baseOpts.AllowHosts = slices.Clone(allowHosts)
+	b.baseOpts.OverseasProxyURL = strings.TrimSpace(overseasProxyURL)
+	opts := b.baseOpts
+	b.mu.Unlock()
 	b.cur.Store(NewSafeHTTPClient(opts))
 }
 func ValidateURL(rawURL string) error {

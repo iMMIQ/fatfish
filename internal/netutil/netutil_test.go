@@ -130,3 +130,42 @@ func TestFetchLimitedContentLengthShortCircuit(t *testing.T) {
 		t.Fatalf("expected ErrResponseTooLarge on Content-Length pre-check, got code=%d err=%v", code, err)
 	}
 }
+
+func TestIsOverseasHostAndSelectiveProxyRouting(t *testing.T) {
+	for _, host := range []string{"pbs.twimg.com", "x.com", "api.github.com", "data-api.binance.vision", "open.er-api.com", "api.open-meteo.com", "www.bing.com"} {
+		if !IsOverseasHost(host) {
+			t.Fatalf("expected %q to be classified as overseas host", host)
+		}
+	}
+	for _, host := range []string{"127.0.0.1", "203.0.113.1", "localhost", "qt.gtimg.cn", "www.bilibili.com", "eastmoney.com", ""} {
+		if IsOverseasHost(host) {
+			t.Fatalf("expected %q NOT to be classified as overseas host", host)
+		}
+	}
+	proxyHits := 0
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits++
+		_, _ = w.Write([]byte("via-proxy:" + r.Host))
+	}))
+	defer proxySrv.Close()
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("direct"))
+	}))
+	defer directSrv.Close()
+
+	box := NewClientBox(SafeClientOptions{
+		Timeout:          3 * time.Second,
+		AllowHosts:       []string{"127.0.0.1"},
+		OverseasProxyURL: proxySrv.URL,
+	})
+	// Direct allowlisted IP must bypass proxy.
+	b, _, _, err := FetchLimited(context.Background(), box.Get(), directSrv.URL, 1024, nil)
+	if err != nil || string(b) != "direct" || proxyHits != 0 {
+		t.Fatalf("expected direct fetch bypassing proxy, got body=%q proxyHits=%d err=%v", string(b), proxyHits, err)
+	}
+	// Overseas domain must route through proxy.
+	b2, _, _, err := FetchLimited(context.Background(), box.Get(), "http://x.com/test", 1024, nil)
+	if err != nil || string(b2) != "via-proxy:x.com" || proxyHits != 1 {
+		t.Fatalf("expected overseas fetch via proxy, got body=%q proxyHits=%d err=%v", string(b2), proxyHits, err)
+	}
+}

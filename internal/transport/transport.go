@@ -45,3 +45,9 @@ type Transport interface {
 	GetMessage(ctx context.Context, ch model.ChannelID, platformMsgID string) (*model.Message, error)
 	GetForward(ctx context.Context, forwardID string, maxNodes int) ([]model.Part, error)
 }
+
+// FileFetcher is an optional capability implemented by transports that can resolve and download
+// uploaded group/private files (e.g. OneBot get_group_file_url / get_file).
+type FileFetcher interface {
+	FetchFile(ctx context.Context, ch model.ChannelID, rawURL, fileID string, maxBytes int64) (data []byte, filename string, err error)
+}

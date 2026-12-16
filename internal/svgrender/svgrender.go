@@ -15,11 +15,17 @@ import (
 	"time"
 )
 
-const FontFamily = "Noto Sans SC, sans-serif"
+const (
+	FontFamily    = "Noto Sans SC, sans-serif"
+	maxCanvasW    = 2200
+	maxCanvasH    = 3200
+	maxCanvasArea = 5_500_000
+)
 
 var (
 	fcMu          sync.Mutex
 	fcFiles       = map[string]string{}
+	renderSem     = make(chan struct{}, 2)
 	detectBackend = sync.OnceValues(func() (string, string) {
 		for _, c := range [][2]string{{"rsvg", "rsvg-convert"}, {"resvg", "resvg"}, {"magick", "convert"}} {
 			if p, err := exec.LookPath(c[1]); err == nil {
@@ -66,6 +72,12 @@ func runCmd(ctx context.Context, label, fontPath, stdin, bin string, args ...str
 	}
 	runCtx, cancel := context.WithTimeout(cmp.Or(ctx, context.Background()), 15*time.Second)
 	defer cancel()
+	select {
+	case renderSem <- struct{}{}:
+		defer func() { <-renderSem }()
+	case <-runCtx.Done():
+		return nil, fmt.Errorf("svgrender(%s): %w", label, runCtx.Err())
+	}
 	var errBuf bytes.Buffer
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.Env, cmd.Stdin, cmd.Stderr = env, strings.NewReader(stdin), &errBuf
@@ -124,12 +136,34 @@ func RenderDOTWithHeader(ctx context.Context, title, subtitle, dotSrc, fontPath 
 		vw, vh = 800, 420
 	}
 	scale := max(float64(minW-48)/vw, min(1.25, 1600/vw))
-	dw, dh, hdrH := int(vw*scale), int(vh*scale), HeaderHeight(subtitle)
-	w, h := max(minW, dw+48), max(minH, hdrH+dh+48)
+	hdrH := HeaderHeight(subtitle)
+	if vw*scale > float64(maxCanvasW-48) {
+		scale = float64(maxCanvasW-48) / vw
+	}
+	if vh*scale > float64(maxCanvasH-hdrH-48) {
+		scale = min(scale, float64(maxCanvasH-hdrH-48)/vh)
+	}
+	dw, dh := max(int(vw*scale), 100), max(int(vh*scale), 100)
+	w, h := clampCanvasSize(max(minW, dw+48), max(minH, hdrH+dh+48))
+	if dw > w-48 {
+		dw = max(w-48, 100)
+	}
+	if dh > h-hdrH-48 {
+		dh = max(h-hdrH-48, 100)
+	}
 	b := New(w, h, "#F8FAFC")
 	b.Header("#0F172A", title, subtitle)
 	fmt.Fprintf(&b.b, `<svg x="%d" y="%d" width="%d" height="%d" viewBox="%s">%s`, (w-dw)/2, hdrH+(h-hdrH-dh)/2, dw, dh, html.EscapeString(vb), body)
 	return b.PNG(ctx, fontPath)
+}
+
+func clampCanvasSize(w, h int) (int, int) {
+	w = min(max(w, 1), maxCanvasW)
+	h = min(max(h, 1), maxCanvasH)
+	if int64(w)*int64(h) > maxCanvasArea {
+		h = max(1, maxCanvasArea/w)
+	}
+	return w, h
 }
 
 // HeaderHeight returns the banner height used by Builder.Header.
@@ -147,6 +181,7 @@ type Builder struct {
 }
 
 func New(w, h int, bg string) *Builder {
+	w, h = clampCanvasSize(w, h)
 	s := &Builder{W: w, H: h}
 	fmt.Fprintf(&s.b, `<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d"><style>text{font-family:%s;}</style>`, w, h, w, h, FontFamily)
 	if bg != "" {

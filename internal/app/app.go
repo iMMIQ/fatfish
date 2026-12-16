@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -122,6 +123,12 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	quoteTool := tool.NewQuoteTool(cfg.Tools.SSRFAllowHosts, a.Compute.Renderer())
 	a.Sched.SetPriceFetcher(quoteTool)
 	weatherTool := tool.NewWeatherTool(cfg.Tools.SSRFAllowHosts)
+	httpConfigUpdaters := []interface{ UpdateHTTPConfig([]string, string) }{webSearchTool, readSourceTool, quoteTool, weatherTool}
+	if cfg.Tools.OverseasProxyURL != "" {
+		for _, u := range httpConfigUpdaters {
+			u.UpdateHTTPConfig(cfg.Tools.SSRFAllowHosts, cfg.Tools.OverseasProxyURL)
+		}
+	}
 	interactTool := tool.NewInteractTool(a.Trans, cfg.Tools.AllowRelayChannels)
 
 	// Register built-in tools (SPEC 10.2) + optional travel / KB tools.
@@ -138,6 +145,19 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		tool.Register[tool.SendStickerArgs](a.Registry, tool.NewSendStickerTool(a.Stickers, a.Store)),
 		tool.Register[tool.SendMediaArgs](a.Registry, tool.NewSendMediaTool(a.Store)),
 		tool.Register[tool.InteractArgs](a.Registry, interactTool),
+	}
+	var googleSearchTool *tool.GoogleSearchTool
+	if a.Hub.HasGemini() || strings.TrimSpace(cfg.Tools.GoogleSearchModel) != "" {
+		googleSearchTool = tool.NewGoogleSearchTool(a.Hub, cfg.Tools.GoogleSearchModel)
+		regErrs = append(regErrs, tool.Register[tool.GoogleSearchArgs](a.Registry, googleSearchTool))
+	}
+	var imageGenTool *tool.ImageGenTool
+	if a.Hub.HasImageGen() {
+		imageGenTool = tool.NewImageGenTool(a.Hub, a.Store, cfg.Tools.ImageGenCooldownUserSec, cfg.Tools.ImageGenCooldownChanSec)
+		regErrs = append(regErrs, tool.Register[tool.GenerateImageArgs](a.Registry, imageGenTool))
+	}
+	if cfg.Tools.IsDeepResearchEnabled() {
+		regErrs = append(regErrs, tool.Register[tool.DeepResearchArgs](a.Registry, tool.NewDeepResearchTool(a.Hub, a.Registry)))
 	}
 	if cfg.Travel.Enabled {
 		regErrs = append(regErrs, tool.Register[tool.TravelArgs](a.Registry, tool.NewTravelTool(a.Travel)))
@@ -190,7 +210,6 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	}
 
 	// Wire atomic config hot-reload callbacks across all subsystems.
-	allowHostUpdaters := []interface{ UpdateAllowHosts([]string) }{webSearchTool, readSourceTool, quoteTool, weatherTool}
 	a.Config.OnReload(func(newCfg *config.Config) {
 		if err := a.Policy.Update(newCfg.Policy); err != nil {
 			a.Logger.Error("policy reload failed", "err", err)
@@ -209,10 +228,16 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		a.Sched.SetMediaQuotas(newCfg.Frame.RoomMediaMiB, newCfg.Frame.TotalMediaMiB)
 		a.Sched.UpdateConfig(newCfg.Location(), newCfg.Tools.MaxSchedulesPerChannel, newCfg.Tools.MinCronIntervalMinutes)
 		a.Registry.UpdateDefaultTimeout(time.Duration(newCfg.Tools.DefaultTimeoutSec) * time.Second)
-		a.Rooms.UpdateHTTPClient(newCfg.Tools.SSRFAllowHosts)
+		a.Rooms.UpdateHTTPConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL)
 		linkParser.UpdateOptions(parser.OptionsFromConfig(newCfg, a.Logger))
-		for _, u := range allowHostUpdaters {
-			u.UpdateAllowHosts(newCfg.Tools.SSRFAllowHosts)
+		for _, u := range httpConfigUpdaters {
+			u.UpdateHTTPConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL)
+		}
+		if googleSearchTool != nil {
+			googleSearchTool.UpdateModel(newCfg.Tools.GoogleSearchModel)
+		}
+		if imageGenTool != nil {
+			imageGenTool.UpdateCooldowns(newCfg.Tools.ImageGenCooldownUserSec, newCfg.Tools.ImageGenCooldownChanSec)
 		}
 		interactTool.UpdateAllowRelayChannels(newCfg.Tools.AllowRelayChannels)
 		a.Logger.Info("configuration hot-reloaded")

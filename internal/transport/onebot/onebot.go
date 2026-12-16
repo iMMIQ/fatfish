@@ -782,6 +782,52 @@ func (c *Client) FetchVideo(ctx context.Context, rawURL, fileID string, maxBytes
 	}
 	return nil, "", errors.New("onebot: get_file returned no readable video data")
 }
+
+// FetchFile downloads an uploaded group or private file via direct URL, OneBot get_group_file_url /
+// get_private_file_url, or get_file fallback, enforcing maxBytes.
+func (c *Client) FetchFile(ctx context.Context, ch model.ChannelID, rawURL, fileID string, maxBytes int64) ([]byte, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = 10 << 20
+	}
+	fileCli := &http.Client{Timeout: 30 * time.Second}
+	if c.httpCli != nil && c.httpCli.Transport != nil {
+		fileCli.Transport = c.httpCli.Transport
+	}
+	if u := strings.TrimSpace(rawURL); isHTTPURL(u) {
+		raw, _, code, err := netutil.FetchLimited(ctx, fileCli, u, maxBytes, nil)
+		if err == nil && code >= 200 && code < 300 && len(raw) > 0 {
+			return raw, "", nil
+		}
+		if errors.Is(err, netutil.ErrResponseTooLarge) {
+			return nil, "", err
+		}
+	}
+	fid := strings.TrimSpace(fileID)
+	if fid == "" {
+		return nil, "", errors.New("onebot: missing file url and file_id")
+	}
+	if _, _, kind, targetID, ok := model.ParseChannelID(ch); ok && targetID != "" {
+		action, params := "get_private_file_url", map[string]any{"user_id": parseIDOrString(targetID), "file_id": fid}
+		if kind == model.ChannelGroup {
+			action, params = "get_group_file_url", map[string]any{"group_id": parseIDOrString(targetID), "file_id": fid}
+		}
+		if resp, err := c.callAPIWithTimeout(ctx, action, params, 15*time.Second); err == nil {
+			var d struct {
+				URL string `json:"url"`
+			}
+			if json.Unmarshal(resp.Data, &d) == nil && isHTTPURL(strings.TrimSpace(d.URL)) {
+				raw, _, code, ferr := netutil.FetchLimited(ctx, fileCli, strings.TrimSpace(d.URL), maxBytes, nil)
+				if ferr == nil && code >= 200 && code < 300 && len(raw) > 0 {
+					return raw, "", nil
+				}
+				if errors.Is(ferr, netutil.ErrResponseTooLarge) {
+					return nil, "", ferr
+				}
+			}
+		}
+	}
+	return c.FetchVideo(ctx, "", fid, maxBytes)
+}
 func (c *Client) GetForward(ctx context.Context, forwardID string, maxNodes int) ([]model.Part, error) {
 	if strings.TrimSpace(forwardID) == "" {
 		return nil, nil

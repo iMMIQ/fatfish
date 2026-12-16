@@ -40,6 +40,9 @@ func NewWeatherTool(allowHosts []string) *WeatherTool {
 }
 
 func (t *WeatherTool) UpdateAllowHosts(allowHosts []string) { t.client.UpdateAllowHosts(allowHosts) }
+func (t *WeatherTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
+	t.client.UpdateConfig(allowHosts, overseasProxyURL)
+}
 func (t *WeatherTool) Name() string                         { return "weather" }
 func (t *WeatherTool) ReadOnly() bool                       { return true }
 func (t *WeatherTool) Description() string {

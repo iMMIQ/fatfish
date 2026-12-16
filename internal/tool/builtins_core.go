@@ -115,7 +115,7 @@ func parseOptionalTimeMs(raw string, endOfDay bool) int64 {
 }
 func NewNoteTool(st *store.Store) *NoteTool {
 	return &NoteTool{newDynTool("note",
-		"Save, list, or delete explicit channel-scoped facts and pinned notes (max 50 per channel).",
+		"Save, list, or delete durable channel-scoped facts, checklists, watchlists, trip plans, and pinned red/black lists (max 50 per channel). Proactively save when members explicitly ask you to remember a group consensus, itinerary, or list.",
 		func(a NoteArgs) bool { return isListAction(a.Action) },
 		func(ctx context.Context, tc ToolContext, a NoteArgs) (ToolResult, error) {
 			switch normAction(a.Action) {

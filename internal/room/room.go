@@ -76,9 +76,11 @@ type Manager struct {
 func NewManager(deps Dependencies) *Manager {
 	deps.Logger = cmp.Or(deps.Logger, slog.Default())
 	var allowHosts []string
+	var overseasProxy string
 	if deps.Config != nil && deps.Config.Get() != nil {
 		cfg := deps.Config.Get()
 		allowHosts = cfg.Tools.SSRFAllowHosts
+		overseasProxy = cfg.Tools.OverseasProxyURL
 		if deps.Parser == nil {
 			deps.Parser = parser.NewService(parser.OptionsFromConfig(cfg, deps.Logger))
 		}
@@ -86,13 +88,16 @@ func NewManager(deps Dependencies) *Manager {
 	sdCtx, sdCancel := context.WithCancel(context.Background())
 	return &Manager{
 		Dependencies: deps, frames: deps.Frames,
-		httpBox: netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 10 * time.Second, AllowHosts: allowHosts}),
+		httpBox: netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 10 * time.Second, AllowHosts: allowHosts, OverseasProxyURL: overseasProxy}),
 		rooms:   make(map[model.ChannelID]*Room), percSem: make(chan struct{}, 16), videoSem: make(chan struct{}, 1), videoPercSem: make(chan struct{}, 2),
 		shutdownCtx: sdCtx, shutdownCancel: sdCancel,
 	}
 }
 
 func (m *Manager) UpdateHTTPClient(allowHosts []string) { m.httpBox.UpdateAllowHosts(allowHosts) }
+func (m *Manager) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
+	m.httpBox.UpdateConfig(allowHosts, overseasProxyURL)
+}
 func (m *Manager) DispatchSystem(ev model.SystemTriggerEvent) {
 	m.enqueue(ev.ChannelID, model.InboundEvent{System: &ev}, true, "system trigger")
 }
@@ -1205,12 +1210,13 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		!mentionedOther && !repliedToOther && !msg.MentionedBot && !msg.RepliedToBot &&
 		recentBotSec >= 2.0 && recentBotSec <= 35.0 && len([]rune(plain)) >= 2 && len([]rune(plain)) <= 45 && !isDismissalPhrase(plain)
 
+	hasQuestion := strings.ContainsAny(plain, "?？") || util.ContainsAny(plain, "怎么", "咋办", "哪个", "哪家", "推荐", "求助", "请问", "多少钱", "值不值得", "靠谱吗", "行不行")
 	env := policy.PolicyEnv{
 		IsGroup: isGroup, FromBot: msg.FromBot, IsAdmin: cfg.IsAdmin(msg.SenderID),
 		Mentioned: msg.MentionedBot, MentionedOther: mentionedOther, RepliedToBot: msg.RepliedToBot, RepliedToOther: repliedToOther,
 		Poked: pokedForPolicy, HitNickname: hitNickname && !dismissedBot, InThread: inThread, ThreadTurns: r.threadTurns,
 		CooldownOK: cooldownOK, IsNight: isNight, Hour: hour, BotLocalHour: botLocalHour, BotSleeping: botSleeping, BotInTransit: botInTransit, BotInFlight: botInFlight,
-		BurstUsers: len(burstSeen), HasLink: hasLinkCandidate, HasImage: hasImage, HitLore: hitLore, HitTravelCity: hitTravelCity,
+		BurstUsers: len(burstSeen), HasLink: hasLinkCandidate, HasImage: hasImage, HasFile: hasPartKind(msg.Parts, model.PartFile), HasQuestion: hasQuestion, HitLore: hitLore, HitTravelCity: hitTravelCity,
 		RecentBotReplySec: recentBotSec, BystanderFollowup: bystanderFollowup, TextLen: len([]rune(plain)), Rand: rand.Float64(),
 	}
 
@@ -1291,7 +1297,8 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 func (r *Room) maybeLaunchPerception(msg *model.Message, cfg *config.Config, hasLink, blockingTurn, linkCandidate bool, msgCntAtIngress uint64) {
 	hasAudio := hasPartKind(msg.Parts, model.PartAudio)
 	hasVideo := cfg.Frame.IsVideoEnabled() && hasPartKind(msg.Parts, model.PartVideo)
-	if !hasLink && !hasAudio && !hasVideo && !hasPartKind(msg.Parts, model.PartImage, model.PartForward) {
+	hasFile := hasSupportedFilePart(msg.Parts)
+	if !hasLink && !hasAudio && !hasVideo && !hasFile && !hasPartKind(msg.Parts, model.PartImage, model.PartForward) {
 		return
 	}
 	waitDur := posOr(max(
@@ -1632,6 +1639,61 @@ func (r *Room) perceiveVideoPart(ctx context.Context, senderID string, p *model.
 	return true
 }
 
+const maxInboundFileBytes int64 = 10 << 20
+
+var memoryRecallCues = []string{"上次", "之前", "以前", "谁说", "谁推荐", "记得", "还记得", "推荐过", "避坑", "黑榜", "红黑榜", "踩过坑", "买过", "去过", "聊过", "发过", "笔记", "备忘"}
+
+func hasMemoryRecallCue(text string) bool {
+	return strings.TrimSpace(text) != "" && util.ContainsAny(text, memoryRecallCues...)
+}
+
+func hasSupportedFilePart(parts []model.Part) bool {
+	return slices.ContainsFunc(parts, func(p model.Part) bool {
+		return p.Kind == model.PartFile && p.Summary == "" && p.MediaStatus == "" && parser.IsSupportedDocFilename(p.Title)
+	})
+}
+
+func (r *Room) perceiveFilePart(ctx context.Context, p *model.Part) bool {
+	if p == nil || p.Kind != model.PartFile || p.Summary != "" {
+		return false
+	}
+	if p.FileSize > 0 && p.FileSize > maxInboundFileBytes {
+		p.MediaStatus = "too_large"
+		return true
+	}
+	var (
+		raw   []byte
+		fname string
+		err   error
+	)
+	if ff, ok := r.mgr.Transport.(transport.FileFetcher); ok {
+		raw, fname, err = ff.FetchFile(ctx, r.ch, p.URL, p.FileID, maxInboundFileBytes)
+	} else if strings.HasPrefix(p.URL, "http://") || strings.HasPrefix(p.URL, "https://") {
+		raw, _, _, err = netutil.FetchLimited(ctx, r.mgr.httpBox.Get(), p.URL, maxInboundFileBytes, nil)
+	} else {
+		return false
+	}
+	if errors.Is(err, netutil.ErrResponseTooLarge) {
+		p.MediaStatus = "too_large"
+		return true
+	}
+	if err != nil || len(raw) == 0 {
+		p.MediaStatus = "failed"
+		if err != nil {
+			r.mgr.Logger.Debug("group file perception fetch failed", "channel", r.ch, "title", p.Title, "err", err)
+		}
+		return true
+	}
+	name := cmp.Or(strings.TrimSpace(p.Title), strings.TrimSpace(fname))
+	summary, ok := parser.ExtractDocumentText(ctx, name, p.MimeType, raw, 2500)
+	if !ok {
+		p.MediaStatus = "failed"
+		return true
+	}
+	p.Summary, p.MediaStatus = summary, "ok"
+	return true
+}
+
 func (r *Room) decodeAndAnnotateQR(p *model.Part, raw []byte, cfg *config.Config, record func([]string)) bool {
 	found := parser.DecodeQRURLs(raw, cfg.LinkParser.IgnoreDomains, cfg.Tools.SSRFAllowHosts, cfg.LinkParser.MaxURLsPerMsg)
 	if len(found) == 0 {
@@ -1726,6 +1788,19 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTur
 						}
 					}
 					changedFlag.Store(true)
+					return nil
+				})
+			}
+		case model.PartFile:
+			if p.Summary == "" && p.MediaStatus == "" && (blockingTurn || parser.IsSupportedDocFilename(p.Title)) {
+				if !parser.IsSupportedDocFilename(p.Title) {
+					p.MediaStatus = "unsupported"
+					continue
+				}
+				g.Go(func() error {
+					if r.perceiveFilePart(gctx, p) {
+						changedFlag.Store(true)
+					}
 					return nil
 				})
 			}
@@ -2301,6 +2376,15 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			userPayload.Text = modeTag
 		}
 	}
+	// Pre-turn zero-extra-turn memory recall on explicit advisory or history-cue turns.
+	// Appended strictly to the current user frame so [msg 0..1] KV cache prefix is never mutated.
+	if r.mgr.Memory != nil && isExplicitTriggerKind(trig.kind) && (advisoryMode || hasMemoryRecallCue(trig.msg.TextOnly())) {
+		if qText := strings.TrimSpace(trig.msg.TextOnly()); qText != "" {
+			if recalled := r.mgr.Memory.QuickRecallForTurn(ctx, r.ch, qText, 3); recalled != "" {
+				userPayload.Text = strings.TrimSpace(userPayload.Text) + "\n[相关群记忆参考]\n" + recalled
+			}
+		}
+	}
 
 	turnIn := agent.TurnInput{
 		ChannelID: r.ch, Epoch: startEpoch, Segment: seg, PersonaText: cfg.PersonaText,
@@ -2312,9 +2396,14 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		adv := cfg.Policy.Advisory
 		turnIn.ReasoningEffort, turnIn.ThinkingType, turnIn.MaxToolIterations = adv.ReasoningEffort, adv.ThinkingType, adv.MaxToolIterations
 		turnIn.Temperature, turnIn.TopP, turnIn.PresencePenalty, turnIn.FrequencyPenalty = adv.Temperature, adv.TopP, adv.PresencePenalty, adv.FrequencyPenalty
-	} else if r.mgr.Hub != nil && r.mgr.Hub.HasPrimaryFallback() {
-		// Cap casual-chat primary latency so upstream tail stalls fail over promptly to primary_fallback.
-		turnIn.PrimaryTimeout = 35 * time.Second
+	} else {
+		if eff := strings.TrimSpace(cfg.Policy.CasualReasoningEffort); eff != "" {
+			turnIn.ReasoningEffort = eff
+		}
+		if r.mgr.Hub != nil && r.mgr.Hub.HasPrimaryFallback() {
+			// Cap casual-chat primary latency so upstream tail stalls fail over promptly to primary_fallback.
+			turnIn.PrimaryTimeout = 35 * time.Second
+		}
 	}
 	out, err := r.mgr.Runner.Run(ctx, turnIn)
 	if err != nil {
@@ -2709,6 +2798,10 @@ func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
 		tag = "[触发: 主动插话]"
 	case advisoryDomain == AdvisoryDomainTravel:
 		tag = "[模式: 旅游攻略]"
+	case advisoryDomain == AdvisoryDomainFinance:
+		tag = "[模式: 金融研判]"
+	case advisoryDomain == AdvisoryDomainTech:
+		tag = "[模式: 技术排错]"
 	case advisoryMode:
 		tag = "[模式: 攻略咨询]"
 	case trig.kind == "thread" && !hasPartKind(trig.msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6:

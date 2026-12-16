@@ -112,6 +112,7 @@ type (
 		MaxTokens          int              `json:"max_tokens,omitempty"`
 		ReasoningEffort    string           `json:"reasoning_effort,omitempty"`
 		Thinking           map[string]any   `json:"thinking,omitempty"`
+		ExtraBody          map[string]any   `json:"extra_body,omitempty"`
 		ResponseFormat     map[string]any   `json:"response_format,omitempty"`
 		ChatTemplateKwargs map[string]any   `json:"chat_template_kwargs,omitempty"`
 		PrimaryTimeout     time.Duration    `json:"-"`
@@ -134,7 +135,7 @@ type (
 
 const defaultEmbedCacheEntries, maxCachedEmbedFloats = 512, 1 << 18
 
-var allRoles = []string{"primary", "primary_fallback", "fast", "distill", "embed", "rerank", "asr", "translate"}
+var allRoles = []string{"primary", "primary_fallback", "fast", "distill", "embed", "rerank", "asr", "translate", "image"}
 
 // Hub manages all OpenAI-compatible & local inference clients, circuit breakers, and GPU concurrency limits.
 type Hub struct {
@@ -146,6 +147,7 @@ type Hub struct {
 	fgActive     atomic.Int32
 	breakers     map[string]*CircuitBreaker
 	embCache     *lru.Cache[string, []float32]
+	gemCache     *geminiCacheManager
 }
 
 func NewHub(cfg config.ModelsConfig) *Hub {
@@ -158,6 +160,7 @@ func NewHub(cfg config.ModelsConfig) *Hub {
 		cfg: cfg, heavySem: make(chan struct{}, max(cfg.Distill.MaxConcurrent, 1)), breakers: breakers, embCache: embCache,
 		client:       &http.Client{Transport: &http.Transport{Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second}},
 		proxyClients: make(map[string]*http.Client),
+		gemCache:     newGeminiCacheManager(),
 	}
 }
 
@@ -193,13 +196,14 @@ func (h *Hub) endpoint(role string) (ep config.ModelEndpointConfig, cb *CircuitB
 	h.mu.RUnlock()
 	eps := map[string]config.ModelEndpointConfig{
 		"primary": cfg.Primary, "primary_fallback": cfg.PrimaryFallback, "fast": cfg.Fast,
-		"distill": cfg.Distill, "embed": cfg.Embed, "rerank": cfg.Rerank, "asr": cfg.ASR, "translate": cfg.Translate,
+		"distill": cfg.Distill, "embed": cfg.Embed, "rerank": cfg.Rerank, "asr": cfg.ASR,
+		"translate": cfg.Translate, "image": cfg.Image,
 	}
 	ep, ok := eps[role]
 	if !ok {
 		return ep, nil, fmt.Errorf("infer: unknown role %q", role)
 	}
-	if role == "primary_fallback" && ep.Model != "" {
+	if (role == "primary_fallback" || role == "image") && ep.Model != "" {
 		if strings.TrimSpace(ep.BaseURL) == "" {
 			ep.BaseURL, ep.ProxyURL = cfg.Primary.BaseURL, cmp.Or(strings.TrimSpace(ep.ProxyURL), cfg.Primary.ProxyURL)
 		}
@@ -455,7 +459,12 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 	if role == "primary" && req.PrimaryTimeout > 0 && req.PrimaryTimeout < timeout {
 		timeout = req.PrimaryTimeout
 	}
-	parsed, err := doJSON[wireResp](ctx, h, ep, cb, role == "translate", "chat "+role, "/chat/completions", req, timeout, 16<<20, onStatus)
+	sendReq, gemCacheKey, usedGemCache := h.attachGeminiExplicitCache(ctx, ep, req)
+	parsed, err := doJSON[wireResp](ctx, h, ep, cb, role == "translate", "chat "+role, "/chat/completions", sendReq, timeout, 16<<20, onStatus)
+	if err != nil && usedGemCache && ctx.Err() == nil && !IsContentFiltered(err) {
+		h.invalidateGeminiCache(gemCacheKey)
+		parsed, err = doJSON[wireResp](ctx, h, ep, cb, role == "translate", "chat "+role, "/chat/completions", req, timeout, 16<<20, onStatus)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -489,12 +498,19 @@ func isGeminiOpenAICompat(baseURL, model string) bool {
 // normalizeChatRequest adapts provider-specific quirks without mutating caller-owned message slices.
 func normalizeChatRequest(ep config.ModelEndpointConfig, req *ChatRequest) {
 	if isGeminiOpenAICompat(ep.BaseURL, req.Model) {
-		// Gemini's OpenAI compatibility endpoint rejects frequency_penalty and vendor-specific thinking blocks.
+		// Gemini's OpenAI compatibility endpoint rejects frequency_penalty, vendor-specific thinking blocks, and "minimal" effort on Gemini 3.8+/4 models.
 		req.FrequencyPenalty = nil
 		req.Thinking = nil
+		if strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "minimal") {
+			req.ReasoningEffort = "none"
+		}
 		// Gemini counts internal thinking tokens against max_tokens; reserve headroom so short utility calls don't truncate empty.
 		if req.MaxTokens > 0 {
-			req.MaxTokens += geminiThinkingTokenHeadroom
+			headroom := geminiThinkingTokenHeadroom
+			if strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "none") {
+				headroom = 256
+			}
+			req.MaxTokens += headroom
 		}
 		needsSig := false
 		for _, m := range req.Messages {
@@ -532,7 +548,22 @@ func normalizeChatRequest(ep config.ModelEndpointConfig, req *ChatRequest) {
 		}
 		return
 	}
-	// Strip Gemini-only extra_content when routing historical frames to non-Gemini providers (e.g. fallback).
+	// Strip Gemini-only extra_body/extra_content when routing historical frames to non-Gemini providers (e.g. fallback).
+	if len(req.ExtraBody) > 0 {
+		if _, hasGoogle := req.ExtraBody["google"]; hasGoogle {
+			if len(req.ExtraBody) == 1 {
+				req.ExtraBody = nil
+			} else {
+				cp := make(map[string]any, len(req.ExtraBody)-1)
+				for k, v := range req.ExtraBody {
+					if k != "google" {
+						cp[k] = v
+					}
+				}
+				req.ExtraBody = cp
+			}
+		}
+	}
 	hasExtra := false
 	for _, m := range req.Messages {
 		if len(m.ExtraContent) > 0 {

@@ -206,7 +206,13 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		if iter > 1 {
 			iterPrefixHash = computeIterHash()
 		}
-		resp, err := r.hub.Chat(ctx, "primary", in.chatReq(msgs, defs))
+		req := in.chatReq(msgs, defs)
+		// If casual turn started with reasoning_effort=none and actually invoked tools,
+		// upgrade tool-synthesis iterations to low for sharper multi-step grounding.
+		if iter > 1 && strings.EqualFold(req.ReasoningEffort, "none") {
+			req.ReasoningEffort = "low"
+		}
+		resp, err := r.hub.Chat(ctx, "primary", req)
 		if err != nil && iter == 1 && infer.IsContentFiltered(err) && len(msgs) >= 2 {
 			resp, msgs, contentFilterRecovered, err = r.recoverContentFilter(ctx, in, msgs, defs, err)
 		}
@@ -450,9 +456,16 @@ func (r *Runner) executeSingleCall(ctx context.Context, tc tool.ToolContext, c i
 		res = tool.ToolResult{TextForLLM: fmt.Sprintf("tool %s error: %v", c.Function.Name, err), SoftError: err.Error()}
 	}
 	if isPrimeSearch(c.Function.Name) && (res.SoftError != "" || isEmptySearchPayload(res.TextForLLM)) && ctx.Err() == nil {
-		if _, ok := r.registry.Lookup("web_search"); ok {
-			args := parseToolArgs(c.Function.Arguments)
-			if q := cmp.Or(strArg(args, "search_query"), strArg(args, "query"), strArg(args, "q")); q != "" {
+		args := parseToolArgs(c.Function.Arguments)
+		if q := cmp.Or(strArg(args, "search_query"), strArg(args, "query"), strArg(args, "q")); q != "" {
+			if _, ok := r.registry.Lookup("google_search"); ok {
+				fbArgs, _ := json.Marshal(map[string]any{"query": q})
+				if fbRes, fbErr := r.registry.Execute(ctx, tc, "google_search", string(fbArgs)); fbErr == nil && fbRes.SoftError == "" && strings.TrimSpace(fbRes.TextForLLM) != "" {
+					fbRes.TextForLLM = "[System: web_search_prime returned empty/error; automatically fell back to google_search]\n" + fbRes.TextForLLM
+					return fbRes
+				}
+			}
+			if _, ok := r.registry.Lookup("web_search"); ok {
 				fbArgs, _ := json.Marshal(map[string]any{"query": q, "engine": "bing", "limit": 5})
 				if fbRes, fbErr := r.registry.Execute(ctx, tc, "web_search", string(fbArgs)); fbErr == nil && fbRes.SoftError == "" && strings.TrimSpace(fbRes.TextForLLM) != "" {
 					fbRes.TextForLLM = "[System: web_search_prime returned empty/error; automatically fell back to web_search]\n" + fbRes.TextForLLM

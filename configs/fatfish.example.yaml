@@ -29,6 +29,8 @@ models:
     presence_penalty: 0.0
     frequency_penalty: 0.0
     reasoning_effort: "low"
+    explicit_cache: false # Optional Gemini explicit context caching (auto-disables if unsupported by model)
+    explicit_cache_ttl_sec: 3600
     timeout_sec: 90
   primary_fallback:
     model: "glm-5.3-flash" # Inherits primary base_url/api_key if omitted
@@ -38,6 +40,8 @@ models:
     presence_penalty: 0.0
     frequency_penalty: 0.0
     reasoning_effort: "low"
+    explicit_cache: false # Optional Gemini explicit context caching (auto-disables if unsupported by model)
+    explicit_cache_ttl_sec: 3600
     timeout_sec: 90
   fast:
     base_url: "${LLM_BASE_URL}"
@@ -75,6 +79,10 @@ models:
     api_key: "${LOCAL_INFER_API_KEY}"
     model: "local-translate-model"
     timeout_sec: 30
+  image:
+    enabled: false # Optional Gemini native image generation/editing model (e.g. gemini-3.1-flash-image)
+    model: "gemini-3.1-flash-image" # Inherits primary base_url/proxy_url/api_key if omitted
+    timeout_sec: 60
 
 persona:
   file: "configs/personas/example.md"
@@ -134,6 +142,7 @@ policy:
   max_reply_bubbles: 4
   bubble_typing_delay_max_sec: 1.0
   strip_trailing_period: true
+  casual_reasoning_effort: "" # Optional override for non-advisory casual turns (e.g. "none" on Gemini)
   plus_one:
     enabled: true
     min_users: 3
@@ -233,6 +242,11 @@ tools:
   starlark_timeout_sec: 3
   ssrf_allow_hosts: []
   # Add trusted internal hosts/IPs only if explicitly needed (never allow 127.0.0.1 for untrusted web fetchers).
+  overseas_proxy_url: "" # Optional HTTP/HTTPS/SOCKS5 proxy applied only to overseas domains (X/GitHub/Bing/Binance/Open-Meteo/ER-API)
+  google_search_model: "" # Optional Gemini model for native google_search grounding (default gemini-3.8-flash when Gemini primary/fast is configured)
+  image_gen_cooldown_user_sec: 60
+  image_gen_cooldown_chan_sec: 15
+  deep_research_enabled: true
 
 mcp:
   servers: []

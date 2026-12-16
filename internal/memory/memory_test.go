@@ -641,3 +641,69 @@ func TestProfileRecentEventsRelationAndStaleTemporalFilter(t *testing.T) {
 		t.Fatalf("expected dismissal relation note, got %q", p.RelationNote)
 	}
 }
+
+func TestMemoryHygieneLocationSupersedeAndEphemeralFilter(t *testing.T) {
+	for _, bad := range []string{"计划下周去健身房", "下周飞东京", "打算买Mac mini", "确认明天去医院"} {
+		if isValidProfileFact(bad) {
+			t.Fatalf("expected ephemeral fact %q to be rejected", bad)
+		}
+	}
+	for _, vague := range []string{"群内对某位成员或特定角色的戏称", "群内一位成员的昵称", "网络流行梗代指"} {
+		if !isVagueLoreMeaning(vague) {
+			t.Fatalf("expected vague lore meaning %q to be rejected", vague)
+		}
+	}
+	if isValidLoreTerm("bn") || isValidLoreTerm("加仓") {
+		t.Fatal("expected bot command / generic stock term to be filtered")
+	}
+	// Location supersede: confirmed "常驻深圳" must supersede older "常驻上海".
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	svc := NewService(st, nil, 4, nil)
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "8899")
+	_ = svc.MergeCandidateFact(ctx, ch, "u1", "常驻上海", 1, true)
+	_ = svc.MergeCandidateFact(ctx, ch, "u1", "常驻上海", 2, true)
+	// Single tentative mention of Shenzhen must NOT delete confirmed Shanghai yet.
+	_ = svc.MergeCandidateFact(ctx, ch, "u1", "常驻深圳", 3, true)
+	p, _ := st.GetProfile(ctx, ch, "u1")
+	if len(p.Facts) != 2 {
+		t.Fatalf("expected tentative new location to coexist until corroborated, got %+v", p.Facts)
+	}
+	// Second corroboration of Shenzhen must supersede old Shanghai.
+	_ = svc.MergeCandidateFact(ctx, ch, "u1", "现居深圳", 4, true)
+	p, _ = st.GetProfile(ctx, ch, "u1")
+	if len(p.Facts) != 1 || !strings.Contains(p.Facts[0].Text, "深圳") || p.Facts[0].Tentative {
+		t.Fatalf("expected confirmed 深圳 to supersede 上海, got %+v", p.Facts)
+	}
+}
+
+func TestQuickRecallForTurn(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "7799")
+	_ = st.SaveNote(ctx, model.Note{
+		ChannelID: ch, Key: "京都拉面红黑榜", Content: "猪一拉面排队久但清爽，一兰偏贵慎去", Pinned: true,
+	}, 50)
+	_ = st.SaveEpisode(ctx, &model.Episode{
+		ChannelID: ch, StartSeq: 1, EndSeq: 10, StartTS: time.Now().Add(-24 * time.Hour), EndTS: time.Now().Add(-23 * time.Hour),
+		Topic: "东京酒店避坑", Summary: "群友实测新宿某老酒店隔音极差，推荐住银座或品川站附近",
+	}, nil)
+
+	svc := NewService(st, nil, 4, nil)
+	got := svc.QuickRecallForTurn(ctx, ch, "上次群里说的京都拉面红黑榜和东京酒店避坑", 3)
+	if !strings.Contains(got, "猪一拉面") || !strings.Contains(got, "新宿") {
+		t.Fatalf("expected note and episode in quick recall, got: %q", got)
+	}
+	// Unrelated query should return empty instead of injecting noise.
+	if empty := svc.QuickRecallForTurn(ctx, ch, "量子计算纠错码", 3); empty != "" {
+		t.Fatalf("expected empty quick recall on unrelated query, got: %q", empty)
+	}
+}

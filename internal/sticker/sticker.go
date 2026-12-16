@@ -180,6 +180,23 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 		},
 	)
 	ftsHits := vec.RankedHits(ftsIDs, 20)
+	if len(vecHits[0]) == 0 && len(vecHits[1]) == 0 && len(ftsHits) < 3 {
+		if expanded := expandStickerMoodSynonyms(opts.Query); expanded != "" {
+			if extraIDs, err := e.store.SearchStickersFTS(ctx, expanded, opts.PackID, 15); err == nil && len(extraIDs) > 0 {
+				seen := make(map[string]bool, len(ftsIDs))
+				for _, id := range ftsIDs {
+					seen[id] = true
+				}
+				for _, id := range extraIDs {
+					if !seen[id] {
+						seen[id] = true
+						ftsIDs = append(ftsIDs, id)
+					}
+				}
+				ftsHits = vec.RankedHits(ftsIDs, 25)
+			}
+		}
+	}
 	ftsSc, intentSc, contentSc := vec.HitScores(ftsHits), vec.HitScores(vecHits[0]), vec.HitScores(vecHits[1])
 	fused := vec.WeightedRRF([][]vec.Hit{ftsHits, vecHits[0], vecHits[1]}, []float32{0.8, intentW, 1.0 - intentW}, 60, 25)
 	e.mu.RLock()
@@ -335,6 +352,38 @@ func (e *Engine) PickOne(ctx context.Context, opts SearchOptions) (*SearchHit, e
 	}
 	return &hits[0], nil
 }
+var stickerMoodBuckets = [][]string{
+	{"疑惑", "问号", "歪头", "懵", "啥", "不懂", "迷惑", "黑人问号"},
+	{"笑死", "哈哈", "爆笑", "笑哭", "大笑", "偷笑", "乐", "忍俊不禁"},
+	{"无语", "流汗", "麻了", "地铁老人", "沉默", "扶额", "捂脸", "叹气"},
+	{"吃瓜", "围观", "看戏", "搬板凳", "前排", "瓜"},
+	{"委屈", "大哭", "哭哭", "破防", "裂开", "悲伤", "泪目", "心碎"},
+	{"生气", "拳头", "打人", "暴怒", "愤怒", "砸", "刀"},
+	{"开心", "赞", "点赞", "牛", "强", "棒", "鼓掌", "庆祝", "好耶"},
+	{"摸鱼", "躺平", "摆烂", "睡觉", "困", "晚安", "发呆", "咸鱼"},
+	{"震惊", "离谱", "绷不住", "惊恐", "吓死", "震撼", "呆住"},
+	{"比心", "贴贴", "可爱", "撒娇", "猫", "抱抱", "爱心"},
+	{"嫌弃", "白眼", "冷漠", "呵", "斜眼", "鄙视", "狗头", "doge"},
+	{"探头", "暗中观察", "盯", "期待", "好奇", "偷看"},
+}
+
+func expandStickerMoodSynonyms(query string) string {
+	low := strings.ToLower(strings.TrimSpace(query))
+	if low == "" {
+		return ""
+	}
+	var extra []string
+	for _, bucket := range stickerMoodBuckets {
+		if slices.ContainsFunc(bucket, func(w string) bool { return strings.Contains(low, w) }) {
+			extra = append(extra, bucket...)
+		}
+	}
+	if len(extra) == 0 {
+		return ""
+	}
+	return strings.Join(extra, " ")
+}
+
 func hasSolidLexicalStickerMatch(query string, st model.Sticker) bool {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
@@ -343,6 +392,12 @@ func hasSolidLexicalStickerMatch(query string, st model.Sticker) bool {
 	doc := strings.ToLower(st.IntentText + " " + st.ContentText + " " + st.OCRText)
 	if strings.Contains(doc, q) {
 		return true
+	}
+	for _, bucket := range stickerMoodBuckets {
+		if slices.ContainsFunc(bucket, func(w string) bool { return strings.Contains(q, w) }) &&
+			slices.ContainsFunc(bucket, func(w string) bool { return strings.Contains(doc, w) }) {
+			return true
+		}
 	}
 	toks, seen, matched := strings.Fields(store.TokenizeCJK(q)), make(map[string]bool), 0
 	for _, tok := range toks {

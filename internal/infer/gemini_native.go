@@ -1,0 +1,645 @@
+package infer
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/iMMIQ/fatfish/internal/config"
+	"github.com/iMMIQ/fatfish/internal/util"
+)
+
+// GoogleSearchSource is one verified web citation returned by Gemini Google Search grounding.
+type GoogleSearchSource struct {
+	Title string
+	URI   string
+}
+
+// GoogleSearchResult holds grounded synthesis and verified web sources from Gemini native google_search.
+type GoogleSearchResult struct {
+	Answer    string
+	Queries   []string
+	Sources   []GoogleSearchSource
+	ModelUsed string
+	LatencyMs int64
+}
+
+// ImageInput supplies a reference image for multimodal image editing via Gemini image models.
+type ImageInput struct {
+	MimeType string
+	Data     []byte
+}
+
+// GeneratedImage holds a generated or edited image returned by Gemini native image generation.
+type GeneratedImage struct {
+	Data      []byte
+	MimeType  string
+	Caption   string
+	ModelUsed string
+	LatencyMs int64
+}
+
+type geminiCacheEntry struct {
+	name      string
+	expiresAt time.Time
+}
+
+type geminiCacheManager struct {
+	mu          sync.Mutex
+	entries     map[string]geminiCacheEntry
+	unsupported map[string]time.Time
+	inflight    map[string]chan struct{}
+}
+
+func newGeminiCacheManager() *geminiCacheManager {
+	return &geminiCacheManager{
+		entries:     make(map[string]geminiCacheEntry),
+		unsupported: make(map[string]time.Time),
+		inflight:    make(map[string]chan struct{}),
+	}
+}
+
+func geminiNativeBaseURL(baseURL string) string {
+	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if u == "" {
+		return "https://generativelanguage.googleapis.com/v1beta"
+	}
+	if cut, ok := strings.CutSuffix(u, "/openai"); ok {
+		return cut
+	}
+	if cut, ok := strings.CutSuffix(u, "/openai/v1"); ok {
+		return cut
+	}
+	return u
+}
+
+func (h *Hub) geminiEndpoint(preferredRoles ...string) (config.ModelEndpointConfig, bool) {
+	h.mu.RLock()
+	cfg := h.cfg
+	h.mu.RUnlock()
+	byRole := map[string]config.ModelEndpointConfig{
+		"primary":          cfg.Primary,
+		"fast":             cfg.Fast,
+		"primary_fallback": cfg.PrimaryFallback,
+		"image":            cfg.Image,
+	}
+	roles := append(preferredRoles, "primary", "fast", "primary_fallback")
+	seen := make(map[string]bool, len(roles))
+	for _, r := range roles {
+		if seen[r] {
+			continue
+		}
+		seen[r] = true
+		ep, ok := byRole[r]
+		if !ok {
+			continue
+		}
+		if r == "image" || r == "primary_fallback" {
+			if strings.TrimSpace(ep.BaseURL) == "" {
+				ep.BaseURL = cfg.Primary.BaseURL
+				ep.ProxyURL = cmp.Or(strings.TrimSpace(ep.ProxyURL), cfg.Primary.ProxyURL)
+			}
+			ep.APIKey = cmp.Or(strings.TrimSpace(ep.APIKey), cfg.Primary.APIKey)
+		}
+		if ep.IsEnabled() && isGeminiOpenAICompat(ep.BaseURL, ep.Model) && strings.TrimSpace(ep.APIKey) != "" {
+			return ep, true
+		}
+	}
+	return config.ModelEndpointConfig{}, false
+}
+
+// HasGemini reports whether any configured inference endpoint targets the Gemini API.
+func (h *Hub) HasGemini() bool {
+	if h == nil {
+		return false
+	}
+	_, ok := h.geminiEndpoint("primary", "fast")
+	return ok
+}
+
+// HasImageGen reports whether models.image is enabled and configured.
+func (h *Hub) HasImageGen() bool {
+	if h == nil {
+		return false
+	}
+	_, _, err := h.endpoint("image")
+	return err == nil
+}
+
+func (h *Hub) doGeminiNativePOST(ctx context.Context, ep config.ModelEndpointConfig, path string, reqBody any, timeout time.Duration, maxRespBytes int64) (int, []byte, error) {
+	hc, err := h.httpClientFor(ep.ProxyURL)
+	if err != nil {
+		return 0, nil, err
+	}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return 0, nil, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	fullURL := geminiNativeBaseURL(ep.BaseURL) + path
+	if ep.APIKey != "" {
+		sep := "?"
+		if strings.Contains(fullURL, "?") {
+			sep = "&"
+		}
+		fullURL += sep + "key=" + url.QueryEscape(ep.APIKey)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, fullURL, bytes.NewReader(payload))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+	return resp.StatusCode, b, err
+}
+
+// GoogleSearch queries Gemini native generateContent with built-in google_search grounding.
+func (h *Hub) GoogleSearch(ctx context.Context, modelOverride, query string) (*GoogleSearchResult, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, errors.New("infer: google_search query is required")
+	}
+	ep, ok := h.geminiEndpoint("primary", "fast")
+	if !ok {
+		return nil, errors.New("infer: no Gemini endpoint configured for google_search")
+	}
+	modelName := cmp.Or(strings.TrimSpace(modelOverride), "gemini-3.8-flash")
+	body := map[string]any{
+		"systemInstruction": map[string]any{
+			"parts": []map[string]any{{
+				"text": "你是精准的实时联网检索助手。必须结合 Google Search 搜索到的最新公开事实回答问题：优先给出具体日期、数字、价格、政策变动或版本号，简洁分条用中文输出，不确定或未查到如实说明，绝不编造。",
+			}},
+		},
+		"contents": []map[string]any{{
+			"role":  "user",
+			"parts": []map[string]any{{"text": q}},
+		}},
+		"tools": []map[string]any{{"google_search": map[string]any{}}},
+		"generationConfig": map[string]any{
+			"temperature":     0.2,
+			"maxOutputTokens": 1024,
+		},
+	}
+	start := time.Now()
+	status, raw, err := h.doGeminiNativePOST(ctx, ep, "/models/"+url.PathEscape(modelName)+":generateContent", body, 25*time.Second, 4<<20)
+	if err != nil {
+		return nil, fmt.Errorf("infer: google_search: %w", err)
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("infer: google_search HTTP %d: %s", status, util.ClipRunes(string(raw), 320))
+	}
+	var parsed struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+			GroundingMetadata struct {
+				WebSearchQueries []string `json:"webSearchQueries"`
+				GroundingChunks  []struct {
+					Web struct {
+						URI   string `json:"uri"`
+						Title string `json:"title"`
+					} `json:"web"`
+				} `json:"groundingChunks"`
+			} `json:"groundingMetadata"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("infer: decode google_search response: %w", err)
+	}
+	if len(parsed.Candidates) == 0 {
+		return nil, errors.New("infer: google_search returned no candidates")
+	}
+	cand := parsed.Candidates[0]
+	var texts []string
+	for _, p := range cand.Content.Parts {
+		if t := strings.TrimSpace(p.Text); t != "" {
+			texts = append(texts, t)
+		}
+	}
+	out := &GoogleSearchResult{
+		Answer:    strings.TrimSpace(strings.Join(texts, "\n")),
+		Queries:   cand.GroundingMetadata.WebSearchQueries,
+		ModelUsed: modelName,
+		LatencyMs: time.Since(start).Milliseconds(),
+	}
+	seenURI := make(map[string]bool)
+	for _, ch := range cand.GroundingMetadata.GroundingChunks {
+		uri := strings.TrimSpace(ch.Web.URI)
+		if uri == "" || seenURI[uri] {
+			continue
+		}
+		seenURI[uri] = true
+		out.Sources = append(out.Sources, GoogleSearchSource{
+			Title: strings.TrimSpace(ch.Web.Title),
+			URI:   uri,
+		})
+	}
+	if out.Answer == "" && len(out.Sources) == 0 {
+		return nil, errors.New("infer: google_search returned empty result")
+	}
+	return out, nil
+}
+
+// GenerateImage invokes the configured Gemini image generation/editing model (models.image) via native generateContent.
+func (h *Hub) GenerateImage(ctx context.Context, prompt string, inputs []ImageInput, aspectRatio string) (*GeneratedImage, error) {
+	p := strings.TrimSpace(prompt)
+	if p == "" {
+		return nil, errors.New("infer: image prompt is required")
+	}
+	ep, cb, err := h.endpoint("image")
+	if err != nil {
+		return nil, err
+	}
+	if cb != nil {
+		if err := cb.Allow(); err != nil {
+			return nil, err
+		}
+	}
+	parts := make([]map[string]any, 0, len(inputs)+1)
+	for _, in := range inputs {
+		if len(in.Data) == 0 {
+			continue
+		}
+		parts = append(parts, map[string]any{
+			"inlineData": map[string]any{
+				"mimeType": cmp.Or(strings.TrimSpace(in.MimeType), "image/jpeg"),
+				"data":     base64.StdEncoding.EncodeToString(in.Data),
+			},
+		})
+	}
+	parts = append(parts, map[string]any{"text": p})
+	genCfg := map[string]any{
+		"responseModalities": []string{"IMAGE", "TEXT"},
+	}
+	if ar := strings.TrimSpace(aspectRatio); ar != "" {
+		genCfg["imageConfig"] = map[string]any{"aspectRatio": ar}
+	}
+	body := map[string]any{
+		"contents":         []map[string]any{{"role": "user", "parts": parts}},
+		"generationConfig": genCfg,
+	}
+	start := time.Now()
+	timeout := endpointTimeout(ep, 45*time.Second)
+	status, raw, err := h.doGeminiNativePOST(ctx, ep, "/models/"+url.PathEscape(ep.Model)+":generateContent", body, timeout, 24<<20)
+	if err != nil {
+		if cb != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				cb.AbortProbe()
+			} else {
+				cb.Record(err)
+			}
+		}
+		return nil, fmt.Errorf("infer: generate_image: %w", err)
+	}
+	if status < 200 || status >= 300 {
+		apiErr := fmt.Errorf("infer: generate_image HTTP %d: %s", status, util.ClipRunes(string(raw), 360))
+		if cb != nil {
+			if status == http.StatusBadRequest {
+				cb.AbortProbe()
+			} else {
+				cb.Record(apiErr)
+			}
+		}
+		return nil, apiErr
+	}
+	var parsed struct {
+		Candidates []struct {
+			FinishReason string `json:"finishReason"`
+			Content      struct {
+				Parts []struct {
+					Text       string `json:"text"`
+					InlineData *struct {
+						MimeType string `json:"mimeType"`
+						Data     string `json:"data"`
+					} `json:"inlineData"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		if cb != nil {
+			cb.Record(err)
+		}
+		return nil, fmt.Errorf("infer: decode generate_image response: %w", err)
+	}
+	if len(parsed.Candidates) == 0 {
+		return nil, errors.New("infer: generate_image returned no candidates")
+	}
+	var imgBytes []byte
+	var imgMime string
+	var captions []string
+	for _, part := range parsed.Candidates[0].Content.Parts {
+		if part.InlineData != nil && part.InlineData.Data != "" && len(imgBytes) == 0 {
+			decoded, derr := base64.StdEncoding.DecodeString(part.InlineData.Data)
+			if derr == nil && len(decoded) > 0 {
+				imgBytes = decoded
+				imgMime = cmp.Or(strings.TrimSpace(part.InlineData.MimeType), "image/png")
+			}
+		}
+		if t := strings.TrimSpace(part.Text); t != "" {
+			captions = append(captions, t)
+		}
+	}
+	if len(imgBytes) == 0 {
+		reason := cmp.Or(parsed.Candidates[0].FinishReason, strings.Join(captions, " "))
+		return nil, fmt.Errorf("infer: generate_image returned no image data (%s)", util.ClipRunes(reason, 200))
+	}
+	if cb != nil {
+		cb.Record(nil)
+	}
+	return &GeneratedImage{
+		Data:      imgBytes,
+		MimeType:  imgMime,
+		Caption:   strings.TrimSpace(strings.Join(captions, "\n")),
+		ModelUsed: ep.Model,
+		LatencyMs: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+// InspectVideoNative sends an MP4 clip natively to Gemini generateContent via inlineData video/mp4.
+func (h *Hub) InspectVideoNative(ctx context.Context, mp4 []byte, question string) (string, error) {
+	if len(mp4) == 0 {
+		return "", errors.New("infer: empty video bytes")
+	}
+	ep, ok := h.geminiEndpoint("primary", "fast")
+	if !ok {
+		return "", errors.New("infer: no Gemini endpoint configured for native video inspection")
+	}
+	body := map[string]any{
+		"systemInstruction": map[string]any{
+			"parts": []map[string]any{{
+				"text": "你是精准的视频画面与音频分析助手。严格依据视频实际画面和声音回答问题，忠实描述主体动作、变化与屏幕文字细节，看不清或未出现的内容如实说明，绝不脑补。输出简洁中文纯文本。",
+			}},
+		},
+		"contents": []map[string]any{{
+			"role": "user",
+			"parts": []map[string]any{
+				{
+					"inlineData": map[string]any{
+						"mimeType": "video/mp4",
+						"data":     base64.StdEncoding.EncodeToString(mp4),
+					},
+				},
+				{"text": "请分析这段视频并回答：" + strings.TrimSpace(question)},
+			},
+		}},
+		"generationConfig": map[string]any{
+			"temperature":     0.2,
+			"maxOutputTokens": 768,
+		},
+	}
+	status, raw, err := h.doGeminiNativePOST(ctx, ep, "/models/"+url.PathEscape(ep.Model)+":generateContent", body, 45*time.Second, 4<<20)
+	if err != nil {
+		return "", fmt.Errorf("infer: native video inspect: %w", err)
+	}
+	if status < 200 || status >= 300 {
+		return "", fmt.Errorf("infer: native video inspect HTTP %d: %s", status, util.ClipRunes(string(raw), 320))
+	}
+	var parsed struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("infer: decode native video response: %w", err)
+	}
+	if len(parsed.Candidates) == 0 {
+		return "", errors.New("infer: native video returned no candidates")
+	}
+	var texts []string
+	for _, p := range parsed.Candidates[0].Content.Parts {
+		if t := strings.TrimSpace(p.Text); t != "" {
+			texts = append(texts, t)
+		}
+	}
+	out := strings.TrimSpace(strings.Join(texts, "\n"))
+	if out == "" {
+		return "", errors.New("infer: native video returned empty content")
+	}
+	return out, nil
+}
+
+// --- Gemini Explicit Context Caching (for OpenAI-compat requests) ---
+
+func extractSystemText(msg ChatMessage) (string, bool) {
+	if msg.Role != "system" {
+		return "", false
+	}
+	if s, ok := msg.Content.(string); ok && strings.TrimSpace(s) != "" {
+		return s, true
+	}
+	return "", false
+}
+
+func convertToolsToGeminiDeclarations(defs []ToolDefinition) []map[string]any {
+	if len(defs) == 0 {
+		return nil
+	}
+	decls := make([]map[string]any, 0, len(defs))
+	for _, d := range defs {
+		decl := map[string]any{
+			"name":        d.Function.Name,
+			"description": d.Function.Description,
+		}
+		if len(d.Function.Parameters) > 0 {
+			var raw map[string]any
+			if json.Unmarshal(d.Function.Parameters, &raw) == nil && len(raw) > 0 {
+				if cleaned := sanitizeGeminiSchema(raw); len(cleaned) > 0 {
+					decl["parameters"] = cleaned
+				}
+			}
+		}
+		decls = append(decls, decl)
+	}
+	return []map[string]any{{"functionDeclarations": decls}}
+}
+
+func sanitizeGeminiSchema(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		switch k {
+		case "$schema", "$id", "$defs", "additionalProperties", "title", "default":
+			continue
+		case "properties":
+			if pm, ok := v.(map[string]any); ok {
+				cleanProps := make(map[string]any, len(pm))
+				for pk, pv := range pm {
+					if sub, ok := pv.(map[string]any); ok {
+						cleanProps[pk] = sanitizeGeminiSchema(sub)
+					}
+				}
+				out[k] = cleanProps
+			}
+		case "items":
+			if sub, ok := v.(map[string]any); ok {
+				out[k] = sanitizeGeminiSchema(sub)
+			}
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (h *Hub) attachGeminiExplicitCache(ctx context.Context, ep config.ModelEndpointConfig, req ChatRequest) (ChatRequest, string, bool) {
+	if h.gemCache == nil || !ep.ExplicitCache || !isGeminiOpenAICompat(ep.BaseURL, req.Model) {
+		return req, "", false
+	}
+	if len(req.Messages) < 2 || req.ToolChoice != nil {
+		return req, "", false
+	}
+	sysText, ok := extractSystemText(req.Messages[0])
+	if !ok {
+		return req, "", false
+	}
+	// Gemini forbids sending any system message alongside cached_content.
+	for _, m := range req.Messages[1:] {
+		if m.Role == "system" {
+			return req, "", false
+		}
+	}
+	toolsJSON, _ := json.Marshal(req.Tools)
+	// Skip tiny utility prompts below Gemini's minimum cache threshold (~2048 tokens).
+	if len(sysText)+len(toolsJSON) < 2500 {
+		return req, "", false
+	}
+	modelKey := geminiNativeBaseURL(ep.BaseURL) + "|" + req.Model
+	sum := sha256.New()
+	sum.Write([]byte(modelKey))
+	sum.Write([]byte{0})
+	sum.Write([]byte(sysText))
+	sum.Write([]byte{0})
+	sum.Write(toolsJSON)
+	cacheKey := hex.EncodeToString(sum.Sum(nil))
+
+	cacheName := h.getOrCreateGeminiCache(ctx, ep, req.Model, modelKey, cacheKey, sysText, req.Tools)
+	if cacheName == "" {
+		return req, "", false
+	}
+	cached := req
+	cached.Messages = req.Messages[1:]
+	cached.Tools = nil
+	eb := make(map[string]any, len(req.ExtraBody)+1)
+	for k, v := range req.ExtraBody {
+		eb[k] = v
+	}
+	googleMap := map[string]any{"cached_content": cacheName}
+	if prev, ok := eb["google"].(map[string]any); ok {
+		for k, v := range prev {
+			googleMap[k] = v
+		}
+		googleMap["cached_content"] = cacheName
+	}
+	eb["google"] = googleMap
+	cached.ExtraBody = eb
+	return cached, cacheKey, true
+}
+
+func (h *Hub) invalidateGeminiCache(cacheKey string) {
+	if h.gemCache == nil || cacheKey == "" {
+		return
+	}
+	h.gemCache.mu.Lock()
+	delete(h.gemCache.entries, cacheKey)
+	h.gemCache.mu.Unlock()
+}
+
+func (h *Hub) getOrCreateGeminiCache(ctx context.Context, ep config.ModelEndpointConfig, modelName, modelKey, cacheKey, sysText string, tools []ToolDefinition) string {
+	cm := h.gemCache
+	now := time.Now()
+	for {
+		cm.mu.Lock()
+		if until, bad := cm.unsupported[modelKey]; bad && now.Before(until) {
+			cm.mu.Unlock()
+			return ""
+		}
+		if ent, ok := cm.entries[cacheKey]; ok && now.Before(ent.expiresAt) {
+			cm.mu.Unlock()
+			return ent.name
+		}
+		if waitCh, busy := cm.inflight[cacheKey]; busy {
+			cm.mu.Unlock()
+			select {
+			case <-waitCh:
+				now = time.Now()
+				continue
+			case <-ctx.Done():
+				return ""
+			}
+		}
+		waitCh := make(chan struct{})
+		cm.inflight[cacheKey] = waitCh
+		cm.mu.Unlock()
+
+		ttlSec := cmp.Or(max(ep.ExplicitCacheTTLSec, 0), 3600)
+		if ttlSec < 300 {
+			ttlSec = 300
+		}
+		payload := map[string]any{
+			"model": "models/" + strings.TrimPrefix(modelName, "models/"),
+			"systemInstruction": map[string]any{
+				"parts": []map[string]any{{"text": sysText}},
+			},
+			"ttl": fmt.Sprintf("%ds", ttlSec),
+		}
+		if gTools := convertToolsToGeminiDeclarations(tools); len(gTools) > 0 {
+			payload["tools"] = gTools
+		}
+		status, raw, err := h.doGeminiNativePOST(ctx, ep, "/cachedContents", payload, 10*time.Second, 256<<10)
+		var createdName string
+		var markUnsupported bool
+		if err == nil && status >= 200 && status < 300 {
+			var resp struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(raw, &resp) == nil && strings.TrimSpace(resp.Name) != "" {
+				createdName = strings.TrimSpace(resp.Name)
+			}
+		} else if err == nil && status == http.StatusBadRequest {
+			low := strings.ToLower(string(raw))
+			if util.ContainsAny(low, "explicit caching is not supported", "not supported for models/", "cached content is too small", "min_total_token_count") {
+				markUnsupported = true
+			}
+		}
+
+		cm.mu.Lock()
+		if createdName != "" {
+			refreshMargin := min(time.Duration(ttlSec)*time.Second/6, 5*time.Minute)
+			cm.entries[cacheKey] = geminiCacheEntry{
+				name:      createdName,
+				expiresAt: time.Now().Add(time.Duration(ttlSec)*time.Second - refreshMargin),
+			}
+		} else if markUnsupported {
+			cm.unsupported[modelKey] = time.Now().Add(12 * time.Hour)
+		}
+		delete(cm.inflight, cacheKey)
+		close(waitCh)
+		cm.mu.Unlock()
+		return createdName
+	}
+}

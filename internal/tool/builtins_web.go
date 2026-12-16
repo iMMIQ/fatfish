@@ -59,6 +59,9 @@ func NewWebSearchTool(allowHosts []string) *WebSearchTool {
 	return &WebSearchTool{httpBox: netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 15 * time.Second, AllowHosts: allowHosts})}
 }
 func (t *WebSearchTool) UpdateAllowHosts(allowHosts []string) { t.httpBox.UpdateAllowHosts(allowHosts) }
+func (t *WebSearchTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
+	t.httpBox.UpdateConfig(allowHosts, overseasProxyURL)
+}
 func (t *WebSearchTool) Name() string                         { return "web_search" }
 func (t *WebSearchTool) ReadOnly() bool                       { return true }
 func (t *WebSearchTool) Description() string {
@@ -177,6 +180,14 @@ func (t *ReadSourceTool) UpdateAllowHosts(allowHosts []string) {
 	if !t.sharedParser.Load() {
 		if p := t.parser.Load(); p != nil {
 			p.UpdateOptions(parser.Options{AllowHosts: allowHosts, Timeout: 15 * time.Second})
+		}
+	}
+}
+func (t *ReadSourceTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
+	t.httpBox.UpdateConfig(allowHosts, overseasProxyURL)
+	if !t.sharedParser.Load() {
+		if p := t.parser.Load(); p != nil {
+			p.UpdateOptions(parser.Options{AllowHosts: allowHosts, ProxyURL: overseasProxyURL, Timeout: 15 * time.Second})
 		}
 	}
 }

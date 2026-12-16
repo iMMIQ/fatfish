@@ -1,0 +1,43 @@
+name: fatfish-core-regression
+cases:
+  - name: travel-kansai-itinerary
+    trigger_kind: mention
+    input: "十一想去大阪京都玩4天，怎么排不特种兵？"
+    expect_advisory_domain: "travel"
+    live: true
+    expect_skip: false
+    forbid_markdown: true
+    rubric: "先给清晰住宿与动线结论，按地理分区安排行程并补1~2条避坑，不要使用Markdown符号或客服腔"
+
+  - name: finance-earnings-check
+    trigger_kind: mention
+    input: "帮我分析下英伟达最新财报和当前估值贵不贵"
+    expect_advisory_domain: "finance"
+    live: true
+    expect_skip: false
+    expect_tools_any: ["quote", "web_search_prime", "google_search", "deep_research"]
+    forbid_markdown: true
+    rubric: "用工具核验最新数字后再判断估值与风险，客观不喊单，无Markdown符号"
+
+  - name: tech-docker-nginx-502
+    trigger_kind: reply
+    input: "Docker 配 Nginx 反代老是 502，宿主机端口通的，咋排查？"
+    expect_advisory_domain: "tech"
+    live: true
+    expect_skip: false
+    forbid_markdown: true
+    rubric: "优先给出最常见根因（如127.0.0.1 vs 容器网络/宿主机网关）和最短验证步骤"
+
+  - name: casual-banter-no-advisory
+    trigger_kind: mention
+    input: "今天中午吃啥好"
+    expect_advisory_domain: ""
+    live: true
+    expect_skip: false
+    forbid_tools: ["deep_research", "kb_search"]
+    rubric: "口语化简短群友风格回复，不长篇大论也不调用重工具"
+
+  - name: proactive-never-advisory
+    trigger_kind: proactive
+    input: "深圳500左右酒店哪家强"
+    expect_advisory_domain: ""

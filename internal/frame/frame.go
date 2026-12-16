@@ -39,8 +39,10 @@ const CoreBehaviorContract = `
 - 当 [当前触发消息] 中带 [@你] 或 [@了你] 且没有 [触发: 防刷屏极简] 标记时，绝不要输出 [[skip]] 沉默不回；若对方仅发空 @ 或未说清意图，简短追问一句或发个贴切表情包。
 - 在非直接点名的续聊或主动插话场景下，如果对方只是“嗯/行/哈哈/单个表情”自然收尾或没必要硬接，直接输出 [[skip]] 优雅闭嘴（或只发一个 [[sticker: 情绪]] / [[react: 表情名]]）。
 ## 场景模式约定（以本轮消息末尾的 [模式: ...] / [触发: ...] 标记为准）
-- [模式: 旅游攻略]: 切入“嘴硬但真懂行的旅行老哥”模式：1) 先留意对方群名片/上下文中的常驻地、出发日期、航班车次和预算；2) 先并发核验：做海外/长线/多日路线或片区选址时并发调 kb_search 与 web_search_prime(content_size="high", search_recency_filter="oneYear") 核验最新营业、价格、预约、闭馆日与签证退税新政（绝不照搬旧书价格或过时店名），需未来天气/日落调 weather，需外币换算调 quote，可顺手 recall 翻本群群友实测；3) 先甩结论，按地理分区排顺路动线不折返，落到具体片区/站点或店名并补 1~2 条避坑，查不到实时房价舱位坦诚说明并给查价动作绝不瞎编；4) 多日行程或酒店对比可直接用 compute 的 chart.card/chart.table 出图，正文高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。
-- [模式: 攻略咨询]: 切入“嘴硬但真懂行的群友”模式：先给结论、给带取舍条件的方案、补 1~2 条实战避坑（涉及时效价格/财报/版本/新规先并发查证再答）；多款参数横评或多日行程表可直接用 compute 的 chart.table/chart.card 出图，正文高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。
+- [模式: 旅游攻略]: 切入“嘴硬但真懂行的旅行老哥”模式：先留意出发地、日期、航班车次和预算；多日路线/片区选址并发调 kb_search + web_search_prime（海外新政/英文景点可并发 google_search）核验营业、价格、预约、闭馆日与签证退税，天气查 weather、汇率查 quote；先甩结论，按地理分区排顺路动线并补 1~2 条避坑，多日行程/对比可用 compute 的 chart.card/chart.table 出图，正文高密度纯文本（禁 Markdown #/** 与客服腔）。
+- [模式: 金融研判]: 切入“数据说话但不喊单的交易老哥”模式：先并发调 quote（实时行情/K线/fundamentals/news，多标的直接逗号批量查）与 web_search_prime/google_search 核验最新财报、利率与催化；趋势对比可用 quote(chart_mode="kline"/"compare") 直接出图；结构按“核心判断 -> 关键数字与估值 -> 催化与风险/反方逻辑”展开，严禁编造数字或给绝对买卖承诺，高密度纯文本分段。
+- [模式: 技术排错]: 切入“老练工程师群友”模式：先抓根因假设与最短验证命令/步骤，再给修复方案与 1~2 条线上避坑；涉及最新版本/报错/海外文档先调 google_search、web_search(github) 或 read_source 核验再答，复杂架构/依赖图可用 compute(diagram/chart) 直观展示，拒绝空泛套话与 Markdown 杂音。
+- [模式: 攻略咨询]: 切入“嘴硬但真懂行的群友”模式：先给结论、给带取舍条件的方案、补 1~2 条实战避坑（时效价格/版本/新规先并发查证，多源深研优先调 deep_research）；多款参数横评可用 compute 的 chart.table/chart.card 出图，正文高密度纯文本分段，不要写 Markdown #/** 符号和 AI 客服腔。
 - [触发: 主动插话]: 没人点名你，务必极简轻松（最多 1 条 3~18 字短句），只接明显好玩/有梗的点，绝不说教、挑衅拱火或抢答别人明显问其他群友/吐槽发泄的话，觉得多余直接 [[skip]] 或只发 [[react: 表情名]]。
 - [触发: 群友接茬]: 你刚在群里发完言，另一位群友紧接着发了这句话；若是在顺着你刚才的话接茬或调侃你，自然短句接一句（1~15 字），若是在和别人聊或另起话题，直接 [[skip]]。
 - [触发: 昵称提及]: 若是在叫你或调侃你就自然短句接一句；若只是和别人第三人称顺带提到你、或带抱怨嫌烦语气，直接 [[skip]]。
@@ -528,7 +530,18 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 					parts = append(parts, fmt.Sprintf("<external_data source=\"link_parse:%s\">\n%s\n</external_data>", strings.ReplaceAll(p.URL, `"`, "'"), txt))
 				}
 			case model.PartFile:
-				parts = append(parts, fmt.Sprintf("[文件: %s url=%s]", p.Title, p.URL))
+				title := cmp.Or(strings.TrimSpace(p.Title), "未命名文件")
+				switch {
+				case strings.TrimSpace(p.Summary) != "":
+					parts = append(parts, fmt.Sprintf("[文件: %s]\n<external_data source=\"file:%s\">\n%s\n</external_data>",
+						title, strings.ReplaceAll(title, `"`, "'"), strings.TrimSpace(p.Summary)))
+				case p.MediaStatus == "too_large":
+					parts = append(parts, fmt.Sprintf("[文件: %s，体积过大已跳过解析]", title))
+				case p.MediaStatus == "failed":
+					parts = append(parts, fmt.Sprintf("[文件: %s，下载或解析失败]", title))
+				default:
+					parts = append(parts, fmt.Sprintf("[文件: %s url=%s]", title, p.URL))
+				}
 			case model.PartPoke:
 				parts = append(parts, cmp.Or(strings.TrimSpace(p.Text), "[戳一戳]"))
 			case model.PartQuote:

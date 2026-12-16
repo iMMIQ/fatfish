@@ -260,7 +260,7 @@ func (s *Scheduler) backfillEmbeddings(ctx context.Context) int {
 	if bf, ok := s.memHooks.(interface {
 		BackfillMissingEmbeddings(context.Context, int) (int, error)
 	}); ok && !s.circuitOpen("embed") {
-		if filled, err := bf.BackfillMissingEmbeddings(ctx, 20); err == nil && filled > 0 {
+		if filled, err := bf.BackfillMissingEmbeddings(ctx, 60); err == nil && filled > 0 {
 			s.log.Info("backfilled missing memory embeddings", "count", filled)
 			return filled
 		}
@@ -508,10 +508,10 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 	var embedBlob []byte
 	if s.hub != nil {
 		if resp, err := s.hub.Chat(ctx, "fast", infer.ChatRequest{Messages: []infer.ChatMessage{
-			{Role: "system", Content: "请严格使用简体中文，以简洁要点总结今天本群的核心讨论话题、精彩瞬间与重要结论（不要使用英文）。"},
+			{Role: "system", Content: "请严格使用简体中文纯文本，分条简洁总结今天本群的核心讨论话题、精彩瞬间与重要结论。严禁使用 #、**、``` 等 Markdown 符号或开场白，第一行直接写当天最核心的话题要点。"},
 			{Role: "user", Content: strings.Join(sampleLines, "\n")},
 		}}); err == nil && strings.TrimSpace(resp.Content) != "" {
-			report = strings.TrimSpace(resp.Content)
+			report = sanitizeDigestReport(resp.Content)
 		}
 		if embs, err := s.hub.Embed(ctx, []string{dayKey + " " + report}); err == nil && len(embs) == 1 && len(embs[0]) == s.embedDim {
 			vec.NormalizeInPlace(embs[0])
@@ -523,6 +523,25 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 		return nil, err
 	}
 	return &digest, nil
+}
+
+func sanitizeDigestReport(raw string) string {
+	var lines []string
+	for ln := range strings.SplitSeq(strings.TrimSpace(raw), "\n") {
+		s := strings.TrimSpace(ln)
+		if s == "" || strings.HasPrefix(s, "```") {
+			continue
+		}
+		s = strings.TrimLeft(s, "# ")
+		s = strings.ReplaceAll(s, "**", "")
+		if s = strings.TrimSpace(s); s != "" {
+			lines = append(lines, s)
+		}
+	}
+	if len(lines) == 0 {
+		return strings.TrimSpace(raw)
+	}
+	return strings.Join(lines, "\n")
 }
 func parseFlexibleTime(s string, loc *time.Location) (time.Time, error) {
 	s = strings.TrimSpace(s)

@@ -270,3 +270,17 @@ func TestTrillionMarketCapAndKlineFallback(t *testing.T) {
 		t.Fatalf("expected klineNeedsFallback=false for 5 contiguous recent bars")
 	}
 }
+
+func TestSplitSymbolsForFundamentals(t *testing.T) {
+	got := splitSymbols("usBABA, PDD, JD")
+	if len(got) != 3 || got[0] != "usBABA" || got[1] != "PDD" || got[2] != "JD" {
+		t.Fatalf("unexpected splitSymbols: %#v", got)
+	}
+	qt := NewQuoteTool(nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// With canceled context (no network), multi-symbol fundamentals splits & reports unsupported crypto cleanly without crashing on comma.
+	if _, err := qt.execFundamentals(ctx, "BTC,ETH"); err == nil || !strings.Contains(err.Error(), "unsupported symbol") {
+		t.Fatalf("expected structured multi-symbol unsupported error, got %v", err)
+	}
+}

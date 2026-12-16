@@ -133,6 +133,14 @@ func TestHasSolidLexicalStickerMatchDegradedGuard(t *testing.T) {
 	if !hasSolidLexicalStickerMatch("准备干活", working) {
 		t.Fatal("expected genuine multi-bigram overlap to match working sticker in degraded mode")
 	}
+	// Mood-synonym bucket fallback: "歪头懵逼" should match a "满头问号" sticker when embed/rerank are offline.
+	confused := model.Sticker{StickerID: "stk_q", IntentText: "用于疑惑、满头问号、看不懂", ContentText: "小猫头上飘着问号"}
+	if !hasSolidLexicalStickerMatch("歪头懵逼", confused) {
+		t.Fatal("expected mood-synonym bucket match for 歪头懵逼 -> 问号 sticker")
+	}
+	if expanded := expandStickerMoodSynonyms("歪头懵"); expanded == "" {
+		t.Fatal("expected non-empty mood synonym expansion for 歪头懵")
+	}
 }
 
 func TestMoodClusterAntiRepeatDecay(t *testing.T) {

@@ -18,6 +18,8 @@ const (
 	AdvisoryDomainNone    AdvisoryDomain = ""
 	AdvisoryDomainGeneral AdvisoryDomain = "general"
 	AdvisoryDomainTravel  AdvisoryDomain = "travel"
+	AdvisoryDomainFinance AdvisoryDomain = "finance"
+	AdvisoryDomainTech    AdvisoryDomain = "tech"
 )
 
 var (
@@ -40,12 +42,14 @@ var (
 	leakedMetaSkipLineRe        = regexp.MustCompile(`^(?:不是|没|没有)(?:点名|叫|艾特|@)我[，,\s]*(?:不插话|不插嘴|跳过|闭嘴|先潜水|不回复)[。！!]*$`)
 	emptyBracketOnlyRe          = regexp.MustCompile(`^[\[\]【】\(\)\s]+$`)
 
-	travelStrongKeywords    = append(strings.Fields("旅游攻略 旅行攻略 打卡攻略 旅游规划 自由行 自驾游 懒人游 跟团游 怎么玩 玩几天 几天游 一日游 两日游 二日游 三日游 四日游 五日游 去哪玩 去哪里玩 去哪儿玩 去哪里合适 去哪儿合适 适合去哪 适合去哪儿 住哪 住哪里 住哪片区 推荐去的地方 有什么好玩 有啥好玩 有什么好吃 有啥好吃 刷段 捡漏票 甩尾 连程航班 联程航班 里程票 常旅客 itinerary"), "travel guide")
+	travelStrongKeywords    = append(strings.Fields("旅游攻略 旅行攻略 打卡攻略 旅游规划 自由行 自驾游 懒人游 跟团游 怎么玩 行程怎么排 路线怎么排 玩几天 玩两天 玩三天 玩四天 玩五天 玩2天 玩3天 玩4天 玩5天 玩6天 玩7天 几天游 一日游 两日游 二日游 三日游 四日游 五日游 去哪玩 去哪里玩 去哪儿玩 去哪里合适 去哪儿合适 适合去哪 适合去哪儿 住哪 住哪里 住哪片区 推荐去的地方 有什么好玩 有啥好玩 有什么好吃 有啥好吃 刷段 捡漏票 甩尾 连程航班 联程航班 里程票 常旅客 itinerary"), "travel guide")
 	travelTopicKeywords     = strings.Fields("旅游 旅行 出游 行程 路线 攻略 景点 景区 打卡 特种兵 酒店 民宿 房晚 青旅 度假村 温泉 洗浴 汤泉 水疗 凯悦 万豪 希尔顿 洲际 茂悦 君悦 柏悦 丽思 康莱德 华尔道夫 美食 好吃的 必吃 必吃榜 餐厅 饭店 餐馆 馆子 苍蝇馆子 探店 夜市 小吃 宵夜 早茶 特产 到店 机票 航班 航司 转机 连程 联程 延误险 高铁站 火车站 机场 签证 免签 落地签 过境签 退税 周游券 通票 西瓜卡 租车 自驾 极光 红叶 滑雪 海岛 邮轮 赶海 露营 古镇 博物馆")
 	travelAskCues           = strings.Fields("推荐 点评 锐评 评价 测评 避坑 踩坑 防坑 注意事项 哪家 哪个 哪里 哪儿 有什么 有啥 怎么 怎样 如何 咋 合适 划算 值得 强 好不好 怎么样 靠谱 还是 没想好 多少钱 开销 预算 费用 花费 价格 成本 规划 安排 计划 排 政策 手续费 规定 规则 可以吗 行不行 能不能 能吗 帮我 帮看 帮查 请问 求 ? ？")
 	advisoryStrongKeywords  = append(strings.Fields("攻略 路线 行程 怎么玩 怎么选 选哪个 买哪个 推荐个 推荐一款 求推荐 选购 选购指南 值不值得 值得买 性价比 横评 对比一下 哪个好 帮我选 帮我挑 避坑 踩坑 防坑 注意事项 配装 配置单 装机 出装 加点 阵容 怎么打 过关 打法 教程 步骤 怎么搞 怎么搭 怎么配 怎么装 怎么解决 怎么修 排查 报错 故障 优化方案 架构 方案 建议 规划 清单 预算 财报 前瞻 基本面 估值 市盈率 盈利能力 分析下 分析一下 看涨还是看跌 抄底 总结一下 recommend guide itinerary compare troubleshoot"), "which one")
 	advisoryFollowupHints   = strings.Fields("预算 加钱 便宜 换一个 换一家 还有吗 还有别的 如果 那 不要 不去 跳过 带老人 带爸妈 带娃 情侣 一个人 单人 特种兵 躺平 不换酒店 加一个 再加 几天 顺路 酒店 机票 高铁 直飞 红眼 延误险 转机 最推荐 片区 吃什么 吃啥 必吃 停车 几号线 地铁 显卡 内存 接口 尺寸 重量 续航 报错 日志 还是不行 改完 下一步 具体 详细 展开 对比 表格")
 	nonTravelDomainKeywords = strings.Fields("显卡 显示器 内存 主板 固态 硬盘 cpu gpu docker nginx linux 报错 代码 编译 接口 配装 出装 阵容 副本 耳机 手机 电脑 路由器")
+	financeDomainKeywords   = strings.Fields("财报 前瞻 基本面 估值 市盈率 pe pb roe 盈利能力 业绩 看涨 看跌 抄底 止盈 止损 持仓 仓位 基金 etf 指数 美股 港股 a股 创业板 科创板 恒生 恒科 纳指 标普 美联储 议息 降息 加息 利率 cpi 非农 汇率 国债 通胀 黄金 原油 btc eth sol 币圈 盘前 夜盘 市值 股价 股票 个股 券商 板块 大盘 分红 股息 回购")
+	techDomainKeywords      = strings.Fields("docker nginx linux ubuntu alpine systemd k8s kubernetes ssh ssl tls dns 报错 故障 排查 崩溃 日志 栈溢出 内存泄漏 死锁 并发 协程 编译 依赖 镜像 容器 反代 端口 代理 隧道 防火墙 数据库 sqlite postgres mysql redis 索引 慢查询 sql api 接口 鉴权 golang python rust typescript react vue git rebase merge 架构 性能 压测 延迟 优化方案 troubleshoot")
 	factVerifyTopicKeywords = append(strings.Fields("美联储 议息 降息 加息 利率 cpi 非农 汇率 国债 通胀 美股 港股 a股 夜盘 盘前 btc eth 市盈率 市值 持仓 显卡 rtx 5090 5080 4090 b200 h100 h200 m4 凯悦 万豪 希尔顿 洲际 房晚 等级 c4 c5 c6 c7 c8"), "pro 6000", "mac mini")
 	factVerifyAskCues       = strings.Fields("多少钱 多少 什么价 报价 现价 行情 现在 最新 今年 目前 周期 降了吗 加了吗 几级 哪档 几个点 起步 一晚 怎么查 是不是 还在 还有 为什么 原因 怎么看 如何 看涨 看跌 ? ？")
 	longAskCues             = strings.Fields("怎么 如何 怎样 请问 帮忙 帮看 有啥 有什么 求")
@@ -75,12 +79,21 @@ func DetectAdvisoryDomainWithPrev(text, trigKind string, inAdvisoryThread bool, 
 	if dom == AdvisoryDomainGeneral && prevDomain == AdvisoryDomainTravel && !util.ContainsAny(low, nonTravelDomainKeywords...) {
 		return AdvisoryDomainTravel
 	}
+	if dom == AdvisoryDomainGeneral && (prevDomain == AdvisoryDomainFinance || prevDomain == AdvisoryDomainTech) {
+		return prevDomain
+	}
 	if dom != AdvisoryDomainNone {
 		return dom
 	}
 	if runeLen >= 4 && (util.ContainsAny(low, advisoryFollowupHints...) || (runeLen >= 6 && strings.ContainsAny(clean, "?？"))) {
 		if prevDomain == AdvisoryDomainTravel || util.ContainsAny(low, travelTopicKeywords...) {
 			return AdvisoryDomainTravel
+		}
+		if prevDomain == AdvisoryDomainFinance || util.ContainsAny(low, financeDomainKeywords...) {
+			return AdvisoryDomainFinance
+		}
+		if prevDomain == AdvisoryDomainTech || util.ContainsAny(low, techDomainKeywords...) {
+			return AdvisoryDomainTech
 		}
 		return AdvisoryDomainGeneral
 	}
@@ -102,6 +115,12 @@ func detectFreshAdvisoryDomain(clean, low string, runeLen int) AdvisoryDomain {
 		(runeLen >= 22 && strings.ContainsAny(clean, "?？") && util.ContainsAny(low, longAskCues...)) {
 		if hasTravelTopic {
 			return AdvisoryDomainTravel
+		}
+		if util.ContainsAny(low, financeDomainKeywords...) {
+			return AdvisoryDomainFinance
+		}
+		if util.ContainsAny(low, techDomainKeywords...) {
+			return AdvisoryDomainTech
 		}
 		return AdvisoryDomainGeneral
 	}

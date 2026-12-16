@@ -311,6 +311,118 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallResult,
 	return RecallResult{}, fmt.Errorf("memory: unsupported recall mode %q (use recent|raw|memory)", opts.Mode)
 }
 
+// QuickRecallForTurn performs a strictly bounded (<85ms) pre-turn memory recall across
+// channel notes and episodes (FTS5 + optional in-memory vector search) to supply zero-extra-turn
+// grounding for advisory or history-cue turns without mutating [msg 0..1].
+func (s *Service) QuickRecallForTurn(ctx context.Context, ch model.ChannelID, query string, maxItems int) string {
+	q := strings.TrimSpace(query)
+	if s == nil || s.store == nil || len([]rune(q)) < 4 {
+		return ""
+	}
+	if maxItems <= 0 || maxItems > 5 {
+		maxItems = 3
+	}
+	qctx, cancel := context.WithTimeout(ctx, 85*time.Millisecond)
+	defer cancel()
+
+	var (
+		ftsEps  []model.Episode
+		notes   []model.Note
+		vecHits []vec.Hit
+	)
+	util.RunParallel(
+		func() { ftsEps, _ = s.store.SearchEpisodesFTS(qctx, ch, q, 5) },
+		func() { notes, _ = s.store.ListNotes(qctx, ch, false) },
+		func() {
+			s.mu.RLock()
+			hasVecs := s.epIndices[ch] != nil && s.epIndices[ch].Len() > 0
+			s.mu.RUnlock()
+			if s.hub == nil || !hasVecs || s.hub.IsCircuitOpen("embed") {
+				return
+			}
+			if embs, err := s.hub.Embed(qctx, []string{q}); err == nil && len(embs) == 1 && len(embs[0]) == s.dim {
+				s.mu.RLock()
+				if idx := s.epIndices[ch]; idx != nil {
+					vecHits = idx.Search(embs[0], 5, nil)
+				}
+				s.mu.RUnlock()
+			}
+		},
+	)
+
+	var lines []string
+	// 1. High-precision note match first (durable channel facts/checklists).
+	qToks := strings.Fields(store.TokenizeCJK(strings.ToLower(q)))
+	for _, n := range notes {
+		if len(lines) >= maxItems {
+			break
+		}
+		hay := strings.ToLower(n.Key + " " + n.Content)
+		matched := 0
+		for _, tk := range qToks {
+			if len([]rune(tk)) >= 2 && strings.Contains(hay, tk) {
+				matched++
+			}
+		}
+		if matched >= 2 || (len(qToks) <= 2 && matched >= 1 && strings.Contains(hay, strings.ToLower(n.Key))) {
+			lines = append(lines, fmt.Sprintf("- [备忘:%s] %s", n.Key, util.ClipRunes(n.Content, 110)))
+		}
+	}
+
+	// 2. Corroborated episodes from FTS + vector hits (cosine >= 0.56).
+	seenEp := make(map[int64]bool, maxItems*2)
+	addEp := func(ep model.Episode) {
+		if len(lines) >= maxItems || seenEp[ep.ID] {
+			return
+		}
+		seenEp[ep.ID] = true
+		ts := ep.EndTS.Format("2006-01-02")
+		lines = append(lines, fmt.Sprintf("- [%s] %s: %s", ts, util.ClipRunes(ep.Topic, 24), util.ClipRunes(ep.Summary, 110)))
+	}
+	var vecIDs []int64
+	for _, h := range vecHits {
+		if h.Score >= 0.56 {
+			if id, err := parseEpisodeKey(h.ID); err == nil {
+				vecIDs = append(vecIDs, id)
+			}
+		}
+	}
+	// Prefer episodes appearing in both FTS and vector hits first.
+	ftsByID := make(map[int64]model.Episode, len(ftsEps))
+	for _, ep := range ftsEps {
+		ftsByID[ep.ID] = ep
+	}
+	var needFetch []int64
+	for _, id := range vecIDs {
+		if ep, ok := ftsByID[id]; ok {
+			addEp(ep)
+		} else {
+			needFetch = append(needFetch, id)
+		}
+	}
+	if len(needFetch) > 0 && len(lines) < maxItems && qctx.Err() == nil {
+		if extra, err := s.store.GetEpisodesByIDs(qctx, ch, needFetch); err == nil {
+			for _, id := range needFetch {
+				if ep, ok := extra[id]; ok {
+					addEp(ep)
+				}
+			}
+		}
+	}
+	for _, ep := range ftsEps {
+		if len(lines) >= maxItems {
+			break
+		}
+		if factBigramDice(q, ep.Topic+" "+ep.Summary) >= 0.14 || len(vecHits) == 0 {
+			addEp(ep)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return util.ClipRunes(strings.Join(lines, "\n"), 480)
+}
+
 func (s *Service) recallHybridMemory(ctx context.Context, opts RecallOptions) (RecallResult, error) {
 	var (
 		ftsEps       []model.Episode
@@ -599,6 +711,10 @@ func (s *Service) distillWindowAdaptive(ctx context.Context, ch model.ChannelID,
 		if infer.IsDeviceMemoryExceeded(err) || isDistillAbort(err) || attempt == 1 {
 			return 0, err
 		}
+		s.log.Warn("distill window attempt failed, checking retry", "channel", ch, "attempt", attempt+1, "role", role, "err", err)
+		if s.hub != nil && s.hub.IsCircuitOpen(role) {
+			return 0, fmt.Errorf("%w (caused by: %v)", infer.ErrCircuitOpen, err)
+		}
 		select {
 		case <-time.After(5 * time.Second):
 		case <-ctx.Done():
@@ -618,6 +734,7 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 		}
 	}
 	botIDs := make(map[string]bool)
+	botNames := make(map[string]bool)
 	maps.Copy(botIDs, s.ignoredBotsSet())
 	if _, botID, _, _, ok := model.ParseChannelID(ch); ok && botID != "" {
 		botIDs[botID] = true
@@ -625,6 +742,9 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 	for _, m := range win {
 		if m.FromBot && m.SenderID != "" {
 			botIDs[m.SenderID] = true
+		}
+		if (m.FromBot || botIDs[m.SenderID]) && strings.TrimSpace(m.SenderName) != "" {
+			botNames[strings.ToLower(strings.TrimSpace(m.SenderName))] = true
 		}
 	}
 	distillMsgs := win
@@ -691,7 +811,9 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 		}
 	}
 	for _, cl := range ext.CandidateLore {
-		if term, meaning := strings.TrimSpace(cl.Term), strings.TrimSpace(cl.Meaning); isValidLoreTerm(term) && meaning != "" && !isVagueLoreMeaning(meaning) {
+		term, meaning := strings.TrimSpace(cl.Term), strings.TrimSpace(cl.Meaning)
+		lowTerm := strings.ToLower(term)
+		if isValidLoreTerm(term) && meaning != "" && !isVagueLoreMeaning(meaning) && !botNames[lowTerm] && !botIDs[term] {
 			_ = s.store.UpsertLore(ctx, model.LoreEntry{ChannelID: ch, Term: term, Meaning: meaning, Confidence: 0.45})
 		}
 	}
@@ -731,7 +853,7 @@ func (s *Service) MergeCandidateFact(ctx context.Context, ch model.ChannelID, me
 		embs, eerr := s.hub.Embed(embCtx, append([]string{trimmed}, snap...))
 		cancel()
 		if eerr == nil && len(embs) == len(snap)+1 && vec.NormalizeInPlace(embs[0]) {
-			best := float32(0.72)
+			best := float32(0.84)
 			for i, txt := range snap {
 				if vec.NormalizeInPlace(embs[i+1]) {
 					if sim := vec.Dot(embs[0], embs[i+1]); sim >= best {
@@ -760,6 +882,19 @@ func (s *Service) MergeCandidateFact(ctx context.Context, ch model.ChannelID, me
 			f.Tentative, f.Confidence = false, min(0.95, 0.55+0.15*float64(len(f.EvidenceEpisodes)))
 		}
 		f.UpdatedAt = now
+		// Supersede older conflicting location facts once a new location is corroborated.
+		if !f.Tentative && normCore != "" {
+			keep := make([]model.ProfileFact, 0, len(p.Facts))
+			for i, ex := range p.Facts {
+				if i != matchIdx {
+					if exCore := stripFactLocPrefix(strings.ToLower(strings.TrimSpace(ex.Text))); exCore != "" && exCore != normCore {
+						continue
+					}
+				}
+				keep = append(keep, ex)
+			}
+			p.Facts = keep
+		}
 	} else {
 		conf := 0.35
 		if serious {
@@ -816,11 +951,11 @@ func (s *Service) ReloadIndex(ctx context.Context) (int, error) {
 }
 
 var (
-	genericLoreStopTerms = []string{"v我50", "v50", "赤石", "大的要来了", "ai", "bot", "机器人", "群友", "群主", "管理员", "沪爷", "京爷", "补药", "oncall", "二游", "男娘", "同担", "复读机", "亏麻了", "老师", "赛博养鱼", "宛平南路600号", "破防", "难绷"}
-	factRejectPrefixes   = []string{"指出", "转发", "分享了", "提到了", "评论了", "讨论了", "询问了", "发了一张", "发送了", "贴了", "今日", "今天", "明天", "明日", "昨晚", "昨天", "今晚", "刚才", "刚刚", "正在加班", "准备睡觉"}
-	factEphemeralCues    = []string{"今日需", "今天要", "今天吃", "今天买", "明天要", "今晚要", "昨晚没", "刚睡醒", "刚下班", "近期患", "最近感冒", "周末预订", "正在等待", "目前处于", "计划去", "打算去", "准备去"}
+	genericLoreStopTerms = []string{"v我50", "v50", "赤石", "大的要来了", "ai", "bot", "bn", "机器人", "机器人命令", "bot命令", "群友", "群主", "管理员", "沪爷", "京爷", "补药", "oncall", "二游", "男娘", "同担", "复读机", "亏麻了", "老师", "赛博养鱼", "宛平南路600号", "破防", "难绷", "牛市", "熊市", "加仓", "减仓", "抄底", "割肉", "满仓", "空仓", "涨停", "跌停", "踏空", "套牢", "解套", "做多", "做空"}
+	factRejectPrefixes   = []string{"指出", "转发", "分享了", "提到了", "评论了", "讨论了", "询问了", "发了一张", "发送了", "贴了", "今日", "今天", "明天", "明日", "昨晚", "昨天", "今晚", "刚才", "刚刚", "正在加班", "准备睡觉", "下周", "下个月", "本周", "这周", "本月", "计划", "打算", "准备", "确认", "正在看"}
+	factEphemeralCues    = []string{"今日需", "今天要", "今天吃", "今天买", "明天要", "今晚要", "昨晚没", "刚睡醒", "刚下班", "近期患", "最近感冒", "周末预订", "正在等待", "目前处于", "计划去", "打算去", "准备去", "计划下周", "打算下周", "计划买", "打算买", "准备买", "想买", "要去看"}
 	staleTemporalCues    = []string{"计划", "打算", "准备", "正在", "近期", "最近", "元旦", "本周", "这周", "下周", "周末", "被套于", "持仓从", "等待裁员", "跌停价"}
-	vagueLoreMeanings    = []string{"群内特定成员的昵称", "群内特定人物", "特定事物", "某公司简称", "某种聚会或活动"}
+	vagueLoreMeanings    = []string{"群内特定成员的昵称", "群内特定人物", "特定事物", "某公司简称", "某种聚会或活动", "群内对某位成员", "群内对某成员", "群内一位成员", "某位成员的昵称", "某位成员或特定角色", "特定角色的戏称", "网络流行梗代指", "群内对某个", "某成员的戏称", "对某人的戏称"}
 	englishMetaCues      = []string{"is likely bait", "bait or shitpost", "exaggerated lore", "is a joke about", "repeatedly posting", "constantly posting", "joked about", "joking about", "frequently asks", "claiming to be", "pretending to be", "mocking ", "trolling "}
 	noiseFillers         = []string{"好家伙", "666", "666666", "太强了", "哈哈", "哈哈哈", "笑死", "草", "确实", "收到", "好的"}
 	noiseBadCues         = []string{"[face]", "[表情", "好家伙 / 666", "666666 /", "黄段子", "开车段子", "成人玩笑", "色情", "约炮", "口交", "自慰", "嫖娼", "草逼", "操逼", "牛子", "鸡巴", "jb", "性爱", "高空性爱", "睾丸", "生殖器", "裸照", "鸭王", "草死你", "处男", "飞机杯", "发黄图", "清水健", "免费的杯子", "免费杯子", "肉棒", "做爱", "私密幻想", "亲密互动", "nsfw", "explicit sexual", "vulgar", "shitpost"}

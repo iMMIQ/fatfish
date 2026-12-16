@@ -102,7 +102,7 @@ func (t *InspectVideoTool) Execute(ctx context.Context, tc ToolContext, args Ins
 		sourceLabel = "media_id:" + mediaID
 		if mp4, rerr := t.store.Blobs().ReadVideoCompanion(asset.SHA256); rerr == nil && len(mp4) > 0 {
 			rawMP4 = mp4
-			if t.nativeVideoURL.Load() && args.StartSec <= 0 && args.EndSec <= 0 && len(mp4) <= (8<<20) {
+			if t.nativeVideoURL.Load() && args.StartSec <= 0 && args.EndSec <= 0 && len(mp4) <= (12<<20) {
 				if ans, nerr := t.inspectNativeVideoURL(ctx, mp4, question); nerr == nil && ans != "" {
 					return ToolResult{TextForLLM: netutil.WrapExternalData("inspect_video:"+sourceLabel, ans)}, nil
 				}
@@ -233,6 +233,11 @@ func (t *InspectVideoTool) Execute(ctx context.Context, tc ToolContext, args Ins
 }
 
 func (t *InspectVideoTool) inspectNativeVideoURL(ctx context.Context, mp4 []byte, question string) (string, error) {
+	if t.hub != nil && t.hub.HasGemini() {
+		if ans, err := t.hub.InspectVideoNative(ctx, mp4, question); err == nil && strings.TrimSpace(ans) != "" {
+			return strings.TrimSpace(ans), nil
+		}
+	}
 	temp := 0.2
 	dataURI := "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(mp4)
 	resp, err := t.hub.Chat(ctx, "primary", infer.ChatRequest{

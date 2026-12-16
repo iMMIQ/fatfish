@@ -14,6 +14,7 @@ import (
 	"go.yaml.in/yaml/v4"
 
 	"github.com/iMMIQ/fatfish/internal/app"
+	"github.com/iMMIQ/fatfish/internal/eval"
 	"github.com/iMMIQ/fatfish/internal/ingest"
 	"github.com/iMMIQ/fatfish/internal/memory"
 	"github.com/iMMIQ/fatfish/internal/model"
@@ -38,6 +39,8 @@ func main() {
 		err = cmdDistill(args)
 	case "reindex":
 		err = cmdReindex(args)
+	case "eval":
+		err = cmdEval(args)
 	case "healthcheck":
 		err = cmdHealthcheck(args)
 	case "-h", "--help", "help":
@@ -63,6 +66,7 @@ Usage:
   fatfish ingest  -c fatfish.yaml [--messages history.jsonl] [--stickers ./dir --pack default]
   fatfish distill     -c fatfish.yaml [--channel <id>] [--limit 20] [--concurrency 2]
   fatfish reindex     -c fatfish.yaml [--eval queries.yaml] [--enrich] [--tag]
+  fatfish eval        -c fatfish.yaml --suite configs/eval.example.yaml [--live] [--judge]
   fatfish healthcheck [-url http://127.0.0.1:6185/healthz] [-timeout 3s]`)
 }
 
@@ -227,4 +231,55 @@ func cmdHealthcheck(args []string) error {
 		return fmt.Errorf("healthcheck %s: status %d", *targetURL, resp.StatusCode)
 	}
 	return nil
+}
+
+func cmdEval(args []string) error {
+	var suitePath, judgeRole string
+	var live, judge bool
+	return withApp("eval", args, false, func(fs *flag.FlagSet) {
+		fs.StringVar(&suitePath, "suite", "configs/eval.example.yaml", "path to YAML evaluation suite")
+		fs.BoolVar(&live, "live", false, "execute live LLM turns against configured primary endpoint")
+		fs.BoolVar(&judge, "judge", false, "score live replies using LLM-as-a-Judge rubric")
+		fs.StringVar(&judgeRole, "judge-role", "fast", "model role for LLM-as-a-Judge (fast|primary)")
+	}, func(a *app.App, ctx context.Context) error {
+		suite, err := eval.LoadSuite(suitePath)
+		if err != nil {
+			return err
+		}
+		rep, err := eval.Run(ctx, suite, eval.Options{
+			RunLive:   live,
+			RunJudge:  judge,
+			JudgeRole: judgeRole,
+			Runner:    a.Runner,
+			Hub:       a.Hub,
+			Config:    a.Config.Get(),
+			ToolsHash: a.Registry.Hash(),
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Eval Suite: %s (%d/%d passed, avg_latency=%dms", rep.SuiteName, rep.Passed, rep.Total, rep.AvgLatencyMs)
+		if rep.AvgJudge > 0 {
+			fmt.Printf(", avg_judge=%.2f/5", rep.AvgJudge)
+		}
+		fmt.Println(")")
+		for _, r := range rep.Results {
+			status := "PASS"
+			if !r.Passed {
+				status = "FAIL"
+			}
+			fmt.Printf("  [%s] %-26s domain=%-8s lat=%dms", status, r.Name, cmp.Or(r.DetectedDomain, "-"), r.LatencyMs)
+			if r.JudgeScore > 0 {
+				fmt.Printf(" judge=%d/5", r.JudgeScore)
+			}
+			fmt.Println()
+			for _, f := range r.Failures {
+				fmt.Printf("         -> %s\n", f)
+			}
+		}
+		if rep.Failed > 0 {
+			return fmt.Errorf("eval: %d/%d case(s) failed", rep.Failed, rep.Total)
+		}
+		return nil
+	})
 }

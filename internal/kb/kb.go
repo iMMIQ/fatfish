@@ -251,13 +251,31 @@ func queryFTS(ctx context.Context, db *sql.DB, matchExpr, category string, limit
 	return out, nil
 }
 
-// FormatResults formats retrieved chunks concisely for LLM grounding with clear freshness boundaries.
+// FormatResults formats retrieved chunks concisely for LLM grounding with domain-aware freshness boundaries.
 func FormatResults(chunks []Chunk) string {
 	if len(chunks) == 0 {
 		return "(no matching reference entries found in local knowledge base)"
 	}
+	hasTravel, hasNonTravel := false, false
+	for _, c := range chunks {
+		switch strings.ToLower(strings.TrimSpace(c.Category)) {
+		case "loyalty", "hardware", "finance", "tech", "guide":
+			hasNonTravel = true
+		default:
+			if strings.Contains(strings.ToLower(c.Source), "travel") || c.Category == "itinerary" || c.Category == "neighborhood" || c.Category == "sights" {
+				hasTravel = true
+			} else {
+				hasNonTravel = true
+			}
+		}
+	}
 	var b strings.Builder
-	b.WriteString("[Reference KB Note: Use for geographic structure, route skeletons, neighborhood vibe, and cultural depth. Always verify live prices, business open/closed status, ticket booking rules, and visa/tax policies via web search before quoting specifics.]\n\n")
+	switch {
+	case hasNonTravel && !hasTravel:
+		b.WriteString("[Reference KB Note: Curated reference knowledge base entry. Use for structural rules, checklists, and baselines; always verify live prices, policy changes, or latest releases via web/Google search before quoting specifics.]\n\n")
+	default:
+		b.WriteString("[Reference KB Note: Use for geographic structure, route skeletons, neighborhood vibe, rules, and cultural depth. Always verify live prices, business open/closed status, ticket booking rules, and policy updates via web/Google search before quoting specifics.]\n\n")
+	}
 	for i, c := range chunks {
 		yr := "unknown"
 		if c.PubYear > 0 {
