@@ -955,14 +955,15 @@ func TestPrebookTrailLuggageTTLCachePhotoAndErrandBoomerang(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add errand: %v", err)
 	}
-	// Backdate errand creation by 15h so it is due for boomerang during daytime CST.
+	// Backdate the test errand strictly older than sg (even when dayCST wraps to tomorrow 15:00 CST)
+	// so it is deterministically selected first for boomerang during daytime CST regardless of wall-clock hour.
 	dayCST := time.Date(now.Year(), now.Month(), now.Day(), 15, 0, 0, 0, shLoc)
 	if dayCST.Before(now) {
 		dayCST = dayCST.Add(24 * time.Hour)
 	}
 	_ = st.AddTravelSuggestion(ctx, &model.TravelSuggestion{
 		ChannelID: chA, MemberID: "u2", MemberName: "Bob", CityID: "berlin", CityName: "柏林",
-		Kind: "errand", Note: "顺路试试烤肠", Status: "pending", CreatedAt: dayCST.Add(-16 * time.Hour),
+		Kind: "errand", Note: "顺路试试烤肠", Status: "pending", CreatedAt: dayCST.Add(-36 * time.Hour),
 	})
 	_ = sg
 	curSt.ArrivedAt = dayCST.Add(-30 * time.Hour)
