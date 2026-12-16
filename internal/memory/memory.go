@@ -155,9 +155,15 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 	profiles = slices.DeleteFunc(profiles, func(p model.MemberProfile) bool {
 		return ignored[p.MemberID] || (len(memberSet) > 0 && !memberSet[p.MemberID])
 	})
-	actCounts, _ := s.store.MemberActivityCounts(ctx, ch, fmtLines(profiles, func(p model.MemberProfile) string { return p.MemberID }), now.AddDate(0, 0, -30))
+	profIDs := fmtLines(profiles, func(p model.MemberProfile) string { return p.MemberID })
+	since30d := now.AddDate(0, 0, -30)
+	var actCounts, botCounts map[string]int
+	util.RunParallel(
+		func() { actCounts, _ = s.store.MemberActivityCounts(ctx, ch, profIDs, since30d) },
+		func() { botCounts, _ = s.store.MemberBotInteractionCounts(ctx, ch, profIDs, since30d) },
+	)
 	cards := fmtLines(profiles, func(p model.MemberProfile) string {
-		return FormatMemberCardWithFamiliarity(p, names[p.MemberID], familiarityLabel(actCounts[p.MemberID]))
+		return FormatMemberCardWithFamiliarity(p, names[p.MemberID], familiarityLabelWithBot(actCounts[p.MemberID], botCounts[p.MemberID]))
 	})
 	highlights := fmtLines(recentEp, func(ep model.Episode) string {
 		return fmt.Sprintf("- [%s] %s: %s", ep.EndTS.In(now.Location()).Format("01-02 15:04"), ep.Topic, util.ClipRunes(ep.Summary, 90))
@@ -177,16 +183,28 @@ func FormatMemberCard(p model.MemberProfile, displayName string) string {
 	return FormatMemberCardWithFamiliarity(p, displayName, "")
 }
 
-// FormatMemberCardWithFamiliarity formats corroborated facts, style note, jokes, and optional familiarity tag.
+// FormatMemberCardWithFamiliarity formats corroborated facts, recent events, style/relation notes, jokes, and familiarity tag.
 func FormatMemberCardWithFamiliarity(p model.MemberProfile, displayName, familiarity string) string {
 	nowMs := time.Now().UnixMilli()
 	valid := slices.DeleteFunc(slices.Clone(p.Facts), func(f model.ProfileFact) bool {
-		return f.Tentative || f.Confidence < 0.5 || !isValidProfileFact(f.Text)
+		return f.Tentative || f.Confidence < 0.5 || !isValidProfileFact(f.Text) || isStaleTemporalFact(f.Text, f.UpdatedAt, nowMs)
 	})
 	slices.SortFunc(valid, func(a, b model.ProfileFact) int {
 		return cmp.Compare(decayedFactScore(b, nowMs), decayedFactScore(a, nowMs))
 	})
 	facts := fmtLines(valid[:min(len(valid), 5)], func(f model.ProfileFact) string { return strings.TrimSpace(f.Text) })
+	var recentEvs []string
+	for i := len(p.RecentEvents) - 1; i >= 0 && len(recentEvs) < 2; i-- {
+		ev := p.RecentEvents[i]
+		if t := strings.TrimSpace(ev.Text); t != "" && !isLowQualityProfileNoise(t) && (ev.ExpiresAt <= 0 || ev.ExpiresAt > nowMs) {
+			prefix := ""
+			if ev.CreatedAt > 0 {
+				prefix = "[" + time.UnixMilli(ev.CreatedAt).Format("01-02") + "] "
+			}
+			recentEvs = append(recentEvs, prefix+t)
+		}
+	}
+	slices.Reverse(recentEvs)
 	var jokes, parts []string
 	for i := len(p.Jokes) - 1; i >= 0 && len(jokes) < 2; i-- {
 		if t := strings.TrimSpace(p.Jokes[i].Text); !isBadJokeOrStyle(t) {
@@ -198,7 +216,18 @@ func FormatMemberCardWithFamiliarity(p model.MemberProfile, displayName, familia
 	if isEnglishMetaJoke(st) {
 		st = ""
 	}
-	for _, kv := range [4][2]string{{"", strings.TrimSpace(familiarity)}, {"互动风格: ", st}, {"", strings.Join(facts, "; ")}, {"梗: ", strings.Join(jokes, " / ")}} {
+	rel := strings.TrimSpace(p.RelationNote)
+	if isBadJokeOrStyle(rel) {
+		rel = ""
+	}
+	for _, kv := range [6][2]string{
+		{"", strings.TrimSpace(familiarity)},
+		{"关系: ", rel},
+		{"互动风格: ", st},
+		{"", strings.Join(facts, "; ")},
+		{"近期: ", strings.Join(recentEvs, "; ")},
+		{"梗: ", strings.Join(jokes, " / ")},
+	} {
 		if kv[1] != "" {
 			parts = append(parts, kv[0]+kv[1])
 		}
@@ -214,20 +243,34 @@ func FormatMemberCardWithFamiliarity(p model.MemberProfile, displayName, familia
 }
 
 func familiarityLabel(n int) string {
+	return familiarityLabelWithBot(n, 0)
+}
+func familiarityLabelWithBot(groupMsgs, botTurns int) string {
 	switch {
-	case n >= 80:
+	case groupMsgs >= 80 && botTurns >= 12:
+		return "熟人常客(常互聊)"
+	case groupMsgs >= 80:
 		return "熟人常客"
-	case n >= 20:
+	case groupMsgs >= 20 && botTurns >= 8:
+		return "活跃群友(常互聊)"
+	case groupMsgs >= 20:
 		return "活跃群友"
-	case n > 0 && n <= 3:
+	case botTurns >= 5:
+		return "熟络群友(常互聊)"
+	case groupMsgs > 0 && groupMsgs <= 3:
 		return "新面孔"
 	}
 	return ""
 }
 func (s *Service) MemberCardDelta(ctx context.Context, ch model.ChannelID, memberID, displayName string) string {
 	if p, err := s.store.GetProfile(ctx, ch, memberID); err == nil && p != nil && !s.ignoredBotsSet()[memberID] {
-		counts, _ := s.store.MemberActivityCounts(ctx, ch, []string{memberID}, time.Now().AddDate(0, 0, -30))
-		return FormatMemberCardWithFamiliarity(*p, displayName, familiarityLabel(counts[memberID]))
+		since := time.Now().AddDate(0, 0, -30)
+		var counts, botCounts map[string]int
+		util.RunParallel(
+			func() { counts, _ = s.store.MemberActivityCounts(ctx, ch, []string{memberID}, since) },
+			func() { botCounts, _ = s.store.MemberBotInteractionCounts(ctx, ch, []string{memberID}, since) },
+		)
+		return FormatMemberCardWithFamiliarity(*p, displayName, familiarityLabelWithBot(counts[memberID], botCounts[memberID]))
 	}
 	return ""
 }
@@ -386,10 +429,19 @@ type EpisodeExtraction struct {
 		MemberID string `json:"member_id"`
 		Joke     string `json:"joke"`
 	} `json:"candidate_jokes"`
+	RecentEvents []struct {
+		MemberID string `json:"member_id"`
+		Event    string `json:"event"`
+		Days     int    `json:"days,omitempty"`
+	} `json:"recent_events"`
 	MemberStyles []struct {
 		MemberID string `json:"member_id"`
 		Style    string `json:"style"`
 	} `json:"member_styles"`
+	MemberRelations []struct {
+		MemberID string `json:"member_id"`
+		Relation string `json:"relation"`
+	} `json:"member_relations"`
 	CandidateLore []struct {
 		Term    string `json:"term"`
 		Meaning string `json:"meaning"`
@@ -400,12 +452,13 @@ const (
 	maxDistillMsgRunes, maxDistillTranscriptRunes = 500, 14000
 	distillSysPrompt                              = `Extract a concise JSON summary of this chat episode STRICTLY in Simplified Chinese (English only for acronyms/tickers).
 Rules:
-1. Key every participant by immutable member_id in parentheses, NEVER nickname. Never extract facts/jokes/styles for bots.
-2. candidate_facts: ONLY enduring traits as short Chinese tags (<=15 chars, e.g. "常驻杭州", "从事后端开发", "持有希尔顿钻卡"). FORBIDDEN: ephemeral single-day/relative-time states ("今日需加班/明天出门/今晚吃火锅/昨晚熬夜"), mistaking future travel plans for current location, external news/model commentary, one-off opinions, prices/trades, bot commands, or sarcasm/jokes.
-3. summary: for travel/hotel/food/airline/visa/tax-refund chats, retain destinations, hotel/shop names, approximate prices, and pros/cons or pitfall warnings.
-4. candidate_jokes & candidate_lore: concise Simplified Chinese (<=16 chars), NO English commentary, @mentions, "[Face]", fillers ("好家伙/666/太强了"), or one-off banter. candidate_lore (<=3): ONLY group-specific slang/inside jokes/nicknames; NO numbers, ordinary words, universal memes ("V我50/赤石/大的要来了/沪爷/补药/二游/同担/Oncall/复读机/亏麻了"), bot command words ("老师"), bot nicknames, or generic products.
-5. member_styles: brief Chinese vibe (<=12 chars). Arrays <=5 items. Strictly SFW/neutral (omit explicit/vulgar/political details).
-6. Output ONLY valid compact JSON (use 「」 or single quotes inside string values, never unescaped "): {"topic":"...","summary":"...","participants":[{"id":"...","role_in_topic":"..."}],"notable_quotes":["..."],"candidate_facts":[{"member_id":"...","fact":"...","serious":true}],"candidate_jokes":[{"member_id":"...","joke":"..."}],"member_styles":[{"member_id":"...","style":"..."}],"candidate_lore":[{"term":"...","meaning":"..."}]}`
+1. Key every participant by immutable member_id in parentheses, NEVER nickname. Never extract facts/jokes/events/styles/relations for bots.
+2. candidate_facts: ONLY enduring traits as short Chinese tags (<=15 chars, e.g. "常驻杭州", "从事后端开发", "持有希尔顿钻卡"). FORBIDDEN: ephemeral plans/states, dates/trips, interviews, temporary positions/trades, news commentary, bot commands, or sarcasm.
+3. recent_events (<=3): concrete short-term life updates/plans relevant for 1~2 weeks (<=18 chars, e.g. "准备社招面试", "元旦去澳门", "刚从川西回来"), with optional ttl days (7~14).
+4. summary: for travel/hotel/food/airline/visa/tax-refund chats, retain destinations, hotel/shop names, approximate prices, and pros/cons or pitfall warnings.
+5. candidate_jokes & candidate_lore: concise Simplified Chinese (<=16 chars), NO English commentary, @mentions, "[Face]", fillers ("好家伙/666/太强了"), or vague meanings like "群内特定成员的昵称". candidate_lore (<=3): ONLY grounded group-specific slang/inside jokes; NO numbers, ordinary words, universal memes ("V我50/赤石/大的要来了/沪爷/补药/二游/同担/Oncall/复读机/亏麻了"), bot command words ("老师/bn/fx"), or bot nicknames.
+6. member_styles (<=12 chars): general chat vibe. member_relations (<=12 chars, ONLY if the member interacted with the bot in this episode): how they interact with the bot (e.g. "爱互怼损友", "常来认真问攻略", "礼貌客气"). Arrays <=5 items. Strictly SFW/neutral.
+7. Output ONLY valid compact JSON (use 「」 or single quotes inside string values, never unescaped "): {"topic":"...","summary":"...","participants":[{"id":"...","role_in_topic":"..."}],"notable_quotes":["..."],"candidate_facts":[{"member_id":"...","fact":"...","serious":true}],"recent_events":[{"member_id":"...","event":"...","days":14}],"candidate_jokes":[{"member_id":"...","joke":"..."}],"member_styles":[{"member_id":"...","style":"..."}],"member_relations":[{"member_id":"...","relation":"..."}],"candidate_lore":[{"term":"...","meaning":"..."}]}`
 )
 
 func PartitionWindows(msgs []model.Message, maxGap time.Duration, maxMsgs, minMsgs int) [][]model.Message {
@@ -622,13 +675,23 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 			_ = s.AddProfileJoke(ctx, ch, cj.MemberID, cj.Joke, ep.ID)
 		}
 	}
+	for _, re := range ext.RecentEvents {
+		if okM(re.MemberID, re.Event) {
+			_ = s.AddProfileEvent(ctx, ch, re.MemberID, re.Event, ep.ID, re.Days)
+		}
+	}
 	for _, ms := range ext.MemberStyles {
 		if okM(ms.MemberID, ms.Style) {
 			_ = s.UpdateProfileStyle(ctx, ch, ms.MemberID, ms.Style)
 		}
 	}
+	for _, mr := range ext.MemberRelations {
+		if okM(mr.MemberID, mr.Relation) {
+			_ = s.UpdateProfileRelation(ctx, ch, mr.MemberID, mr.Relation)
+		}
+	}
 	for _, cl := range ext.CandidateLore {
-		if term, meaning := strings.TrimSpace(cl.Term), strings.TrimSpace(cl.Meaning); isValidLoreTerm(term) && meaning != "" {
+		if term, meaning := strings.TrimSpace(cl.Term), strings.TrimSpace(cl.Meaning); isValidLoreTerm(term) && meaning != "" && !isVagueLoreMeaning(meaning) {
 			_ = s.store.UpsertLore(ctx, model.LoreEntry{ChannelID: ch, Term: term, Meaning: meaning, Confidence: 0.45})
 		}
 	}
@@ -735,7 +798,10 @@ func CompactProfileFacts(facts []model.ProfileFact, nowMs int64) []model.Profile
 	return append(slices.Clip(confirmed[:min(len(confirmed), maxConfirmedProfileFacts)]), tentative[:min(len(tentative), maxTentativeProfileFacts)]...)
 }
 func (s *Service) DistillIncremental(ctx context.Context, ch model.ChannelID) (int, error) {
-	return s.DistillChannel(ctx, DistillOptions{ChannelID: ch, MaxEpisodes: 5, Concurrency: 1, Role: "distill", SinceDays: 30})
+	return s.DistillIncrementalWithRole(ctx, ch, "distill", 5)
+}
+func (s *Service) DistillIncrementalWithRole(ctx context.Context, ch model.ChannelID, role string, maxEpisodes int) (int, error) {
+	return s.DistillChannel(ctx, DistillOptions{ChannelID: ch, MaxEpisodes: cmp.Or(max(maxEpisodes, 0), 5), Concurrency: 1, Role: cmp.Or(role, "distill"), SinceDays: 30})
 }
 func (s *Service) ReloadIndex(ctx context.Context) (int, error) {
 	if cnt, maxID, err := s.store.EpisodeEmbedStats(ctx); err == nil {
@@ -753,6 +819,8 @@ var (
 	genericLoreStopTerms = []string{"v我50", "v50", "赤石", "大的要来了", "ai", "bot", "机器人", "群友", "群主", "管理员", "沪爷", "京爷", "补药", "oncall", "二游", "男娘", "同担", "复读机", "亏麻了", "老师", "赛博养鱼", "宛平南路600号", "破防", "难绷"}
 	factRejectPrefixes   = []string{"指出", "转发", "分享了", "提到了", "评论了", "讨论了", "询问了", "发了一张", "发送了", "贴了", "今日", "今天", "明天", "明日", "昨晚", "昨天", "今晚", "刚才", "刚刚", "正在加班", "准备睡觉"}
 	factEphemeralCues    = []string{"今日需", "今天要", "今天吃", "今天买", "明天要", "今晚要", "昨晚没", "刚睡醒", "刚下班", "近期患", "最近感冒", "周末预订", "正在等待", "目前处于", "计划去", "打算去", "准备去"}
+	staleTemporalCues    = []string{"计划", "打算", "准备", "正在", "近期", "最近", "元旦", "本周", "这周", "下周", "周末", "被套于", "持仓从", "等待裁员", "跌停价"}
+	vagueLoreMeanings    = []string{"群内特定成员的昵称", "群内特定人物", "特定事物", "某公司简称", "某种聚会或活动"}
 	englishMetaCues      = []string{"is likely bait", "bait or shitpost", "exaggerated lore", "is a joke about", "repeatedly posting", "constantly posting", "joked about", "joking about", "frequently asks", "claiming to be", "pretending to be", "mocking ", "trolling "}
 	noiseFillers         = []string{"好家伙", "666", "666666", "太强了", "哈哈", "哈哈哈", "笑死", "草", "确实", "收到", "好的"}
 	noiseBadCues         = []string{"[face]", "[表情", "好家伙 / 666", "666666 /", "黄段子", "开车段子", "成人玩笑", "色情", "约炮", "口交", "自慰", "嫖娼", "草逼", "操逼", "牛子", "鸡巴", "jb", "性爱", "高空性爱", "睾丸", "生殖器", "裸照", "鸭王", "草死你", "处男", "飞机杯", "发黄图", "清水健", "免费的杯子", "免费杯子", "肉棒", "做爱", "私密幻想", "亲密互动", "nsfw", "explicit sexual", "vulgar", "shitpost"}
@@ -796,6 +864,19 @@ func isLowQualityProfileNoise(s string) bool {
 	return low == "" || len([]rune(low)) > 48 || strings.HasPrefix(low, "@") || slices.Contains(noiseFillers, low) || util.ContainsAny(low, noiseBadCues...)
 }
 func isBadJokeOrStyle(s string) bool { return isEnglishMetaJoke(s) || isLowQualityProfileNoise(s) }
+func isVagueLoreMeaning(s string) bool {
+	return util.ContainsAny(strings.TrimSpace(s), vagueLoreMeanings...)
+}
+func isStaleTemporalFact(text string, updatedAtMs, nowMs int64) bool {
+	if updatedAtMs <= 0 || nowMs <= updatedAtMs {
+		return false
+	}
+	ageDays := float64(nowMs-updatedAtMs) / (24 * 3600 * 1000)
+	if ageDays <= 18.0 {
+		return false
+	}
+	return util.ContainsAny(text, staleTemporalCues...)
+}
 
 func (s *Service) mutateProfile(ctx context.Context, ch model.ChannelID, memberID string, fn func(*model.MemberProfile)) error {
 	lk := s.profileLock(ch, memberID)
@@ -822,6 +903,50 @@ func (s *Service) UpdateProfileStyle(ctx context.Context, ch model.ChannelID, me
 		return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) { p.StyleNote = util.ClipRunes(trimmed, 24) })
 	}
 	return nil
+}
+func (s *Service) UpdateProfileRelation(ctx context.Context, ch model.ChannelID, memberID, relation string) error {
+	if trimmed := strings.TrimSpace(relation); !isBadJokeOrStyle(trimmed) {
+		return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) { p.RelationNote = util.ClipRunes(trimmed, 20) })
+	}
+	return nil
+}
+func (s *Service) RecordMemberDismissal(ctx context.Context, ch model.ChannelID, memberID string) error {
+	if strings.TrimSpace(memberID) == "" || s.ignoredBotsSet()[memberID] {
+		return nil
+	}
+	return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
+		p.RelationNote = "曾嫌吵，对其保持克制"
+	})
+}
+func (s *Service) AddProfileEvent(ctx context.Context, ch model.ChannelID, memberID, eventText string, episodeID int64, ttlDays int) error {
+	trimmed := strings.TrimSpace(eventText)
+	if n := len([]rune(trimmed)); n < 2 || n > 28 || isBadJokeOrStyle(trimmed) {
+		return nil
+	}
+	days := min(max(cmp.Or(ttlDays, 14), 3), 21)
+	nowMs := time.Now().UnixMilli()
+	expMs := nowMs + int64(days)*24*3600*1000
+	return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
+		kept := make([]model.ProfileEvent, 0, len(p.RecentEvents)+1)
+		updated := false
+		for _, ev := range p.RecentEvents {
+			if ev.ExpiresAt > 0 && ev.ExpiresAt <= nowMs {
+				continue
+			}
+			if strings.EqualFold(ev.Text, trimmed) || factBigramDice(ev.Text, trimmed) >= 0.55 {
+				ev.Text, ev.EpisodeID, ev.CreatedAt, ev.ExpiresAt = trimmed, episodeID, nowMs, expMs
+				updated = true
+			}
+			kept = append(kept, ev)
+		}
+		if !updated {
+			kept = append(kept, model.ProfileEvent{Text: trimmed, EpisodeID: episodeID, CreatedAt: nowMs, ExpiresAt: expMs})
+		}
+		if len(kept) > 5 {
+			kept = kept[len(kept)-5:]
+		}
+		p.RecentEvents = kept
+	})
 }
 func (s *Service) ReindexEmbeddings(ctx context.Context) (int, error) {
 	if s.hub == nil {

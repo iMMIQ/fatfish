@@ -158,7 +158,7 @@ policy:
     thread_max_turns: 5
     forward_min_chars: 380
   rules:
-    reply_gate: "mentioned || replied_to_bot || poked || in_thread || (!is_night && cooldown_ok && (hit_nickname ? rand < 0.70 : rand < 0.03))"
+    reply_gate: "mentioned || replied_to_bot || poked || in_thread || (cooldown_ok && !mentioned_other && !replied_to_other && (hit_nickname ? rand < 0.70 : bystander_followup ? rand < 0.60 : (hit_lore || hit_travel_city) ? rand < 0.30 : (!is_night && (burst_users >= 3 ? rand < 0.12 : (has_image ? rand < 0.10 : rand < 0.05)))))"
     drop_stale: "proactive && (new_msgs >= 4 || wait_sec >= 20)"
     auto_collect_sticker: "is_group && !from_bot && image_kb > 0 && image_kb < 2048"
   overrides:

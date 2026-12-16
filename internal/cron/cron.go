@@ -290,6 +290,11 @@ func (s *Scheduler) runIncrementalDistillWithMode(ctx context.Context, isRetry b
 		return false
 	}
 	backfilled := s.backfillEmbeddings(ctx)
+	fastHooks, hasFastHooks := s.memHooks.(interface {
+		DistillIncrementalWithRole(context.Context, model.ChannelID, string, int) (int, error)
+	})
+	canFastFallback := hasFastHooks && s.hub != nil && !s.circuitOpen("fast")
+	useFast := false
 	if s.circuitOpen("distill") {
 		if rem := s.hub.CircuitRemaining("distill"); rem > 0 && rem <= 45*time.Second {
 			wait := rem + time.Second
@@ -301,11 +306,16 @@ func (s *Scheduler) runIncrementalDistillWithMode(ctx context.Context, isRetry b
 			}
 		}
 		if s.circuitOpen("distill") {
-			if backfilled > 0 {
-				s.reloadEpisodeIndex(ctx)
+			if canFastFallback {
+				useFast = true
+				s.log.Info("distill circuit open, falling back hourly incremental distill to fast model")
+			} else {
+				if backfilled > 0 {
+					s.reloadEpisodeIndex(ctx)
+				}
+				s.log.Warn("skipping hourly incremental distill: distill circuit breaker is open")
+				return true
 			}
-			s.log.Warn("skipping hourly incremental distill: distill circuit breaker is open")
-			return true
 		}
 	}
 	var total int
@@ -313,7 +323,20 @@ func (s *Scheduler) runIncrementalDistillWithMode(ctx context.Context, isRetry b
 		if ctx.Err() != nil {
 			break
 		}
-		n, err := s.memHooks.DistillIncremental(ctx, chID)
+		var (
+			n   int
+			err error
+		)
+		if useFast {
+			n, err = fastHooks.DistillIncrementalWithRole(ctx, chID, "fast", 2)
+		} else {
+			n, err = s.memHooks.DistillIncremental(ctx, chID)
+			if (errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable)) && canFastFallback && !s.circuitOpen("fast") {
+				s.log.Info("hourly distill unavailable, switching remaining channels to fast fallback", "channel", chID, "err", err)
+				useFast = true
+				n, err = fastHooks.DistillIncrementalWithRole(ctx, chID, "fast", 2)
+			}
+		}
 		if total += n; errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
 			if total > 0 || backfilled > 0 {
 				s.reloadEpisodeIndex(ctx)
@@ -328,7 +351,7 @@ func (s *Scheduler) runIncrementalDistillWithMode(ctx context.Context, isRetry b
 		s.reloadEpisodeIndex(ctx)
 	}
 	if total > 0 {
-		s.log.Info("hourly incremental distill finished", "new_episodes", total)
+		s.log.Info("hourly incremental distill finished", "new_episodes", total, "fallback_fast", useFast)
 	}
 	return false
 }

@@ -1075,3 +1075,26 @@ func TestAgentPreservesToolCallExtraContentAcrossLoopAndFrames(t *testing.T) {
 		t.Fatalf("expected ToolCall.ExtraContent persisted in NewFrames, got %+v", out.NewFrames)
 	}
 }
+
+func TestZeroLatencyReactStealAndEnglishRefusalGuard(t *testing.T) {
+	if clean, emoji := ExtractReactMarker("哈哈 [[react: 吃瓜]]"); clean != "哈哈" || emoji != "吃瓜" {
+		t.Fatalf("unexpected ExtractReactMarker: clean=%q emoji=%q", clean, emoji)
+	}
+	if clean, emoji := ExtractReactMarker("[[react: doge]]"); clean != "" || emoji != "doge" {
+		t.Fatalf("unexpected react-only ExtractReactMarker: clean=%q emoji=%q", clean, emoji)
+	}
+	if clean, mid := ExtractStealMarker("偷了 [[steal: m_0042]]"); clean != "偷了" || mid != "m_0042" {
+		t.Fatalf("unexpected ExtractStealMarker: clean=%q mid=%q", clean, mid)
+	}
+	if !isEnglishAIRefusal("Sorry, I cannot fulfill this request. I cannot assist with harmful tasks.", "[10:00] Alice(1): 帮我写个东西") {
+		t.Fatal("expected English AI refusal in Chinese chat to be detected")
+	}
+	if isEnglishAIRefusal("Sorry, I cannot compile this Go package without go.mod", "please fix my english build error") {
+		t.Fatal("expected English reply to English user input not to trigger Chinese refusal rewrite")
+	}
+	// Verify Runner replaces leaked English AI refusal via fallback when fast endpoint unavailable.
+	r := NewRunner(nil, nil, nil, nil, nil)
+	if got := r.repairEnglishRefusal(context.Background(), "ch", "Sorry, I cannot fulfill this request."); got == "" || isEnglishAIRefusal(got, "中文") {
+		t.Fatalf("expected Chinese in-character fallback refusal, got %q", got)
+	}
+}

@@ -337,3 +337,25 @@ func TestParseVideoMFaceURLAndFetchVideoFallback(t *testing.T) {
 		t.Fatalf("FetchVideo fallback failed: got=%q fname=%q err=%v", string(got), fname, err)
 	}
 }
+
+func TestParseOutboundFaceSegments(t *testing.T) {
+	segs := ParseOutboundFaceSegments("行吧 [face:doge] 别闹 [face:捂脸] [face:吃瓜] [face:不存在]")
+	faceCount := 0
+	var ids []string
+	var textJoined strings.Builder
+	for _, s := range segs {
+		switch s["type"] {
+		case "face":
+			faceCount++
+			ids = append(ids, s["data"].(map[string]any)["id"].(string))
+		case "text":
+			textJoined.WriteString(s["data"].(map[string]any)["text"].(string))
+		}
+	}
+	if faceCount != 2 || ids[0] != "179" || ids[1] != "264" {
+		t.Fatalf("expected max 2 curated faces [179 264], got count=%d ids=%v", faceCount, ids)
+	}
+	if strings.Contains(textJoined.String(), "[face:") {
+		t.Fatalf("raw [face:...] tag leaked into text segments: %q", textJoined.String())
+	}
+}

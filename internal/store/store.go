@@ -59,6 +59,8 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 	}
 	for _, mig := range [...]string{
 		`ALTER TABLE profiles ADD COLUMN style_note TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE profiles ADD COLUMN events_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE profiles ADD COLUMN relation_note TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE schedules ADD COLUMN market_days_only TEXT NOT NULL DEFAULT ''`,
 		`DROP INDEX IF EXISTS idx_messages_dedup`,
 		`ALTER TABLE travel_state ADD COLUMN weather_humidity INTEGER NOT NULL DEFAULT 0`,
@@ -128,7 +130,7 @@ const (
 	segmentSelect    = `SELECT id, channel_id, epoch, scope_hash, pinned_snapshot, summary_text, created_at, last_active_at, closed_at FROM segments`
 	episodeCols      = `id, channel_id, start_seq, end_seq, start_ts, end_ts, topic, summary, participants_json, notable_json, created_at`
 	episodeSelect    = `SELECT ` + episodeCols + ` FROM episodes`
-	profileSelect    = `SELECT channel_id, member_id, facts_json, jokes_json, style_note, updated_at FROM profiles`
+	profileSelect    = `SELECT channel_id, member_id, facts_json, jokes_json, events_json, style_note, relation_note, updated_at FROM profiles`
 	stickerSelect    = `SELECT sticker_id, pack_id, sha256, rel_path, status, ocr_text, intent_text, content_text, intent_f16, content_f16, created_at FROM stickers`
 	scheduleSelect   = `SELECT id, channel_id, creator_id, kind, cron_expr, market_days_only, next_run_at, prompt, enabled, created_at FROM schedules`
 	priceAlertSelect = `SELECT id, channel_id, creator_id, symbol, display_name, market, condition, threshold, cooldown_min, last_triggered_at, prompt, enabled, created_at FROM price_alerts`
@@ -717,8 +719,8 @@ func (s *Store) GetProfile(ctx context.Context, ch model.ChannelID, memberID str
 	return p, err
 }
 func (s *Store) SaveProfile(ctx context.Context, p *model.MemberProfile) error {
-	return s.exec(ctx, `INSERT INTO profiles (channel_id, member_id, facts_json, jokes_json, style_note, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(channel_id, member_id) DO UPDATE SET facts_json = excluded.facts_json, jokes_json = excluded.jokes_json, style_note = excluded.style_note, updated_at = excluded.updated_at`,
-		string(p.ChannelID), p.MemberID, mustJSON(p.Facts), mustJSON(p.Jokes), strings.TrimSpace(p.StyleNote), nowMs())
+	return s.exec(ctx, `INSERT INTO profiles (channel_id, member_id, facts_json, jokes_json, events_json, style_note, relation_note, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel_id, member_id) DO UPDATE SET facts_json = excluded.facts_json, jokes_json = excluded.jokes_json, events_json = excluded.events_json, style_note = excluded.style_note, relation_note = excluded.relation_note, updated_at = excluded.updated_at`,
+		string(p.ChannelID), p.MemberID, mustJSON(p.Facts), mustJSON(p.Jokes), mustJSON(p.RecentEvents), strings.TrimSpace(p.StyleNote), strings.TrimSpace(p.RelationNote), nowMs())
 }
 func (s *Store) ListProfiles(ctx context.Context, ch model.ChannelID, limit int) ([]model.MemberProfile, error) {
 	return selectAll[model.MemberProfile](ctx, s.readDB, profileSelect+` WHERE channel_id = ? ORDER BY updated_at DESC LIMIT ?`, string(ch), defaultLimit(limit, 50))
@@ -892,6 +894,13 @@ func (s *Store) MemberActivityCounts(ctx context.Context, ch model.ChannelID, me
 		return make(map[string]int), nil
 	}
 	return queryMap[string, int](ctx, s.readDB, `SELECT sender_id AS k, COUNT(*) AS v FROM messages WHERE channel_id = ? AND from_bot = 0 AND created_at >= ? AND sender_id IN (?) GROUP BY sender_id`, string(ch), since.UnixMilli(), memberIDs)
+}
+
+func (s *Store) MemberBotInteractionCounts(ctx context.Context, ch model.ChannelID, memberIDs []string, since time.Time) (map[string]int, error) {
+	if len(memberIDs) == 0 {
+		return make(map[string]int), nil
+	}
+	return queryMap[string, int](ctx, s.readDB, `SELECT json_extract(plan_json, '$.trigger_user_id') AS k, COUNT(*) AS v FROM deliveries WHERE channel_id = ? AND status = 'sent' AND created_at >= ? AND json_extract(plan_json, '$.trigger_user_id') IN (?) GROUP BY k`, string(ch), since.UnixMilli(), memberIDs)
 }
 
 // --- Schedules, Price Alerts & Daily Digests ---

@@ -597,3 +597,47 @@ func TestProfileFactAndJokeHygieneFilters(t *testing.T) {
 		t.Fatalf("expected '常驻杭州' and '在杭州' to merge into 1 confirmed fact, got %+v err=%v", prof.Facts, err)
 	}
 }
+
+func TestProfileRecentEventsRelationAndStaleTemporalFilter(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	svc := NewService(st, nil, 4, nil)
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "7788")
+
+	if err := svc.AddProfileEvent(ctx, ch, "u1", "准备下周社招面试", 1, 14); err != nil {
+		t.Fatalf("AddProfileEvent: %v", err)
+	}
+	if err := svc.UpdateProfileRelation(ctx, ch, "u1", "爱互怼损友"); err != nil {
+		t.Fatalf("UpdateProfileRelation: %v", err)
+	}
+	p, _ := st.GetProfile(ctx, ch, "u1")
+	nowMs := time.Now().UnixMilli()
+	p.Facts = []model.ProfileFact{
+		{Text: "常驻杭州", Confidence: 0.85, UpdatedAt: nowMs - 30*24*3600*1000},
+		{Text: "计划11月去川西", Confidence: 0.85, UpdatedAt: nowMs - 30*24*3600*1000},
+	}
+	p.RecentEvents = append(p.RecentEvents, model.ProfileEvent{
+		Text: "已过期行程", CreatedAt: nowMs - 20*24*3600*1000, ExpiresAt: nowMs - 1000,
+	})
+	_ = st.SaveProfile(ctx, p)
+
+	p, _ = st.GetProfile(ctx, ch, "u1")
+	card := FormatMemberCardWithFamiliarity(*p, "Alice", familiarityLabelWithBot(90, 15))
+	if !strings.Contains(card, "熟人常客(常互聊)") || !strings.Contains(card, "关系: 爱互怼损友") || !strings.Contains(card, "准备下周社招面试") || !strings.Contains(card, "常驻杭州") {
+		t.Fatalf("unexpected formatted card: %q", card)
+	}
+	if strings.Contains(card, "计划11月去川西") || strings.Contains(card, "已过期行程") {
+		t.Fatalf("expected stale temporal fact and expired event to be filtered, got %q", card)
+	}
+	if err := svc.RecordMemberDismissal(ctx, ch, "u1"); err != nil {
+		t.Fatalf("RecordMemberDismissal: %v", err)
+	}
+	p, _ = st.GetProfile(ctx, ch, "u1")
+	if !strings.Contains(p.RelationNote, "克制") {
+		t.Fatalf("expected dismissal relation note, got %q", p.RelationNote)
+	}
+}

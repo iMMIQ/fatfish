@@ -169,6 +169,32 @@ func (s *Service) BotClock(now time.Time) (localHour int, sleeping, inTransit, o
 	return p.LocalHour, p.Sleeping, p.InTransit, p.OK
 }
 
+// CurrentCityKeywords returns lock-free lowercase keywords for the current (or destination) city and country.
+func (s *Service) CurrentCityKeywords() []string {
+	st := s.cachedState.Load()
+	if !s.Enabled() || st == nil {
+		return nil
+	}
+	var out []string
+	add := func(v string) {
+		if t := strings.ToLower(strings.TrimSpace(v)); len([]rune(t)) >= 2 {
+			out = append(out, t)
+		}
+	}
+	if city, ok := CityByID(st.CurrentCityID); ok {
+		add(city.NameZH)
+		add(city.Name)
+		add(city.CountryZH)
+	}
+	if st.Status == "in_transit" && st.NextCityID != "" {
+		if nc, ok := CityByID(st.NextCityID); ok {
+			add(nc.NameZH)
+			add(nc.Name)
+		}
+	}
+	return out
+}
+
 // EnsureState loads or initializes the global travel state machine at HomeCity.
 func (s *Service) EnsureState(ctx context.Context, now time.Time) (*model.TravelState, error) {
 	if st, err := s.store.GetTravelState(ctx); err != nil || st != nil {
@@ -603,6 +629,9 @@ func (s *Service) SnapshotForChannel(ctx context.Context, ch model.ChannelID, no
 			fmt.Fprintf(&b, "体征: 刚跨%d个时区，轻微倒时差中\n", absInt(v.jetLagHrs))
 		}
 	}
+	if mood := deriveDailyMoodHint(v, now); mood != "" {
+		fmt.Fprintf(&b, "今日氛围: %s\n", mood)
+	}
 	if entries, err := s.store.ListTravelJournal(ctx, 1); err == nil && len(entries) > 0 && entries[0].Content != "" {
 		noteLine := entries[0].Content
 		if v.stay != nil && v.stay.CarryStatus != "" && v.st.Status == "staying" {
@@ -611,8 +640,38 @@ func (s *Service) SnapshotForChannel(ctx context.Context, ch model.ChannelID, no
 		fmt.Fprintf(&b, "近况: %s\n", util.ClipRunes(noteLine, 72))
 	}
 	b.WriteString(s.channelHint(ctx, ch, hintCityID, false))
-	b.WriteString("（仅作背景音，平时勿主动提及；结合消息时间与时差自算当地时刻；被问近况可顺口带一句或调 travel(action=\"status\")）")
+	b.WriteString("（作自然生活底色：平时不刻意汇报，但群友聊到天气/下雨/作息/吃喝/汇率/当地城市等自然擦边话题时，可顺嘴带半句当下体感；结合消息时间与时差自算当地时刻；被问近况可调 travel(action=\"status\")）")
 	return b.String()
+}
+
+func deriveDailyMoodHint(v *statusView, now time.Time) string {
+	if v == nil || v.st == nil {
+		return ""
+	}
+	if v.st.Status == "in_transit" {
+		if v.st.TransportMode == "train" || v.st.TransportMode == "ferry" {
+			return "在途靠窗看风景听歌，节奏慢悠悠的"
+		}
+		return "航班在途信号时断时续，有点困懒得打长字"
+	}
+	switch {
+	case v.st.RainStreak >= 2:
+		return "连着下雨窝在室内，有点犯懒犯闷"
+	case absInt(v.jetLagHrs) >= 5:
+		return "刚跨大时区轻微倒时差，有点迷糊"
+	case v.stayDay == 1:
+		return "刚落地新城市，新鲜劲还在"
+	case !v.st.DepartAt.IsZero() && v.st.DepartAt.Sub(now) > 0 && v.st.DepartAt.Sub(now) <= 16*time.Hour:
+		return "快收拾行李去下一站了，有点临行懒散感"
+	case v.localNow.Hour() >= 23 || v.localNow.Hour() < 7:
+		return "当地深夜犯困中，说话更简短慵懒"
+	case v.st.WeatherSummary != "" && v.st.WeatherTempC <= 3:
+		return "外面冷得不想动弹，只想窝着摸鱼"
+	case v.st.WeatherTempC >= 33:
+		return "外面热得发晕，只想吹空调摆烂"
+	default:
+		return ""
+	}
 }
 
 // DetailedStatus formats a comprehensive status report for the `travel(action="status")` tool.
@@ -925,10 +984,21 @@ func (s *Service) writeJournal(ctx context.Context, st *model.TravelState, city 
 		stay.CarryStatus = newCarryState
 		st.StayJSON = encodeStayProfile(stay)
 	}
+	if content == "" {
+		var prev string
+		if recent, err := s.store.ListTravelJournal(ctx, 2); err == nil {
+			for _, e := range recent {
+				if e.Content != "" {
+					prev += "\n" + e.Content
+				}
+			}
+		}
+		content = fallbackDiaryLineAvoid(st, city, kind, localNow, prev)
+	}
 	entry := &model.TravelJournalEntry{
 		CityID: city.ID, CityName: city.NameZH, Country: city.CountryZH, Status: st.Status,
 		Weather: st.WeatherSummary, LocalTime: localNow.Format("01-02 15:04"), Kind: kind,
-		Content: cmp.Or(content, fallbackDiaryLine(st, city, kind, localNow)), CreatedAt: now,
+		Content: content, CreatedAt: now,
 	}
 	if err := s.store.AddTravelJournal(ctx, entry); err != nil {
 		return nil, err
@@ -1122,15 +1192,39 @@ func cleanDiaryOutput(raw string) string {
 	return ""
 }
 func fallbackDiaryLine(st *model.TravelState, city model.TravelCity, kind string, localNow time.Time) string {
+	return fallbackDiaryLineAvoid(st, city, kind, localNow, "")
+}
+func fallbackDiaryLineAvoid(st *model.TravelState, city model.TravelCity, kind string, localNow time.Time, avoid string) string {
+	pickPool := func(cands ...string) string {
+		var fresh []string
+		for _, c := range cands {
+			if c != "" && (avoid == "" || !strings.Contains(avoid, c)) {
+				fresh = append(fresh, c)
+			}
+		}
+		if len(fresh) > 0 {
+			return fresh[rand.IntN(len(fresh))]
+		}
+		return cands[rand.IntN(len(cands))]
+	}
 	switch kind {
 	case "arrival":
 		if st.WeatherSummary != "" {
-			return fmt.Sprintf("刚落地%s，外面%s，先找地方把行李扔下喘口气", city.NameZH, st.WeatherSummary)
+			return pickPool(
+				fmt.Sprintf("刚落地%s，外面%s，先找地方把行李扔下喘口气", city.NameZH, st.WeatherSummary),
+				fmt.Sprintf("总算到%s了，%s，折腾一路先瘫一会儿再出门", city.NameZH, st.WeatherSummary),
+			)
 		}
-		return fmt.Sprintf("刚到%s，折腾一路有点晕，先找口热饭吃", city.NameZH)
+		return pickPool(
+			fmt.Sprintf("刚到%s，折腾一路有点晕，先找口热饭吃", city.NameZH),
+			fmt.Sprintf("落地%s，行李先扔屋里，缓过劲再出去晃", city.NameZH),
+		)
 	case "departure":
 		if nc, ok := CityByID(st.NextCityID); ok {
-			return fmt.Sprintf("收拾完行李出发去%s，在候车/登机口边发呆边等", nc.NameZH)
+			return pickPool(
+				fmt.Sprintf("收拾完行李出发去%s，在候车/登机口边发呆边等", nc.NameZH),
+				fmt.Sprintf("准备动身去%s了，临走前又把包塞满了", nc.NameZH),
+			)
 		}
 		return "准备出发去下一站，又在赶路摸鱼中"
 	case "transit":
@@ -1145,11 +1239,24 @@ func fallbackDiaryLine(st *model.TravelState, city model.TravelCity, kind string
 		return fmt.Sprintf("%s这天气有点离谱（%s），直接窝室内摆烂了", city.NameZH, st.WeatherSummary)
 	}
 	if h := localNow.Hour(); h < 11 {
-		return fmt.Sprintf("在%s刚起，街边买杯喝的慢悠悠晃荡", city.NameZH)
+		return pickPool(
+			fmt.Sprintf("在%s刚起，街边买杯喝的慢悠悠晃荡", city.NameZH),
+			fmt.Sprintf("%s大早上的还有点犯懒，磨蹭着出门找口早饭", city.NameZH),
+			fmt.Sprintf("在%s睡到自然醒，推开窗看看天色决定今天瞎逛哪", city.NameZH),
+		)
 	} else if h >= 20 {
-		return fmt.Sprintf("%s天黑了，溜达完准备回去躺平刷手机", city.NameZH)
+		return pickPool(
+			fmt.Sprintf("%s天黑了，溜达完准备回去躺平刷手机", city.NameZH),
+			fmt.Sprintf("在%s逛完一圈脚有点酸，晚风一吹回屋歇着了", city.NameZH),
+			fmt.Sprintf("%s晚上巷子里静下来了，吃完夜宵打算早点瘫着", city.NameZH),
+		)
 	}
-	return fmt.Sprintf("在%s随便逛了逛，%s，顺手摸会儿鱼", city.NameZH, emptyOr(city.Vibe, "街上挺热闹"))
+	return pickPool(
+		fmt.Sprintf("在%s随便逛了逛，%s，顺手摸会儿鱼", city.NameZH, emptyOr(city.Vibe, "街上挺热闹")),
+		fmt.Sprintf("%s下午懒洋洋的，找个小店坐着发了半天呆", city.NameZH),
+		fmt.Sprintf("在%s沿着小巷瞎溜达，没按路线走反而撞见挺有意思的角落", city.NameZH),
+		fmt.Sprintf("%s这会儿街上人来人往的，买杯喝的边走边看热闹", city.NameZH),
+	)
 }
 func formatHoursMins(mins int) string {
 	if m := mins % 60; m > 0 {

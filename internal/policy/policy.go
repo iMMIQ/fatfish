@@ -34,14 +34,19 @@ type PolicyEnv struct {
 	BotSleeping    bool    `expr:"bot_sleeping"`
 	BotInTransit   bool    `expr:"bot_in_transit"`
 	BotInFlight    bool    `expr:"bot_in_flight"`
-	BurstUsers     int     `expr:"burst_users"`
-	NewMsgs        int     `expr:"new_msgs"`
-	WaitSec        float64 `expr:"wait_sec"`
-	Proactive      bool    `expr:"proactive"`
-	HasLink        bool    `expr:"has_link"`
-	TextLen        int     `expr:"text_len"`
-	ImageKB        int     `expr:"image_kb"`
-	Rand           float64 `expr:"rand"`
+	BurstUsers        int     `expr:"burst_users"`
+	NewMsgs           int     `expr:"new_msgs"`
+	WaitSec           float64 `expr:"wait_sec"`
+	Proactive         bool    `expr:"proactive"`
+	HasLink           bool    `expr:"has_link"`
+	HasImage          bool    `expr:"has_image"`
+	HitLore           bool    `expr:"hit_lore"`
+	HitTravelCity     bool    `expr:"hit_travel_city"`
+	RecentBotReplySec float64 `expr:"recent_bot_reply_sec"`
+	BystanderFollowup bool    `expr:"bystander_followup"`
+	TextLen           int     `expr:"text_len"`
+	ImageKB           int     `expr:"image_kb"`
+	Rand              float64 `expr:"rand"`
 }
 
 // CompiledRules holds precompiled expr programs for one policy scope.

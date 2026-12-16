@@ -147,12 +147,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
 );
 
 CREATE TABLE IF NOT EXISTS profiles (
-    channel_id TEXT NOT NULL,
-    member_id  TEXT NOT NULL,
-    facts_json TEXT NOT NULL,
-    jokes_json TEXT NOT NULL,
-    style_note TEXT NOT NULL DEFAULT '',
-    updated_at INTEGER NOT NULL,
+    channel_id    TEXT NOT NULL,
+    member_id     TEXT NOT NULL,
+    facts_json    TEXT NOT NULL,
+    jokes_json    TEXT NOT NULL,
+    events_json   TEXT NOT NULL DEFAULT '[]',
+    style_note    TEXT NOT NULL DEFAULT '',
+    relation_note TEXT NOT NULL DEFAULT '',
+    updated_at    INTEGER NOT NULL,
     PRIMARY KEY (channel_id, member_id)
 );
 

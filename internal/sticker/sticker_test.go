@@ -134,3 +134,23 @@ func TestHasSolidLexicalStickerMatchDegradedGuard(t *testing.T) {
 		t.Fatal("expected genuine multi-bigram overlap to match working sticker in degraded mode")
 	}
 }
+
+func TestMoodClusterAntiRepeatDecay(t *testing.T) {
+	idx := vec.NewFlatF16Index(4, 0)
+	idx.Upsert("recent_eye_roll", []float32{1, 0, 0, 0})
+	idx.Upsert("cand_same_mood", []float32{0.98, 0.2, 0, 0})
+	idx.Upsert("cand_happy", []float32{0, 1, 0, 0})
+	vecs := idx.LookupF16Batch([]string{"recent_eye_roll", "cand_same_mood", "cand_happy"})
+
+	cands := []SearchHit{
+		{Sticker: model.Sticker{StickerID: "cand_same_mood"}, FinalScore: 1.0, DecayFactor: 1.0},
+		{Sticker: model.Sticker{StickerID: "cand_happy"}, FinalScore: 1.0, DecayFactor: 1.0},
+	}
+	applyRecentMoodClusterDecay(cands, []string{"recent_eye_roll"}, vecs)
+	if cands[0].FinalScore >= 0.85 {
+		t.Fatalf("expected same-mood cluster candidate to be decayed, got score=%.3f", cands[0].FinalScore)
+	}
+	if cands[1].FinalScore != 1.0 {
+		t.Fatalf("expected distinct-mood candidate untouched, got score=%.3f", cands[1].FinalScore)
+	}
+}

@@ -262,6 +262,8 @@ type TurnPlan struct {
 	ForwardNodes   []string      `json:"forward_nodes,omitempty"`
 	DirectMedia    []DirectMedia `json:"direct_media,omitempty"`
 	StickerIntent  string        `json:"sticker_intent,omitempty"`
+	ReactEmoji     string        `json:"react_emoji,omitempty"`
+	StealMediaID   string        `json:"steal_media_id,omitempty"`
 	ReplyToMsgID   string        `json:"reply_to_msg_id,omitempty"`
 	MentionUserID  string        `json:"mention_user_id,omitempty"`
 	PokeAfterReply bool          `json:"poke_after_reply,omitempty"`
@@ -354,14 +356,24 @@ type ProfileJoke struct {
 	UpdatedAt int64  `json:"updated_at"`
 }
 
-// MemberProfile holds channel-scoped L2 facts, jokes, and interaction style for one member.
+// ProfileEvent stores a short-TTL recent status/plan (e.g. trip, interview) that auto-expires.
+type ProfileEvent struct {
+	Text      string `json:"text"`
+	EpisodeID int64  `json:"episode_id,omitempty"`
+	CreatedAt int64  `json:"created_at"`
+	ExpiresAt int64  `json:"expires_at"`
+}
+
+// MemberProfile holds channel-scoped L2 facts, jokes, recent events, style, and bot-relation note.
 type MemberProfile struct {
-	ChannelID ChannelID     `json:"channel_id"`
-	MemberID  string        `json:"member_id"`
-	Facts     []ProfileFact `json:"facts" db:"facts_json"`
-	Jokes     []ProfileJoke `json:"jokes" db:"jokes_json"`
-	StyleNote string        `json:"style_note,omitempty"`
-	UpdatedAt time.Time     `json:"updated_at"`
+	ChannelID    ChannelID      `json:"channel_id"`
+	MemberID     string         `json:"member_id"`
+	Facts        []ProfileFact  `json:"facts" db:"facts_json"`
+	Jokes        []ProfileJoke  `json:"jokes" db:"jokes_json"`
+	RecentEvents []ProfileEvent `json:"recent_events" db:"events_json"`
+	StyleNote    string         `json:"style_note,omitempty"`
+	RelationNote string         `json:"relation_note,omitempty" db:"relation_note"`
+	UpdatedAt    time.Time      `json:"updated_at"`
 }
 
 // LoreEntry represents channel-specific slang, memes, or recurring references.

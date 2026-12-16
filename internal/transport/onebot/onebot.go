@@ -606,10 +606,17 @@ func (c *Client) sendSegments(ctx context.Context, ch model.ChannelID, replyTo s
 	return c.callChannelMsgID(ctx, ch, "send_group_msg", "send_private_msg", map[string]any{"message": segs}, timeout)
 }
 func (c *Client) SendText(ctx context.Context, ch model.ChannelID, text string, opts transport.SendOptions) (string, error) {
+	segs := ParseOutboundFaceSegments(text)
 	if opts.MentionUserID != "" && ch.IsGroup() {
-		return c.sendSegments(ctx, ch, opts.ReplyToMsgID, 0, seg("at", map[string]any{"qq": opts.MentionUserID}), seg("text", map[string]any{"text": " " + text}))
+		if len(segs) > 0 && segs[0]["type"] == "text" {
+			data := segs[0]["data"].(map[string]any)
+			data["text"] = " " + data["text"].(string)
+			segs = append([]map[string]any{seg("at", map[string]any{"qq": opts.MentionUserID})}, segs...)
+		} else {
+			segs = append([]map[string]any{seg("at", map[string]any{"qq": opts.MentionUserID}), seg("text", map[string]any{"text": " "})}, segs...)
+		}
 	}
-	return c.sendSegments(ctx, ch, opts.ReplyToMsgID, 0, seg("text", map[string]any{"text": text}))
+	return c.sendSegments(ctx, ch, opts.ReplyToMsgID, 0, segs...)
 }
 func (c *Client) SendImage(ctx context.Context, ch model.ChannelID, imgBytes []byte, _ string, opts transport.SendOptions) (string, error) {
 	return c.sendSegments(ctx, ch, opts.ReplyToMsgID, time.Duration(max(c.cfg.APITimeoutSec, 45))*time.Second, base64Seg("image", imgBytes))

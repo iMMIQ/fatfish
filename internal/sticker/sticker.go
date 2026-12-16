@@ -214,15 +214,17 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 	}
 	applyRecentDecay(cands, recent, 0.85, 8.0)
 	applyRecentDecay(cands, globalRecent, 0.45, 5.0)
-	slices.SortFunc(cands, func(a, b SearchHit) int {
-		return cmp.Or(cmp.Compare(b.FinalScore, a.FinalScore), cmp.Compare(a.Sticker.StickerID, b.Sticker.StickerID))
-	})
-	mmrIn, candIDs, candByID := make([]vec.Hit, len(cands)), make([]string, len(cands)), make(map[string]SearchHit, len(cands))
+	candIDs := make([]string, len(cands))
 	for i, c := range cands {
-		mmrIn[i], candIDs[i], candByID[c.Sticker.StickerID] = vec.Hit{ID: c.Sticker.StickerID, Score: float32(c.FinalScore)}, c.Sticker.StickerID, c
+		candIDs[i] = c.Sticker.StickerID
+	}
+	recentMoodIDs := recentDistinctIDs(recent, 4)
+	lookupIDs := candIDs
+	if !opts.ExplicitLookup && len(recentMoodIDs) > 0 {
+		lookupIDs = append(slices.Clone(candIDs), recentMoodIDs...)
 	}
 	e.mu.RLock()
-	vecs := e.idxs[0].LookupF16Batch(candIDs)
+	vecs := e.idxs[0].LookupF16Batch(lookupIDs)
 	if len(vecs) < len(candIDs) {
 		if extra := e.idxs[1].LookupF16Batch(slices.DeleteFunc(slices.Clone(candIDs), func(id string) bool { return vecs[id] != nil })); vecs == nil {
 			vecs = extra
@@ -231,12 +233,63 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 		}
 	}
 	e.mu.RUnlock()
+	if !opts.ExplicitLookup && len(recentMoodIDs) > 0 && len(vecs) > 0 {
+		applyRecentMoodClusterDecay(cands, recentMoodIDs, vecs)
+	}
+	slices.SortFunc(cands, func(a, b SearchHit) int {
+		return cmp.Or(cmp.Compare(b.FinalScore, a.FinalScore), cmp.Compare(a.Sticker.StickerID, b.Sticker.StickerID))
+	})
+	mmrIn, candByID := make([]vec.Hit, len(cands)), make(map[string]SearchHit, len(cands))
+	for i, c := range cands {
+		mmrIn[i], candByID[c.Sticker.StickerID] = vec.Hit{ID: c.Sticker.StickerID, Score: float32(c.FinalScore)}, c
+	}
 	diverse := vec.MMRRerankF16(mmrIn, vecs, float32(cfg.MMRLambda), opts.TopK)
 	out := make([]SearchHit, len(diverse))
 	for i, d := range diverse {
 		out[i] = candByID[d.ID]
 	}
 	return out, nil
+}
+func recentDistinctIDs(recent []string, maxN int) []string {
+	if len(recent) == 0 || maxN <= 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(recent), maxN))
+	for _, id := range recent {
+		if id != "" && !slices.Contains(out, id) {
+			if out = append(out, id); len(out) >= maxN {
+				break
+			}
+		}
+	}
+	return out
+}
+func applyRecentMoodClusterDecay(cands []SearchHit, recentIDs []string, vecs map[string][]uint16) {
+	const simThresh, maxStrength, tau = 0.70, 0.38, 2.5
+	for i := range cands {
+		cv := vecs[cands[i].Sticker.StickerID]
+		if len(cv) == 0 {
+			continue
+		}
+		var maxPen float64
+		for pos, rid := range recentIDs {
+			if rid == cands[i].Sticker.StickerID {
+				continue
+			}
+			if rv := vecs[rid]; len(rv) == len(cv) {
+				if sim := float64(vec.DotF16(cv, rv)); sim > simThresh {
+					excess := min((sim-simThresh)/(1.0-simThresh), 1.0)
+					if pen := maxStrength * excess * math.Exp(-float64(pos)/tau); pen > maxPen {
+						maxPen = pen
+					}
+				}
+			}
+		}
+		if maxPen > 0 {
+			d := 1.0 - maxPen
+			cands[i].DecayFactor, cands[i].FinalScore = cands[i].DecayFactor*d, cands[i].FinalScore*d
+		}
+	}
 }
 func applyRecentDecay(cands []SearchHit, recent []string, strength, tau float64) {
 	firstPos := make(map[string]int, len(recent))

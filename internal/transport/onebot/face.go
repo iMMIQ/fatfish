@@ -1,6 +1,9 @@
 package onebot
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // qqFaceNames maps common QQ native face IDs to concise Chinese descriptions
 // so the model perceives sarcasm, amusement, sweat-drop, doge, melon-eating, etc.
@@ -19,6 +22,17 @@ var qqFaceNames = map[string]string{
 	"343": "我方了", "344": "大怨种", "346": "你真棒棒", "349": "坚强", "350": "贴贴", "351": "敲敲", "352": "咦", "353": "拜托", "355": "耶", "356": "666", "357": "裂开", "424": "续火",
 }
 
+// outboundFaceIDs maps curated natural QQ native face aliases to OneBot face IDs.
+var outboundFaceIDs = map[string]string{
+	"doge": "179", "狗头": "179", "捂脸": "264", "流汗": "27", "冷汗": "96", "擦汗": "97", "汗": "278",
+	"吃瓜": "271", "笑哭": "182", "斜眼笑": "178", "偷笑": "20", "坏笑": "101", "暗中观察": "269", "思考": "269",
+	"托腮": "212", "无奈": "174", "无语": "174", "白眼": "22", "裂开": "357", "赞": "76", "比心": "319",
+	"委屈": "106", "困": "25", "疑问": "32", "敲打": "38", "摸鱼": "285", "敲开心": "290", "加油": "315",
+	"贴贴": "350", "害羞": "6", "得意": "4", "撇嘴": "1", "惊讶": "0", "可怜": "111", "狂笑": "283", "666": "356",
+}
+
+var outboundFaceTagRe = regexp.MustCompile(`(?i)\[\s*face\s*[:：]\s*([^\]\n]{1,16}?)\s*\]`)
+
 // formatQQFace renders a OneBot face segment into a concise Chinese tag like "[表情:doge]".
 func formatQQFace(id, faceText string) string {
 	if ft := strings.TrimPrefix(strings.TrimSpace(faceText), "/"); ft != "" {
@@ -31,4 +45,47 @@ func formatQQFace(id, faceText string) string {
 		return "[表情:" + name + "]"
 	}
 	return "[表情#" + id + "]"
+}
+
+// LookupOutboundFaceID resolves a curated face alias to its OneBot face ID.
+func LookupOutboundFaceID(name string) string {
+	return outboundFaceIDs[strings.ToLower(strings.TrimSpace(name))]
+}
+
+// ParseOutboundFaceSegments splits inline [face:xxx] tags into OneBot text + face segments
+// (capped at 2 faces per bubble; unknown tags are stripped cleanly so raw brackets never leak).
+func ParseOutboundFaceSegments(text string) []map[string]any {
+	matches := outboundFaceTagRe.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return []map[string]any{seg("text", map[string]any{"text": text})}
+	}
+	const maxFaces = 2
+	var segs []map[string]any
+	appendText := func(s string) {
+		if s == "" {
+			return
+		}
+		if n := len(segs); n > 0 && segs[n-1]["type"] == "text" {
+			data := segs[n-1]["data"].(map[string]any)
+			data["text"] = data["text"].(string) + s
+			return
+		}
+		segs = append(segs, seg("text", map[string]any{"text": s}))
+	}
+	last, faces := 0, 0
+	for _, m := range matches {
+		appendText(text[last:m[0]])
+		if faces < maxFaces {
+			if id := LookupOutboundFaceID(text[m[2]:m[3]]); id != "" {
+				segs = append(segs, seg("face", map[string]any{"id": id}))
+				faces++
+			}
+		}
+		last = m[1]
+	}
+	appendText(text[last:])
+	if len(segs) == 0 {
+		return []map[string]any{seg("text", map[string]any{"text": strings.TrimSpace(outboundFaceTagRe.ReplaceAllString(text, ""))})}
+	}
+	return segs
 }

@@ -684,3 +684,27 @@ func TestStayArcKBFXCarryStateErrandsJetLagAndVisuals(t *testing.T) {
 		t.Fatalf("decode rail ticket PNG: %v", err)
 	}
 }
+
+func TestDailyMoodHintKeywordsAndDedupFallback(t *testing.T) {
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	v := &statusView{
+		st:       &model.TravelState{Status: "staying", RainStreak: 3, WeatherSummary: "中雨 10°C", WeatherTempC: 10},
+		localNow: now,
+		stayDay:  2,
+	}
+	if mood := deriveDailyMoodHint(v, now); !strings.Contains(mood, "下雨") {
+		t.Fatalf("expected rain mood hint, got %q", mood)
+	}
+	city, _ := CityByID("tokyo")
+	first := fallbackDiaryLineAvoid(v.st, city, "diary", now, "")
+	second := fallbackDiaryLineAvoid(v.st, city, "diary", now, first)
+	if second == "" || second == first {
+		t.Fatalf("expected deduped fallback diary line distinct from %q, got %q", first, second)
+	}
+	svc := NewService(nil, nil, config.TravelConfig{Enabled: true}, time.UTC, "", "", nil, nil)
+	svc.setCachedState(&model.TravelState{Status: "staying", CurrentCityID: "tokyo"})
+	kws := svc.CurrentCityKeywords()
+	if !strings.Contains(strings.Join(kws, ","), "东京") || !strings.Contains(strings.Join(kws, ","), "tokyo") {
+		t.Fatalf("unexpected current city keywords: %v", kws)
+	}
+}

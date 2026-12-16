@@ -304,11 +304,13 @@ type Room struct {
 	pokeStreak, turnSuperseded, threadTurns                           int
 	debounceArmed, turnActive                                         bool
 	turnTriggerKind, turnTriggerSender, threadUserID                  string
+	turnTriggerMsg                                                    model.Message
 	plusOnePhrase, lastHumanShortPhrase                               string
 	threadAdvisoryDomain                                              AdvisoryDomain
 	percLocalSeq, lastSegID                                           int64
 	recentLinks, botCommandPhrases, lastReactByUser, recentBotPhrases, recentPlusOnePhrases ttlSet
-	recentReactEmojis, recentTailEmojis                               []string
+	recentReactEmojis, recentTailEmojis, loreTerms                    []string
+	loreLoadedAt                                                      time.Time
 	seenInSegment                                                     map[string]bool
 	memberCache                                                       map[string]memberCacheItem
 	inflightPerc                                                      map[int64]*inflightPerception
@@ -367,6 +369,7 @@ type triggerState struct {
 	extraTriggers                          []model.Message
 	kind                                   string
 	proactive, reactAllowed, soloMonologue bool
+	botSleeping, botInFlight, isLateNight  bool
 	recentReactEmojis                      []string
 	advisoryDomain                         AdvisoryDomain
 	enqueuedAt                             time.Time
@@ -1160,6 +1163,10 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		if until := now.Add(12 * time.Minute); until.After(r.proactiveBackoffUntil) {
 			r.proactiveBackoffUntil = until
 		}
+		if r.mgr.Memory != nil && isHumanID(msg.SenderID) {
+			uid := msg.SenderID
+			r.goTimeout(3*time.Second, func(c context.Context) { _ = r.mgr.Memory.RecordMemberDismissal(c, r.ch, uid) })
+		}
 	}
 
 	plusOneBreakTriggered, backoffActive := false, !r.proactiveBackoffUntil.IsZero() && now.Before(r.proactiveBackoffUntil)
@@ -1174,7 +1181,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	}
 
 	hour := now.In(cfg.Location()).Hour()
-	isNight, botLocalHour, botSleeping, botInTransit, botInFlight := isNightHour(hour), hour, false, false, false
+	isNight, isLateNight, botLocalHour, botSleeping, botInTransit, botInFlight := isNightHour(hour), hour >= 1 && hour < 6, hour, false, false, false
 	if r.mgr.Travel != nil {
 		if p := r.mgr.Travel.BotPresence(now); p.OK {
 			botLocalHour, botSleeping, botInTransit, botInFlight = p.LocalHour, p.Sleeping, p.InTransit, p.InFlight
@@ -1187,13 +1194,24 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	sameActiveThread := r.threadUserID == msg.SenderID && !mentionedOther && !repliedToOther && sinceRecent(r.threadLastAt, now, intSec(threadWindowSec))
 	inThread := !mentionOnly && !dismissedBot && !isPokeOnly && sameActiveThread && r.threadTurns < threadMax && !sinceRecent(r.threadLastAt, now, secDur(pol.ThreadMinIntervalSec))
 	cooldownOK := !backoffActive && !sinceRecent(r.lastProactive, now, intSec(r.mgr.Policy.ProactiveCooldownSec(r.ch)))
+	hasImage := hasPartKind(msg.Parts, model.PartImage)
+	hitLore := isGroup && !mentionOnly && !dismissedBot && r.matchChannelLore(ctx, textOnly, now)
+	hitTravelCity := isGroup && !mentionOnly && !dismissedBot && r.mgr.Travel != nil && matchAnyKeyword(textOnly, r.mgr.Travel.CurrentCityKeywords())
+	recentBotSec := 99999.0
+	if !r.lastBotReplyAt.IsZero() {
+		recentBotSec = now.Sub(r.lastBotReplyAt).Seconds()
+	}
+	bystanderFollowup := isGroup && !mentionOnly && !dismissedBot && !isPokeOnly && !sameActiveThread &&
+		!mentionedOther && !repliedToOther && !msg.MentionedBot && !msg.RepliedToBot &&
+		recentBotSec >= 2.0 && recentBotSec <= 35.0 && len([]rune(plain)) >= 2 && len([]rune(plain)) <= 45 && !isDismissalPhrase(plain)
 
 	env := policy.PolicyEnv{
 		IsGroup: isGroup, FromBot: msg.FromBot, IsAdmin: cfg.IsAdmin(msg.SenderID),
 		Mentioned: msg.MentionedBot, MentionedOther: mentionedOther, RepliedToBot: msg.RepliedToBot, RepliedToOther: repliedToOther,
 		Poked: pokedForPolicy, HitNickname: hitNickname && !dismissedBot, InThread: inThread, ThreadTurns: r.threadTurns,
 		CooldownOK: cooldownOK, IsNight: isNight, Hour: hour, BotLocalHour: botLocalHour, BotSleeping: botSleeping, BotInTransit: botInTransit, BotInFlight: botInFlight,
-		BurstUsers: len(burstSeen), HasLink: hasLinkCandidate, TextLen: len([]rune(plain)), Rand: rand.Float64(),
+		BurstUsers: len(burstSeen), HasLink: hasLinkCandidate, HasImage: hasImage, HitLore: hitLore, HitTravelCity: hitTravelCity,
+		RecentBotReplySec: recentBotSec, BystanderFollowup: bystanderFollowup, TextLen: len([]rune(plain)), Rand: rand.Float64(),
 	}
 
 	var shouldReply, pokeBystanderTriggered bool
@@ -1218,13 +1236,19 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	r.pushPending(cloneMessage(*msg))
 	r.maybeLaunchPerception(msg, cfg, hasLinkCandidate, shouldReply || r.pendingTrigger != nil, linkProactiveCandidate, msgCntAtIngress)
 	if !shouldReply {
-		if r.pendingTrigger != nil && r.pendingTrigger.msg.SenderID == msg.SenderID {
-			return secDur(pol.InputDebounceSec), true
+		if !mentionedOther && !repliedToOther && !dismissedBot {
+			if r.pendingTrigger != nil && r.pendingTrigger.msg.SenderID == msg.SenderID {
+				r.pendingTrigger.extraTriggers = appendCapped(r.pendingTrigger.extraTriggers, 3, cloneMessage(*msg))
+				return secDur(posOr(pol.InputDebounceSec, 0.8)), true
+			}
+			if wait, merged := r.tryMergeSameSenderBurst(msg, pol, botSleeping, botInFlight, isLateNight, now); merged {
+				return wait, true
+			}
 		}
 		return 0, false
 	}
 
-	trigKind, proactive := classifyTrigger(isGroup, msg, plusOneBreakTriggered, pokedForPolicy, pokeBystanderTriggered, inThread, env.HitNickname)
+	trigKind, proactive := classifyTrigger(isGroup, msg, plusOneBreakTriggered, pokedForPolicy, pokeBystanderTriggered, inThread, env.HitNickname, bystanderFollowup)
 	if (proactive || trigKind == "nickname") && (!cooldownOK || (r.pendingTrigger != nil && !r.pendingTrigger.proactive && r.pendingTrigger.kind != "nickname")) {
 		return 0, false
 	}
@@ -1246,7 +1270,8 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	}
 	r.pendingTrigger = &triggerState{
 		msg: cloneMessage(*msg), extraTriggers: extraTriggers, kind: trigKind, proactive: proactive,
-		soloMonologue: soloMonologue, advisoryDomain: activeAdvDomain, enqueuedAt: time.Now(), enqMsgCnt: r.msgCount.Load(),
+		soloMonologue: soloMonologue, botSleeping: botSleeping, botInFlight: botInFlight, isLateNight: isLateNight,
+		advisoryDomain: activeAdvDomain, enqueuedAt: time.Now(), enqMsgCnt: r.msgCount.Load(),
 	}
 	r.maybeSupersedeInFlightTurn(msg.SenderID, trigKind, now)
 	switch {
@@ -1388,7 +1413,7 @@ func (r *Room) handlePokePolicy(msg *model.Message, cfg *config.Config, isPokeOn
 	return pokedForPolicy, pokeBystander
 }
 
-func classifyTrigger(isGroup bool, msg *model.Message, plusOneBreak, poked, pokeBystander, inThread, hitNickname bool) (string, bool) {
+func classifyTrigger(isGroup bool, msg *model.Message, plusOneBreak, poked, pokeBystander, inThread, hitNickname, bystanderFollowup bool) (string, bool) {
 	type cond struct {
 		ok   bool
 		kind string
@@ -1397,7 +1422,7 @@ func classifyTrigger(isGroup bool, msg *model.Message, plusOneBreak, poked, poke
 	for _, c := range [...]cond{
 		{!isGroup, "dm", false}, {plusOneBreak, "plus_one_break", false}, {msg.MentionedBot, "mention", false},
 		{msg.RepliedToBot, "reply", false}, {poked, "poke", false}, {pokeBystander, "poke_bystander", true},
-		{inThread, "thread", false}, {hitNickname, "nickname", false},
+		{inThread, "thread", false}, {hitNickname, "nickname", false}, {bystanderFollowup, "bystander", true},
 	} {
 		if c.ok {
 			return c.kind, c.pro
@@ -2026,13 +2051,19 @@ func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.C
 		r.recentPlusOnePhrases.set(norm, now, 64, 3*time.Hour)
 		r.pushPending(cloneMessage(*msg))
 		if r.mgr.Transport != nil && r.outboundRemaining(now, cfg.Policy.MaxMsgsPerMin) >= 2 {
-			expEpoch, botName := r.epoch.Load(), r.botDisplayName(cfg)
-			r.pushPending(model.Message{ChannelID: r.ch, SenderID: r.mgr.Transport.SelfID(), SenderName: botName, FromBot: true, Parts: []model.Part{{Kind: model.PartText, Text: txt}}, CreatedAt: now})
+			expEpoch, botName, msgCntAtTrig := r.epoch.Load(), r.botDisplayName(cfg), r.msgCount.Load()
+			delay := secDur(1.2 + rand.Float64()*2.0)
 			r.mgr.wg.Go(func() {
-				if r.stillValid(expEpoch) {
-					if pid, err := r.sendText(r.mgr.shutdownCtx, cfg, 5*time.Second, txt, transport.SendOptions{}); err == nil {
-						r.recordBotMessage(r.mgr.shutdownCtx, pid, botName, model.Part{Kind: model.PartText, Text: txt})
-					}
+				if !sleepOrCtx(r.mgr.shutdownCtx, delay) || !r.stillValid(expEpoch) || r.msgCount.Load() > msgCntAtTrig+1 {
+					return
+				}
+				if pid, err := r.sendText(r.mgr.shutdownCtx, cfg, 5*time.Second, txt, transport.SendOptions{}); err == nil {
+					bm := r.recordBotMessage(r.mgr.shutdownCtx, pid, botName, model.Part{Kind: model.PartText, Text: txt})
+					r.post(func() {
+						if expEpoch == r.epoch.Load() {
+							r.pushPending(bm)
+						}
+					})
 				}
 			})
 		}
@@ -2071,15 +2102,15 @@ func (r *Room) startTurn(trig triggerState) {
 	seenCopy, tailEmojisCopy, lastSegID := maps.Clone(r.seenInSegment), slices.Clone(r.recentTailEmojis), r.lastSegID
 
 	trig.reactAllowed = !(trig.kind == "link" && strings.TrimSpace(cfg.LinkParser.ReactionEmojiID) != "") &&
-		!(cfg.Policy.ProactiveCooldownSec > 0 && sinceRecent(r.lastProactiveReact, now, intSec(max(cfg.Policy.ProactiveCooldownSec*15, 1200)))) &&
-		!(trig.msg.SenderID != "" && r.lastReactByUser.has(trig.msg.SenderID, now, 45*time.Minute))
+		!(cfg.Policy.ProactiveCooldownSec > 0 && sinceRecent(r.lastProactiveReact, now, intSec(max(cfg.Policy.ProactiveCooldownSec*5, 300)))) &&
+		!(trig.msg.SenderID != "" && r.lastReactByUser.has(trig.msg.SenderID, now, 15*time.Minute))
 	trig.recentReactEmojis = slices.Clone(r.recentReactEmojis)
 
 	turnCtx, cancel := context.WithCancel(r.mgr.shutdownCtx)
 	r.turnActive = true
 	r.turnBusy.Store(true)
 	r.turnPhase.Store(turnPhaseGenerating)
-	r.turnCancel, r.turnTriggerKind, r.turnTriggerSender, r.turnEnqueuedAt = cancel, trig.kind, trig.msg.SenderID, trig.enqueuedAt
+	r.turnCancel, r.turnTriggerKind, r.turnTriggerSender, r.turnTriggerMsg, r.turnEnqueuedAt = cancel, trig.kind, trig.msg.SenderID, cloneMessage(trig.msg), trig.enqueuedAt
 	if trig.kind == "poke" {
 		r.lastPokeReply = now
 	}
@@ -2089,7 +2120,7 @@ func (r *Room) startTurn(trig triggerState) {
 		r.post(func() {
 			r.turnActive = false
 			r.turnBusy.Store(false)
-			r.turnCancel, r.turnTriggerKind, r.turnTriggerSender, r.turnEnqueuedAt = nil, "", "", time.Time{}
+			r.turnCancel, r.turnTriggerKind, r.turnTriggerSender, r.turnTriggerMsg, r.turnEnqueuedAt = nil, "", "", model.Message{}, time.Time{}
 			if out.committed {
 				r.turnSuperseded = 0
 			}
@@ -2109,13 +2140,15 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 			r.lastLinkProactive = now
 		case out.committed && out.trig.kind == "poke":
 			r.lastPokeReply = now
-		case out.proactiveActed || out.trig.proactive || out.trig.kind == "nickname":
+		case out.trig.proactive || out.trig.kind == "nickname":
 			r.lastProactive = now
 		}
 	}
-	if out.proactiveActed && out.proactiveReactEmoji != "" {
-		r.lastProactiveReact = now
-		r.lastReactByUser.set(out.trig.msg.SenderID, now, 64, 2*time.Hour)
+	if out.proactiveReactEmoji != "" {
+		if out.proactiveActed {
+			r.lastProactiveReact = now
+			r.lastReactByUser.set(out.trig.msg.SenderID, now, 64, 2*time.Hour)
+		}
 		r.recentReactEmojis = appendCapped(r.recentReactEmojis, 3, out.proactiveReactEmoji)
 		r.noteReaction(out.proactiveReactTarget, "消息", out.proactiveReactEmoji, now)
 	}
@@ -2271,7 +2304,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 
 	turnIn := agent.TurnInput{
 		ChannelID: r.ch, Epoch: startEpoch, Segment: seg, PersonaText: cfg.PersonaText,
-		UserPayload: userPayload,
+		UserPayload: userPayload, EphemeralHint: buildPresenceEphemeralHint(trig, advisoryMode),
 		SenderID: trig.msg.SenderID, SenderName: trig.msg.SenderName, IsAdmin: cfg.IsAdmin(trig.msg.SenderID),
 		TriggerMsgID: trig.msg.PlatformMsgID, TriggerKind: trig.kind, AdvisoryMode: advisoryMode,
 	}
@@ -2295,7 +2328,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		return outcome
 	}
 
-	if out.Skipped && out.Text == "" && len(out.DirectMedia) == 0 && out.StickerIntent == "" {
+	if out.Skipped && out.Text == "" && len(out.DirectMedia) == 0 && out.StickerIntent == "" && out.ReactEmoji == "" && out.StealMediaID == "" {
 		if (trig.kind == "mention" || trig.kind == "dm") && !trig.soloMonologue && !allowGracefulSkipOnExplicit(trig.msg) {
 			r.mgr.Logger.Warn("overrode unexpected skip on explicit trigger", "channel", r.ch, "trigger", trig.kind, "seg_id", seg.ID)
 			out.Skipped = false
@@ -2324,16 +2357,17 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 
 	cleanOutText := SanitizeReplyMarkdown(out.Text)
+	reactEmoji := normalizeQQEmojiID(out.ReactEmoji)
 	if !advisoryMode && cleanOutText != "" {
 		cleanOutText = stripRepeatedTailEmoji(cleanOutText, recentTailEmojis)
 	}
 	outcome.tailEmoji = extractTrailingEmoji(cleanOutText)
 	if cleanOutText != out.Text && len(out.NewFrames) > 0 && out.NewFrames[len(out.NewFrames)-1].Role == "assistant" {
-		if repl := cmp.Or(cleanOutText, pick(out.StickerIntent != "", "[[sticker: "+out.StickerIntent+"]]", "")); repl != "" {
+		if repl := cmp.Or(cleanOutText, pick(out.StickerIntent != "", "[[sticker: "+out.StickerIntent+"]]", ""), pick(out.StealMediaID != "", "[[steal: "+out.StealMediaID+"]]", ""), pick(reactEmoji != "", "[[react: "+qqEmojiDisplayName(reactEmoji)+"]]", "")); repl != "" {
 			out.NewFrames[len(out.NewFrames)-1].Text = repl
 		}
 	}
-	if cleanOutText == "" && len(out.DirectMedia) == 0 && out.StickerIntent == "" {
+	if cleanOutText == "" && len(out.DirectMedia) == 0 && out.StickerIntent == "" && reactEmoji == "" && out.StealMediaID == "" {
 		r.mgr.Logger.Warn("dropped empty reply after output sanitization", "channel", r.ch, "trigger", trig.kind)
 		return outcome
 	}
@@ -2370,13 +2404,20 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		ChannelID: r.ch, Epoch: startEpoch, SegmentID: seg.ID, TriggerMsgID: trig.msg.PlatformMsgID, TriggerUserID: trig.msg.SenderID,
 		TriggerKind: trig.kind, Advisory: advisoryMode, RawText: cleanOutText, Bubbles: FormatBubblesWithMode(cleanOutText, bubblePolicy, advisoryMode),
 		ForwardLead: forwardLead, ForwardNodes: forwardNodeTexts, DirectMedia: out.DirectMedia,
-		StickerIntent: out.StickerIntent, ReplyToMsgID: replyTo, MentionUserID: mentionUser, PokeAfterReply: pokeAfter,
+		StickerIntent: out.StickerIntent, ReactEmoji: reactEmoji, StealMediaID: out.StealMediaID,
+		ReplyToMsgID: replyTo, MentionUserID: mentionUser, PokeAfterReply: pokeAfter,
 	}
 	if !r.turnPhase.CompareAndSwap(turnPhaseGenerating, turnPhaseDelivering) || ctx.Err() != nil {
 		return outcome
 	}
 	if r.deliverPlan(ctx, seg, plan, out.NewFrames, out.TrimUpToIndex, out.ContentFilterRecovered, out.Stats, trig, cfg) {
 		outcome.committed, outcome.uncommittedBatch, outcome.botPhrases = true, nil, plan.Bubbles
+		if plan.ReactEmoji != "" && trig.msg.PlatformMsgID != "" {
+			outcome.proactiveReactEmoji, outcome.proactiveReactTarget = plan.ReactEmoji, trig.msg.SenderName
+			if trig.proactive {
+				outcome.proactiveActed = true
+			}
+		}
 	}
 	return outcome
 }
@@ -2488,8 +2529,23 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 			}
 		}
 
+		// 2b. Zero-latency meme steal ([[steal: media_id]]).
+		if status == model.DeliverySent && plan.StealMediaID != "" && r.mgr.Store != nil {
+			if asset, aerr := r.mgr.Store.GetMediaAsset(ctx, r.ch, plan.StealMediaID); aerr == nil && asset.SHA256 != "" {
+				if raw, mimeType, rerr := r.blobs().ReadMediaBytes(asset.SHA256, asset.MimeType); rerr == nil && len(raw) > 0 {
+					if waitReady(pick(len(sent) > 0, secDur(0.4+rand.Float64()*0.4), 0)) {
+						if pid, err := r.sendImage(ctx, cfg, 0, raw, mimeType, transport.SendOptions{}); err != nil {
+							fail(err)
+						} else {
+							recordSent("image", pid, "", asset.MediaID, model.Part{Kind: model.PartImage, MediaID: asset.MediaID, SHA256: asset.SHA256, MimeType: mimeType, Text: "[偷图 media_id=" + asset.MediaID + "]"})
+						}
+					}
+				}
+			}
+		}
+
 		// 3. Reaction sticker: sync on sticker-only turns, zero-latency post-ACK async otherwise.
-		stickerOnly := len(plan.Bubbles) == 0 && len(plan.DirectMedia) == 0 && len(plan.ForwardNodes) < 2
+		stickerOnly := len(plan.Bubbles) == 0 && len(plan.DirectMedia) == 0 && len(plan.ForwardNodes) < 2 && plan.StealMediaID == ""
 		if status == model.DeliverySent && plan.StickerIntent != "" && r.mgr.Stickers != nil &&
 			(!r.ch.IsGroup() || stickerOnly || r.outboundRemaining(time.Now(), maxPerMin) >= 2) {
 			ctxQ := trig.msg.PlainText() + " -> " + plan.RawText
@@ -2536,6 +2592,24 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 						return false, context.Canceled
 					}
 					return !r.ch.IsGroup() || maxPerMin <= 0 || r.outboundRemaining(time.Now(), maxPerMin) > 0, nil
+				})
+			}
+		}
+
+		// 3b. Zero-latency inline QQ emoji reaction ([[react: ...]]).
+		if status == model.DeliverySent && plan.ReactEmoji != "" && plan.TriggerMsgID != "" {
+			if len(sent) == 0 && !stickerDispatched {
+				if err := r.mgr.Transport.SendReaction(ctx, r.ch, plan.TriggerMsgID, plan.ReactEmoji); err != nil {
+					fail(err)
+				} else {
+					addSent("react", plan.TriggerMsgID, plan.ReactEmoji, "")
+				}
+			} else {
+				mid, emoji, expEp := plan.TriggerMsgID, plan.ReactEmoji, plan.Epoch
+				r.mgr.wg.Go(func() {
+					if sleepOrCtx(r.mgr.shutdownCtx, 350*time.Millisecond) && r.stillValid(expEp) {
+						doTimeout(r.mgr.shutdownCtx, 3*time.Second, func(c context.Context) { _ = r.mgr.Transport.SendReaction(c, r.ch, mid, emoji) })
+					}
 				})
 			}
 		}
@@ -2602,6 +2676,21 @@ var directTriggerTags = map[string]string{
 	"poke_bystander": "[触发: 旁观互戳]",
 	"recall_gossip":  "[触发: 撤回吃瓜]",
 	"link":           "[触发: 链接点评]",
+	"bystander":      "[触发: 群友接茬]",
+}
+
+func buildPresenceEphemeralHint(trig triggerState, advisory bool) string {
+	if advisory || trig.kind == "cron" || trig.kind == "travel" {
+		return ""
+	}
+	switch {
+	case trig.botInFlight:
+		return "[瞬时状态: 你正在航班上信号不太稳，回话尽量简短随口]"
+	case trig.botSleeping || trig.isLateNight:
+		return "[瞬时状态: 现在是你当地深夜/刚被吵醒，带一点犯困迷糊感，简短回一句就行]"
+	default:
+		return ""
+	}
 }
 
 // buildTurnModeTag returns a tiny, immutable mode/trigger marker committed inside the user frame
@@ -2643,16 +2732,22 @@ func (r *Room) isStale(trig triggerState, cfg *config.Config) bool {
 	return err == nil && drop
 }
 
-func buildProactiveGatePrompt(botName string, isLink, reactAllowed bool, recentReacts []string) string {
-	intro, ignoreRule, replyRule := "正在潜水看群聊，判断对最新消息怎么反应（默认潜水、宁缺毋滥、别频繁贴表情骚扰群友）：",
-		"默认首选！普通灌水、常规闲聊、日常吐槽、技术排错、行情播报、别人正在互聊或你刚发过言，保持潜水。",
-		"当真的有极佳接梗/吐槽/反击点，或大家聊得很热且你顺口接一句 2~10 字短评很自然时选择（不要打断别人明显在 @ 别人的对话）。"
-	reactRule := "仅在极少数真正爆笑、超级吃瓜反转或晒出惊艳好东西、不必打字但贴一个极贴切的 QQ 表情恰到好处时才选！普通发言绝不要乱贴，更不要对普通技术/生活碎碎念乱贴 357(裂开)。\n\n若选 \"react\"，emoji_id 必须从以下数字 ID 中选一个：\n271(吃瓜), 179(doge/狗头), 76(赞), 66(爱心), 319(比心), 357(裂开，仅明显翻车/惨案时偶尔用), 182(笑哭，仅真正爆笑时偶尔用)"
-	if isLink {
+func buildProactiveGatePrompt(botName, trigKind string, reactAllowed bool, recentReacts []string) string {
+	isLink, isBystander := trigKind == "link", trigKind == "bystander"
+	intro, ignoreRule, replyRule := "正在潜水看群聊，判断对最新消息怎么反应（宁缺毋滥，不要刷屏抢话）：",
+		"普通灌水、常规闲聊、技术排错、行情播报、别人正在明确互聊或没啥好玩点时，保持潜水。",
+		"当有明显的接梗/吐槽/反击点、聊到你熟悉的梗或旅居城市，或大家聊得很热且你顺口接一句 2~10 字短评很自然时选择（不要打断别人明显在 @ 别人的对话）。"
+	reactRule := "当消息有趣、好笑、吃瓜反转、晒图/美食/猫图或挺有共鸣，不必打字但悄悄贴一个贴切的 QQ 表情很有群友窥屏感时选择（普通平淡发言或纯技术排错仍选 ignore，避免乱贴 357 裂开）。\n\n若选 \"react\"，emoji_id 必须从以下数字 ID 中选一个：\n271(吃瓜), 179(doge/狗头), 76(赞), 66(爱心), 319(比心), 357(裂开，仅明显翻车/惨案时用), 182(笑哭，仅真正爆笑时用)"
+	if isBystander {
+		intro = "你刚才在群里发了言，现在另一位群友紧接着发了最新这条消息，判断对方是不是在接你的话茬："
+		ignoreRule = "如果对方是在另起话题、跟其他人聊天，或只是普通路过发言，保持潜水。"
+		replyRule = "如果对方明显是在顺着你刚才那句话接茬、调侃你或跟你互动，选 reply 顺口接一句。"
+		reactRule = "如果对方顺嘴调侃了一句但没必要再打字延续，选 react 悄悄贴一个 QQ 表情回应。\n\n若选 \"react\"，emoji_id 必须从以下数字 ID 中选一个：\n179(doge/狗头), 271(吃瓜), 76(赞), 182(笑哭), 357(裂开), 319(比心)"
+	} else if isLink {
 		intro = "正在看群聊。群友刚发了一条链接，系统已将纯文本解析发到群里，判断你本人要不要顺手再接一句（默认保持潜水 ignore）："
 		ignoreRule = "默认首选！解析文本本身已经够清楚了，没必要额外多嘴，保持潜水。"
 		replyRule = "仅当这个内容真的很有梗/反转/引起你强烈吐槽欲时，按你的性格顺口接一句短评（不要为了回复而回复）。"
-		reactRule = "极少数真正戳中笑点或吃瓜点、但不必打字时，贴一个贴合语境的 QQ 表情表态（避免机械重复 182）。\n\n若选 \"react\"，emoji_id 必须从以下数字 ID 中选一个：\n76(赞), 66(爱心), 182(笑哭), 179(doge/狗头), 271(吃瓜), 357(裂开，仅明显翻车/惨案时用), 181(戳一戳), 319(比心)"
+		reactRule = "内容有趣或吃瓜点明显但不必打字时，贴一个贴合语境的 QQ 表情表态（避免机械重复 182）。\n\n若选 \"react\"，emoji_id 必须从以下数字 ID 中选一个：\n76(赞), 66(爱心), 182(笑哭), 179(doge/狗头), 271(吃瓜), 357(裂开，仅明显翻车/惨案时用), 181(戳一戳), 319(比心)"
 	}
 	base := fmt.Sprintf("你是群友“%s”，%s\n- \"ignore\"：%s\n- \"reply\"：%s\n", botName, intro, ignoreRule, replyRule)
 	if !reactAllowed {
@@ -2691,7 +2786,7 @@ func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *con
 		EmojiID string `json:"emoji_id"`
 	}](ctx, r.mgr.Hub, "fast", infer.ChatRequest{
 		Messages: []infer.ChatMessage{
-			{Role: "system", Content: buildProactiveGatePrompt(botName, trig.kind == "link", trig.reactAllowed, trig.recentReactEmojis)},
+			{Role: "system", Content: buildProactiveGatePrompt(botName, trig.kind, trig.reactAllowed, trig.recentReactEmojis)},
 			{Role: "user", Content: strings.Join(lines, "\n")},
 		},
 		MaxTokens: 128, ChatTemplateKwargs: map[string]any{"enable_thinking": false},
@@ -2709,6 +2804,19 @@ func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *con
 	return "ignore"
 }
 
+func (m *Manager) defaultBotName() string {
+	if m != nil && m.Config != nil {
+		if cfg := m.Config.Get(); cfg != nil {
+			for _, n := range cfg.Policy.Nicknames {
+				if t := strings.TrimSpace(n); t != "" {
+					return t
+				}
+			}
+		}
+	}
+	return "fatfish"
+}
+
 func (m *Manager) generateSegmentSummary(ctx context.Context, seg *store.SegmentRecord) string {
 	if seg == nil || m.Hub == nil || m.Store == nil {
 		return ""
@@ -2717,12 +2825,20 @@ func (m *Manager) generateSegmentSummary(ctx context.Context, seg *store.Segment
 	if err != nil || len(frames) == 0 {
 		return ""
 	}
+	botName := m.defaultBotName()
 	var lines []string
 	for _, f := range frames {
+		if f.Role == "tool" {
+			continue
+		}
 		var p frame.StoredFramePayload
 		if json.Unmarshal([]byte(f.PayloadJSON), &p) == nil && p.Text != "" {
 			if cleaned := stripRuntimeHintLines(p.Text); cleaned != "" {
-				lines = append(lines, f.Role+": "+cleaned)
+				prefix := "群聊记录: "
+				if f.Role == "assistant" {
+					prefix = botName + "(你自己): "
+				}
+				lines = append(lines, prefix+cleaned)
 			}
 		}
 	}
@@ -2731,7 +2847,7 @@ func (m *Manager) generateSegmentSummary(ctx context.Context, seg *store.Segment
 	}
 	resp, err := m.Hub.Chat(ctx, "fast", infer.ChatRequest{
 		Messages: []infer.ChatMessage{
-			{Role: "system", Content: "用简体中文简明概括这段已结束群聊的脉络与未完结话题（不超过120字），纯文本不要Markdown标题或列表；若涉及粗俗、色情、敏感或争吵细节，必须中性脱敏概括（如“聊了成人玩笑”），绝不复述露骨词汇、脏话或直接照抄原聊天记录。绝对不要输出 [[skip]] 或任何控制标签。"},
+			{Role: "system", Content: fmt.Sprintf("你是群友“%s”。用简体中文简明概括这段已结束群聊的脉络与未完结话题（不超过120字），纯文本不要Markdown标题或列表；严格区分群友发言与「%s(你自己)」的回复，绝不要把群友提问写成“你询问...”或把自己称作“助手”；若涉及粗俗、色情、敏感或争吵细节，必须中性脱敏概括（如“聊了成人玩笑”），绝不复述露骨词汇、脏话或直接照抄原聊天记录。绝对不要输出 [[skip]] 或任何控制标签。", botName, botName)},
 			{Role: "user", Content: strings.Join(lines, "\n")},
 		},
 		MaxTokens: 256, ChatTemplateKwargs: map[string]any{"enable_thinking": false},
@@ -2903,6 +3019,54 @@ func (r *Room) maybeSupersedeInFlightTurn(senderID, newTrigKind string, now time
 		}
 		r.turnCancel()
 	}
+}
+
+// tryMergeSameSenderBurst cancels an early in-flight explicit turn when the same user rapidly sends
+// a follow-up message or image without re-@mentioning, so both messages are answered together.
+func (r *Room) tryMergeSameSenderBurst(msg *model.Message, pol config.PolicyConfig, botSleeping, botInFlight, isLateNight bool, now time.Time) (time.Duration, bool) {
+	if !r.turnActive || r.turnCancel == nil || msg.SenderID == "" || r.turnTriggerSender != msg.SenderID ||
+		!isExplicitTriggerKind(r.turnTriggerKind) || !sinceRecent(r.turnEnqueuedAt, now, 3500*time.Millisecond) || r.turnSuperseded >= 1 {
+		return 0, false
+	}
+	if !r.turnPhase.CompareAndSwap(turnPhaseGenerating, turnPhaseCancelling) {
+		return 0, false
+	}
+	r.turnSuperseded++
+	orig := cloneMessage(r.turnTriggerMsg)
+	r.pendingTrigger = &triggerState{
+		msg: cloneMessage(*msg), extraTriggers: []model.Message{orig}, kind: r.turnTriggerKind,
+		botSleeping: botSleeping, botInFlight: botInFlight, isLateNight: isLateNight,
+		advisoryDomain: r.threadAdvisoryDomain, enqueuedAt: now, enqMsgCnt: r.msgCount.Load(),
+	}
+	r.turnCancel()
+	return secDur(posOr(pol.ExplicitDebounceSec, 0.8)), true
+}
+
+func (r *Room) matchChannelLore(ctx context.Context, text string, now time.Time) bool {
+	if strings.TrimSpace(text) == "" || r.mgr == nil || r.mgr.Store == nil {
+		return false
+	}
+	if r.loreLoadedAt.IsZero() || now.Sub(r.loreLoadedAt) >= 10*time.Minute {
+		r.loreLoadedAt = now
+		r.loreTerms = r.loreTerms[:0]
+		if entries, err := r.mgr.Store.ListLore(ctx, r.ch, 20); err == nil {
+			for _, l := range entries {
+				if l.Confidence >= 0.55 {
+					if term := strings.ToLower(strings.TrimSpace(l.Term)); len([]rune(term)) >= 2 {
+						r.loreTerms = append(r.loreTerms, term)
+					}
+				}
+			}
+		}
+	}
+	return matchAnyKeyword(text, r.loreTerms)
+}
+
+func matchAnyKeyword(text string, keywords []string) bool {
+	if len(keywords) == 0 || strings.TrimSpace(text) == "" {
+		return false
+	}
+	return util.ContainsAny(strings.ToLower(text), keywords...)
 }
 
 // --- Natural Output Formatting & Text Heuristics ---

@@ -1850,6 +1850,111 @@ policy:
 	}
 }
 
+func TestAnthropomorphicRoomFeatures(t *testing.T) {
+	// 1. Segment summary labels assistant as "<botName>(你自己)" instead of raw "assistant:"/"user:".
+	var capturedSummaryInput string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req infer.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Messages) >= 2 {
+			capturedSummaryInput, _ = req.Messages[1].Content.(string)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "群友问了PPI对股市的影响，测试鱼做了解释。"}}},
+		})
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	yamlCfg := `data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "UTC"
+models:
+  fast:
+    base_url: "` + srv.URL + `"
+    model: "fast-m"
+    timeout_sec: 5
+policy:
+  nicknames: ["测试鱼"]
+  explicit_debounce_sec: 0.8
+  proactive_cooldown_sec: 1
+  rules:
+    reply_gate: "mentioned || replied_to_bot || poked || in_thread || (cooldown_ok && (bystander_followup || hit_lore || hit_travel_city || has_image))"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfgMgr, err := config.NewManager(cfgPath, policy.ValidateConfig)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	st, err := store.Open(dir, 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	hub := infer.NewHub(cfgMgr.Get().Models)
+	pol, _ := policy.NewEngine(cfgMgr.Get().Policy)
+	fb := frame.NewBuilder(st, cfgMgr.Get().Frame)
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st, Policy: pol, Frames: fb, Hub: hub})
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "55555")
+
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, "scope-sum", nil)
+	_ = fb.AppendFrozenFramesWithTrim(context.Background(), seg, -1,
+		frame.StoredFramePayload{Role: "user", Text: "[10:00] Alice(u1): PPI为什么吓到股市"},
+		frame.StoredFramePayload{Role: "assistant", Text: "上游成本涨了容易传导到CPI"},
+	)
+	if sum := mgr.generateSegmentSummary(context.Background(), seg); sum == "" {
+		t.Fatal("expected non-empty segment summary")
+	}
+	if !strings.Contains(capturedSummaryInput, "测试鱼(你自己):") || !strings.Contains(capturedSummaryInput, "群聊记录:") {
+		t.Fatalf("expected bot-anchored role prefixes in summary input, got %q", capturedSummaryInput)
+	}
+
+	// 2. Same-sender follow-up burst cancels early explicit generating turn and merges both triggers.
+	r := newRoom(mgr, ch)
+	now := time.Now()
+	canceled := false
+	r.turnActive = true
+	r.turnCancel = func() { canceled = true }
+	r.turnTriggerKind = "mention"
+	r.turnTriggerSender = "u1"
+	r.turnTriggerMsg = model.Message{PlatformMsgID: "m1", SenderID: "u1", Parts: []model.Part{{Kind: model.PartText, Text: "帮我看下这个"}}}
+	r.turnEnqueuedAt = now.Add(-1 * time.Second)
+	r.turnPhase.Store(turnPhaseGenerating)
+	_, merged := r.tryMergeSameSenderBurst(&model.Message{PlatformMsgID: "m2", SenderID: "u1", Parts: []model.Part{{Kind: model.PartImage, MediaID: "m_0001"}}}, cfgMgr.Get().Policy, false, false, false, now)
+	if !merged || !canceled || r.pendingTrigger == nil || len(r.pendingTrigger.extraTriggers) != 1 || r.pendingTrigger.extraTriggers[0].PlatformMsgID != "m1" {
+		t.Fatalf("expected same-sender burst to merge m1+m2, merged=%v canceled=%v pt=%+v", merged, canceled, r.pendingTrigger)
+	}
+
+	// 3. Bystander follow-up within 35s of bot reply triggers kind="bystander" + [触发: 群友接茬].
+	r2 := newRoom(mgr, ch)
+	r2.lastBotReplyAt = time.Now().Add(-10 * time.Second)
+	r2.threadUserID = "u1"
+	r2.threadLastAt = r2.lastBotReplyAt
+	if _, arm := r2.onMessage(&model.Message{
+		ChannelID: ch, PlatformMsgID: "m_by", SenderID: "u2", SenderName: "Bob",
+		Parts: []model.Part{{Kind: model.PartText, Text: "笑死 确实像你"}}, CreatedAt: time.Now(),
+	}); !arm || r2.pendingTrigger == nil || r2.pendingTrigger.kind != "bystander" {
+		t.Fatalf("expected bystander follow-up trigger, arm=%v pt=%+v", arm, r2.pendingTrigger)
+	}
+	if tag := buildTurnModeTag(*r2.pendingTrigger, AdvisoryDomainNone); !strings.Contains(tag, "[触发: 群友接茬]") {
+		t.Fatalf("expected bystander mode tag, got %q", tag)
+	}
+
+	// 4. Presence EphemeralHint emits sleep/flight cues for casual turns and stays empty for advisory.
+	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", botSleeping: true}, false); !strings.Contains(h, "深夜") {
+		t.Fatalf("expected sleeping ephemeral hint, got %q", h)
+	}
+	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", botInFlight: true}, false); !strings.Contains(h, "航班") {
+		t.Fatalf("expected in-flight ephemeral hint, got %q", h)
+	}
+	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", botSleeping: true}, true); h != "" {
+		t.Fatalf("expected empty presence hint in advisory mode, got %q", h)
+	}
+}
+
 func tinyPNGBytes() []byte {
 	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
 	img.Set(0, 0, color.RGBA{R: 120, G: 180, B: 240, A: 255})

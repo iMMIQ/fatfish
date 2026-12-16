@@ -434,3 +434,45 @@ func (h *idleMemHooks) ReloadIndex(context.Context) (int, error) {
 func (h *idleMemHooks) DistillIncremental(context.Context, model.ChannelID) (int, error) {
 	return 0, nil
 }
+
+type fastFallbackMemHooks struct {
+	fastCalls int
+	lastRole  string
+	lastMax   int
+}
+
+func (h *fastFallbackMemHooks) ReloadIndex(context.Context) (int, error) { return 1, nil }
+func (h *fastFallbackMemHooks) DistillIncremental(context.Context, model.ChannelID) (int, error) {
+	return 0, infer.ErrCircuitOpen
+}
+func (h *fastFallbackMemHooks) DistillIncrementalWithRole(_ context.Context, _ model.ChannelID, role string, maxEp int) (int, error) {
+	h.fastCalls++
+	h.lastRole, h.lastMax = role, maxEp
+	return 1, nil
+}
+
+func TestRunIncrementalDistillFallsBackToFastWhenDistillOpen(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "702")
+	_, _ = st.EnsureChannel(ctx, ch)
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Distill: config.ModelEndpointConfig{BaseURL: "http://127.0.0.1:1", Model: "local-d", TimeoutSec: 1},
+		Fast:    config.ModelEndpointConfig{BaseURL: "http://127.0.0.1:2", Model: "fast-m", TimeoutSec: 1},
+	})
+	sc := NewScheduler(st, hub, &captureDisp{}, time.UTC, 10, 5, 4, nil)
+	hooks := &fastFallbackMemHooks{}
+	sc.SetMemoryHooks(hooks, filterWithBots{})
+
+	if aborted := sc.runIncrementalDistillWithMode(ctx, false); aborted {
+		t.Fatal("expected fast fallback to complete without aborting")
+	}
+	if hooks.fastCalls != 1 || hooks.lastRole != "fast" || hooks.lastMax != 2 {
+		t.Fatalf("expected fast fallback with role=fast max=2, got %+v", hooks)
+	}
+}

@@ -32,6 +32,8 @@ const maxToolIterations, maxToolOutputRunes, maxParallelReadOnlyTools = 4, 12000
 
 var (
 	stickerMarkerRe       = regexp.MustCompile(`(?i)(?:\[{1,3}|【{1,2})\s*(?:sticker|贴纸|表情包?)\s*[:：]\s*([^\[\]】\n]{1,60}?)\s*(?:\]{1,3}|】{1,2})`)
+	reactMarkerRe         = regexp.MustCompile(`(?i)(?:\[{1,3}|【{1,2})\s*(?:react|表态|贴表情)\s*[:：]\s*([^\[\]】\n]{1,24}?)\s*(?:\]{1,3}|】{1,2})`)
+	stealMarkerRe         = regexp.MustCompile(`(?i)(?:\[{1,3}|【{1,2})\s*(?:steal|media|偷图)\s*[:：]\s*(m_[a-z0-9_]{1,24})\s*(?:\]{1,3}|】{1,2})`)
 	emptyBracketResidueRe = regexp.MustCompile(`^[\[\]【】\(\)\s]+$`)
 	skipMarkerRe          = regexp.MustCompile(`(?i)(?:\[{1,3}|【{1,2})\s*(?:skip|跳过)\s*(?:\]{1,3}|】{1,2})`)
 	leakedPseudoTagRe     = regexp.MustCompile(`(?i)\[\[\s*[a-z_][a-z0-9_]*\s*[:：][^\]\n]{0,120}\]\]`)
@@ -80,14 +82,14 @@ type (
 		ToolNames                                                            []string
 		TotalLatencyMs                                                       int64
 	}
-	// TurnOutput returns reply text, direct media, optional sticker intent, deferred trim index, and new FrozenFrames.
+	// TurnOutput returns reply text, direct media, optional zero-latency tags, deferred trim index, and new FrozenFrames.
 	TurnOutput struct {
-		Text, StickerIntent             string
-		DirectMedia                     []model.DirectMedia
-		Skipped, ContentFilterRecovered bool
-		NewFrames                       []frame.StoredFramePayload
-		TrimUpToIndex                   int
-		Stats                           TurnStats
+		Text, StickerIntent, ReactEmoji, StealMediaID string
+		DirectMedia                                   []model.DirectMedia
+		Skipped, ContentFilterRecovered               bool
+		NewFrames                                     []frame.StoredFramePayload
+		TrimUpToIndex                                 int
+		Stats                                         TurnStats
 	}
 )
 
@@ -303,6 +305,8 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		}
 	}
 	cleanText, stickerIntent := ExtractStickerMarker(finalText)
+	cleanText, reactEmoji := ExtractReactMarker(cleanText)
+	cleanText, stealMediaID := ExtractStealMarker(cleanText)
 	cleanText, skipped := ExtractSkipMarker(cleanText)
 	if cleanText != "" {
 		cleanText = stripBracketResidue(leakedPseudoTagRe.ReplaceAllString(cleanText, ""))
@@ -312,15 +316,25 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			cleanText = repaired
 		}
 	}
-	if cleanText != "" || len(directMedia) > 0 || stickerIntent != "" {
+	if cleanText != "" && ctx.Err() == nil && isEnglishAIRefusal(cleanText, in.UserPayload.Text) {
+		cleanText = r.repairEnglishRefusal(ctx, in.ChannelID, cleanText)
+	}
+	if cleanText != "" || len(directMedia) > 0 || stickerIntent != "" || reactEmoji != "" || stealMediaID != "" {
 		skipped = false
 		assistantText := cleanText
-		if assistantText == "" && stickerIntent != "" {
-			assistantText = "[[sticker: " + stickerIntent + "]]"
+		if assistantText == "" {
+			switch {
+			case stickerIntent != "":
+				assistantText = "[[sticker: " + stickerIntent + "]]"
+			case stealMediaID != "":
+				assistantText = "[[steal: " + stealMediaID + "]]"
+			case reactEmoji != "":
+				assistantText = "[[react: " + reactEmoji + "]]"
+			}
 		}
 		newFrames = append(newFrames, frame.StoredFramePayload{Role: "assistant", Text: assistantText})
 	}
-	return &TurnOutput{Text: cleanText, DirectMedia: directMedia, StickerIntent: stickerIntent, Skipped: skipped, ContentFilterRecovered: contentFilterRecovered, NewFrames: newFrames, TrimUpToIndex: assembled.TrimUpToIndex, Stats: stats}, nil
+	return &TurnOutput{Text: cleanText, DirectMedia: directMedia, StickerIntent: stickerIntent, ReactEmoji: reactEmoji, StealMediaID: stealMediaID, Skipped: skipped, ContentFilterRecovered: contentFilterRecovered, NewFrames: newFrames, TrimUpToIndex: assembled.TrimUpToIndex, Stats: stats}, nil
 }
 
 // recoverContentFilter self-heals content filter rejections (e.g. Zhipu 1301):
@@ -509,12 +523,21 @@ func stripBracketResidue(s string) string {
 	}
 	return ""
 }
-func ExtractStickerMarker(s string) (clean, intent string) {
-	if matches := stickerMarkerRe.FindAllStringSubmatch(s, -1); len(matches) > 0 {
-		intent = strings.TrimSpace(matches[len(matches)-1][1])
-		s = stickerMarkerRe.ReplaceAllString(s, "")
+func extractLastMarker(s string, re *regexp.Regexp) (clean, val string) {
+	if matches := re.FindAllStringSubmatch(s, -1); len(matches) > 0 {
+		val = strings.TrimSpace(matches[len(matches)-1][1])
+		s = re.ReplaceAllString(s, "")
 	}
-	return stripBracketResidue(s), intent
+	return stripBracketResidue(s), val
+}
+func ExtractStickerMarker(s string) (clean, intent string) {
+	return extractLastMarker(s, stickerMarkerRe)
+}
+func ExtractReactMarker(s string) (clean, emoji string) {
+	return extractLastMarker(s, reactMarkerRe)
+}
+func ExtractStealMarker(s string) (clean, mediaID string) {
+	return extractLastMarker(s, stealMarkerRe)
 }
 func ExtractSkipMarker(s string) (clean string, skipped bool) {
 	if trimmed := strings.TrimSpace(s); trimmed != "" && leakedSkipNarrationRe.MatchString(trimmed) {
@@ -572,6 +595,57 @@ func (r *Runner) repairStrayCyrillic(ctx context.Context, ch model.ChannelID, te
 	}
 	r.log.Warn("repaired stray Cyrillic token in reply", "channel", ch)
 	return fixed
+}
+
+var englishRefusalCues = []string{
+	"sorry, i cannot", "sorry, i can't", "i'm sorry, i cannot", "i'm sorry, i can't",
+	"i'm sorry, but i cannot", "i'm sorry, but i can't", "i cannot fulfill", "i can't fulfill",
+	"i cannot assist with", "i can't assist with", "i cannot comply", "i am unable to fulfill",
+	"i'm unable to fulfill", "as an ai", "violates my safety", "against my guidelines",
+}
+
+func countHanRunes(s string) int {
+	n := 0
+	for _, r := range s {
+		if unicode.In(r, unicode.Han) {
+			n++
+		}
+	}
+	return n
+}
+
+func isEnglishAIRefusal(reply, userInput string) bool {
+	if reply == "" || countHanRunes(reply) >= 4 || countHanRunes(userInput) < 2 {
+		return false
+	}
+	return util.ContainsAny(strings.ToLower(strings.TrimSpace(reply)), englishRefusalCues...)
+}
+
+func (r *Runner) repairEnglishRefusal(ctx context.Context, ch model.ChannelID, text string) string {
+	const fallback = "这活我可不接 换个话题"
+	if r.hub == nil {
+		return fallback
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	temp := 0.7
+	resp, err := r.hub.Chat(rctx, "fast", infer.ChatRequest{
+		Messages: []infer.ChatMessage{
+			{Role: "system", Content: "把下面这段英文 AI 模板拒答改写成一句简短自然的中文群友拒绝（5~16字，随口带点嘴硬/敷衍，不说教、不提政策安全或AI身份，只输出改写后的这一句）。"},
+			{Role: "user", Content: text},
+		},
+		Temperature:        &temp,
+		MaxTokens:          64,
+		ChatTemplateKwargs: map[string]any{"enable_thinking": false},
+	})
+	if err == nil && resp != nil {
+		if fixed := strings.TrimSpace(resp.Content); fixed != "" && countHanRunes(fixed) >= 2 && !isEnglishAIRefusal(fixed, "中文") {
+			r.log.Warn("rewrote leaked English AI refusal into in-character Chinese", "channel", ch)
+			return fixed
+		}
+	}
+	r.log.Warn("replaced leaked English AI refusal with fallback", "channel", ch)
+	return fallback
 }
 func capToolOutput(s string, maxRunes int) string {
 	total := utf8.RuneCountInString(s)
