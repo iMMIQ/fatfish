@@ -81,12 +81,6 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 			`ALTER TABLE schedules ADD COLUMN market_days_only TEXT NOT NULL DEFAULT ''`,
 			`DROP INDEX IF EXISTS idx_messages_dedup`,
 			`ALTER TABLE deliveries ADD COLUMN trigger_user_id TEXT NOT NULL DEFAULT ''`,
-			`CREATE INDEX IF NOT EXISTS idx_deliveries_chan_status_ts_user ON deliveries(channel_id, status, created_at DESC, trigger_user_id)`,
-			`CREATE INDEX IF NOT EXISTS idx_messages_chan_sender_bot ON messages(channel_id, sender_id, from_bot, created_at DESC)`,
-			`CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(created_at, id)`,
-			`CREATE INDEX IF NOT EXISTS idx_episodes_embed_len ON episodes(COALESCE(length(embed_f16), 0), id DESC)`,
-			`CREATE INDEX IF NOT EXISTS idx_daily_digests_embed_len ON daily_digests(COALESCE(length(embed_f16), 0), created_at DESC)`,
-			`CREATE INDEX IF NOT EXISTS idx_travel_suggestions_errands ON travel_suggestions(city_id, kind, status, created_at)`,
 			`ALTER TABLE travel_state ADD COLUMN weather_humidity INTEGER NOT NULL DEFAULT 0`,
 			`ALTER TABLE travel_state ADD COLUMN weather_temp_max_c REAL NOT NULL DEFAULT 0`,
 			`ALTER TABLE travel_state ADD COLUMN weather_temp_min_c REAL NOT NULL DEFAULT 0`,
@@ -109,6 +103,12 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 			`ALTER TABLE travel_state ADD COLUMN carry_status_ttl INTEGER NOT NULL DEFAULT 0`,
 			`ALTER TABLE travel_visits ADD COLUMN highlight TEXT NOT NULL DEFAULT ''`,
 			`ALTER TABLE travel_suggestions ADD COLUMN kind TEXT NOT NULL DEFAULT 'next_city'`,
+			`CREATE INDEX IF NOT EXISTS idx_deliveries_chan_status_ts_user ON deliveries(channel_id, status, created_at DESC, trigger_user_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_messages_chan_sender_bot ON messages(channel_id, sender_id, from_bot, created_at DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(created_at, id)`,
+			`CREATE INDEX IF NOT EXISTS idx_episodes_embed_len ON episodes(COALESCE(length(embed_f16), 0), id DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_daily_digests_embed_len ON daily_digests(COALESCE(length(embed_f16), 0), created_at DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_travel_suggestions_errands ON travel_suggestions(city_id, kind, status, created_at)`,
 		} {
 			_, _ = writeDB.Exec(mig)
 		}
@@ -1944,10 +1944,96 @@ func (s *Store) rebuildFTSTable(ctx context.Context, sel, ins string, bind func(
 }
 
 func (s *Store) rebuildEpisodesFTS(ctx context.Context) error {
-	return s.rebuildFTSTable(ctx,
-		`SELECT e.id, e.topic || ' ' || e.summary || CASE WHEN json_valid(e.notable_json) AND json_type(e.notable_json) = 'array' THEN ' ' || COALESCE((SELECT group_concat(value, ' ') FROM json_each(e.notable_json)), '') ELSE '' END || CASE WHEN json_valid(e.participants_json) AND json_type(e.participants_json) = 'array' THEN ' ' || COALESCE((SELECT group_concat(COALESCE(m.display_name, json_extract(j.value, '$.id')), ' ') FROM json_each(e.participants_json) j LEFT JOIN members m ON m.channel_id = e.channel_id AND m.member_id = json_extract(j.value, '$.id')), '') ELSE '' END AS text, e.channel_id AS a FROM episodes e WHERE e.id > ? ORDER BY e.id ASC LIMIT ?`,
-		`INSERT INTO episodes_fts (rowid, tokens, ch_key, channel_id) VALUES (?, ?, ?, ?)`,
-		func(r ftsRebuildRow, toks string) []any { return []any{r.ID, toks, FTSChannelKey(r.A), r.A} })
+	type epRebuildRow struct {
+		ID               int64  `db:"id"`
+		ChannelID        string `db:"channel_id"`
+		Topic            string `db:"topic"`
+		Summary          string `db:"summary"`
+		ParticipantsJSON string `db:"participants_json"`
+		NotableJSON      string `db:"notable_json"`
+	}
+	memberCache := make(map[string]map[string]string)
+	lookupName := func(ch, mid string) string {
+		m, ok := memberCache[ch]
+		if !ok {
+			m, _ = s.GetMemberNames(ctx, model.ChannelID(ch))
+			if m == nil {
+				m = map[string]string{}
+			}
+			memberCache[ch] = m
+		}
+		return m[mid]
+	}
+	for lastID := int64(0); ; {
+		batch, err := selectAll[epRebuildRow](ctx, s.readDB,
+			`SELECT id, channel_id, topic, summary, participants_json, notable_json FROM episodes WHERE id > ? ORDER BY id ASC LIMIT ?`,
+			lastID, 1000)
+		if err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		lastID = batch[len(batch)-1].ID
+		if err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+			stmt, err := tx.PrepareContext(ctx, `INSERT INTO episodes_fts (rowid, tokens, ch_key, channel_id) VALUES (?, ?, ?, ?)`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			var sb strings.Builder
+			for _, r := range batch {
+				sb.Reset()
+				sb.WriteString(r.Topic)
+				sb.WriteByte(' ')
+				sb.WriteString(r.Summary)
+				if r.NotableJSON != "" && r.NotableJSON != "[]" {
+					var notable []string
+					if json.Unmarshal([]byte(r.NotableJSON), &notable) == nil {
+						for _, n := range notable {
+							if n != "" {
+								sb.WriteByte(' ')
+								sb.WriteString(n)
+							}
+						}
+					}
+				}
+				if r.ParticipantsJSON != "" && r.ParticipantsJSON != "[]" {
+					var parts []model.EpisodeParticipant
+					if json.Unmarshal([]byte(r.ParticipantsJSON), &parts) == nil {
+						for _, p := range parts {
+							if p.MemberID != "" {
+								sb.WriteByte(' ')
+								sb.WriteString(cmp.Or(lookupName(r.ChannelID, p.MemberID), p.MemberID))
+							}
+						}
+					} else {
+						var ids []string
+						if json.Unmarshal([]byte(r.ParticipantsJSON), &ids) == nil {
+							for _, id := range ids {
+								if id != "" {
+									sb.WriteByte(' ')
+									sb.WriteString(cmp.Or(lookupName(r.ChannelID, id), id))
+								}
+							}
+						}
+					}
+				}
+				if toks := TokenizeCJK(sb.String()); toks != "" {
+					if _, err := stmt.ExecContext(ctx, r.ID, toks, FTSChannelKey(r.ChannelID), r.ChannelID); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(batch) < 1000 {
+			break
+		}
+	}
+	return nil
 }
 
 func (s *Store) rebuildLoreFTS(ctx context.Context) error {

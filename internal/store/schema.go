@@ -111,7 +111,6 @@ CREATE TABLE IF NOT EXISTS deliveries (
     created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_deliveries_ts ON deliveries(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_deliveries_chan_status_ts_user ON deliveries(channel_id, status, created_at DESC, trigger_user_id);
 
 CREATE TABLE IF NOT EXISTS kv_metrics (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -393,5 +392,4 @@ CREATE TABLE IF NOT EXISTS travel_suggestions (
 );
 CREATE INDEX IF NOT EXISTS idx_travel_suggestions_status ON travel_suggestions(status, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_travel_suggestions_chan_city ON travel_suggestions(channel_id, city_id, status);
-CREATE INDEX IF NOT EXISTS idx_travel_suggestions_errands ON travel_suggestions(city_id, kind, status, created_at);
 `
