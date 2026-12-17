@@ -449,3 +449,212 @@ func (s *Service) RenderTradeReceiptPNG(ctx context.Context, orderID int64) ([]b
 	}
 	return pngBytes, rerr
 }
+
+// RenderQuantStrategiesPNG renders a dark terminal multi-strategy quant matrix & autonomous agent status card.
+func (s *Service) RenderQuantStrategiesPNG(ctx context.Context) ([]byte, error) {
+	_, _, _, fontPath := s.snapshotMeta()
+	ov, err := s.QuantOverview(ctx)
+	if err != nil {
+		return nil, err
+	}
+	const W = 960
+	rows := min(len(ov.Strategies), 8)
+	tblH := max(rows, 1)*40 + 44
+	H := 230 + tblH + 78
+	b := svgrender.New(W, H, "#090F1E")
+	b.Rect(20, 20, float64(W-40), float64(H-40), "#0F172A", "#1E293B", 1.3, 14)
+	b.Raw(fmt.Sprintf(`<path d="M20,34A14,14 0 0 1 34,20H%dA14,14 0 0 1 %d,34V78H20Z" fill="#13223F"/>`, W-34, W-20))
+	b.Line(20, 78, float64(W-20), 78, "#A78BFA", 1.8, "")
+	b.Text(44, 55, 19, "#F8FAFC", "", "700", "多策略量化引擎矩阵 · AUTONOMOUS QUANT STRATEGY LAB")
+	statusTxt := fmt.Sprintf("MODEL: %s  |  %s", cmp.Or(ov.Model, "agent"), pickStr(ov.JobRunning, "研发任务运行中", "隔离沙箱待命"))
+	b.Text(float64(W-44), 54, 12, "#C4B5FD", "end", "700", statusTxt)
+
+	// 4 summary KPI cards
+	activeCnt, shadowCnt := 0, 0
+	for _, st := range ov.Strategies {
+		if st.Status == "active" {
+			activeCnt++
+		} else if st.Status == "shadow" {
+			shadowCnt++
+		}
+	}
+	kpiY, kpiH, kpiW, gap := 96.0, 76.0, 210.0, 14.0
+	drawKPI := func(idx int, label, big, sub, col string) {
+		x := 44.0 + float64(idx)*(kpiW+gap)
+		b.Rect(x, kpiY, kpiW, kpiH, "#16213A", "#263554", 1.0, 10)
+		b.Text(x+14, kpiY+21, 10, "#94A3B8", "", "600", label)
+		b.Text(x+14, kpiY+47, 19, col, "", "700", svgrender.FirstLine(big, kpiW-24, 19))
+		b.Text(x+14, kpiY+66, 10, "#CBD5E1", "", "", svgrender.FirstLine(sub, kpiW-24, 10))
+	}
+	drawKPI(0, "策略阵容 (ACTIVE / SHADOW)", fmt.Sprintf("%d 实盘 / %d 影子", activeCnt, shadowCnt), fmt.Sprintf("累计策略数 %d 条", len(ov.Strategies)), "#38BDF8")
+	reg := cmp.Or(ov.LastHealthPlan.Regime.Regime, "scanning")
+	drawKPI(1, "当前市场体制 (REGIME)", strings.ToUpper(reg), fmt.Sprintf("20日均涨跌 %+.1f%% · 波动 %.0f%%", ov.LastHealthPlan.Regime.MeanRet20Pct, ov.LastHealthPlan.Regime.MeanAnnVolPct), "#FBBF24")
+	drawKPI(2, "组合风险叠加层 (OVERLAY)", fmt.Sprintf("波动 %.1f%%", ov.LastSignals.RiskOverlay.ProjectedVolPct), fmt.Sprintf("目标仓位 %.1f%% · 缩放 %.2fx", ov.LastSignals.RiskOverlay.GrossWeightPct, cmp.Or(ov.LastSignals.RiskOverlay.VolScale, 1.0)), "#34D399")
+	jobSub := "暂无历史投研任务"
+	jobBig := "DAILY AUTO"
+	if len(ov.RecentJobs) > 0 {
+		j := ov.RecentJobs[0]
+		jobBig = strings.ToUpper(j.Status)
+		jobSub = fmt.Sprintf("%s (%s)", cmp.Or(j.TargetSlug, j.Action), j.CreatedAt[:min(len(j.CreatedAt), 10)])
+	}
+	drawKPI(3, "最近 AGENT 投研", jobBig, jobSub, "#C4B5FD")
+
+	// Strategy table
+	tblY := 190.0
+	b.Rect(44, tblY, float64(W-88), float64(tblH), "#111C33", "#233250", 1.0, 10)
+	b.Rect(44, tblY, float64(W-88), 34, "#192846", "", 0, 8)
+	b.Text(60, tblY+22, 11, "#94A3B8", "", "700", "策略名称 / ID")
+	b.Text(315, tblY+22, 11, "#94A3B8", "", "700", "状态")
+	b.Text(388, tblY+22, 11, "#94A3B8", "", "700", "资金权重")
+	b.Text(482, tblY+22, 11, "#94A3B8", "", "700", "全区间夏普 / 年化")
+	b.Text(642, tblY+22, 11, "#94A3B8", "", "700", "盲测 OOS 夏普")
+	b.Text(760, tblY+22, 11, "#94A3B8", "", "700", "最大回撤")
+	b.Text(902, tblY+22, 11, "#94A3B8", "end", "700", "实盘跟踪")
+
+	if rows == 0 {
+		b.Text(float64(W)/2, tblY+62, 13, "#94A3B8", "middle", "", "量化策略库初始化中，等待首次盲测验尸完成")
+	} else {
+		for i := range rows {
+			st := ov.Strategies[i]
+			ry := tblY + 34 + float64(i)*40
+			if i > 0 {
+				b.Line(54, ry, float64(W-54), ry, "#1E2D4A", 0.8, "")
+			}
+			stCol, stLbl := "#34D399", "实盘"
+			if st.Status == "shadow" {
+				stCol, stLbl = "#FBBF24", "影子"
+			} else if st.Status == "retired" {
+				stCol, stLbl = "#64748B", "退役"
+			}
+			b.Circle(56, ry+20, 3.5, allocColors[i%len(allocColors)], "", 0)
+			b.Text(66, ry+17, 12, "#F8FAFC", "", "700", svgrender.FirstLine(st.Name, 236, 12))
+			b.Text(66, ry+32, 10, "#94A3B8", "", "", st.ID+" · "+st.Family)
+			b.Text(315, ry+24, 11, stCol, "", "700", stLbl)
+			b.Text(388, ry+24, 12, "#E2E8F0", "", "700", fmt.Sprintf("%.1f%%", st.AllocWeight*100))
+			b.Text(482, ry+24, 11, pnlColor(st.FullCagr), "", "600", fmt.Sprintf("%.2f / %+.1f%%", st.FullSharpe, st.FullCagr))
+			b.Text(642, ry+24, 12, pnlColor(st.OOSSharpe), "", "700", fmt.Sprintf("%.2f", st.OOSSharpe))
+			b.Text(760, ry+24, 11, "#CBD5E1", "", "", fmt.Sprintf("%.1f%%", st.FullMaxDD))
+			b.Text(902, ry+24, 11, pnlColor(st.Live.LiveReturnPct), "end", "600", fmt.Sprintf("%dd (%+.1f%%)", st.Live.LiveDays, st.Live.LiveReturnPct))
+		}
+	}
+	b.Text(float64(W)/2, float64(H-30), 10, "#64748B", "middle", "", "所有策略均运行于 --network=none 隔离只读容器 · 经零未来函数检验与盲测 Lockbox 门禁 · "+tradingDisclaimer)
+	return b.PNG(ctx, fontPath)
+}
+
+// RenderBacktestTearSheetPNG renders an institutional backtest tear-sheet PNG with shaded blind Lockbox region.
+func (s *Service) RenderBacktestTearSheetPNG(ctx context.Context, slug string) ([]byte, error) {
+	_, _, _, fontPath := s.snapshotMeta()
+	_, info, err := s.QuantBacktestSummary(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	pts := info.Verdict.Curve
+	if len(pts) < 2 {
+		return s.RenderQuantStrategiesPNG(ctx)
+	}
+	const W, H = 960, 580
+	const plotX, plotY, plotW, plotH = 74.0, 198.0, 780.0, 300.0
+	b := svgrender.New(W, H, "#090F1E")
+	b.Rect(20, 20, float64(W-40), float64(H-40), "#0F172A", "#1E293B", 1.3, 14)
+
+	fm := info.Verdict.FullMetrics
+	om := info.Verdict.OOSMetrics
+	s2 := info.Verdict.Stress2xMetrics
+
+	b.Text(44, 52, 18, "#F8FAFC", "", "700", svgrender.FirstLine("策略回测战报 · "+info.Name+" ("+info.ID+")", 640, 18))
+	badgeCol := "#34D399"
+	badgeTxt := "LOCKBOX VERIFIED PASS"
+	if !info.Verdict.Passed {
+		badgeCol, badgeTxt = "#F59E0B", "SHADOW / PROBATION"
+	}
+	b.Text(float64(W-44), 51, 12, badgeCol, "end", "700", badgeTxt)
+	b.Text(44, 72, 11, "#94A3B8", "", "", fmt.Sprintf("区间 %s ~ %s | 盲测切分日 %s | 零未来函数=%v | 2x成本年化 %+.1f%%",
+		fm.StartDate, fm.EndDate, info.Verdict.TrainCutoffDate, info.Verdict.LookaheadOK, s2.CagrPct))
+
+	// 4 Tear-Sheet KPI Cards
+	kpiY, kpiH, kpiW, gap := 86.0, 74.0, 210.0, 14.0
+	drawKPI := func(idx int, label, big, sub, col string) {
+		x := 44.0 + float64(idx)*(kpiW+gap)
+		b.Rect(x, kpiY, kpiW, kpiH, "#16213A", "#263554", 1.0, 10)
+		b.Text(x+14, kpiY+20, 10, "#94A3B8", "", "600", label)
+		b.Text(x+14, kpiY+46, 20, col, "", "700", svgrender.FirstLine(big, kpiW-24, 20))
+		b.Text(x+14, kpiY+64, 10, "#CBD5E1", "", "", svgrender.FirstLine(sub, kpiW-24, 10))
+	}
+	drawKPI(0, "全区间年化 (CAGR)", fmt.Sprintf("%+.1f%%", fm.CagrPct), fmt.Sprintf("累计 %+.1f%% vs 基准 %+.1f%%", fm.TotalReturnPct, fm.BenchReturnPct), pnlColor(fm.CagrPct))
+	drawKPI(1, "风险调整收益 (SHARPE)", fmt.Sprintf("%.2f", fm.Sharpe), fmt.Sprintf("Sortino %.2f · Calmar %.2f", fm.Sortino, fm.Calmar), "#38BDF8")
+	drawKPI(2, "最大回撤 & 盈亏比", fmt.Sprintf("%.1f%%", fm.MaxDrawdownPct), fmt.Sprintf("胜率 %.0f%% · PF %.2f · %d笔", fm.WinRatePct, fm.ProfitFactor, fm.TotalTrades), "#FBBF24")
+	drawKPI(3, "盲测 LOCKBOX (OOS)", fmt.Sprintf("Sh %.2f", om.Sharpe), fmt.Sprintf("收益 %+.1f%% vs 基准 %+.1f%%", om.TotalReturnPct, om.BenchReturnPct), pnlColor(om.TotalReturnPct-om.BenchReturnPct))
+
+	// Legend
+	b.Rect(44, 174, 14, 5, "#F59E0B", "", 0, 2)
+	b.Text(64, 181, 11, "#E2E8F0", "", "600", fmt.Sprintf("策略净值 (%+.1f%%)", fm.TotalReturnPct))
+	b.Rect(210, 174, 14, 5, "#38BDF8", "", 0, 2)
+	b.Text(230, 181, 11, "#CBD5E1", "", "600", fmt.Sprintf("跨市场基准 (%+.1f%%)", fm.BenchReturnPct))
+	b.Rect(380, 172, 14, 9, "#312E81", "#6366F1", 0.8, 2)
+	b.Text(400, 181, 11, "#C4B5FD", "", "600", "紫色阴影 = Blind Lockbox 样本外盲测区")
+
+	minY, maxY := -5.0, 5.0
+	for _, p := range pts {
+		minY = min(minY, min(p.NavPct, p.BenchPct))
+		maxY = max(maxY, max(p.NavPct, p.BenchPct))
+	}
+	pad := max(2.0, (maxY-minY)*0.12)
+	minY, maxY = minY-pad, maxY+pad
+
+	b.Rect(plotX, plotY, plotW, plotH, "#0B1326", "#233250", 1.0, 6)
+	xPx := func(i int) float64 { return plotX + float64(i)*plotW/float64(len(pts)-1) }
+	yPx := func(v float64) float64 { return plotY + plotH - (v-minY)/(maxY-minY)*plotH }
+
+	// Shaded Blind Lockbox OOS area
+	if cutoff := info.Verdict.TrainCutoffDate; cutoff != "" {
+		cutIdx := -1
+		for i, p := range pts {
+			if p.Date >= cutoff {
+				cutIdx = i
+				break
+			}
+		}
+		if cutIdx > 0 && cutIdx < len(pts)-1 {
+			cx := xPx(cutIdx)
+			b.Rect(cx, plotY+1, plotX+plotW-cx-1, plotH-2, "#1E1B4B", "", 0, 0)
+			b.Line(cx, plotY, cx, plotY+plotH, "#818CF8", 1.2, "4,3")
+		}
+	}
+
+	for i := range 6 {
+		v := minY + (maxY-minY)*float64(i)/5.0
+		py := yPx(v)
+		b.Line(plotX, py, plotX+plotW, py, "#1E293B", 0.8, "")
+		b.Text(plotX-10, py+4, 10, "#94A3B8", "end", "", fmt.Sprintf("%+.0f%%", v))
+	}
+	b.Line(plotX, yPx(0), plotX+plotW, yPx(0), "#64748B", 1.1, "5,4")
+
+	// Benchmark curve then Strategy curve on top
+	drawLine := func(col string, sw float64, get func(QuantCurvePoint) float64) {
+		var d strings.Builder
+		for i, p := range pts {
+			cmd := " L "
+			if i == 0 {
+				cmd = "M "
+			}
+			fmt.Fprintf(&d, "%s%.1f %.1f", cmd, xPx(i), yPx(get(p)))
+		}
+		b.Path(d.String(), "", col, sw)
+		lv := get(pts[len(pts)-1])
+		b.Circle(xPx(len(pts)-1), yPx(lv), 3.5, col, "#0F172A", 1.2)
+		b.Text(plotX+plotW+8, yPx(lv)+4, 11, col, "", "700", fmt.Sprintf("%+.1f%%", lv))
+	}
+	drawLine("#38BDF8", 1.8, func(p QuantCurvePoint) float64 { return p.BenchPct })
+	drawLine("#F59E0B", 2.8, func(p QuantCurvePoint) float64 { return p.NavPct })
+
+	step := max(1, len(pts)/7)
+	for i := 0; i < len(pts); i += step {
+		lbl := pts[i].Date
+		if len(lbl) >= 7 {
+			lbl = lbl[:7]
+		}
+		b.Text(xPx(i), plotY+plotH+18, 10, "#94A3B8", "middle", "", lbl)
+	}
+	b.Text(float64(W)/2, float64(H-30), 10, "#64748B", "middle", "", tradingDisclaimer)
+	return b.PNG(ctx, fontPath)
+}

@@ -389,6 +389,60 @@
     <div class="card"><h3>Portfolio Overview Card</h3><img src="/api/trading/card.png?t={{.CacheBust}}" alt="Portfolio Card" class="img-card" /></div>
     <div class="card"><h3>Equity Curve vs Benchmarks</h3><img src="/api/trading/curve.png?t={{.CacheBust}}" alt="Equity Curve" class="img-card" /></div>
   </div>
+  {{if $ov.QuantConfigured}}
+  <div class="card">
+    <h2>Quant Strategy Lab &amp; Isolated Coding Agent (agy)</h2>
+    <div class="bar">
+      <button type="button" class="secondary" hx-post="/api/trading/quant/sync" hx-target="#quant-action-status">Sync Historical Candles</button>
+      <form hx-post="/api/trading/quant/job" hx-target="#quant-action-status" class="inline">
+        <input type="text" name="owner_goal" placeholder="Optional owner research directive (authenticated admin only)" style="min-width:280px" />
+        <button type="submit">Dispatch Isolated agy Research Job</button>
+      </form>
+      <div id="quant-action-status"></div>
+    </div>
+    {{if $ov.Quant}}
+    <div class="grid grid-lg" style="margin-top:12px">
+      <div><img src="/api/trading/strategies.png?t={{.CacheBust}}" alt="Quant Strategy Matrix" class="img-card" /></div>
+      <div><img src="/api/trading/backtest.png?t={{.CacheBust}}" alt="Top Strategy Backtest Tear-Sheet" class="img-card" /></div>
+    </div>
+    <h3 style="margin-top:14px">Verified Strategies ({{len $ov.Quant.Strategies}})</h3>
+    <table>
+      <thead><tr><th>Strategy</th><th>Family</th><th>Status</th><th>Weight</th><th>Full Sharpe / CAGR</th><th>Lockbox OOS</th><th>MaxDD</th><th>Live Track</th><th>Control</th></tr></thead>
+      <tbody>{{range $ov.Quant.Strategies}}<tr>
+        <td><strong>{{.Name}}</strong> <span class="muted">{{.ID}}</span></td>
+        <td class="muted">{{.Family}}</td>
+        <td><span class="badge {{if eq .Status "active"}}ok{{else if eq .Status "shadow"}}warn{{else}}err{{end}}">{{.Status}}</span></td>
+        <td>{{fmtPct100 .AllocWeight}}</td>
+        <td>{{printf "%.2f / %+.1f%%" .FullSharpe .FullCagr}}</td>
+        <td>{{printf "%.2f (%+.1f%%)" .OOSSharpe .OOSCagr}}</td>
+        <td>{{printf "%.1f%%" .FullMaxDD}}</td>
+        <td class="muted">{{.Live.LiveDays}}d ({{printf "%+.1f%%" .Live.LiveReturnPct}})</td>
+        <td>
+          <a href="/api/trading/backtest.png?strategy={{.ID}}" target="_blank" class="muted">Tear-Sheet</a> ·
+          <button type="button" class="secondary" hx-post="/api/trading/quant/status" hx-vals='{"slug":"{{.ID}}","status":"{{if eq .Status "active"}}shadow{{else}}active{{end}}"}' hx-target="#quant-action-status">{{if eq .Status "active"}}To Shadow{{else}}Promote{{end}}</button>
+        </td>
+      </tr>{{end}}</tbody>
+    </table>
+    {{if $ov.Quant.RecentJobs}}
+    <h3 style="margin-top:14px">Recent Isolated Coding Agent (agy) Jobs</h3>
+    <table>
+      <thead><tr><th>Job ID</th><th>Trigger / Action</th><th>Model</th><th>Outcome</th><th>Target</th><th>Conversation Handoff</th><th>Summary</th></tr></thead>
+      <tbody>{{range $ov.Quant.RecentJobs}}<tr>
+        <td class="muted">{{.JobID}}</td>
+        <td>{{.Trigger}} · {{.Action}}</td>
+        <td class="muted">{{.Model}}</td>
+        <td><span class="badge {{if eq .Status "verified_pass"}}ok{{else if eq .Status "running"}}warn{{else}}err{{end}}">{{.Status}}</span></td>
+        <td>{{.TargetSlug}}</td>
+        <td>{{if .ConversationID}}<code>agy -r {{.ConversationID}}</code>{{else}}-{{end}}</td>
+        <td class="muted">{{.Summary}}</td>
+      </tr>{{end}}</tbody>
+    </table>
+    {{end}}
+    {{else}}
+    <p class="muted" style="margin-top:10px">Quant engine configured but currently unreachable (graceful fallback active).</p>
+    {{end}}
+  </div>
+  {{end}}
   <div class="grid grid-lg">
     <div class="card"><h3>Latest Execution Receipt</h3><img src="/api/trading/receipt.png?t={{.CacheBust}}" alt="Latest Trade Receipt" class="img-card" /></div>
     <div class="card">

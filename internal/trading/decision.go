@@ -175,6 +175,15 @@ func decisionSystemPrompt(cfg config.TradingConfig, personaHint string) string {
 }`,
 		FormatTokens(cfg.InitialTokens), styleDesc,
 		cfg.MaxSinglePosPct*100, cfg.MaxOrderPct*100, cfg.MaxPositions, cfg.MinCashPct*100, cfg.MaxCryptoPct*100)
+	if strings.TrimSpace(cfg.QuantEngineURL) != "" {
+		fmt.Fprintf(&b, `
+5. **量化多策略 + CIO 叠加协同纪律**（当盘面简报包含【量化多策略模型目标仓位】时生效）：
+   - 量化多策略组合（经无未来函数与盲测 Lockbox 验证）负责约 %.0f%% 主仓位；你作为首席投资官（CIO）负责叠加审核与剩余 %.0f%% 机动仓位。
+   - **默认采纳量化模型调仓建议**（按模型目标权重与动态止损线执行 BUY/TRIM/EXIT），不要凭短期情绪随意逆反统计验证信号。
+   - **事件一票否决权**：若实时快讯或 F10 财报显示某标的存在突发监管/业绩暴雷/黑天鹅风险，可否决该笔量化买入并说明理由。
+   - **机动仓位权限**：剩余机动资金可用于高确信基本面/事件驱动机会或经独立核验后采纳优质群友荐股。`,
+			cmp.Or(cfg.QuantWeightPct, 0.80)*100, max(0.0, (1.0-cmp.Or(cfg.QuantWeightPct, 0.80))*100))
+	}
 	if personaHint != "" {
 		b.WriteString("\n随手记口吻参考（只影响 diary 口气，不影响投资理性）：" + personaHint)
 	}
@@ -562,10 +571,27 @@ func (s *Service) assembleDecisionBrief(
 	var (
 		pulseStr string
 		newsStr  string
+		quantSig *QuantSignalsResp
 		snapsMu  sync.Mutex
 		snaps    = make(map[string]*market.Snapshot, len(cands))
 		fxCache  = map[string]float64{"CNY": 1.0}
 	)
+
+	// Fetch isolated quant ensemble signals first/in parallel so its recommended symbols are included in quote radar.
+	if qc := s.quantClient(); qc != nil {
+		preVal := ComputeValuation(acct, positions)
+		qCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		sig, qerr := qc.FetchSignals(qCtx, preVal.NavTokens, preVal.CashPct/100.0, preVal.DrawdownPct/100.0, cfg.QuantTargetVolPct)
+		cancel()
+		if qerr != nil {
+			s.log.Warn("trading quant signals unavailable, falling back to CIO brief", "err", qerr)
+		} else if sig != nil {
+			quantSig = sig
+			for sym := range sig.CombinedTargets {
+				addCand(sym, "量化信号")
+			}
+		}
+	}
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -675,6 +701,10 @@ func (s *Service) assembleDecisionBrief(
 			fmt.Fprintf(&b, "- 挂单#%d: %s %s(%s) %s @ 限价 %s %s (过期 %s)\n",
 				o.ID, strings.ToUpper(o.Side), o.Name, o.Symbol, FormatQty(o.Qty, o.Market), market.FormatNum(o.LimitPrice), o.Currency, o.ExpiresAt.Format("01-02 15:04"))
 		}
+	}
+
+	if qSec := formatQuantBriefSection(quantSig, positions, val.NavTokens, acct.TokensPerCNY, cmp.Or(cfg.QuantWeightPct, 0.80)); qSec != "" {
+		b.WriteString(qSec + "\n")
 	}
 
 	b.WriteString("\n【跨市场候选标的量化扫描】\n")

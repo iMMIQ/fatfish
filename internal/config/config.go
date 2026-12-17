@@ -300,6 +300,10 @@ type (
 		WeeklyLossCircuitPct    float64  `yaml:"weekly_loss_circuit_pct" default:"0.06" pos:"1"`
 		DecisionCooldownHours   float64  `yaml:"decision_cooldown_hours" default:"4.0" pos:"1"`
 		AllowPitches            bool     `yaml:"allow_pitches" default:"true"`
+		QuantEngineURL          string   `yaml:"quant_engine_url,omitempty"`
+		QuantEngineToken        string   `yaml:"quant_engine_token,omitempty"`
+		QuantWeightPct          float64  `yaml:"quant_weight_pct" default:"0.80" pos:"1"`
+		QuantTargetVolPct       float64  `yaml:"quant_target_vol_pct" default:"0.16" pos:"1"`
 		ProactiveEnabled        bool     `yaml:"proactive_enabled"`
 		ProactiveChannels       []string `yaml:"proactive_channels"`
 		ProactiveQuietStartHour int      `yaml:"proactive_quiet_start_hour" default:"23"`

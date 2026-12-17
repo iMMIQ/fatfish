@@ -77,6 +77,7 @@ func pct(a, b int) float64 {
 func NewServer(deps Dependencies) (*Server, error) {
 	t, err := template.New("layout.html").Funcs(template.FuncMap{
 		"pct":           pct,
+		"fmtPct100":     func(v float64) string { return fmt.Sprintf("%.1f%%", v*100) },
 		"fmtTokens":     trading.FormatTokens,
 		"fmtSignedTok":  trading.FormatSignedTokens,
 		"mktLabel":      trading.MarketLabelZH,
@@ -349,6 +350,32 @@ func (s *Server) routes() http.Handler {
 	})
 	p.HandleFunc("GET /api/trading/card.png", s.serveTradingPNG((*trading.Service).RenderPortfolioCardPNG))
 	p.HandleFunc("GET /api/trading/curve.png", s.serveTradingPNG((*trading.Service).RenderEquityCurvePNG))
+	p.HandleFunc("GET /api/trading/strategies.png", s.serveTradingPNG((*trading.Service).RenderQuantStrategiesPNG))
+	p.HandleFunc("GET /api/trading/backtest.png", func(w http.ResponseWriter, r *http.Request) {
+		if d.Trading == nil {
+			http.NotFound(w, r)
+			return
+		}
+		slug := strings.TrimSpace(r.URL.Query().Get("strategy"))
+		if raw, err := d.Trading.RenderBacktestTearSheetPNG(r.Context(), slug); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		} else {
+			writeAsset(w, "image/png", "no-store", raw)
+		}
+	})
+	p.HandleFunc("POST /api/trading/quant/sync", badgeAction(d.Trading != nil, "trading", http.StatusBadGateway, "", func(r *http.Request) (string, error) {
+		return d.Trading.TriggerQuantSync(r.Context())
+	}))
+	p.HandleFunc("POST /api/trading/quant/job", badgeAction(d.Trading != nil, "trading", http.StatusConflict, "", func(r *http.Request) (string, error) {
+		return d.Trading.TriggerQuantAgentJob(r.Context(), formTrim(r, "owner_goal"))
+	}))
+	p.HandleFunc("POST /api/trading/quant/status", badgeAction(d.Trading != nil, "trading", http.StatusBadRequest, "", func(r *http.Request) (string, error) {
+		slug, st := formTrim(r, "slug"), formTrim(r, "status")
+		if err := d.Trading.SetQuantStrategyStatus(r.Context(), slug, st); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Strategy %s -> %s (reload page to view)", slug, st), nil
+	}))
 	p.HandleFunc("GET /api/trading/receipt.png", func(w http.ResponseWriter, r *http.Request) {
 		if d.Trading == nil {
 			http.NotFound(w, r)

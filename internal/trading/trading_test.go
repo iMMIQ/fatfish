@@ -520,3 +520,87 @@ func TestAutonomousDecisionLoopIsolationWhitelistAndPNGs(t *testing.T) {
 		}
 	}
 }
+
+func TestQuantClientIntegrationAndPNGs(t *testing.T) {
+	ctx := context.Background()
+	qsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret-test-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/signals":
+			_ = json.NewEncoder(w).Encode(QuantSignalsResp{
+				AsOfDate: "2026-12-17",
+				RiskOverlay: QuantRiskOverlay{ProjectedVolPct: 14.2, VolScale: 1.0, GrossWeightPct: 68.0},
+				CombinedTargets: map[string]QuantTargetSpec{
+					"usQQQ":      {Weight: 0.22, SLPct: 0.07, Strategies: []string{"dual_momentum", "turtle_atr"}, Market: "us", LastClose: 638.9},
+					"sh511010":   {Weight: 0.20, SLPct: 0.05, Strategies: []string{"all_weather_rp"}, Market: "cn", LastClose: 142.1},
+				},
+			})
+		case "/v1/overview":
+			_ = json.NewEncoder(w).Encode(QuantOverviewResp{
+				Model: "gemini-4-neon-high",
+				Strategies: []QuantStrategyInfo{
+					{ID: "dual_momentum", Name: "跨市场双动量", Family: "dual_momentum", Status: "active", AllocWeight: 0.55, FullSharpe: 1.12, FullCagr: 14.5, FullMaxDD: 10.2, OOSSharpe: 0.85},
+					{ID: "all_weather_rp", Name: "全天候风险平价", Family: "risk_parity", Status: "shadow", AllocWeight: 0.45, FullSharpe: 0.91, FullCagr: 8.4, FullMaxDD: 6.1, OOSSharpe: 0.72},
+				},
+				RecentJobs: []QuantJobInfo{{JobID: "job-1", Trigger: "autonomous", Action: "EXPLORE_NEW_ALPHA", Model: "gemini-4-neon-high", Status: "verified_pass", TargetSlug: "dual_momentum", CreatedAt: "2026-12-17T08:45:00Z"}},
+			})
+		case "/v1/strategies/dual_momentum/report":
+			_ = json.NewEncoder(w).Encode(QuantStrategyInfo{
+				ID: "dual_momentum", Name: "跨市场双动量", Family: "dual_momentum", Status: "active",
+				Verdict: QuantVerdict{
+					TrainCutoffDate: "2025-12-17", Passed: true, LookaheadOK: true,
+					FullMetrics: QuantMetrics{StartDate: "2022-04-01", EndDate: "2026-12-17", TotalReturnPct: 62.5, CagrPct: 14.5, Sharpe: 1.12, Sortino: 1.45, Calmar: 1.42, MaxDrawdownPct: 10.2, TotalTrades: 48, WinRatePct: 58.3, ProfitFactor: 1.92, BenchReturnPct: 24.0},
+					OOSMetrics:  QuantMetrics{TotalReturnPct: 12.1, CagrPct: 12.1, Sharpe: 0.85, MaxDrawdownPct: 6.4, BenchReturnPct: -5.2},
+					Stress2xMetrics: QuantMetrics{CagrPct: 11.2, Sharpe: 0.94},
+					Curve: []QuantCurvePoint{
+						{Date: "2022-04-01", NavPct: 0, BenchPct: 0},
+						{Date: "2024-06-01", NavPct: 28.4, BenchPct: 18.0},
+						{Date: "2025-12-17", NavPct: 45.0, BenchPct: 30.5},
+						{Date: "2026-12-17", NavPct: 62.5, BenchPct: 24.0},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer qsrv.Close()
+
+	cfg := defaultTestTradingConfig()
+	cfg.QuantEngineURL = qsrv.URL
+	cfg.QuantEngineToken = "secret-test-tok"
+	svc, _ := newTestService(t, nil, newMockMarket(), cfg)
+
+	if !svc.QuantConfigured() {
+		t.Fatal("expected QuantConfigured=true")
+	}
+	sig, err := svc.quantClient().FetchSignals(ctx, 100_000_000, 1.0, 0.0, 0.16)
+	if err != nil || len(sig.CombinedTargets) != 2 {
+		t.Fatalf("FetchSignals failed: sig=%+v err=%v", sig, err)
+	}
+	sec := formatQuantBriefSection(sig, nil, 100_000_000, 100, 0.80)
+	if !strings.Contains(sec, "usQQQ") || !strings.Contains(sec, "dual_momentum+turtle_atr") {
+		t.Fatalf("unexpected quant brief section:\n%s", sec)
+	}
+	sumTxt, err := svc.QuantStrategiesSummary(ctx)
+	if err != nil || !strings.Contains(sumTxt, "跨市场双动量") {
+		t.Fatalf("QuantStrategiesSummary failed: %v\n%s", err, sumTxt)
+	}
+	for name, render := range map[string]func() ([]byte, error){
+		"strategies": func() ([]byte, error) { return svc.RenderQuantStrategiesPNG(ctx) },
+		"backtest":   func() ([]byte, error) { return svc.RenderBacktestTearSheetPNG(ctx, "dual_momentum") },
+	} {
+		raw, rerr := render()
+		if rerr != nil {
+			t.Fatalf("render %s PNG failed: %v", name, rerr)
+		}
+		img, derr := png.Decode(bytes.NewReader(raw))
+		if derr != nil || img.Bounds().Dx() < 800 || img.Bounds().Dy() < 300 {
+			t.Fatalf("invalid %s PNG: bounds=%v err=%v", name, img.Bounds(), derr)
+		}
+	}
+}

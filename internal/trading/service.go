@@ -36,6 +36,7 @@ type (
 		store            *store.Store
 		hub              *infer.Hub
 		mkt              MarketProvider
+		quant            *QuantClient
 		log              *slog.Logger
 		mu               sync.RWMutex
 		opMu             sync.Mutex
@@ -73,13 +74,17 @@ type (
 		Lessons         []string
 		SnapshotPreview string
 		CircuitActive   bool
+		QuantConfigured bool
+		Quant           *QuantOverviewResp
 	}
 )
 
 // NewService constructs a Trading Service backed by store, hub, and shared market provider.
 func NewService(st *store.Store, hub *infer.Hub, mkt MarketProvider, cfg config.TradingConfig, groupLoc *time.Location, personaText, fontPath string, logger *slog.Logger) *Service {
 	s := &Service{
-		store: st, hub: hub, mkt: mkt, log: cmp.Or(logger, slog.Default()),
+		store: st, hub: hub, mkt: mkt,
+		quant: newQuantClient(cfg.QuantEngineURL, cfg.QuantEngineToken),
+		log:   cmp.Or(logger, slog.Default()),
 		cfg: cfg, groupLoc: cmp.Or(groupLoc, time.UTC),
 		personaHint:      compactPersonaHint(personaText),
 		fontPath:         fontPath,
@@ -114,6 +119,7 @@ func (s *Service) SetHooks(disp Dispatcher, filter ChannelFilter) {
 func (s *Service) UpdateConfig(cfg config.TradingConfig, groupLoc *time.Location, personaText, fontPath string) {
 	s.mu.Lock()
 	s.cfg = cfg
+	s.quant = newQuantClient(cfg.QuantEngineURL, cfg.QuantEngineToken)
 	s.groupLoc = cmp.Or(groupLoc, s.groupLoc)
 	s.personaHint = compactPersonaHint(personaText)
 	s.fontPath = cmp.Or(fontPath, s.fontPath)
@@ -511,6 +517,25 @@ func (s *Service) recordDailyNavLocked(ctx context.Context, acct *model.TradingA
 		HoldingsCount: len(positions), CreatedAt: now,
 	})
 	_ = s.store.SaveTradingAccount(ctx, acct)
+	// Push pure-numeric live account telemetry (zero chat text) to optional external quant desk.
+	if qc := s.quantClient(); qc != nil {
+		daysLive := 1.0
+		if !acct.StartedAt.IsZero() {
+			daysLive = max(1.0, now.Sub(acct.StartedAt).Hours()/24.0)
+		}
+		telem := map[string]float64{
+			"initial_tokens": acct.InitialTokens,
+			"nav_tokens":     val.NavTokens,
+			"cash_pct":       val.CashPct,
+			"total_fees":     acct.TotalFees,
+			"days_live":      daysLive,
+		}
+		go func() {
+			pCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = qc.PushHealthTelemetry(pCtx, telem)
+		}()
+	}
 }
 
 func dueDecisionSlot(cfg config.TradingConfig, acct *model.TradingAccount, now time.Time) string {
@@ -815,6 +840,13 @@ func (s *Service) Overview(ctx context.Context) (*OverviewData, error) {
 	pitches, _ := s.store.ListTradingPitches(ctx, "", 20)
 	watch, _ := s.store.ListTradingWatchlist(ctx, 20)
 	val := ComputeValuation(acct, positions)
+	var qOv *QuantOverviewResp
+	qConf := s.QuantConfigured()
+	if qConf {
+		if ov, qerr := s.QuantOverview(ctx); qerr == nil {
+			qOv = ov
+		}
+	}
 	return &OverviewData{
 		Enabled:         s.Enabled(),
 		DryRun:          cfg.DryRun,
@@ -831,6 +863,8 @@ func (s *Service) Overview(ctx context.Context) (*OverviewData, error) {
 		Lessons:         parseLessons(acct.LessonsJSON),
 		SnapshotPreview: s.SnapshotForChannel(ctx, "", now),
 		CircuitActive:   !acct.CircuitUntil.IsZero() && now.Before(acct.CircuitUntil),
+		QuantConfigured: qConf,
+		Quant:           qOv,
 	}, nil
 }
 
@@ -940,6 +974,25 @@ func (s *Service) maybeDispatchProactiveTrade(ctx context.Context, acct *model.T
 	s.dispatchStaggered(disp, evs)
 	acct.LastProactiveAt = now
 	_ = s.store.SaveTradingAccount(ctx, acct)
+	// Push pure-numeric live account telemetry (zero chat text) to optional external quant desk.
+	if qc := s.quantClient(); qc != nil {
+		daysLive := 1.0
+		if !acct.StartedAt.IsZero() {
+			daysLive = max(1.0, now.Sub(acct.StartedAt).Hours()/24.0)
+		}
+		telem := map[string]float64{
+			"initial_tokens": acct.InitialTokens,
+			"nav_tokens":     val.NavTokens,
+			"cash_pct":       val.CashPct,
+			"total_fees":     acct.TotalFees,
+			"days_live":      daysLive,
+		}
+		go func() {
+			pCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = qc.PushHealthTelemetry(pCtx, telem)
+		}()
+	}
 }
 
 func (s *Service) dispatchPitchBoomerang(ctx context.Context, acct *model.TradingAccount, pitch *model.TradingPitch, closedOrd *model.TradingOrder, missedPct float64, now time.Time) bool {

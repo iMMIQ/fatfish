@@ -279,6 +279,10 @@ trading:
   weekly_loss_circuit_pct: 0.06
   decision_cooldown_hours: 4.0
   allow_pitches: true
+  quant_engine_url: ""           # Optional external isolated quant signal/backtest/agent service URL
+  quant_engine_token: ""         # Optional Bearer token e.g. "${FATFISH_QUANT_TOKEN}"
+  quant_weight_pct: 0.80         # Target fraction of portfolio guided by verified quant multi-strategy ensemble
+  quant_target_vol_pct: 0.16     # Portfolio-level annualized volatility target overlay
   proactive_enabled: false
   proactive_channels: []         # explicit whitelist group IDs for trade alerts & pitch boomerangs
   proactive_quiet_start_hour: 23
