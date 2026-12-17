@@ -268,3 +268,55 @@ func TestHubRerankSkipsSameHostSystemOneFallback(t *testing.T) {
 		t.Fatalf("expected 0 same-host systemone calls, got %d", systemOneCalls.Load())
 	}
 }
+
+func TestHubDecidePreferLocalAndStats(t *testing.T) {
+	var primaryCalls, localCalls atomic.Int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"ok":{"type":"noul","noul":0.9,"confidence":0.9}}}`))
+	}))
+	defer primarySrv.Close()
+
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"ok":{"type":"noul","noul":0.85}}}`))
+	}))
+	defer localSrv.Close()
+
+	hub := NewHub(config.ModelsConfig{
+		Decision: config.ModelEndpointConfig{
+			Enabled:  boolPtr(true),
+			Protocol: "gemini",
+			BaseURL:  primarySrv.URL + "/v1beta",
+			APIKey:   "cloud-key",
+			Model:    "gemini-decision-2",
+		},
+		DecisionFallback: config.ModelEndpointConfig{
+			Enabled:  boolPtr(true),
+			Protocol: "systemone",
+			BaseURL:  localSrv.URL + "/v1",
+			Model:    "vllm-d3-mini",
+		},
+	})
+
+	resp, err := hub.Decide(context.Background(), DecisionRequest{
+		InputText:   "meme sticker check",
+		Questions:   map[string]DecisionQuestion{"ok": NoulQ("Is this a meme?")},
+		PreferLocal: true,
+		Background:  true,
+	})
+	if err != nil {
+		t.Fatalf("PreferLocal Decide failed: %v", err)
+	}
+	if localCalls.Load() != 1 || primaryCalls.Load() != 0 {
+		t.Fatalf("expected local=1 primary=0, got local=%d primary=%d", localCalls.Load(), primaryCalls.Load())
+	}
+	if !resp.FallbackUsed || resp.ModelUsed != "vllm-d3-mini" {
+		t.Fatalf("unexpected response meta: %+v", resp)
+	}
+	if st := hub.DecisionStats(); st.Calls != 1 || st.Fallbacks != 0 || st.Errors != 0 {
+		t.Fatalf("unexpected DecisionStats: %+v", st)
+	}
+}

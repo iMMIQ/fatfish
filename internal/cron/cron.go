@@ -18,6 +18,7 @@ import (
 
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/sticker"
 	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/vec"
 )
@@ -51,6 +52,7 @@ type (
 		log                                                                *slog.Logger
 		mu                                                                 sync.RWMutex
 		roomMediaMiB, totalMediaMiB, ftsRetentionDays                      int
+		stickerPackDir                                                     string
 		priceFetcher                                                       PriceFetcher
 		lastDigestDayKey                                                   string
 		nextSchedWake, nextSchedChecked, alertsCheckedAt                   time.Time
@@ -81,6 +83,9 @@ func (s *Scheduler) SetMediaQuotas(roomMiB, totalMiB int) {
 }
 func (s *Scheduler) SetFTSRetentionDays(days int) {
 	s.withLock(func() { s.ftsRetentionDays = max(days, 0) })
+}
+func (s *Scheduler) SetStickerPackDir(dir string) {
+	s.withLock(func() { s.stickerPackDir = strings.TrimSpace(dir) })
 }
 func (s *Scheduler) UpdateConfig(loc *time.Location, maxPerChannel, minIntervalMin int) {
 	s.withLock(func() {
@@ -318,6 +323,10 @@ func (s *Scheduler) runIncrementalDistillWithMode(ctx context.Context, isRetry b
 	if s.memHooks == nil {
 		return false
 	}
+	if !isRetry && s.hub != nil && s.hub.HasRecentForegroundActivity(45*time.Second) {
+		s.log.Info("deferring hourly incremental distill due to active foreground chat")
+		return true
+	}
 	release, ok := s.acquireBGGPU(ctx)
 	if !ok {
 		return false
@@ -472,6 +481,17 @@ func (s *Scheduler) runMaintenance(ctx context.Context, now time.Time) {
 	}
 	if n, err := s.store.PruneOrphanBlobs(ctx, 48*time.Hour); err == nil && n > 0 {
 		s.log.Info("pruned orphan blob files", "count", n)
+	}
+	if packDir := rlockGet(&s.mu, &s.stickerPackDir); packDir != "" {
+		if paths, err := s.store.PruneStaleStickers(ctx, now, 7, 30); err == nil && len(paths) > 0 {
+			removed := 0
+			for _, rp := range paths {
+				if sticker.DeleteStickerFile(packDir, rp) {
+					removed++
+				}
+			}
+			s.log.Info("pruned stale stickers", "rows_unreferenced", len(paths), "files_removed", removed)
+		}
 	}
 	if sp, ok := s.memHooks.(interface {
 		PruneStopLore(context.Context) (int64, error)

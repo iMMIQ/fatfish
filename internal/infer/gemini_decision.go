@@ -43,7 +43,37 @@ type DecisionRequest struct {
 	Questions       map[string]DecisionQuestion
 	Timeout         time.Duration
 	FallbackTimeout time.Duration
+	PreferLocal     bool // When true, try healthy local systemone decision_fallback before remote decision.
+	Background      bool // When true, do not count toward foreground GPU contention.
 	skipHost        string
+}
+
+// DecisionStats exposes lock-free observability counters for Decisions API traffic.
+type DecisionStats struct {
+	Calls        int64
+	Fallbacks    int64
+	Errors       int64
+	AvgLatencyMs int64
+}
+
+// DecisionStats returns a point-in-time snapshot of Decisions API metrics.
+func (h *Hub) DecisionStats() DecisionStats {
+	if h == nil {
+		return DecisionStats{}
+	}
+	calls := h.decisionCalls.Load()
+	errs := h.decisionErrs.Load()
+	okCalls := max(calls-errs, 0)
+	var avg int64
+	if okCalls > 0 {
+		avg = h.decisionLatMs.Load() / okCalls
+	}
+	return DecisionStats{
+		Calls:        calls,
+		Fallbacks:    h.decisionFBs.Load(),
+		Errors:       errs,
+		AvgLatencyMs: avg,
+	}
 }
 
 // DecisionAnswer holds the calibrated probability, chosen option, or weighted rubric score for one question.
@@ -228,6 +258,7 @@ func systemOneEndpointURL(baseURL string) string {
 
 // Decide evaluates 1..1000 closed-set questions over a shared text/multimodal input.
 // When primary models.decision fails or is circuit-open, it transparently fails over to models.decision_fallback.
+// When req.PreferLocal is true and a healthy local systemone fallback is configured, it runs local-first and falls back to primary.
 func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionResponse, error) {
 	if len(req.Questions) == 0 {
 		return nil, errors.New("infer: decision requires at least one question")
@@ -235,38 +266,52 @@ func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionRespons
 	if len(req.InputParts) == 0 && strings.TrimSpace(req.InputText) == "" {
 		return nil, errors.New("infer: decision input is required")
 	}
+	h.decisionCalls.Add(1)
 
-	var primaryErr error
-	hasPrimary := false
-	if ep, _, err := h.endpoint("decision"); err == nil {
-		if req.skipHost == "" || decisionProtocol(ep) != "systemone" || endpointHost(ep.BaseURL) != req.skipHost {
-			hasPrimary = true
-			resp, err := h.decideOnce(ctx, "decision", req)
-			if err == nil {
-				return resp, nil
-			}
-			primaryErr = err
+	roles := [2]string{"decision", "decision_fallback"}
+	if req.PreferLocal {
+		if ep, _, err := h.endpoint("decision_fallback"); err == nil &&
+			!h.IsCircuitOpen("decision_fallback") &&
+			decisionProtocol(ep) == "systemone" &&
+			(req.skipHost == "" || endpointHost(ep.BaseURL) != req.skipHost) {
+			roles = [2]string{"decision_fallback", "decision"}
 		}
 	}
 
-	if ctx.Err() == nil {
-		if ep, _, err := h.endpoint("decision_fallback"); err == nil {
-			if req.skipHost == "" || decisionProtocol(ep) != "systemone" || endpointHost(ep.BaseURL) != req.skipHost {
-				fbResp, fbErr := h.decideOnce(ctx, "decision_fallback", req)
-				if fbErr == nil {
-					fbResp.FallbackUsed = true
-					return fbResp, nil
-				}
-				if hasPrimary {
-					return nil, fmt.Errorf("infer: decision primary failed (%v); fallback failed: %w", primaryErr, fbErr)
-				}
-				return nil, fbErr
+	var firstErr error
+	triedFirst := false
+	for i, role := range roles {
+		if i > 0 && ctx.Err() != nil {
+			break
+		}
+		ep, _, err := h.endpoint(role)
+		if err != nil {
+			continue
+		}
+		if req.skipHost != "" && decisionProtocol(ep) == "systemone" && endpointHost(ep.BaseURL) == req.skipHost {
+			continue
+		}
+		resp, callErr := h.decideOnce(ctx, role, req)
+		if callErr == nil {
+			resp.FallbackUsed = role == "decision_fallback"
+			if triedFirst {
+				h.decisionFBs.Add(1)
 			}
+			h.decisionLatMs.Add(resp.LatencyMs)
+			return resp, nil
+		}
+		if !triedFirst {
+			triedFirst = true
+			firstErr = callErr
+		} else {
+			h.decisionErrs.Add(1)
+			return nil, fmt.Errorf("infer: decision %s failed (%v); %s failed: %w", roles[0], firstErr, role, callErr)
 		}
 	}
 
-	if primaryErr != nil {
-		return nil, primaryErr
+	h.decisionErrs.Add(1)
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return nil, errors.New("infer: no decision endpoint available")
 }
@@ -376,8 +421,8 @@ func (h *Hub) decideOnce(ctx context.Context, role string, req DecisionRequest) 
 		}
 	}
 
-	// Mark local System One fallback calls as foreground work so background distill yields the local GPU.
-	if proto == "systemone" || role == "decision_fallback" {
+	// Mark local System One foreground calls so background distill yields the local GPU.
+	if !req.Background && (proto == "systemone" || role == "decision_fallback") {
 		h.fgActive.Add(1)
 		defer h.fgActive.Add(-1)
 	}

@@ -42,9 +42,8 @@ CREATE TABLE IF NOT EXISTS messages (
     UNIQUE (channel_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chan_ts ON messages(channel_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_messages_chan_sender ON messages(channel_id, sender_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_messages_chan_sender_bot ON messages(channel_id, sender_id, from_bot, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_messages_platform_id ON messages(channel_id, platform_msg_id);
+CREATE INDEX IF NOT EXISTS idx_messages_chan_sender ON messages(channel_id, sender_id, created_at DESC, from_bot);
+CREATE INDEX IF NOT EXISTS idx_messages_platform_id ON messages(channel_id, platform_msg_id) WHERE platform_msg_id IS NOT NULL AND platform_msg_id != '';
 CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(created_at, id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(

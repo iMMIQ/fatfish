@@ -26,6 +26,9 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
 
+      - name: Sidecar Unit Tests
+        run: python3 -m unittest discover -s sidecar -p 'test_*.py' -v
+
       - name: Static Zero-CGO Build (amd64)
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o fatfish ./cmd/fatfish
 

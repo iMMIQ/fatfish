@@ -223,7 +223,7 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 	}
 
 	// Suppress interrupting private/other-directed exchanges.
-	if (isBystander && pOther >= 0.65) || (!isBystander && pOther >= 0.78) {
+	if (isBystander && pOther >= 0.65) || (!isBystander && pOther >= 0.68) {
 		r.mgr.Logger.Debug("proactive gate suppressed: talking to other",
 			"channel", r.ch, "trigger", trig.kind, "p_other", fmt.Sprintf("%.2f", pOther), "latency_ms", resp.LatencyMs)
 		return "ignore", false, true
@@ -247,7 +247,7 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 	}
 
 	out := "ignore"
-	if pReply >= replyThresh && (!trig.reactAllowed || pReply >= pReact-0.12) {
+	if pReply >= replyThresh && (!trig.reactAllowed || pReply >= pReact-0.03) {
 		out = "reply"
 	} else if trig.reactAllowed && pReact >= reactThresh {
 		if _, probs, _, hasEmoji := resp.Choice("emoji"); hasEmoji {
@@ -524,6 +524,8 @@ func (r *Room) checkAutoCollectStickerDecision(ctx context.Context, cfg *config.
 		},
 		Timeout:         5 * time.Second,
 		FallbackTimeout: 10 * time.Second,
+		PreferLocal:     true,
+		Background:      true,
 		Questions: map[string]infer.DecisionQuestion{
 			"is_meme_sticker": infer.NoulQ("这张图片是否是聊天表情包、搞笑梗图、二次元/动物表情反应图（而不是聊天记录截图、网页/代码/行情截图、收据账单、二维码、普通风景/自拍照片、文档或广告海报）？"),
 			"is_safe":         infer.NoulQ("这张图片内容是否完全健康安全，适合公开群聊复用（绝不含色情低俗/擦边、血腥暴力、政治敏感、个人证件/隐私信息或仇恨攻击）？"),

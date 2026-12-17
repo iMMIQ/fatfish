@@ -20,58 +20,58 @@ import (
 
 type (
 	RecallArgs struct {
-		Mode   string `json:"mode" jsonschema:"required,enum=recent,enum=raw,enum=memory,description=Retrieval mode: recent (latest raw messages), raw (FTS5 keyword/sender/date search), memory (L1 episodes + L2 profiles/lore/notes/digests)"`
-		Query  string `json:"query,omitempty" jsonschema:"description=Search keywords or semantic question"`
-		Sender string `json:"sender,omitempty" jsonschema:"description=Optional member nickname, historical alias, or member ID"`
-		Since  string `json:"since,omitempty" jsonschema:"description=Optional inclusive start date/time filter (YYYY-MM-DD, YYYY-MM-DD HH:MM, or RFC3339)"`
-		Until  string `json:"until,omitempty" jsonschema:"description=Optional inclusive end date/time filter (YYYY-MM-DD, YYYY-MM-DD HH:MM, or RFC3339)"`
-		Limit  int    `json:"limit,omitempty" jsonschema:"description=Max items to return (default 15, max 50)"`
+		Mode   string `json:"mode" jsonschema:"required,enum=recent,enum=raw,enum=memory,description=recent|raw(FTS5)|memory(episodes/profiles/lore/notes/digests)"`
+		Query  string `json:"query,omitempty" jsonschema:"description=Keywords or question"`
+		Sender string `json:"sender,omitempty" jsonschema:"description=Member name, alias, or ID"`
+		Since  string `json:"since,omitempty" jsonschema:"description=Start date/time (YYYY-MM-DD[ HH:MM] or RFC3339)"`
+		Until  string `json:"until,omitempty" jsonschema:"description=End date/time (YYYY-MM-DD[ HH:MM] or RFC3339)"`
+		Limit  int    `json:"limit,omitempty" jsonschema:"description=Max items (default 15, max 50)"`
 	}
 	RecallTool struct {
 		funcTool[RecallArgs]
 		loc atomic.Pointer[time.Location]
 	}
-	NoteArgs   struct {
-		Action  string `json:"action" jsonschema:"required,enum=save,enum=list,enum=delete,description=Operation to perform"`
-		Key     string `json:"key,omitempty" jsonschema:"description=Short unique key for save/delete"`
-		Content string `json:"content,omitempty" jsonschema:"description=Note content for save"`
-		Pinned  *bool  `json:"pinned,omitempty" jsonschema:"description=Pin into segment memory snapshot (default true)"`
+	NoteArgs struct {
+		Action  string `json:"action" jsonschema:"required,enum=save,enum=list,enum=delete,description=Operation"`
+		Key     string `json:"key,omitempty" jsonschema:"description=Unique key (save/delete)"`
+		Content string `json:"content,omitempty" jsonschema:"description=Note content (save)"`
+		Pinned  *bool  `json:"pinned,omitempty" jsonschema:"description=Pin in memory snapshot (default true)"`
 	}
 	NoteTool    struct{ dynFuncTool[NoteArgs] }
 	ProfileArgs struct {
-		Action  string `json:"action" jsonschema:"required,enum=view,enum=remember,enum=forget,enum=clear_boundary,description=Profile action: view (inspect member profile), remember (save/correct a durable trait or recent event), forget (remove matching facts/events/jokes), clear_boundary (clear quiet/dismissal flag)"`
-		Member  string `json:"member,omitempty" jsonschema:"description=Optional member nickname or ID (defaults to current sender; non-admins can only edit their own profile)"`
-		Slot    string `json:"slot,omitempty" jsonschema:"enum=base,enum=occupation,enum=expertise,enum=interest,enum=gear,enum=preference,enum=event,description=Fact slot for remember (use event for 1~2 week short-term plans)"`
-		Content string `json:"content,omitempty" jsonschema:"description=Concise trait text for remember (<=20 chars) or keyword to remove for forget"`
+		Action  string `json:"action" jsonschema:"required,enum=view,enum=remember,enum=forget,enum=clear_boundary,description=view|remember|forget|clear_boundary"`
+		Member  string `json:"member,omitempty" jsonschema:"description=Member name or ID (default self; non-admins edit self only)"`
+		Slot    string `json:"slot,omitempty" jsonschema:"enum=base,enum=occupation,enum=expertise,enum=interest,enum=gear,enum=preference,enum=event,description=Trait slot for remember (event=short-term 1-2w)"`
+		Content string `json:"content,omitempty" jsonschema:"description=Trait text (<=20 chars) or forget keyword"`
 	}
-	ProfileTool struct{ dynFuncTool[ProfileArgs] }
+	ProfileTool  struct{ dynFuncTool[ProfileArgs] }
 	ScheduleArgs struct {
-		Action         string  `json:"action" jsonschema:"required,enum=create,enum=list,enum=cancel,description=Action to perform"`
-		Kind           string  `json:"kind,omitempty" jsonschema:"enum=once,enum=cron,enum=price_alert,description=Task kind: once (one-shot reminder), cron (recurring schedule), or price_alert (zero-LLM market price/change trigger)"`
-		RunAt          string  `json:"run_at,omitempty" jsonschema:"description=Time for once schedule (RFC3339, YYYY-MM-DD HH:MM, or duration like 30m)"`
-		CronExpr       string  `json:"cron_expr,omitempty" jsonschema:"description=Standard 5-field cron expression (minimum interval 5m)"`
-		MarketDaysOnly string  `json:"market_days_only,omitempty" jsonschema:"enum=none,enum=cn,enum=hk,enum=us,description=Optional trading-day filter for cron market briefings (skips weekends and market holidays)"`
-		Symbol         string  `json:"symbol,omitempty" jsonschema:"description=Ticker or name for kind=price_alert e.g. usNVDA, sh600519, BTC, 黄金, 茅台"`
-		Condition      string  `json:"condition,omitempty" jsonschema:"enum=above,enum=below,enum=pct_up,enum=pct_down,enum=pct_abs,description=Trigger condition for kind=price_alert: above/below price, or pct_up/pct_down/pct_abs daily % move"`
-		Threshold      float64 `json:"threshold,omitempty" jsonschema:"description=Target price (for above/below) or % magnitude e.g. 3.0 for 3% move (for pct_*)"`
-		CooldownMin    int     `json:"cooldown_min,omitempty" jsonschema:"description=For kind=price_alert: 0 (default) auto-disables after one trigger; >0 repeats with cooldown minutes"`
-		Prompt         string  `json:"prompt,omitempty" jsonschema:"description=Reminder prompt or alert note to trigger in this channel"`
-		ID             int64   `json:"id,omitempty" jsonschema:"description=Schedule or price_alert ID for cancel (set kind=price_alert to cancel a price alert)"`
+		Action         string  `json:"action" jsonschema:"required,enum=create,enum=list,enum=cancel,description=Operation"`
+		Kind           string  `json:"kind,omitempty" jsonschema:"enum=once,enum=cron,enum=price_alert,description=once|cron|price_alert"`
+		RunAt          string  `json:"run_at,omitempty" jsonschema:"description=Once time (RFC3339, YYYY-MM-DD HH:MM, or 30m)"`
+		CronExpr       string  `json:"cron_expr,omitempty" jsonschema:"description=5-field cron (min 5m)"`
+		MarketDaysOnly string  `json:"market_days_only,omitempty" jsonschema:"enum=none,enum=cn,enum=hk,enum=us,description=Trading-day filter for cron"`
+		Symbol         string  `json:"symbol,omitempty" jsonschema:"description=Ticker/name for price_alert (e.g. usNVDA, sh600519, BTC, 黄金)"`
+		Condition      string  `json:"condition,omitempty" jsonschema:"enum=above,enum=below,enum=pct_up,enum=pct_down,enum=pct_abs,description=Price alert trigger condition"`
+		Threshold      float64 `json:"threshold,omitempty" jsonschema:"description=Target price or daily % move (e.g. 3.0)"`
+		CooldownMin    int     `json:"cooldown_min,omitempty" jsonschema:"description=Alert cooldown minutes (0=one-shot)"`
+		Prompt         string  `json:"prompt,omitempty" jsonschema:"description=Reminder prompt or alert note"`
+		ID             int64   `json:"id,omitempty" jsonschema:"description=ID to cancel (set kind=price_alert for alerts)"`
 	}
 	ScheduleTool    struct{ dynFuncTool[ScheduleArgs] }
 	SendStickerArgs struct {
-		Query  string `json:"query" jsonschema:"required,description=Desired sticker mood, caption, or visual description"`
-		PackID string `json:"pack_id,omitempty" jsonschema:"description=Optional sticker pack filter"`
+		Query  string `json:"query" jsonschema:"required,description=Sticker mood, caption, or visual cue"`
+		PackID string `json:"pack_id,omitempty" jsonschema:"description=Sticker pack filter"`
 	}
 	SendStickerTool struct{ funcTool[SendStickerArgs] }
 	SendMediaArgs   struct {
-		MediaID string `json:"media_id" jsonschema:"required,description=Short channel-scoped media_id (e.g. m_0042) from this channel's history"`
+		MediaID string `json:"media_id" jsonschema:"required,description=Channel media_id (e.g. m_0042)"`
 	}
 	SendMediaTool struct{ funcTool[SendMediaArgs] }
 	InteractArgs  struct {
-		Action        string `json:"action" jsonschema:"required,enum=poke,enum=react,enum=relay,description=Social interaction action"`
-		EmojiID       string `json:"emoji_id,omitempty" jsonschema:"description=Platform emoji ID for react"`
-		TargetChannel string `json:"target_channel,omitempty" jsonschema:"description=Target canonical channel_id for relay (admin + allowlist only)"`
+		Action        string `json:"action" jsonschema:"required,enum=poke,enum=react,enum=relay,description=Social action"`
+		EmojiID       string `json:"emoji_id,omitempty" jsonschema:"description=Emoji ID for react"`
+		TargetChannel string `json:"target_channel,omitempty" jsonschema:"description=Target channel_id for relay (admin only)"`
 		Text          string `json:"text,omitempty" jsonschema:"description=Message text for relay"`
 	}
 	InteractTool struct {
@@ -105,7 +105,7 @@ func sideEffectRes(text, effect string, err error) (ToolResult, error) {
 func NewRecallTool(mem *memory.Service) *RecallTool {
 	t := &RecallTool{}
 	t.funcTool = newTool("recall",
-		"Search current channel history, member aliases, date ranges, episodic memories, profiles, lore, notes, and daily digests.", true,
+		"Search channel history, aliases, date ranges, episodes, profiles, lore, notes, and digests.", true,
 		func(ctx context.Context, tc ToolContext, a RecallArgs) (ToolResult, error) {
 			loc := cmp.Or(t.loc.Load(), time.Local)
 			res, err := mem.Recall(ctx, memory.RecallOptions{
@@ -140,7 +140,7 @@ func parseOptionalTimeMsLoc(raw string, endOfDay bool, loc *time.Location) int64
 }
 func NewNoteTool(st *store.Store) *NoteTool {
 	return &NoteTool{newDynTool("note",
-		"Save, list, or delete durable channel-scoped facts, checklists, watchlists, trip plans, and pinned red/black lists (max 50 per channel). Proactively save when members explicitly ask you to remember a group consensus, itinerary, or list.",
+		"Save/list/delete channel notes, checklists, trip plans, and pinned lists (max 50/channel).",
 		func(a NoteArgs) bool { return isListAction(a.Action) },
 		func(ctx context.Context, tc ToolContext, a NoteArgs) (ToolResult, error) {
 			switch normAction(a.Action) {
@@ -181,7 +181,7 @@ func NewNoteTool(st *store.Store) *NoteTool {
 }
 func NewProfileTool(mem *memory.Service, st *store.Store) *ProfileTool {
 	return &ProfileTool{newDynTool("profile",
-		"View, explicitly correct, or forget channel-scoped member profile traits (base, occupation, expertise, interest, gear, preference, or short-term event). Non-admins may only edit their own profile; use when a member explicitly corrects a fact about themselves or asks you to forget something.",
+		"View, correct, or forget channel member profile traits/events (non-admins edit self only).",
 		func(a ProfileArgs) bool { return normAction(a.Action) == "view" },
 		func(ctx context.Context, tc ToolContext, a ProfileArgs) (ToolResult, error) {
 			if mem == nil || st == nil {
@@ -255,7 +255,7 @@ func NewProfileTool(mem *memory.Service, st *store.Store) *ProfileTool {
 }
 func NewScheduleTool(sc *cron.Scheduler, st *store.Store) *ScheduleTool {
 	return &ScheduleTool{newDynTool("schedule",
-		"Create, list, or cancel channel-scoped one-shot/cron reminders (with optional CN/HK/US trading-day filter) and zero-LLM market price/change alerts.",
+		"Create/list/cancel channel reminders (once/cron with optional CN/HK/US trading-day filter) and zero-LLM market price alerts.",
 		func(a ScheduleArgs) bool { return isListAction(a.Action) },
 		func(ctx context.Context, tc ToolContext, a ScheduleArgs) (ToolResult, error) {
 			isAlert := normAction(a.Kind) == "price_alert"
@@ -362,7 +362,7 @@ func NewInteractTool(tr transport.Transport, allowRelayChannels []string) *Inter
 	t := &InteractTool{}
 	t.UpdateAllowRelayChannels(allowRelayChannels)
 	t.funcTool = newTool("interact",
-		"Perform social interactions: poke the triggering sender (optional, max once per turn; do not call on every inbound poke since reverse-poke is automatic), react with an emoji on the trigger message, or relay (admin + allowlist only).", false,
+		"Social actions: poke trigger sender (max 1/turn; auto reverse-poke already runs), react emoji, or admin relay.", false,
 		func(ctx context.Context, tc ToolContext, a InteractArgs) (ToolResult, error) {
 			if tr == nil {
 				return ToolResult{}, errors.New("transport unavailable")

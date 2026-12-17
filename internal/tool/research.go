@@ -19,9 +19,9 @@ import (
 
 // DeepResearchArgs defines flat, $ref-free parameters for isolated multi-step cross-source research.
 type DeepResearchArgs struct {
-	Topic    string `json:"topic" jsonschema:"required,description=Concrete research question or comparison topic requiring multi-source verification (e.g. multi-hotel comparison, company earnings+valuation synthesis, hardware benchmark+pricing, complex overseas travel policy)"`
-	Focus    string `json:"focus,omitempty" jsonschema:"description=Optional constraints, target budget, dates, or specific angles to emphasize"`
-	MaxSteps int    `json:"max_steps,omitempty" jsonschema:"description=Maximum research tool iterations (default 4, max 5)"`
+	Topic    string `json:"topic" jsonschema:"required,description=Research question or multi-item comparison topic"`
+	Focus    string `json:"focus,omitempty" jsonschema:"description=Constraints, budget, dates, or focus angles"`
+	MaxSteps int    `json:"max_steps,omitempty" jsonschema:"description=Max iterations (default 4, max 5)"`
 }
 
 // DeepResearchTool runs an isolated read-only sub-agent loop across search/reader/KB/quote/weather tools
@@ -41,7 +41,7 @@ func (t *DeepResearchTool) Name() string           { return "deep_research" }
 func (t *DeepResearchTool) ReadOnly() bool         { return true }
 func (t *DeepResearchTool) Timeout() time.Duration { return 75 * time.Second }
 func (t *DeepResearchTool) Description() string {
-	return "Run an isolated multi-step deep research sub-agent (parallel web/Google search, page reading, KB, quotes, weather) and return a concise source-cited brief without polluting main chat context. Use for complex multi-item comparisons, deep company/industry briefs, or multi-source travel/policy verification."
+	return "Run an isolated multi-step research sub-agent (search/reader/KB/quote/weather) returning a concise source-cited brief for complex comparisons or multi-source verification."
 }
 
 func isResearchAllowedTool(name string) bool {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,5 +92,103 @@ func TestOpenMigratesLegacyV0Schema(t *testing.T) {
 	var uv int
 	if err := st.readDB.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil || uv != currentSchemaVersion {
 		t.Fatalf("expected user_version=%d, got %d err=%v", currentSchemaVersion, uv, err)
+	}
+}
+
+func TestMigrateV2ToV3IndexesAndQueryPlans(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fatfish.db")
+
+	// Simulate a v2 database with legacy redundant idx_messages_chan_sender_bot & full idx_messages_platform_id.
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open v2 db: %v", err)
+	}
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		t.Fatalf("init schema: %v", err)
+	}
+	v2Legacy := `
+	DROP INDEX IF EXISTS idx_messages_chan_sender;
+	DROP INDEX IF EXISTS idx_messages_platform_id;
+	CREATE INDEX idx_messages_chan_sender ON messages(channel_id, sender_id, created_at DESC);
+	CREATE INDEX idx_messages_chan_sender_bot ON messages(channel_id, sender_id, from_bot, created_at DESC);
+	CREATE INDEX idx_messages_platform_id ON messages(channel_id, platform_msg_id);
+	PRAGMA user_version = 2;
+	`
+	if _, err := db.Exec(v2Legacy); err != nil {
+		_ = db.Close()
+		t.Fatalf("setup v2 legacy indexes: %v", err)
+	}
+	_ = db.Close()
+
+	st, err := Open(dir, 1024, 5)
+	if err != nil {
+		t.Fatalf("Open v2->v3 failed: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Legacy redundant index must be dropped.
+	var legacyCnt int
+	if err := st.readDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_messages_chan_sender_bot'`).Scan(&legacyCnt); err != nil || legacyCnt != 0 {
+		t.Fatalf("expected idx_messages_chan_sender_bot dropped, count=%d err=%v", legacyCnt, err)
+	}
+
+	// 2. Partial platform_msg_id index & covering sender index must be active and chosen by SQLite planner.
+	explainPlan := func(q string, args ...any) string {
+		rows, err := st.readDB.Query(`EXPLAIN QUERY PLAN `+q, args...)
+		if err != nil {
+			t.Fatalf("explain %s: %v", q, err)
+		}
+		defer rows.Close()
+		var details []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err == nil {
+				details = append(details, detail)
+			}
+		}
+		return strings.Join(details, " | ")
+	}
+
+	platPlan := explainPlan(
+		`SELECT id FROM messages WHERE channel_id = ? AND platform_msg_id = ? AND platform_msg_id IS NOT NULL AND platform_msg_id != '' LIMIT 1`,
+		"onebot:1:group:100", "pm_1",
+	)
+	if !strings.Contains(platPlan, "idx_messages_platform_id") {
+		t.Fatalf("expected GetMessageByPlatformID to use partial idx_messages_platform_id, got plan: %s", platPlan)
+	}
+	actPlan := explainPlan(
+		`SELECT sender_id, COUNT(*) FROM messages WHERE channel_id = ? AND from_bot = 0 AND created_at >= ? AND sender_id IN (?, ?) GROUP BY sender_id`,
+		"onebot:1:group:100", int64(1700000000000), "u1", "u2",
+	)
+	if !strings.Contains(actPlan, "COVERING INDEX idx_messages_chan_sender") {
+		t.Fatalf("expected MemberActivityCounts to use COVERING INDEX idx_messages_chan_sender, got plan: %s", actPlan)
+	}
+
+	// 3. Verify PruneStaleStickers deletes stale rows + returns unreferenced rel_paths only.
+	ctx := context.Background()
+	now := time.Now()
+	oldDisabled := model.Sticker{StickerID: "stk_old_dis", PackID: "p", SHA256: "sha_dis", RelPath: "p/dis.png", Status: "disabled", CreatedAt: now.AddDate(0, 0, -10)}
+	oldReview := model.Sticker{StickerID: "stk_old_rev", PackID: "p", SHA256: "sha_rev", RelPath: "p/rev.png", Status: "needs_review", CreatedAt: now.AddDate(0, 0, -40)}
+	freshReady := model.Sticker{StickerID: "stk_ok", PackID: "p", SHA256: "sha_ok", RelPath: "p/ok.png", Status: "ready", CreatedAt: now.AddDate(0, 0, -60)}
+	for _, s := range []model.Sticker{oldDisabled, oldReview, freshReady} {
+		if err := st.UpsertSticker(ctx, s, nil, nil); err != nil {
+			t.Fatalf("UpsertSticker %s: %v", s.StickerID, err)
+		}
+	}
+	pruned, err := st.PruneStaleStickers(ctx, now, 7, 30)
+	if err != nil {
+		t.Fatalf("PruneStaleStickers: %v", err)
+	}
+	if len(pruned) != 2 {
+		t.Fatalf("expected 2 pruned rel_paths, got %v", pruned)
+	}
+	if ok, _ := st.HasStickerSHA256(ctx, "sha_ok"); !ok {
+		t.Fatal("expected ready sticker preserved")
+	}
+	if ok, _ := st.HasStickerSHA256(ctx, "sha_dis"); ok {
+		t.Fatal("expected stale disabled sticker deleted")
 	}
 }

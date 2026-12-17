@@ -79,6 +79,19 @@
     <div class="card"><div class="muted">Active Rooms</div><div class="kpi">{{.ActiveRooms}}</div></div>
     <div class="card"><div class="muted">KV Prefix Cache Hit Rate</div><div class="kpi">{{printf "%.1f%%" .KVHitRate}}</div></div>
   </div>
+  {{if or .GeminiCache .DecisionStats .PipelineStats}}
+  <div class="card">
+    <h2>Runtime Pipeline &amp; Cache Telemetry</h2>
+    <table>
+      <thead><tr><th>Subsystem</th><th>Metrics</th></tr></thead>
+      <tbody>
+        {{with .GeminiCache}}<tr><td>Gemini Explicit Cache</td><td>creates={{.Creates}} · hits={{.Hits}} · failures={{.Failures}} · invalidations={{.Invalidations}} · active={{.ActiveEntries}} · backed_off={{.BackedOff}}{{if .LastError}} <span class="muted">({{.LastError}})</span>{{end}}</td></tr>{{end}}
+        {{with .DecisionStats}}<tr><td>Decisions API</td><td>calls={{.Calls}} · failovers={{.Fallbacks}} · errors={{.Errors}} · avg_latency={{.AvgLatencyMs}}ms</td></tr>{{end}}
+        {{with .PipelineStats}}<tr><td>Room Pipeline</td><td>quick_recall={{.QuickRecallCalls}} (embed_timeout={{.QuickRecallEmbedTimeouts}}) · proactive_reply={{.ProactiveReplyDecided}} / react={{.ProactiveReacted}} / skip={{.ProactiveReplySkipped}} · early_bubble={{.EarlyBubbleSent}} · sticker_collect={{.StickerAutoCollected}} (dedup_skip={{.StickerDedupSkipped}})</td></tr>{{end}}
+      </tbody>
+    </table>
+  </div>
+  {{end}}
   <div class="card">
     <h2>Inference Circuit Breakers</h2>
     <table>

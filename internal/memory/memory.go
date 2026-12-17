@@ -699,7 +699,7 @@ type QuickRecallMeta struct {
 	EpisodeHits   int
 }
 
-// QuickRecallForTurn performs a strictly bounded (<180ms, embed <95ms) pre-turn memory recall across
+// QuickRecallForTurn performs a strictly bounded (<850ms, embed <700ms) pre-turn memory recall across
 // profiles, notes, channel lore, and episodes (FTS5 + centered vector search) for zero-extra-turn grounding.
 func (s *Service) QuickRecallForTurn(ctx context.Context, ch model.ChannelID, query string, maxItems int) string {
 	return s.QuickRecallWithMeta(ctx, ch, query, maxItems).Text
@@ -716,7 +716,7 @@ func (s *Service) QuickRecallWithMeta(ctx context.Context, ch model.ChannelID, q
 	if maxItems <= 0 || maxItems > 5 {
 		maxItems = 3
 	}
-	qctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	qctx, cancel := context.WithTimeout(ctx, 850*time.Millisecond)
 	defer cancel()
 
 	var (
@@ -744,7 +744,7 @@ func (s *Service) QuickRecallWithMeta(ctx context.Context, ch model.ChannelID, q
 			if s.hub == nil || !hasVecs || s.hub.IsCircuitOpen("embed") {
 				return
 			}
-			ectx, ecancel := context.WithTimeout(qctx, 400*time.Millisecond)
+			ectx, ecancel := context.WithTimeout(qctx, 700*time.Millisecond)
 			defer ecancel()
 			embs, err := s.hub.Embed(ectx, []string{q})
 			if err != nil {

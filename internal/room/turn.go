@@ -1,0 +1,891 @@
+package room
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/iMMIQ/fatfish/internal/agent"
+	"github.com/iMMIQ/fatfish/internal/config"
+	"github.com/iMMIQ/fatfish/internal/frame"
+	"github.com/iMMIQ/fatfish/internal/infer"
+	"github.com/iMMIQ/fatfish/internal/memory"
+	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/policy"
+	"github.com/iMMIQ/fatfish/internal/store"
+	"github.com/iMMIQ/fatfish/internal/transport"
+	"github.com/iMMIQ/fatfish/internal/util"
+)
+
+// --- Turn Execution & Delivery ---
+
+func (r *Room) startTurn(trig triggerState) {
+	if r.mgr.Hub != nil {
+		r.mgr.Hub.NoteForegroundActivity()
+	}
+	cfg, startEpoch, now := r.mgr.Config.Get(), r.epoch.Load(), time.Now()
+	batch := pick(len(r.pendingMsgs) > 0, slices.Clone(r.pendingMsgs), []model.Message{trig.msg})
+	r.pendingMsgs = nil
+	seenCopy, tailEmojisCopy, lastSegID := maps.Clone(r.seenInSegment), slices.Clone(r.recentTailEmojis), r.lastSegID
+
+	trig.reactAllowed = !(trig.kind == "link" && strings.TrimSpace(cfg.LinkParser.ReactionEmojiID) != "") &&
+		!(cfg.Policy.ProactiveCooldownSec > 0 && sinceRecent(r.lastProactiveReact, now, intSec(max(cfg.Policy.ProactiveCooldownSec*5, 300)))) &&
+		!(trig.msg.SenderID != "" && r.lastReactByUser.has(trig.msg.SenderID, now, 15*time.Minute))
+	trig.recentReactEmojis = slices.Clone(r.recentReactEmojis)
+
+	turnCtx, cancel := context.WithCancel(r.mgr.shutdownCtx)
+	r.turnActive = true
+	r.turnBusy.Store(true)
+	r.turnPhase.Store(turnPhaseGenerating)
+	r.turnCancel, r.turnTriggerKind, r.turnTriggerSender, r.turnTriggerMsg, r.turnEnqueuedAt = cancel, trig.kind, trig.msg.SenderID, cloneMessage(trig.msg), trig.enqueuedAt
+	if trig.kind == "poke" {
+		r.lastPokeReply = now
+	}
+	r.mgr.wg.Go(func() {
+		defer cancel()
+		out := r.runTurnWorker(turnCtx, trig, batch, startEpoch, lastSegID, seenCopy, tailEmojisCopy, cfg)
+		r.post(func() {
+			r.turnActive = false
+			r.turnBusy.Store(false)
+			r.turnCancel, r.turnTriggerKind, r.turnTriggerSender, r.turnTriggerMsg, r.turnEnqueuedAt = nil, "", "", model.Message{}, time.Time{}
+			if out.committed {
+				r.turnSuperseded = 0
+			}
+			r.applyTurnOutcome(out)
+			if r.pendingTrigger != nil && !r.debounceArmed {
+				r.armDebounce(10 * time.Millisecond)
+			}
+		})
+	})
+}
+
+func (r *Room) applyTurnOutcome(out turnOutcome) {
+	now := time.Now()
+	if out.proactiveActed || out.committed {
+		switch {
+		case out.trig.kind == "link":
+			r.lastLinkProactive = now
+		case out.committed && out.trig.kind == "poke":
+			r.lastPokeReply = now
+		case out.trig.proactive || out.trig.kind == "nickname":
+			r.lastProactive = now
+		}
+	}
+	if out.proactiveReactEmoji != "" {
+		if out.proactiveActed {
+			r.lastProactiveReact = now
+			r.lastReactByUser.set(out.trig.msg.SenderID, now, 64, 2*time.Hour)
+		}
+		r.recentReactEmojis = appendCapped(r.recentReactEmojis, 3, out.proactiveReactEmoji)
+		r.noteReaction(out.proactiveReactTarget, "消息", out.proactiveReactEmoji, now)
+	}
+	if out.proactiveAnnoyed {
+		if until := now.Add(6 * time.Minute); until.After(r.proactiveBackoffUntil) {
+			r.proactiveBackoffUntil = until
+		}
+	}
+	if out.skippedThread {
+		r.resetThread()
+	}
+	if out.segID > 0 {
+		if out.segID != r.lastSegID {
+			r.lastSegID, r.seenInSegment, r.recentTailEmojis = out.segID, make(map[string]bool), nil
+		}
+		for _, id := range out.seenMembers {
+			r.seenInSegment[id] = true
+		}
+	}
+	if out.committed {
+		r.lastBotReplyAt = now
+		for _, phrase := range out.botPhrases {
+			r.recordRecentBotPhrase(phrase, now)
+		}
+		r.recentTailEmojis = pick(out.tailEmoji != "", appendCapped(r.recentTailEmojis, 3, out.tailEmoji), nil)
+		if isHumanID(out.trig.msg.SenderID) {
+			if r.ch.IsGroup() {
+				r.recordRecentBotTurn(out.trig.msg.SenderID, out.advisoryDomain != AdvisoryDomainNone, now)
+			}
+			if isExplicitTriggerKind(out.trig.kind) || out.trig.kind == "thread" {
+				if r.threadUserID == out.trig.msg.SenderID && out.trig.kind == "thread" {
+					r.threadTurns++
+				} else {
+					r.threadUserID, r.threadTurns = out.trig.msg.SenderID, 1
+				}
+				r.threadAdvisoryDomain, r.threadLastAt = out.advisoryDomain, now
+			}
+		}
+		return
+	}
+	if len(out.uncommittedBatch) > 0 && r.epoch.Load() == out.epoch {
+		r.pendingMsgs = appendCapped(slices.Clone(out.uncommittedBatch), maxPendingMsgs, r.pendingMsgs...)
+	}
+}
+
+func (r *Room) buildSegmentSnapshot(sctx context.Context, activeMembers []string, cfg *config.Config) (snap frame.SnapshotInput, err error) {
+	now := time.Now()
+	if r.mgr.Memory != nil {
+		if snap, err = r.mgr.Memory.BuildSnapshotWithTime(sctx, r.ch, activeMembers, now, cfg.Location()); err != nil {
+			return snap, err
+		}
+	}
+	if r.mgr.Travel != nil && r.mgr.Travel.Enabled() {
+		snap.TravelStatus = r.mgr.Travel.SnapshotForChannel(sctx, r.ch, now, cfg.Location())
+	}
+	if selfID, botName := r.selfID(), r.botDisplayName(cfg); botName != "" {
+		snap.BotIdentity = "群内昵称: " + botName + pick(selfID != "", " | 你的 QQ 号(ID): "+selfID, "")
+	}
+	return snap, nil
+}
+
+func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []model.Message, startEpoch, lastSegID int64, seenInSegment map[string]bool, recentTailEmojis []string, cfg *config.Config) turnOutcome {
+	outcome := turnOutcome{epoch: startEpoch, trig: trig, uncommittedBatch: batch}
+	if r.epoch.Load() != startEpoch || r.isStale(trig, cfg) {
+		r.mgr.Logger.Info("turn dropped stale", "channel", r.ch, "trigger", trig.kind, "stage", "pre_gen")
+		return outcome
+	}
+	if trig.proactive && r.mgr.Hub != nil {
+		decision, annoyed := r.runProactiveGateWithAnnoyed(ctx, trig, cfg)
+		if annoyed {
+			outcome.proactiveAnnoyed = true
+		}
+		if decision == "ignore" {
+			r.mgr.statProactiveReplySkipped.Add(1)
+			return outcome
+		}
+		if emoji, ok := strings.CutPrefix(decision, "react:"); ok {
+			if emoji = strings.TrimSpace(emoji); trig.reactAllowed && emoji != "" && !shouldSkipDuplicateReaction(emoji, trig.recentReactEmojis) &&
+				r.mgr.Transport != nil && trig.msg.PlatformMsgID != "" {
+				if err := r.mgr.Transport.SendReaction(ctx, r.ch, trig.msg.PlatformMsgID, emoji); errors.Is(err, transport.ErrRiskMuted) {
+					r.engageMuteWithErr(ctx, cfg, err)
+				} else if err != nil {
+					r.mgr.Logger.Warn("proactive gate reaction failed", "channel", r.ch, "emoji", emoji, "err", err)
+				} else {
+					outcome.proactiveActed, outcome.proactiveReactEmoji, outcome.proactiveReactTarget = true, emoji, trig.msg.SenderName
+					r.mgr.statProactiveReacted.Add(1)
+					r.mgr.Logger.Info("proactive gate reacted", "channel", r.ch, "emoji", emoji)
+				}
+			}
+			return outcome
+		}
+		r.mgr.statProactiveReplyDecided.Add(1)
+		if r.epoch.Load() != startEpoch || r.isStale(trig, cfg) {
+			r.mgr.Logger.Info("turn dropped stale", "channel", r.ch, "trigger", trig.kind, "stage", "post_gate")
+			return outcome
+		}
+	}
+
+	var regexDomain AdvisoryDomain
+	if cfg.Policy.Advisory.IsEnabled() {
+		regexDomain = DetectAdvisoryDomainWithPrev(trig.msg.TextOnly(), trig.kind, trig.advisoryDomain != AdvisoryDomainNone, trig.advisoryDomain)
+		for _, em := range trig.extraTriggers {
+			if regexDomain == AdvisoryDomainNone {
+				regexDomain = DetectAdvisoryDomainWithPrev(em.TextOnly(), trig.kind, false, AdvisoryDomainNone)
+			}
+		}
+	}
+	regexRecall := hasMemoryRecallCue(trig.msg.TextOnly())
+
+	var routeCh chan turnDecisionRoute
+	if r.decisionEnabled(cfg) && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread" || trig.kind == "nickname") && !shouldSkipDecisionRouting(trig, regexDomain) {
+		routeCh = make(chan turnDecisionRoute, 1)
+		go func() { routeCh <- r.routeTurnWithDecision(ctx, trig, batch, cfg) }()
+	}
+
+	// Only launch speculative pre-turn recall when deterministic cues already indicate recall/advisory;
+	// otherwise wait for routeTurnWithDecision to confirm needQuickRecall before spending a local Embed call.
+	var recallCh chan memory.QuickRecallMeta
+	var cancelRecall context.CancelFunc
+	recallQuery := ""
+	canQuickRecall := r.mgr.Memory != nil && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread")
+	if canQuickRecall {
+		recallQuery = buildQuickRecallQuery(trig, batch)
+	}
+	if canQuickRecall && recallQuery != "" && (regexDomain != AdvisoryDomainNone || regexRecall) {
+		var recallCtx context.Context
+		recallCtx, cancelRecall = context.WithCancel(ctx)
+		defer cancelRecall()
+		recallCh = make(chan memory.QuickRecallMeta, 1)
+		go func() { recallCh <- r.mgr.Memory.QuickRecallWithMeta(recallCtx, r.ch, recallQuery, 3) }()
+	}
+
+	var toolsHash string
+	if r.mgr.Registry != nil {
+		toolsHash = r.mgr.Registry.Hash()
+	}
+	trigMsgs := append(slices.Clone(trig.extraTriggers), trig.msg)
+	referencedTargets := r.referencedHumanIDs(ctx, trigMsgs, 2)
+	activeMembers := prioritizedMembers(trigMsgs, referencedTargets, batch)
+	seg, closedSeg, err := r.mgr.Frames.EnsureActiveSegmentWithClose(
+		ctx, r.ch, startEpoch, frame.ScopeHash(cfg.PersonaHash, toolsHash, cfg.Models.Primary.Model),
+		func(sctx context.Context) (frame.SnapshotInput, error) {
+			return r.buildSegmentSnapshot(sctx, activeMembers, cfg)
+		},
+		func(sctx context.Context, closed *store.SegmentRecord) string {
+			return withTimeout(sctx, 2*time.Second, func(c context.Context) string { return r.mgr.generateSegmentSummary(c, closed) })
+		},
+	)
+	if err != nil {
+		r.mgr.Logger.Error("ensure segment failed", "channel", r.ch, "err", err)
+		return outcome
+	}
+	if closedSeg != nil {
+		r.mgr.wg.Go(func() { r.mgr.summarizeClosedSegment(closedSeg) })
+	}
+	outcome.segID = seg.ID
+	var newMemberDelta []string
+	if seg.ID != lastSegID {
+		// Only mark members whose cards actually survived snapshot budget truncation as seen,
+		// so truncated members are cleanly injected via MemberCardDelta when they speak later.
+		included := extractSnapshotMemberIDs(seg.PinnedSnapshot)
+		seenInSegment, recentTailEmojis = make(map[string]bool, len(included)), nil
+		for _, id := range included {
+			seenInSegment[id] = true
+		}
+	} else {
+		var unseen []memory.MemberDeltaInput
+		for _, m := range batch {
+			if !m.FromBot && isHumanID(m.SenderID) && m.SenderRole != "ignored_bot" && !seenInSegment[m.SenderID] {
+				seenInSegment[m.SenderID] = true
+				unseen = append(unseen, memory.MemberDeltaInput{MemberID: m.SenderID, DisplayName: m.SenderName})
+			}
+		}
+		// Also inject profiles for mentioned or replied-to humans (up to 2) not yet seen in this segment.
+		var missingTargetIDs []string
+		for _, tid := range referencedTargets {
+			if !seenInSegment[tid] {
+				seenInSegment[tid] = true
+				missingTargetIDs = append(missingTargetIDs, tid)
+			}
+		}
+		if len(missingTargetIDs) > 0 {
+			var nameMap map[string]string
+			if r.mgr.Store != nil {
+				nameMap, _ = r.mgr.Store.GetMemberNamesByIDs(ctx, r.ch, missingTargetIDs)
+			}
+			for _, tid := range missingTargetIDs {
+				unseen = append(unseen, memory.MemberDeltaInput{MemberID: tid, DisplayName: nameMap[tid]})
+			}
+		}
+		if len(unseen) > 0 && r.mgr.Memory != nil {
+			newMemberDelta = r.mgr.Memory.MemberCardDeltas(ctx, r.ch, unseen)
+		}
+	}
+	outcome.seenMembers = slices.Collect(maps.Keys(seenInSegment))
+
+	trigIDs := make([]string, 0, len(trig.extraTriggers)+1)
+	for _, em := range append(slices.Clone(trig.extraTriggers), trig.msg) {
+		if em.PlatformMsgID != "" {
+			trigIDs = append(trigIDs, em.PlatformMsgID)
+		}
+	}
+	userPayload := frame.FormatUserTurnWithTriggers(batch, cfg.Location(), newMemberDelta, trigIDs, cfg.Frame.MaxBackgroundImages, cfg.Frame.MaxImagesPerRequest)
+
+	var decRoute turnDecisionRoute
+	if routeCh != nil {
+		select {
+		case decRoute = <-routeCh:
+		case <-ctx.Done():
+		}
+	}
+	advisoryDomain, routedEffort, needQuickRecall := resolveTurnRoute(regexDomain, regexRecall, decRoute, cfg.Policy.Advisory, cfg.Policy.CasualReasoningEffort)
+	if decRoute.ok {
+		r.mgr.Logger.Info("turn routed via decision",
+			"channel", r.ch, "trigger", trig.kind, "domain", cmp.Or(string(advisoryDomain), "none"),
+			"regex_domain", cmp.Or(string(regexDomain), "none"), "tier", decRoute.tier,
+			"effort", routedEffort, "serious", fmt.Sprintf("%.2f", decRoute.seriousness),
+			"p_recall", fmt.Sprintf("%.2f", decRoute.needRecall), "recall", needQuickRecall,
+			"has_img", decRoute.hasImage, "latency_ms", decRoute.latencyMs)
+	}
+	advisoryMode := advisoryDomain != AdvisoryDomainNone
+	outcome.advisoryDomain = advisoryDomain
+
+	// Commit compact pre-turn memory recall directly into the user FrozenFrame (capped) so
+	// Turn N and Turn N+1 remain 100% byte-identical and never bust the cross-turn KV prefix cache.
+	if !needQuickRecall && cancelRecall != nil {
+		cancelRecall()
+	}
+	if needQuickRecall && canQuickRecall && recallQuery != "" {
+		var qr memory.QuickRecallMeta
+		if recallCh != nil {
+			select {
+			case qr = <-recallCh:
+			case <-ctx.Done():
+			}
+		} else if ctx.Err() == nil {
+			qr = r.mgr.Memory.QuickRecallWithMeta(ctx, r.ch, recallQuery, 3)
+		}
+		r.mgr.statQuickRecallCalls.Add(1)
+		if qr.EmbedTimedOut {
+			r.mgr.statQuickRecallEmbedTimeouts.Add(1)
+		}
+		if qr.Text != "" {
+			block := "[相关群记忆参考]\n" + util.ClipRunes(strings.TrimSpace(qr.Text), 360)
+			if strings.TrimSpace(userPayload.Text) != "" {
+				userPayload.Text += "\n" + block
+			} else {
+				userPayload.Text = block
+			}
+		}
+		r.mgr.Logger.Info("quick recall completed", "channel", r.ch, "trigger", trig.kind,
+			"latency_ms", qr.LatencyMs, "embed_timeout", qr.EmbedTimedOut,
+			"profiles", qr.ProfileHits, "notes", qr.NoteHits, "lore", qr.LoreHits, "episodes", qr.EpisodeHits,
+			"injected", qr.Text != "")
+	}
+
+	if modeTag := buildTurnModeTag(trig, advisoryDomain); modeTag != "" {
+		if strings.TrimSpace(userPayload.Text) != "" {
+			userPayload.Text += "\n" + modeTag
+		} else {
+			userPayload.Text = modeTag
+		}
+	}
+	ephemeralHint := buildPresenceEphemeralHint(trig, advisoryMode)
+
+	turnIn := agent.TurnInput{
+		ChannelID: r.ch, Epoch: startEpoch, Segment: seg, PersonaText: cfg.PersonaText,
+		UserPayload: userPayload, EphemeralHint: ephemeralHint,
+		SenderID: trig.msg.SenderID, SenderName: trig.msg.SenderName, IsAdmin: cfg.IsAdmin(trig.msg.SenderID),
+		TriggerMsgID: trig.msg.PlatformMsgID, TriggerKind: trig.kind, AdvisoryMode: advisoryMode,
+	}
+	if advisoryMode {
+		adv := cfg.Policy.Advisory
+		turnIn.ReasoningEffort, turnIn.ThinkingType, turnIn.MaxToolIterations = routedEffort, adv.ThinkingType, adv.MaxToolIterations
+		turnIn.Temperature, turnIn.TopP, turnIn.PresencePenalty, turnIn.FrequencyPenalty = adv.Temperature, adv.TopP, adv.PresencePenalty, adv.FrequencyPenalty
+	} else {
+		if routedEffort != "" {
+			turnIn.ReasoningEffort = routedEffort
+		}
+		if r.mgr.Hub != nil && r.mgr.Hub.HasPrimaryFallback() {
+			// Cap casual-chat primary latency so upstream tail stalls fail over promptly to primary_fallback.
+			turnIn.PrimaryTimeout = 35 * time.Second
+		}
+	}
+	var (
+		earlyMu       sync.Mutex
+		earlySentItem *model.SentItem
+		earlyDone     chan struct{}
+		earlyOnce     sync.Once
+	)
+	if !advisoryMode && isExplicitTriggerKind(trig.kind) && !trig.soloMonologue && r.mgr.Transport != nil && cfg.Policy.MaxReplyBubbles != 1 {
+		turnIn.OnEarlyBubble = func(cand string) bool {
+			if r.epoch.Load() != startEpoch || r.isStale(trig, cfg) || r.isMuted(time.Now()) {
+				return false
+			}
+			if r.ch.IsGroup() && cfg.Policy.MaxMsgsPerMin > 0 && r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin) < 3 {
+				return false
+			}
+			sanitized := SanitizeReplyMarkdown(cand)
+			sanitized = stripRepeatedTailEmoji(sanitized, recentTailEmojis)
+			if sanitized != cand || sanitized == "" {
+				return false
+			}
+			replyTo, mentionUser := SmartReplyDecoration(trig, int(r.msgCount.Load()-trig.enqMsgCnt), cfg.Policy)
+			started := false
+			earlyOnce.Do(func() {
+				started = true
+				done := make(chan struct{})
+				earlyMu.Lock()
+				earlyDone = done
+				earlyMu.Unlock()
+				go func() {
+					defer close(done)
+					eCtx, eCancel := context.WithTimeout(ctx, 4*time.Second)
+					defer eCancel()
+					if !r.ensureSlot(eCtx, cfg) || r.epoch.Load() != startEpoch {
+						return
+					}
+					pid, serr := r.sendText(eCtx, cfg, 4*time.Second, sanitized, transport.SendOptions{ReplyToMsgID: replyTo, MentionUserID: mentionUser})
+					if serr != nil {
+						return
+					}
+					botName := r.botDisplayName(cfg)
+					r.recordBotMessage(eCtx, pid, botName, model.Part{Kind: model.PartText, Text: sanitized})
+					earlyMu.Lock()
+					earlySentItem = &model.SentItem{Kind: "text", PlatformMsgID: pid, Text: sanitized, SentAt: time.Now().UnixMilli()}
+					earlyMu.Unlock()
+				}()
+			})
+			return started
+		}
+	}
+	waitEarly := func() *model.SentItem {
+		earlyMu.Lock()
+		done := earlyDone
+		earlyMu.Unlock()
+		if done != nil {
+			<-done
+		}
+		earlyMu.Lock()
+		defer earlyMu.Unlock()
+		return earlySentItem
+	}
+	commitEarlyOnly := func(reason string) {
+		es := waitEarly()
+		if es == nil {
+			return
+		}
+		cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cCancel()
+		partialPlan := model.TurnPlan{
+			ChannelID: r.ch, Epoch: startEpoch, SegmentID: seg.ID, TriggerMsgID: trig.msg.PlatformMsgID,
+			TriggerUserID: trig.msg.SenderID, TriggerKind: trig.kind, RawText: es.Text, Bubbles: []string{es.Text},
+		}
+		if r.mgr.Store != nil {
+			if delID, derr := r.mgr.Store.CreateDeliveryWithStatus(cCtx, partialPlan, model.DeliveryPartial); derr == nil {
+				_ = r.mgr.Store.UpdateDelivery(cCtx, delID, model.DeliveryPartial, []model.SentItem{*es})
+			}
+		}
+		if r.epoch.Load() == startEpoch && r.mgr.Frames != nil {
+			_ = r.mgr.Frames.AppendFrozenFramesWithTrim(cCtx, seg, 0, userPayload, frame.StoredFramePayload{Role: "assistant", Text: es.Text})
+			outcome.committed, outcome.uncommittedBatch, outcome.botPhrases = true, nil, []string{es.Text}
+		}
+		r.mgr.statEarlyBubbleSent.Add(1)
+		r.mgr.Logger.Warn("committed early bubble partial delivery after aborted turn",
+			"channel", r.ch, "segment", seg.ID, "reason", reason)
+	}
+
+	out, err := r.mgr.Runner.Run(ctx, turnIn)
+	if err != nil {
+		if infer.IsContentFiltered(err) {
+			r.closeActiveSegment(ctx, seg.ID)
+			r.mgr.Logger.Warn("closed content-filtered segment to prevent sticky failure", "channel", r.ch, "segment", seg.ID)
+		}
+		if ctx.Err() == nil {
+			r.mgr.Logger.Error("agent turn failed", "channel", r.ch, "err", err)
+		}
+		commitEarlyOnly("runner_error")
+		return outcome
+	}
+
+	if out.Skipped && out.Text == "" && len(out.DirectMedia) == 0 && out.StickerIntent == "" && out.ReactEmoji == "" && out.StealMediaID == "" {
+		if (trig.kind == "mention" || trig.kind == "dm") && !trig.soloMonologue && !allowGracefulSkipOnExplicit(trig.msg) {
+			r.mgr.Logger.Warn("overrode unexpected skip on explicit trigger", "channel", r.ch, "trigger", trig.kind, "seg_id", seg.ID)
+			out.Skipped = false
+			if r.mgr.Stickers != nil && cfg.Sticker.Enabled {
+				out.StickerIntent = "歪头疑惑 探头看你"
+				out.NewFrames = append(out.NewFrames, frame.StoredFramePayload{Role: "assistant", Text: "[[sticker: " + out.StickerIntent + "]]"})
+			} else {
+				out.Text = "？"
+				out.NewFrames = append(out.NewFrames, frame.StoredFramePayload{Role: "assistant", Text: out.Text})
+			}
+		} else {
+			if es := waitEarly(); es != nil {
+				commitEarlyOnly("skipped_after_early")
+				return outcome
+			}
+			r.mgr.Logger.Info("turn skipped gracefully", "channel", r.ch, "trigger", trig.kind, "solo_monologue", trig.soloMonologue,
+				"seg_id", seg.ID, "prompt_tok", out.Stats.PromptTokens, "cached_tok", out.Stats.CachedTokens, "latency_ms", out.Stats.TotalLatencyMs)
+			if seg.ID != lastSegID && r.mgr.Store != nil {
+				if deleted, _ := r.mgr.Store.DeleteEmptySegment(ctx, r.ch, seg.ID); deleted {
+					outcome.segID = lastSegID
+				}
+			}
+			outcome.skippedThread, outcome.proactiveActed = trig.kind == "thread", trig.proactive || trig.kind == "nickname"
+			return outcome
+		}
+	}
+	if r.epoch.Load() != startEpoch || r.isStale(trig, cfg) {
+		r.mgr.Logger.Info("turn dropped stale", "channel", r.ch, "trigger", trig.kind, "stage", "post_gen", "new_msgs", int(r.msgCount.Load()-trig.enqMsgCnt))
+		commitEarlyOnly("stale_post_gen")
+		return outcome
+	}
+
+	cleanOutText := SanitizeReplyMarkdown(out.Text)
+	reactEmoji := normalizeQQEmojiID(out.ReactEmoji)
+	if !advisoryMode && cleanOutText != "" {
+		cleanOutText = stripRepeatedTailEmoji(cleanOutText, recentTailEmojis)
+	}
+	outcome.tailEmoji = extractTrailingEmoji(cleanOutText)
+	if cleanOutText != out.Text && len(out.NewFrames) > 0 && out.NewFrames[len(out.NewFrames)-1].Role == "assistant" {
+		if repl := cmp.Or(cleanOutText, pick(out.StickerIntent != "", "[[sticker: "+out.StickerIntent+"]]", ""), pick(out.StealMediaID != "", "[[steal: "+out.StealMediaID+"]]", ""), pick(reactEmoji != "", "[[react: "+qqEmojiDisplayName(reactEmoji)+"]]", "")); repl != "" {
+			out.NewFrames[len(out.NewFrames)-1].Text = repl
+		}
+	}
+	if cleanOutText == "" && len(out.DirectMedia) == 0 && out.StickerIntent == "" && reactEmoji == "" && out.StealMediaID == "" {
+		r.mgr.Logger.Warn("dropped empty reply after output sanitization", "channel", r.ch, "trigger", trig.kind)
+		commitEarlyOnly("empty_after_sanitize")
+		return outcome
+	}
+
+	bubblePolicy, cleanRuneLen := cfg.Policy, len([]rune(strings.TrimSpace(cleanOutText)))
+	if trig.soloMonologue && !advisoryMode {
+		bubblePolicy.MaxReplyBubbles = 1
+	} else if r.ch.IsGroup() && !advisoryMode && cfg.Policy.MaxMsgsPerMin > 0 {
+		if rem := r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin); rem <= 2 {
+			bubblePolicy.MaxReplyBubbles = 1
+		} else if rem <= 4 {
+			bubblePolicy.MaxReplyBubbles = min(posOr(bubblePolicy.MaxReplyBubbles, 3), 2)
+		}
+	}
+	var forwardLead string
+	var forwardNodeTexts []string
+	fwdMin := pick(len(out.DirectMedia) > 0 && cfg.Policy.Advisory.ForwardMinChars > 0, max(cfg.Policy.Advisory.ForwardMinChars*2, 700), cfg.Policy.Advisory.ForwardMinChars)
+	if r.ch.IsGroup() && fwdMin > 0 && ((advisoryMode && cleanRuneLen >= fwdMin) ||
+		(!advisoryMode && len(out.DirectMedia) == 0 && cleanRuneLen >= max(fwdMin+170, 550) && IsStructuredReply(cleanOutText))) {
+		if lead, fnodes := BuildForwardGuide(cleanOutText, r.botDisplayName(cfg), r.selfID()); len(fnodes) >= 2 {
+			forwardLead = lead
+			for _, fn := range fnodes {
+				forwardNodeTexts = append(forwardNodeTexts, fn.Text)
+			}
+		}
+	}
+
+	replyTo, mentionUser := SmartReplyDecoration(trig, int(r.msgCount.Load()-trig.enqMsgCnt), cfg.Policy)
+	pokeAfter := !trig.soloMonologue && !r.isMentionOnly() && cfg.Policy.Poke.Mode != "ignore" &&
+		cfg.Policy.Poke.AfterReplyProb > 0 && isHumanID(trig.msg.SenderID) && cleanRuneLen > 0 &&
+		(cfg.Policy.Poke.AfterReplyMaxChars <= 0 || cleanRuneLen <= cfg.Policy.Poke.AfterReplyMaxChars) && rand.Float64() < cfg.Policy.Poke.AfterReplyProb
+
+	plan := model.TurnPlan{
+		ChannelID: r.ch, Epoch: startEpoch, SegmentID: seg.ID, TriggerMsgID: trig.msg.PlatformMsgID, TriggerUserID: trig.msg.SenderID,
+		TriggerKind: trig.kind, Advisory: advisoryMode, RawText: cleanOutText, Bubbles: FormatBubblesWithMode(cleanOutText, bubblePolicy, advisoryMode),
+		ForwardLead: forwardLead, ForwardNodes: forwardNodeTexts, DirectMedia: out.DirectMedia,
+		StickerIntent: out.StickerIntent, ReactEmoji: reactEmoji, StealMediaID: out.StealMediaID,
+		ReplyToMsgID: replyTo, MentionUserID: mentionUser, PokeAfterReply: pokeAfter,
+	}
+	if !r.turnPhase.CompareAndSwap(turnPhaseGenerating, turnPhaseDelivering) || ctx.Err() != nil {
+		commitEarlyOnly("phase_cas_or_canceled")
+		return outcome
+	}
+	if r.deliverPlanWithEarly(ctx, seg, plan, out.NewFrames, out.TrimUpToIndex, out.ContentFilterRecovered, out.Stats, trig, cfg, waitEarly()) {
+		outcome.committed, outcome.uncommittedBatch, outcome.botPhrases = true, nil, plan.Bubbles
+		if plan.ReactEmoji != "" && trig.msg.PlatformMsgID != "" {
+			outcome.proactiveReactEmoji, outcome.proactiveReactTarget = plan.ReactEmoji, trig.msg.SenderName
+			if trig.proactive {
+				outcome.proactiveActed = true
+			}
+		}
+	}
+	return outcome
+}
+
+// --- Prompts, Proactive Gate & Segment Summarization ---
+
+var directTriggerTags = map[string]string{
+	"plus_one_break": "[触发: 复读打断] 多名群友刷屏复读，用1~15字俏皮话自然打断即可。",
+	"poke_bystander": "[触发: 旁观互戳] 群友互戳非戳你，有梗就吃瓜调侃一句，否则 [[skip]]。",
+	"recall_gossip":  "[触发: 撤回吃瓜] 群友秒撤消息，1~12字顺口调侃(勿复述敏感隐私)，否则 [[skip]]。",
+	"link":           "[触发: 链接点评] 系统已发链接预览，勿复读标题播放量，只补一句有意思的短评或 [[skip]]。",
+	"bystander":      "[触发: 群友接茬] 你刚发完言对方紧接说话，顺着接茬/调侃就回1~15字，另起话题或跟别人聊直接 [[skip]]。",
+}
+
+func presenceExtraDelay(isGroup, advisory bool, explicitDebounceSec float64, _, botInFlight bool) time.Duration {
+	// Skip artificial pacing in private chats, advisory/tool questions, fast test configs,
+	// and travel sleep hours (which overlap daytime group chat in distant timezones).
+	if !isGroup || advisory || explicitDebounceSec < 0.4 {
+		return 0
+	}
+	if botInFlight {
+		return time.Duration(1200+rand.Intn(1200)) * time.Millisecond // 1.2..2.4s mild inflight Wi-Fi lag
+	}
+	return 0
+}
+
+// buildPresenceEphemeralHint intentionally returns empty to preserve cross-turn KV prefix stability
+// and prevent repetitive sleep catchphrases; travel clock & transit status live once per segment in [Current Journey].
+func buildPresenceEphemeralHint(_ triggerState, _ bool) string {
+	return ""
+}
+
+// buildQuickRecallQuery uses the trigger text, augmenting very short follow-ups (<4 runes)
+// with the latest context message or quote so pre-turn recall still has enough signal.
+func buildQuickRecallQuery(trig triggerState, batch []model.Message) string {
+	q := strings.TrimSpace(trig.msg.TextOnly())
+	if len([]rune(q)) >= 4 {
+		return q
+	}
+	// Check quoted reply text first, then the most recent non-bot context message in batch.
+	for _, p := range trig.msg.Parts {
+		if p.Kind == model.PartQuote && strings.TrimSpace(p.Text) != "" {
+			combined := strings.TrimSpace(util.ClipSingleLine(p.Text, 80) + " " + q)
+			if len([]rune(combined)) >= 4 {
+				return combined
+			}
+		}
+	}
+	for i := len(batch) - 1; i >= 0; i-- {
+		m := batch[i]
+		if m.FromBot || m.SilentNotice || (trig.msg.PlatformMsgID != "" && m.PlatformMsgID == trig.msg.PlatformMsgID) {
+			continue
+		}
+		if ctxTxt := strings.TrimSpace(m.TextOnly()); len([]rune(ctxTxt)) >= 4 {
+			return strings.TrimSpace(util.ClipSingleLine(ctxTxt, 80) + " " + q)
+		}
+	}
+	return q
+}
+
+// buildTurnModeTag returns an immutable mode/trigger directive committed inside the user frame
+// so Turn N and Turn N+1 share 100% byte-identical KV prefixes while keeping [msg 0] lean.
+func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
+	advisoryMode := advisoryDomain != AdvisoryDomainNone
+	var tag string
+	switch {
+	case trig.soloMonologue && !advisoryMode:
+		tag = "[触发: 防刷屏极简] 刚和同一群友连聊多轮，务必1~6字冷处理收尾或单表情包(反复调戏/连戳直接 [[skip]])，绝不分多条。"
+	case directTriggerTags[trig.kind] != "":
+		tag = directTriggerTags[trig.kind]
+	case trig.kind == "nickname" && !advisoryMode:
+		tag = "[触发: 昵称提及] 叫你或调侃你就短句接一句；第三人称顺带提及或嫌烦直接 [[skip]]。"
+	case trig.kind == "proactive" && !advisoryMode:
+		tag = "[触发: 主动插话] 未点名你，最多1条3~18字短句接明显梗点，不说教拱火或抢答双人对话，多余直接 [[skip]] 或 [[react: 表情名]]。"
+	case advisoryDomain == AdvisoryDomainTravel:
+		tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：留意出发地/日期/预算，多日路线并发查 kb_search+web_search_prime(海外可并发 google_search)、weather、quote 核验价格营业预约；先甩结论再按片区排顺路动线并补1~2条避坑，多日/对比可用 compute chart.card/table，高密度纯文本禁 Markdown #/**。"
+	case advisoryDomain == AdvisoryDomainFinance:
+		tag = "[模式: 金融研判] 数据说话交易老哥口吻：并发查 quote(多标的逗号批量、kline/fundamentals/news，对比可 chart_mode=kline/compare) 与 web_search_prime/google_search；按核心判断->关键数字估值->催化风险展开，禁编造数字和喊单承诺，高密度纯文本。"
+	case advisoryDomain == AdvisoryDomainTech:
+		tag = "[模式: 技术排错] 老练工程师口吻：先给根因假设与最短验证步骤，再给修复方案与1~2条避坑；新版本/报错/文档先查 google_search、web_search(github) 或 read_source，复杂架构可用 compute 绘图，禁套话与 Markdown 杂音。"
+	case advisoryMode:
+		tag = "[模式: 攻略咨询] 懂行群友口吻：先给结论、带取舍条件的方案和1~2条避坑(时效信息并发查证，多源深研优先 deep_research)，参数横评可用 compute chart.table/card，高密度纯文本禁 Markdown #/** 与客服腔。"
+	case trig.kind == "thread" && !hasPartKind(trig.msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6:
+		tag = "[触发: 续聊短句] 对方回复极短，若已自然收尾可直接 [[skip]] 或单发 [[sticker: 情绪]]。"
+	}
+	if trig.botInFlight && !advisoryMode && trig.kind != "cron" && trig.kind != "travel" {
+		tag = strings.TrimPrefix(tag+"\n[瞬时状态: 航班途中信号不太稳，回话简短随口]", "\n")
+	}
+	if len(trig.extraTriggers) > 0 {
+		return strings.TrimPrefix(tag+"\n[触发: 多人同时找你] 多位群友同时找你，顺手分别简短回应别漏前一位。", "\n")
+	}
+	return tag
+}
+
+func (r *Room) isStale(trig triggerState, cfg *config.Config) bool {
+	if !trig.proactive {
+		return false
+	}
+	hour := time.Now().In(cfg.Location()).Hour()
+	drop, err := r.mgr.Policy.EvalDropStale(r.ch, policy.PolicyEnv{
+		IsGroup: r.ch.IsGroup(), IsNight: isNightHour(hour), Hour: hour,
+		Proactive: true, NewMsgs: int(r.msgCount.Load() - trig.enqMsgCnt), WaitSec: time.Since(trig.enqueuedAt).Seconds(),
+	})
+	return err == nil && drop
+}
+
+func buildProactiveGatePrompt(botName, trigKind string, reactAllowed bool, recentReacts []string) string {
+	isLink, isBystander := trigKind == "link", trigKind == "bystander"
+	intro, ignoreRule, replyRule := "正在潜水看群聊，判断对最新消息怎么反应（宁缺毋滥，不要刷屏抢话）：",
+		"普通灌水、常规闲聊、技术排错、行情播报、别人正在明确互聊或没啥好玩点时，保持潜水。",
+		"当有明显的接梗/吐槽/反击点、聊到你熟悉的梗或旅居城市，或大家聊得很热且你顺口接一句 2~10 字短评很自然时选择（不要打断别人明显在 @ 别人的对话）。"
+	reactRule := "当消息有趣、好笑、吃瓜反转、晒图/美食/猫图或挺有共鸣，不必打字但悄悄贴一个贴切的 QQ 表情很有群友窥屏感时选择（普通平淡发言或纯技术排错仍选 ignore，避免乱贴 357 裂开）。\n\n若选 \"react\"，emoji_id 必须从以下数字 ID 中选一个：\n271(吃瓜), 179(doge/狗头), 76(赞), 66(爱心), 319(比心), 357(裂开，仅明显翻车/惨案时用), 182(笑哭，仅真正爆笑时用)"
+	if isBystander {
+		intro = "你刚才在群里发了言，现在另一位群友紧接着发了最新这条消息，判断对方是不是在接你的话茬："
+		ignoreRule = "如果对方是在另起话题、跟其他人聊天，或只是普通路过发言，保持潜水。"
+		replyRule = "如果对方明显是在顺着你刚才那句话接茬、调侃你或跟你互动，选 reply 顺口接一句。"
+		reactRule = "如果对方顺嘴调侃了一句但没必要再打字延续，选 react 悄悄贴一个 QQ 表情回应。\n\n若选 \"react\"，emoji_id 必须从以下数字 ID 中选一个：\n179(doge/狗头), 271(吃瓜), 76(赞), 182(笑哭), 357(裂开), 319(比心)"
+	} else if isLink {
+		intro = "正在看群聊。群友刚发了一条链接，系统已将纯文本解析发到群里，判断你本人要不要顺手再接一句（默认保持潜水 ignore）："
+		ignoreRule = "默认首选！解析文本本身已经够清楚了，没必要额外多嘴，保持潜水。"
+		replyRule = "仅当这个内容真的很有梗/反转/引起你强烈吐槽欲时，按你的性格顺口接一句短评（不要为了回复而回复）。"
+		reactRule = "内容有趣或吃瓜点明显但不必打字时，贴一个贴合语境的 QQ 表情表态（避免机械重复 182）。\n\n若选 \"react\"，emoji_id 必须从以下数字 ID 中选一个：\n76(赞), 66(爱心), 182(笑哭), 179(doge/狗头), 271(吃瓜), 357(裂开，仅明显翻车/惨案时用), 181(戳一戳), 319(比心)"
+	}
+	base := fmt.Sprintf("你是群友“%s”，%s\n- \"ignore\"：%s\n- \"reply\"：%s\n", botName, intro, ignoreRule, replyRule)
+	if !reactAllowed {
+		return base + "\n只输出严格 JSON：{\"action\":\"reply\"|\"ignore\",\"emoji_id\":\"\"}"
+	}
+	recentNote := pick(!isLink && len(recentReacts) > 0, "\n近期本群刚贴过的表情ID（绝不要重复使用最近用过的ID，尤其禁止连续刷 182）："+strings.Join(recentReacts, ", "), "")
+	return base + "- \"react\"：" + reactRule + recentNote + "\n\n只输出严格 JSON：{\"action\":\"reply\"|\"react\"|\"ignore\",\"emoji_id\":\"数字ID或空字符串\"}"
+}
+
+func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *config.Config) string {
+	dec, _ := r.runProactiveGateWithAnnoyed(ctx, trig, cfg)
+	return dec
+}
+
+func (r *Room) runProactiveGateWithAnnoyed(ctx context.Context, trig triggerState, cfg *config.Config) (string, bool) {
+	recent, _ := r.mgr.Store.RecentMessages(ctx, r.ch, 20)
+	budget, botName := posOr(cfg.Policy.GateTokenBudget, 4096), r.botDisplayName(cfg)
+	var lines []string
+	usedTok := 0
+	for i := len(recent) - 1; i >= 0; i-- {
+		m := recent[i]
+		sender, txt := m.SenderName, m.PlainText()
+		if m.FromBot {
+			sender = "你(" + botName + ")"
+		} else if r.mgr.Policy != nil && r.mgr.Policy.IsIgnoredBot(m.SenderID) {
+			sender, txt = "[其他Bot] "+m.SenderName, util.ClipSingleLine(txt, 80)
+		}
+		line := sender + ": " + txt
+		tok := frame.EstimateTextTokens(line)
+		if usedTok+tok > budget && len(lines) > 0 {
+			break
+		}
+		lines, usedTok = append(lines, line), usedTok+tok
+	}
+	slices.Reverse(lines)
+	if len(lines) == 0 {
+		lines = []string{trig.msg.SenderName + ": " + trig.msg.PlainText()}
+	}
+	transcript := strings.Join(lines, "\n")
+	if dec, annoyed, ok := r.runProactiveGateDecision(ctx, trig, cfg, transcript); ok {
+		return dec, annoyed
+	}
+	res, err := infer.ChatJSON[struct {
+		Action  string `json:"action"`
+		EmojiID string `json:"emoji_id"`
+	}](ctx, r.mgr.Hub, "fast", infer.ChatRequest{
+		Messages: []infer.ChatMessage{
+			{Role: "system", Content: buildProactiveGatePrompt(botName, trig.kind, trig.reactAllowed, trig.recentReactEmojis)},
+			{Role: "user", Content: transcript},
+		},
+		MaxTokens: 128, ChatTemplateKwargs: map[string]any{"enable_thinking": false},
+	})
+	if err == nil {
+		switch strings.ToLower(strings.TrimSpace(res.Action)) {
+		case "reply":
+			return "reply", false
+		case "react":
+			if eid := normalizeQQEmojiID(res.EmojiID); eid != "" {
+				return "react:" + eid, false
+			}
+		}
+	}
+	return "ignore", false
+}
+
+func uniqueSenders(msgs []model.Message) []string {
+	var out []string
+	for _, m := range msgs {
+		if !m.FromBot && isHumanID(m.SenderID) && m.SenderRole != "ignored_bot" && !slices.Contains(out, m.SenderID) {
+			out = append(out, m.SenderID)
+		}
+	}
+	return out
+}
+
+func prioritizedMembers(trigMsgs []model.Message, referencedIDs []string, batch []model.Message) []string {
+	var out []string
+	add := func(id string) {
+		if isHumanID(id) && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	// 1. Trigger sender(s) first (newest trigger first).
+	for i := len(trigMsgs) - 1; i >= 0; i-- {
+		m := trigMsgs[i]
+		if !m.FromBot && m.SenderRole != "ignored_bot" {
+			add(m.SenderID)
+		}
+	}
+	// 2. Mentioned / replied-to human targets.
+	for _, id := range referencedIDs {
+		add(id)
+	}
+	// 3. Remaining batch speakers in reverse chronological order (most recent first).
+	for i := len(batch) - 1; i >= 0; i-- {
+		m := batch[i]
+		if !m.FromBot && m.SenderRole != "ignored_bot" {
+			add(m.SenderID)
+		}
+	}
+	return out
+}
+
+func (r *Room) referencedHumanIDs(ctx context.Context, msgs []model.Message, limit int) []string {
+	selfID := r.selfID()
+	var out []string
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || id == selfID || !isHumanID(id) || (r.mgr.Policy != nil && r.mgr.Policy.IsIgnoredBot(id)) || slices.Contains(out, id) {
+			return
+		}
+		out = append(out, id)
+	}
+	for i := len(msgs) - 1; i >= 0 && len(out) < limit; i-- {
+		m := msgs[i]
+		for _, p := range m.Parts {
+			if p.Kind == model.PartMention && p.TargetID != "" {
+				add(p.TargetID)
+				if len(out) >= limit {
+					return out
+				}
+			}
+		}
+		if m.ReplyToMsgID != "" && !m.RepliedToBot && r.mgr.Store != nil {
+			if ref, err := r.mgr.Store.GetMessageByPlatformID(ctx, r.ch, m.ReplyToMsgID); err == nil && ref != nil && !ref.FromBot {
+				add(ref.SenderID)
+			}
+		}
+	}
+	return out
+}
+
+func extractSnapshotMemberIDs(pinnedSnapshot string) []string {
+	idx := strings.Index(pinnedSnapshot, "[Active Members]")
+	if idx < 0 {
+		return nil
+	}
+	sec := pinnedSnapshot[idx:]
+	if end := strings.Index(sec, "\n\n["); end > 0 {
+		sec = sec[:end]
+	}
+	var out []string
+	for _, line := range strings.Split(sec, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "- ") {
+			continue
+		}
+		head, _, ok := strings.Cut(strings.TrimPrefix(line, "- "), ":")
+		if !ok {
+			continue
+		}
+		head = strings.TrimSpace(head)
+		id := head
+		if l, r := strings.LastIndex(head, "("), strings.LastIndex(head, ")"); l >= 0 && r > l {
+			id = strings.TrimSpace(head[l+1 : r])
+		}
+		if id != "" && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func summarizeNonTextParts(parts []model.Part) string {
+	var items []string
+	for _, p := range parts {
+		s := nonTextKindLabels[p.Kind]
+		if p.Kind == model.PartImage {
+			s = cmp.Or(strings.TrimSpace(p.Text), pick(p.MediaID != "", "[图片 media_id="+p.MediaID+"]", "[图片]"))
+		} else if p.Kind == model.PartVideo {
+			s = cmp.Or(strings.TrimSpace(p.Transcript), pick(p.MediaID != "", "[视频 media_id="+p.MediaID+"]", "[视频]"))
+		} else if p.Kind == model.PartFile {
+			s = pick(p.Title != "", "[文件: "+p.Title+"]", "[文件]")
+		}
+		if s != "" {
+			if items = append(items, s); len(items) >= 2 {
+				break
+			}
+		}
+	}
+	return strings.Join(items, " ")
+}
+
+var (
+	nonTextKindLabels = map[model.PartKind]string{model.PartForward: "[合并转发]", model.PartAudio: "[语音]", model.PartVideo: "[视频]"}
+	explicitSkipOKKWs = strings.Fields("晚安 睡吧 睡了 早点睡 拜拜 好的 嗯嗯 哈哈 哈哈哈 好吧 行吧 算了 凉拌 知道了 懂了 ok 嗯 哦")
+)
+
+func allowGracefulSkipOnExplicit(msg model.Message) bool {
+	plain := strings.TrimSpace(msg.PlainText())
+	if strings.Contains(plain, "邀请你加入群聊") {
+		return true
+	}
+	txt := strings.TrimSpace(msg.TextOnly())
+	if txt == "" || strings.ContainsAny(txt, "?？") || len([]rune(txt)) > 14 {
+		return false
+	}
+	if !hasPartKind(msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) &&
+		strings.IndexFunc(txt, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) == -1 {
+		return true
+	}
+	clean := strings.ToLower(strings.TrimRight(txt, "。！!~～，, "))
+	return slices.Contains(explicitSkipOKKWs, clean) ||
+		strings.HasPrefix(clean, "睡吧睡吧") || strings.HasPrefix(clean, "晚安")
+}

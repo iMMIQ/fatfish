@@ -14,7 +14,7 @@ import (
 
 // GoogleSearchArgs configures live Google Search grounding via Gemini native google_search.
 type GoogleSearchArgs struct {
-	Query string `json:"query" jsonschema:"required,description=Concrete search question or keywords in Chinese or English (best for overseas/global facts, latest hardware/software releases, English docs, international travel/hotel/visa rules, and live news verification)"`
+	Query string `json:"query" jsonschema:"required,description=Search question/keywords in ZH or EN"`
 }
 
 // GoogleSearchTool provides high-reliability real-time Google Search grounding with verified URLs.
@@ -37,7 +37,7 @@ func (t *GoogleSearchTool) UpdateModel(modelName string) {
 func (t *GoogleSearchTool) Name() string   { return "google_search" }
 func (t *GoogleSearchTool) ReadOnly() bool { return true }
 func (t *GoogleSearchTool) Description() string {
-	return "Real-time Google Search grounding with verified source URLs. Preferred for global/overseas queries, international travel/hotel/visa policies, English technical docs, hardware/AI release dates & pricing, and as a high-reliability complement/fallback to web_search_prime."
+	return "Live Google Search grounding with verified URLs; preferred for global/overseas info, EN docs, releases/pricing, and complement to web_search_prime."
 }
 
 func (t *GoogleSearchTool) Execute(ctx context.Context, _ ToolContext, args GoogleSearchArgs) (ToolResult, error) {

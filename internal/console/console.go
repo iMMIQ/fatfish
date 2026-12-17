@@ -8,6 +8,8 @@ import (
 	"html"
 	"html/template"
 	"io/fs"
+	"maps"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"os"
@@ -47,6 +49,11 @@ type (
 		Travel        *travel.Service
 		Logs          *LogBroadcaster
 	}
+	loginFailEntry struct {
+		count       int
+		lockedUntil time.Time
+		lastAt      time.Time
+	}
 	// Server serves the embedded HTMX admin console on 127.0.0.1:6185 with constant-time Token Auth.
 	Server struct {
 		deps         Dependencies
@@ -54,6 +61,8 @@ type (
 		http         *http.Server
 		shutdownCh   chan struct{}
 		shutdownOnce sync.Once
+		loginMu      sync.Mutex
+		loginFails   map[string]loginFailEntry
 	}
 )
 
@@ -68,7 +77,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("console: parse templates: %w", err)
 	}
-	s := &Server{deps: deps, tmpl: t, shutdownCh: make(chan struct{})}
+	s := &Server{deps: deps, tmpl: t, shutdownCh: make(chan struct{}), loginFails: make(map[string]loginFailEntry)}
 	s.http = &http.Server{Addr: deps.Listen, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second}
 	return s, nil
 }
@@ -238,11 +247,18 @@ func (s *Server) routes() http.Handler {
 		return "Approved & Indexed", nil
 	}))
 	p.HandleFunc("POST /api/stickers/reject", require(d.Store != nil, "store", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.Store.UpdateStickerStatus(r.Context(), formTrim(r, "id"), "disabled", "", "", ""); err != nil {
+		id := formTrim(r, "id")
+		row, _ := d.Store.GetStickerByID(r.Context(), id)
+		if err := d.Store.UpdateStickerStatus(r.Context(), id, "disabled", "", "", ""); err != nil {
 			writeBadge(w, http.StatusInternalServerError, "err", err.Error())
-		} else {
-			_, _ = w.Write([]byte(`<span class="muted">Rejected</span>`))
+			return
 		}
+		if row != nil && row.Sticker.RelPath != "" && d.Config != nil && d.Config.Get() != nil {
+			if refs, err := d.Store.StickerRelPathRefs(r.Context(), row.Sticker.RelPath); err == nil && refs == 0 {
+				sticker.DeleteStickerFile(d.Config.Get().Sticker.PackDir, row.Sticker.RelPath)
+			}
+		}
+		_, _ = w.Write([]byte(`<span class="muted">Rejected</span>`))
 	}))
 	p.HandleFunc("GET /travel", func(w http.ResponseWriter, r *http.Request) {
 		data := map[string]any{"TravelReady": d.Travel != nil, "Cities": travel.AllCities(), "CacheBust": time.Now().Unix()}
@@ -331,14 +347,57 @@ func (s *Server) auth(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+func clientRateKey(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
+		return host
+	}
+	if s := strings.TrimSpace(r.RemoteAddr); s != "" {
+		return s
+	}
+	return "local"
+}
+
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
+	key, now := clientRateKey(r), time.Now()
+	s.loginMu.Lock()
+	ent := s.loginFails[key]
+	if now.Before(ent.lockedUntil) {
+		s.loginMu.Unlock()
+		w.Header().Set("Retry-After", strconv.Itoa(max(int(time.Until(ent.lockedUntil).Seconds()), 1)))
+		w.WriteHeader(http.StatusTooManyRequests)
+		s.render(w, "login", map[string]any{"Error": "Too many failed login attempts. Please wait and try again."})
+		return
+	}
+	if !ent.lastAt.IsZero() && now.Sub(ent.lastAt) > 15*time.Minute {
+		ent = loginFailEntry{}
+	}
+	s.loginMu.Unlock()
+
 	if tok := formTrim(r, "token"); !s.tokenMatch(tok) {
+		s.loginMu.Lock()
+		ent.count++
+		ent.lastAt = now
+		if ent.count >= 5 {
+			shift := min(ent.count-5, 4)
+			ent.lockedUntil = now.Add(time.Duration(60<<shift) * time.Second)
+		}
+		if len(s.loginFails) >= 128 {
+			maps.DeleteFunc(s.loginFails, func(_ string, v loginFailEntry) bool {
+				return now.Sub(v.lastAt) > 15*time.Minute && now.After(v.lockedUntil)
+			})
+		}
+		s.loginFails[key] = ent
+		s.loginMu.Unlock()
 		w.WriteHeader(http.StatusUnauthorized)
 		s.render(w, "login", map[string]any{"Error": "Invalid console token"})
-	} else {
-		http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
 	}
+
+	s.loginMu.Lock()
+	delete(s.loginFails, key)
+	s.loginMu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: formTrim(r, "token"), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	samples := []metrics.Sample{
@@ -364,12 +423,15 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{"RSSMiB": rss, "HeapMiB": float64(heapBytes) / (1 << 20), "Goroutines": runtime.NumGoroutine(), "ActiveRooms": 0}
 	if s.deps.Hub != nil {
 		data["Breakers"] = s.deps.Hub.BreakerSnapshots()
+		data["GeminiCache"] = s.deps.Hub.GeminiCacheStats()
+		data["DecisionStats"] = s.deps.Hub.DecisionStats()
 	}
 	if s.deps.Registry != nil {
 		data["ToolStats"] = s.deps.Registry.Stats()
 	}
 	if s.deps.Rooms != nil {
 		data["ActiveRooms"] = len(s.deps.Rooms.ActiveChannels())
+		data["PipelineStats"] = s.deps.Rooms.PipelineStats()
 	}
 	var sumPrompt, sumCached int
 	if s.deps.Store != nil {

@@ -205,6 +205,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		maxWebSearches = 5
 	}
 	seenReadOnly, maxIter := make(map[string]struct{}), cmp.Or(max(in.MaxToolIterations, 0), maxToolIterations)
+	var seenSearchQueries []string
 	toolErrs, hostToolErrs := make(map[string]int), make(map[string]int)
 	computeIterHash := func() string {
 		if len(newFrames) <= 1 {
@@ -289,6 +290,15 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			if (usedPrimeSearch || usedGoogleSearch) && isGeneralWebSearchCall(call.Function.Name, call.Function.Arguments) {
 				results[i].TextForLLM = "[System: skipped redundant web_search(bing/baidu) because web_search_prime/google_search is already covering this search in the same turn; reuse those results or specify engine=github/hf_mirror/arxiv for specialized search.]"
 				continue
+			}
+			if isPrimeSearch(call.Function.Name) || isGoogleSearch(call.Function.Name) {
+				if normQ := normalizeSearchQuery(extractSearchQuery(call.Function.Arguments)); normQ != "" {
+					if isNearDuplicateSearch(normQ, seenSearchQueries) {
+						results[i].TextForLLM = "[System: skipped near-duplicate search query already covered by google_search/web_search_prime in this turn; reuse those results or search a distinct angle/language.]"
+						continue
+					}
+					seenSearchQueries = append(seenSearchQueries, normQ)
+				}
 			}
 			if isAnyWebSearchCall(call.Function.Name, call.Function.Arguments) && webSearchCalls >= maxWebSearches {
 				results[i].TextForLLM = "[System: per-turn web search budget reached; stop issuing more searches and answer concisely with the information already retrieved above.]"
@@ -416,6 +426,9 @@ func isSafeEarlyBubble(line, userInput string) bool {
 		return false
 	}
 	if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "1.") {
+		return false
+	}
+	if strings.HasSuffix(line, ":") || strings.HasSuffix(line, "：") {
 		return false
 	}
 	if containsCyrillic(line) || leakedSkipNarrationRe.MatchString(line) || isEnglishAIRefusal(line, userInput) {
@@ -812,6 +825,58 @@ func isGeneralWebSearchCall(name, rawArgs string) bool {
 }
 func isAnyWebSearchCall(name, rawArgs string) bool {
 	return isPrimeSearch(name) || isGoogleSearch(name) || isGeneralWebSearchCall(name, rawArgs)
+}
+func extractSearchQuery(rawArgs string) string {
+	args := parseToolArgs(rawArgs)
+	return cmp.Or(strArg(args, "query"), strArg(args, "search_query"), strArg(args, "q"))
+}
+func normalizeSearchQuery(q string) string {
+	var b strings.Builder
+	b.Grow(len(q))
+	for _, r := range strings.ToLower(strings.TrimSpace(q)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+func runeBigrams(s string) map[string]int {
+	rs := []rune(s)
+	if len(rs) < 2 {
+		return nil
+	}
+	m := make(map[string]int, len(rs)-1)
+	for i := 0; i < len(rs)-1; i++ {
+		m[string(rs[i:i+2])]++
+	}
+	return m
+}
+func isNearDuplicateSearch(normQ string, seen []string) bool {
+	if normQ == "" || len(seen) == 0 {
+		return false
+	}
+	bgA := runeBigrams(normQ)
+	lenA := max(utf8.RuneCountInString(normQ)-1, 0)
+	for _, prev := range seen {
+		if prev == normQ {
+			return true
+		}
+		lenB := max(utf8.RuneCountInString(prev)-1, 0)
+		if lenA < 3 || lenB < 3 {
+			continue
+		}
+		bgB := runeBigrams(prev)
+		overlap := 0
+		for k, cntA := range bgA {
+			if cntB := bgB[k]; cntB > 0 {
+				overlap += min(cntA, cntB)
+			}
+		}
+		if float64(2*overlap)/float64(lenA+lenB) >= 0.72 {
+			return true
+		}
+	}
+	return false
 }
 func stripExternalAndMedia(msg infer.ChatMessage) (infer.ChatMessage, bool) {
 	out, changed := msg, false

@@ -111,6 +111,8 @@ func (s *Service) gateDistillExtraction(
 		Questions:       qs,
 		Timeout:         10 * time.Second,
 		FallbackTimeout: 20 * time.Second,
+		PreferLocal:     true,
+		Background:      true,
 	})
 	if err != nil {
 		s.log.Debug("distill decision gate failed, keeping heuristic filters", "channel", ch, "err", err)

@@ -1191,3 +1191,25 @@ func TestPerTurnWebSearchBudgetAndGoogleSearchDedup(t *testing.T) {
 		t.Fatalf("expected casual web search cap at 3, gsCalls=%d sawBudget=%v", gsCalls.Load(), sawBudgetMsg.Load())
 	}
 }
+
+func TestNearDuplicateSearchQueryAndEarlyBubbleGuard(t *testing.T) {
+	seen := []string{normalizeSearchQuery("NVIDIA Q4 2026 earnings release")}
+	if !isNearDuplicateSearch(normalizeSearchQuery("nvidia q4 2026 earnings release"), seen) {
+		t.Fatal("expected exact normalized match to be flagged as near-duplicate")
+	}
+	if !isNearDuplicateSearch(normalizeSearchQuery("NVIDIA Q4 2026 earnings results"), seen) {
+		t.Fatal("expected high-overlap query to be flagged as near-duplicate")
+	}
+	if isNearDuplicateSearch(normalizeSearchQuery("英伟达 2026 四季度 财报"), seen) {
+		t.Fatal("expected distinct Chinese query NOT to be flagged as duplicate of English query")
+	}
+	if isSafeEarlyBubble("我帮你查一下：", "帮查一下") {
+		t.Fatal("expected trailing Chinese colon preamble rejected by isSafeEarlyBubble")
+	}
+	if isSafeEarlyBubble("Let me check:", "check") {
+		t.Fatal("expected trailing ASCII colon preamble rejected by isSafeEarlyBubble")
+	}
+	if !isSafeEarlyBubble("哈哈确实离谱", "太离谱了") {
+		t.Fatal("expected normal short line accepted by isSafeEarlyBubble")
+	}
+}

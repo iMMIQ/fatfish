@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -12,9 +13,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/iMMIQ/fatfish/internal/config"
+	"github.com/iMMIQ/fatfish/internal/infer"
+	"github.com/iMMIQ/fatfish/internal/model"
 	"github.com/iMMIQ/fatfish/internal/policy"
+	"github.com/iMMIQ/fatfish/internal/room"
+	"github.com/iMMIQ/fatfish/internal/store"
 )
 
 func TestConsoleTokenAuthAndConfigRejection(t *testing.T) {
@@ -123,5 +129,95 @@ func TestLogBroadcasterWithAttrsConcurrentSafe(t *testing.T) {
 	case <-ch:
 	default:
 		t.Fatal("expected subscriber to receive log from derived logger")
+	}
+}
+
+func TestConsoleLoginRateLimitRejectStickerAndTelemetry(t *testing.T) {
+	dir := t.TempDir()
+	packDir := filepath.Join(dir, "stickers")
+	if err := os.MkdirAll(filepath.Join(packDir, "default"), 0o755); err != nil {
+		t.Fatalf("mkdir pack: %v", err)
+	}
+	stkPath := filepath.Join(packDir, "default", "rej.png")
+	if err := os.WriteFile(stkPath, []byte("fake-png"), 0o644); err != nil {
+		t.Fatalf("write sticker: %v", err)
+	}
+
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	yamlBody := `data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "UTC"
+sticker:
+  pack_dir: "` + filepath.ToSlash(packDir) + `"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	cfgMgr, err := config.NewManager(cfgPath, policy.ValidateConfig)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	st, err := store.Open(dir, 1024, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if err := st.UpsertSticker(context.Background(), model.Sticker{
+		StickerID: "stk_rej_1", PackID: "default", SHA256: "sha_rej_1",
+		RelPath: "default/rej.png", Status: "needs_review", CreatedAt: time.Now(),
+	}, nil, nil); err != nil {
+		t.Fatalf("UpsertSticker: %v", err)
+	}
+
+	hub := infer.NewHub(config.ModelsConfig{})
+	rooms := room.NewManager(room.Dependencies{Config: cfgMgr, Store: st, Hub: hub})
+	const testTok = "unit-console-secret"
+	srv, err := NewServer(Dependencies{
+		Listen: "127.0.0.1:0", Token: testTok, Config: cfgMgr, Store: st, Hub: hub, Rooms: rooms,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// 1. 5 failed logins from same client IP trigger HTTP 429 lockout on the 6th attempt.
+	for i := range 6 {
+		form := url.Values{"token": {"wrong-token"}}
+		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		want := http.StatusUnauthorized
+		if i == 5 {
+			want = http.StatusTooManyRequests
+		}
+		if rec.Code != want {
+			t.Fatalf("attempt %d: got HTTP %d, want %d", i+1, rec.Code, want)
+		}
+	}
+
+	// 2. Rejecting a sticker disables it and unlinks its unreferenced file on disk.
+	rejForm := url.Values{"id": {"stk_rej_1"}}
+	rejReq := httptest.NewRequest(http.MethodPost, "/api/stickers/reject", strings.NewReader(rejForm.Encode()))
+	rejReq.Header.Set("Authorization", "Bearer "+testTok)
+	rejReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rejRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rejRec, rejReq)
+	if rejRec.Code != http.StatusOK {
+		t.Fatalf("reject sticker got %d (%s)", rejRec.Code, rejRec.Body.String())
+	}
+	if _, err := os.Stat(stkPath); !os.IsNotExist(err) {
+		t.Fatalf("expected rejected sticker file unlinked from disk, stat err=%v", err)
+	}
+
+	// 3. Dashboard renders new runtime telemetry card.
+	dashReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	dashReq.Header.Set("Authorization", "Bearer "+testTok)
+	dashRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(dashRec, dashReq)
+	body := dashRec.Body.String()
+	for _, want := range []string{"Runtime Pipeline", "Gemini Explicit Cache", "Decisions API", "Room Pipeline"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("dashboard missing %q", want)
+		}
 	}
 }

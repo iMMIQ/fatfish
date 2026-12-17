@@ -16,9 +16,9 @@ import (
 
 // GenerateImageArgs defines flat, $ref-free parameters for AI image generation and image-to-image editing.
 type GenerateImageArgs struct {
-	Prompt      string   `json:"prompt" jsonschema:"required,description=Detailed visual prompt or concrete editing instruction (supports Chinese or English; describe subject, style, composition, lighting, or exact edit to apply)"`
-	MediaIDs    []string `json:"media_ids,omitempty" jsonschema:"description=Optional 1-2 channel-scoped media_id values (e.g. ['m_0042']) from current chat to edit or use as visual reference"`
-	AspectRatio string   `json:"aspect_ratio,omitempty" jsonschema:"enum=1:1,enum=16:9,enum=9:16,enum=4:3,enum=3:4,description=Optional output aspect ratio (default auto / 1:1)"`
+	Prompt      string   `json:"prompt" jsonschema:"required,description=Visual prompt or edit instruction (ZH or EN)"`
+	MediaIDs    []string `json:"media_ids,omitempty" jsonschema:"description=Optional 1-2 channel media_id values (e.g. ['m_0042']) to edit/reference"`
+	AspectRatio string   `json:"aspect_ratio,omitempty" jsonschema:"enum=1:1,enum=16:9,enum=9:16,enum=4:3,enum=3:4,description=Output aspect ratio (default auto)"`
 }
 
 // ImageGenTool generates new images or edits existing channel images via Gemini native image models,
@@ -55,7 +55,7 @@ func (t *ImageGenTool) Name() string           { return "generate_image" }
 func (t *ImageGenTool) ReadOnly() bool         { return false }
 func (t *ImageGenTool) Timeout() time.Duration { return 60 * time.Second }
 func (t *ImageGenTool) Description() string {
-	return "Generate a custom AI image or edit/remix an existing channel image (by passing its media_id, e.g. m_0042) and deliver it directly to the chat. Use ONLY when members explicitly ask to draw, generate, P-图, or edit an image (NOT for data charts/tables/diagrams — use compute for those)."
+	return "Generate or edit an AI image (via media_id) and deliver it directly. Use ONLY when explicitly asked to draw/edit images (use compute for charts/tables/diagrams)."
 }
 
 func (t *ImageGenTool) checkAndReserveCooldown(tc ToolContext, now time.Time) error {

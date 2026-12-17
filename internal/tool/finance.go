@@ -32,12 +32,12 @@ import (
 )
 
 type QuoteArgs struct {
-	Mode      string `json:"mode,omitempty" jsonschema:"enum=quote,enum=market,enum=news,enum=fundamentals,enum=search,description=Operation mode: quote (default realtime+K-line+indicators), market (A/HK/US indices+breadth+sectors+capital flow), news (realtime CLS/Eastmoney finance telegraph), fundamentals (F10 financials+valuation), search (resolve Chinese/English name to ticker)"`
-	Symbol    string `json:"symbol,omitempty" jsonschema:"description=Single or comma-separated tickers or names (up to 5), e.g. 'usNVDA', 'sh600519,sz000858', '中芯国际', '510300', 'hk00700', '恒生科技', '标普500', 'BTC', '黄金', 'USDCNY', '日元', 'HKDCNY', 'THBCNY', 'EURCNY', 'fund:110011'"`
-	Days      int    `json:"days,omitempty" jsonschema:"description=Number of K-line bars to fetch (default 20, max 250; use >=60 for MA60 or 250 for 1Y/YTD)"`
+	Mode      string `json:"mode,omitempty" jsonschema:"enum=quote,enum=market,enum=news,enum=fundamentals,enum=search,description=quote(default)|market|news|fundamentals(F10)|search"`
+	Symbol    string `json:"symbol,omitempty" jsonschema:"description=1-5 comma-separated tickers/names (e.g. usNVDA, sh600519, hk00700, BTC, 黄金, USDCNY, JPYCNY, fund:110011)"`
+	Days      int    `json:"days,omitempty" jsonschema:"description=K-line bars (default 20, max 250)"`
 	Period    string `json:"period,omitempty" jsonschema:"enum=day,enum=week,enum=month,description=K-line period (default day)"`
-	ChartMode string `json:"chart_mode,omitempty" jsonschema:"enum=none,enum=kline,enum=compare,description=Optional direct PNG chart output without copying OHLCV: kline (candlestick+MA+volume) or compare (normalized % return comparison for 2-5 symbols)"`
-	Query     string `json:"query,omitempty" jsonschema:"description=Optional search keyword for mode=search or keyword filter for mode=news"`
+	ChartMode string `json:"chart_mode,omitempty" jsonschema:"enum=none,enum=kline,enum=compare,description=Direct PNG chart: kline or compare (2-5 symbols)"`
+	Query     string `json:"query,omitempty" jsonschema:"description=Keyword for mode=search or mode=news"`
 }
 
 type (
@@ -84,11 +84,11 @@ func (t *QuoteTool) UpdateAllowHosts(allowHosts []string) { t.httpBox.UpdateAllo
 func (t *QuoteTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
 	t.httpBox.UpdateConfig(allowHosts, overseasProxyURL)
 }
-func (t *QuoteTool) httpClient() *http.Client             { return t.httpBox.Get() }
-func (t *QuoteTool) Name() string                         { return "quote" }
-func (t *QuoteTool) ReadOnly() bool                       { return true }
+func (t *QuoteTool) httpClient() *http.Client { return t.httpBox.Get() }
+func (t *QuoteTool) Name() string             { return "quote" }
+func (t *QuoteTool) ReadOnly() bool           { return true }
 func (t *QuoteTool) Description() string {
-	return "Pure-Go financial intelligence tool: realtime quotes + K-lines + auto technical indicators + direct PNG K-line/comparison charts for A-share/ETF/BSE, HK, US, indices, crypto (BTC/ETH/SOL), FX (USDCNY/JPYCNY/HKDCNY/EURCNY/THBCNY/KRWCNY/GBPCNY/SGDCNY/TWDCNY/AUDCNY/DXY), commodities (gold/oil), and CN mutual funds; also supports fuzzy name search, market pulse (breadth/sectors/southbound), realtime finance news telegraph, and company F10 fundamentals."
+	return "Realtime quotes, K-lines, indicators, and PNG charts for A/HK/US stocks, ETFs, indices, crypto, FX, commodities, and CN funds; plus market pulse, finance telegraph news, F10 fundamentals, and ticker search."
 }
 
 var (
@@ -109,7 +109,7 @@ var (
 		"CHF": "瑞士法郎", "MYR": "马来西亚林吉特", "VND": "越南盾", "IDR": "印尼盾", "PHP": "菲律宾比索",
 		"RUB": "俄罗斯卢布", "AED": "阿联酋迪拉姆", "MOP": "澳门元", "TRY": "土耳其里拉",
 	}
-	gateKlineCols = klineCols{o: 5, h: 3, l: 4, c: 2, v: 6, tsInSec: true}
+	gateKlineCols       = klineCols{o: 5, h: 3, l: 4, c: 2, v: 6, tsInSec: true}
 	symbolSplitReplacer = strings.NewReplacer("，", ",", "、", ",", ";", ",", "；", ",")
 	cryptoMirrors       = []struct {
 		timeout             time.Duration
@@ -1305,7 +1305,9 @@ func (t *QuoteTool) execSingleFundamentals(ctx context.Context, sym string) (str
 			sp[0], sp[1], url.QueryEscape(sp[3]), sp[2])
 		util.RunParallel(
 			func() { sn, qerr = t.fetchOne(ctx, sym, "day", 0, false) },
-			func() { res, err = t.fetchGJSON(ctx, u, "result.data", 1<<20, map[string]string{"Referer": "https://emweb.securities.eastmoney.com/"}) },
+			func() {
+				res, err = t.fetchGJSON(ctx, u, "result.data", 1<<20, map[string]string{"Referer": "https://emweb.securities.eastmoney.com/"})
+			},
 		)
 	} else {
 		sn, qerr = t.fetchOne(ctx, sym, "day", 0, false)

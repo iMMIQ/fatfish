@@ -18,11 +18,11 @@ import (
 
 // InspectVideoArgs configures targeted visual & audio inspection of a channel video or external video link.
 type InspectVideoArgs struct {
-	MediaID  string  `json:"media_id,omitempty" jsonschema:"description=Short channel-scoped media_id (e.g. m_0042) of a video or animated image sent in this channel"`
-	URL      string  `json:"url,omitempty" jsonschema:"description=Optional external video page or direct MP4 URL (Bilibili, Douyin, Xiaohongshu, Weibo, Kuaishou, X/Twitter, etc.)"`
-	StartSec float64 `json:"start_sec,omitempty" jsonschema:"description=Optional start timestamp in seconds for zoomed-in inspection"`
-	EndSec   float64 `json:"end_sec,omitempty" jsonschema:"description=Optional end timestamp in seconds"`
-	Question string  `json:"question" jsonschema:"required,description=Specific question about the video visuals, on-screen text, or actions to inspect"`
+	MediaID  string  `json:"media_id,omitempty" jsonschema:"description=Channel media_id (e.g. m_0042) of a video/animated image"`
+	URL      string  `json:"url,omitempty" jsonschema:"description=External video page or direct MP4 URL"`
+	StartSec float64 `json:"start_sec,omitempty" jsonschema:"description=Optional start second"`
+	EndSec   float64 `json:"end_sec,omitempty" jsonschema:"description=Optional end second"`
+	Question string  `json:"question" jsonschema:"required,description=Specific question about video visuals, text, or actions"`
 }
 
 // InspectVideoTool performs an isolated multimodal VLM sub-call on high-res video keyframes (plus ASR)
@@ -56,7 +56,7 @@ func (t *InspectVideoTool) Name() string           { return "inspect_video" }
 func (t *InspectVideoTool) ReadOnly() bool         { return true }
 func (t *InspectVideoTool) Timeout() time.Duration { return 75 * time.Second }
 func (t *InspectVideoTool) Description() string {
-	return "Inspect a channel video (by media_id) or external video URL in high detail, optionally zooming into [start_sec, end_sec] to read small on-screen text, actions, or visual details without polluting chat context."
+	return "Inspect a channel video (media_id) or external video URL in detail, optionally zooming into [start_sec, end_sec] for on-screen text or actions."
 }
 
 func (t *InspectVideoTool) Execute(ctx context.Context, tc ToolContext, args InspectVideoArgs) (ToolResult, error) {

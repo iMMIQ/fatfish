@@ -87,6 +87,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	}
 
 	a.Hub = infer.NewHub(cfg.Models)
+	a.Hub.SetLogger(a.Logger)
 	a.Frames = frame.NewBuilder(a.Store, cfg.Frame)
 	a.Memory = memory.NewService(a.Store, a.Hub, cfg.Models.Embed.Dim, a.Logger)
 	a.Memory.SetIgnoredBots(cfg.Policy.IgnoredBots)
@@ -117,6 +118,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	}), cfg.Location(), cfg.Tools.MaxSchedulesPerChannel, cfg.Tools.MinCronIntervalMinutes, cfg.Models.Embed.Dim, a.Logger)
 	a.Sched.SetMediaQuotas(cfg.Frame.RoomMediaMiB, cfg.Frame.TotalMediaMiB)
 	a.Sched.SetFTSRetentionDays(cfg.Frame.FTSRetentionDays)
+	a.Sched.SetStickerPackDir(cfg.Sticker.PackDir)
 
 	linkParser := parser.NewService(parser.OptionsFromConfig(cfg, a.Logger))
 	a.Store.Blobs().SetAnimatedMaxFrames(cfg.Frame.AnimatedMaxFrames)
@@ -224,6 +226,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		}
 		a.Hub.UpdateConfig(newCfg.Models)
 		a.Frames.UpdateConfig(newCfg.Frame)
+		a.Store.Blobs().UpdateLimits(newCfg.Frame.ImageMaxDim, newCfg.Frame.MaxImageMiB)
 		a.Store.Blobs().SetAnimatedMaxFrames(newCfg.Frame.AnimatedMaxFrames)
 		inspectVideoTool.UpdateConfig(newCfg.Frame.MaxInboundVideoMiB, newCfg.Frame.VideoNativeURL)
 		a.Memory.SetIgnoredBots(newCfg.Policy.IgnoredBots)
@@ -238,6 +241,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		}
 		a.Sched.SetMediaQuotas(newCfg.Frame.RoomMediaMiB, newCfg.Frame.TotalMediaMiB)
 		a.Sched.SetFTSRetentionDays(newCfg.Frame.FTSRetentionDays)
+		a.Sched.SetStickerPackDir(newCfg.Sticker.PackDir)
 		a.Sched.UpdateConfig(newCfg.Location(), newCfg.Tools.MaxSchedulesPerChannel, newCfg.Tools.MinCronIntervalMinutes)
 		a.Registry.UpdateDefaultTimeout(time.Duration(newCfg.Tools.DefaultTimeoutSec) * time.Second)
 		a.Rooms.UpdateHTTPConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL)

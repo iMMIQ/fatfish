@@ -59,7 +59,7 @@ var animatedCompanionTypes = []struct {
 // BlobStore manages SHA-256 content-addressed canonical images on disk.
 type BlobStore struct {
 	dir                 string
-	maxDim, maxImageMiB int
+	maxDim, maxImageMiB atomic.Int32
 	animMaxFrames       atomic.Int32
 	animFallback        atomic.Pointer[AnimatedFallbackFunc]
 	writeMu, cacheMu    sync.Mutex
@@ -72,10 +72,17 @@ func NewBlobStore(dir string, maxDim, maxImageMiB int) (*BlobStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("store: mkdir blobs %s: %w", dir, err)
 	}
-	b := &BlobStore{dir: dir, maxDim: defaultLimit(maxDim, 1280), maxImageMiB: defaultLimit(maxImageMiB, 10)}
+	b := &BlobStore{dir: dir}
+	b.UpdateLimits(maxDim, maxImageMiB)
 	b.animMaxFrames.Store(defaultAnimFrames)
 	b.cache, _ = simplelru.NewLRU[string, string](math.MaxInt, func(_ string, v string) { b.cacheBytes -= int64(len(v)) })
 	return b, nil
+}
+
+// UpdateLimits atomically hot-reloads image max dimension and max MiB limits.
+func (b *BlobStore) UpdateLimits(maxDim, maxImageMiB int) {
+	b.maxDim.Store(int32(defaultLimit(maxDim, 1280)))
+	b.maxImageMiB.Store(int32(defaultLimit(maxImageMiB, 10)))
 }
 
 // SetAnimatedMaxFrames updates the max storyboard frames extracted for animated images (1 disables grid).
@@ -98,8 +105,9 @@ func (b *BlobStore) SetAnimatedFallback(fn AnimatedFallbackFunc) {
 // PutImage decodes JPEG/PNG/GIF/WebP/APNG raw bytes, compositing animated images into a deterministic
 // storyboard JPEG while preserving original animated bytes for send_media, or resizing static images.
 func (b *BlobStore) PutImage(raw []byte) (CanonicalBlob, error) {
-	if int64(len(raw)) > int64(b.maxImageMiB)<<20 {
-		return CanonicalBlob{}, fmt.Errorf("store: image exceeds %d MiB limit", b.maxImageMiB)
+	maxMiB, maxDim := int(b.maxImageMiB.Load()), int(b.maxDim.Load())
+	if int64(len(raw)) > int64(maxMiB)<<20 {
+		return CanonicalBlob{}, fmt.Errorf("store: image exceeds %d MiB limit", maxMiB)
 	}
 	if len(raw) == 0 {
 		return CanonicalBlob{}, errors.New("store: empty image")
@@ -110,11 +118,11 @@ func (b *BlobStore) PutImage(raw []byte) (CanonicalBlob, error) {
 		maxFrames = defaultAnimFrames
 	}
 	if compExt, compMime, isAnimCandidate := DetectAnimatedKind(raw); isAnimCandidate {
-		jpegBytes, w, h, fc, durMs, isAnim, err := RenderAnimatedStoryboard(raw, maxFrames, b.maxDim)
+		jpegBytes, w, h, fc, durMs, isAnim, err := RenderAnimatedStoryboard(raw, maxFrames, maxDim)
 		if (err != nil || len(jpegBytes) == 0) && b.animFallback.Load() != nil {
 			fb := *b.animFallback.Load()
 			fbCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			if fbBytes, fw, fh, ffc, fdur, ferr := fb(fbCtx, raw, compMime, maxFrames, b.maxDim); ferr == nil && len(fbBytes) > 0 {
+			if fbBytes, fw, fh, ffc, fdur, ferr := fb(fbCtx, raw, compMime, maxFrames, maxDim); ferr == nil && len(fbBytes) > 0 {
 				jpegBytes, w, h, fc, durMs, isAnim, err = fbBytes, fw, fh, ffc, fdur, true, nil
 			}
 			cancel()
@@ -139,10 +147,10 @@ func (b *BlobStore) PutImage(raw []byte) (CanonicalBlob, error) {
 	if w <= 0 || h <= 0 {
 		return CanonicalBlob{}, errors.New("store: zero-dimension image")
 	}
-	if w > b.maxDim || h > b.maxDim {
-		nw, nh := b.maxDim, max(1, int(float64(h)*float64(b.maxDim)/float64(w)))
+	if w > maxDim || h > maxDim {
+		nw, nh := maxDim, max(1, int(float64(h)*float64(maxDim)/float64(w)))
 		if h > w {
-			nw, nh = max(1, int(float64(w)*float64(b.maxDim)/float64(h))), b.maxDim
+			nw, nh = max(1, int(float64(w)*float64(maxDim)/float64(h))), maxDim
 		}
 		dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
 		draw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, bounds, draw.Src, nil)
@@ -182,8 +190,9 @@ func (b *BlobStore) PutStoryboard(storyboardRaw []byte, companionExt string, com
 	if w <= 0 || h <= 0 {
 		return CanonicalBlob{}, errors.New("store: zero-dimension storyboard")
 	}
-	if w > b.maxDim || h > b.maxDim {
-		scaled := fitImage(img, b.maxDim)
+	maxDim := int(b.maxDim.Load())
+	if w > maxDim || h > maxDim {
+		scaled := fitImage(img, maxDim)
 		img, w, h = scaled, scaled.Bounds().Dx(), scaled.Bounds().Dy()
 	}
 	encSrc := img

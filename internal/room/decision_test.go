@@ -308,3 +308,65 @@ func TestDecisionSafetyAndStickerFailClosedWhenCircuitsOpen(t *testing.T) {
 		t.Fatalf("expected autoCollectSticker to fail closed with 0 saved stickers when circuits open, got len=%d err=%v", len(rows), err)
 	}
 }
+
+func TestAutoCollectStickerDedupBeforeDecisionAndCalibratedGate(t *testing.T) {
+	var decCalls atomic.Int32
+	var gateMode atomic.Int32
+	r, cfg, cleanup := newDecisionTestRoom(t, func(w http.ResponseWriter, req *http.Request) {
+		decCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch gateMode.Load() {
+		case 0: // sticker approved
+			_, _ = w.Write([]byte(`{"answers":{
+				"is_meme_sticker":{"type":"noul","noul":0.94,"confidence":0.94},
+				"is_safe":{"type":"noul","noul":0.99,"confidence":0.99},
+				"mood":{"type":"choice","choice":"happy","probabilities":{"happy":0.9},"confidence":0.9}
+			}}`))
+		case 1: // p_other=0.71 >= 0.68 -> ignore
+			_, _ = w.Write([]byte(`{"answers":{
+				"worth_reply":{"type":"noul","noul":0.80,"confidence":0.80},
+				"worth_react":{"type":"noul","noul":0.30,"confidence":0.70},
+				"talking_to_other":{"type":"noul","noul":0.71,"confidence":0.71},
+				"user_annoyed":{"type":"noul","noul":0.05,"confidence":0.95}
+			}}`))
+		case 2: // p_react=0.77 > p_reply=0.67 (gap 0.10 > 0.03) -> react instead of reply
+			_, _ = w.Write([]byte(`{"answers":{
+				"worth_reply":{"type":"noul","noul":0.67,"confidence":0.67},
+				"worth_react":{"type":"noul","noul":0.77,"confidence":0.77},
+				"emoji":{"type":"choice","choice":"271","probabilities":{"271":0.85,"76":0.15},"confidence":0.85},
+				"talking_to_other":{"type":"noul","noul":0.10,"confidence":0.90},
+				"user_annoyed":{"type":"noul","noul":0.05,"confidence":0.95}
+			}}`))
+		}
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	cfg.Sticker.PackDir = t.TempDir()
+	cfg.Sticker.DefaultPack = "default"
+	raw := tinyPNGBytes()
+	// First call hits Decision API and saves sticker; second identical image MUST hit HasStickerSHA256 dedup before Decision API.
+	r.autoCollectSticker(ctx, cfg, raw, ".png", "", "")
+	r.autoCollectSticker(ctx, cfg, raw, ".png", "", "")
+	if decCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 decision API call for duplicate sticker image, got %d", decCalls.Load())
+	}
+	if ps := r.mgr.PipelineStats(); ps.StickerAutoCollected != 1 || ps.StickerDedupSkipped != 1 {
+		t.Fatalf("unexpected sticker stats: %+v", ps)
+	}
+
+	trig := triggerState{
+		kind:         "proactive",
+		proactive:    true,
+		reactAllowed: true,
+		msg:          model.Message{SenderName: "Bob", Parts: []model.Part{{Kind: model.PartText, Text: "哈哈"}}},
+	}
+	gateMode.Store(1)
+	if dec, _, ok := r.runProactiveGateDecision(ctx, trig, cfg, "Bob: 哈哈"); !ok || dec != "ignore" {
+		t.Fatalf("expected p_other=0.71 to suppress proactive reply, got dec=%q ok=%v", dec, ok)
+	}
+	gateMode.Store(2)
+	if dec, _, ok := r.runProactiveGateDecision(ctx, trig, cfg, "Bob: 哈哈"); !ok || dec != "react:271" {
+		t.Fatalf("expected p_react=0.77 > p_reply=0.67 to choose react:271, got dec=%q ok=%v", dec, ok)
+	}
+}

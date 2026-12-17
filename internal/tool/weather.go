@@ -40,8 +40,8 @@ func loadCachedLocation(tz string) (*time.Location, error) {
 
 // WeatherArgs defines the flat, $ref-free schema for global destination weather & forecast lookup.
 type WeatherArgs struct {
-	City string `json:"city" jsonschema:"required,description=Destination city or scenic spot name in Chinese or English (e.g. 东京, 厦门, 辽阳, 黄山, Reykjavik, Kyoto)"`
-	Days int    `json:"days,omitempty" jsonschema:"description=Number of daily forecast days including today (default 5, max 10)"`
+	City string `json:"city" jsonschema:"required,description=City or scenic spot name (ZH or EN)"`
+	Days int    `json:"days,omitempty" jsonschema:"description=Forecast days including today (default 5, max 10)"`
 }
 
 // WeatherTool queries real-time weather and 1-10 day forecasts via Open-Meteo (SSRF-safe, read-only).
@@ -67,10 +67,10 @@ func (t *WeatherTool) UpdateAllowHosts(allowHosts []string) { t.client.UpdateAll
 func (t *WeatherTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
 	t.client.UpdateConfig(allowHosts, overseasProxyURL)
 }
-func (t *WeatherTool) Name() string                         { return "weather" }
-func (t *WeatherTool) ReadOnly() bool                       { return true }
+func (t *WeatherTool) Name() string   { return "weather" }
+func (t *WeatherTool) ReadOnly() bool { return true }
 func (t *WeatherTool) Description() string {
-	return "Check real-time weather, local time, 1-10 day forecast (high/low temp, rain probability, UV index, sunrise/sunset) for any global travel destination or city."
+	return "Realtime weather, local time, and 1-10 day forecast (temp, rain, UV, sunrise/sunset) for any city."
 }
 
 type geoPlace struct {

@@ -246,22 +246,7 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 	idx0, idx1 := e.idxs[0], e.idxs[1]
 	e.mu.RUnlock()
 	if !opts.ExplicitLookup && len(recentMoodIDs) > 0 {
-		const simThresh, maxStrength, tau = 0.70, 0.38, 2.5
-		maxPens := make([]float64, len(cands))
-		vec.PairwiseDotsPair(idx0, idx1, candIDs, recentMoodIDs, func(ci, pos int, dot float32) {
-			if sim := float64(dot); sim > simThresh {
-				excess := min((sim-simThresh)/(1.0-simThresh), 1.0)
-				if pen := maxStrength * excess * math.Exp(-float64(pos)/tau); pen > maxPens[ci] {
-					maxPens[ci] = pen
-				}
-			}
-		})
-		for i, pen := range maxPens {
-			if pen > 0 {
-				d := 1.0 - pen
-				cands[i].DecayFactor, cands[i].FinalScore = cands[i].DecayFactor*d, cands[i].FinalScore*d
-			}
-		}
+		applyMoodClusterDecayFromIndex(idx0, idx1, cands, candIDs, recentMoodIDs)
 	}
 	slices.SortFunc(cands, func(a, b SearchHit) int {
 		return cmp.Or(cmp.Compare(b.FinalScore, a.FinalScore), cmp.Compare(a.Sticker.StickerID, b.Sticker.StickerID))
@@ -291,29 +276,20 @@ func recentDistinctIDs(recent []string, maxN int) []string {
 	}
 	return out
 }
-func applyRecentMoodClusterDecay(cands []SearchHit, recentIDs []string, vecs map[string][]uint16) {
+func applyMoodClusterDecayFromIndex(idx0, idx1 *vec.FlatF16Index, cands []SearchHit, candIDs, recentMoodIDs []string) {
 	const simThresh, maxStrength, tau = 0.70, 0.38, 2.5
-	for i := range cands {
-		cv := vecs[cands[i].Sticker.StickerID]
-		if len(cv) == 0 {
-			continue
-		}
-		var maxPen float64
-		for pos, rid := range recentIDs {
-			if rid == cands[i].Sticker.StickerID {
-				continue
-			}
-			if rv := vecs[rid]; len(rv) == len(cv) {
-				if sim := float64(vec.DotF16(cv, rv)); sim > simThresh {
-					excess := min((sim-simThresh)/(1.0-simThresh), 1.0)
-					if pen := maxStrength * excess * math.Exp(-float64(pos)/tau); pen > maxPen {
-						maxPen = pen
-					}
-				}
+	maxPens := make([]float64, len(cands))
+	vec.PairwiseDotsPair(idx0, idx1, candIDs, recentMoodIDs, func(ci, pos int, dot float32) {
+		if sim := float64(dot); sim > simThresh {
+			excess := min((sim-simThresh)/(1.0-simThresh), 1.0)
+			if pen := maxStrength * excess * math.Exp(-float64(pos)/tau); pen > maxPens[ci] {
+				maxPens[ci] = pen
 			}
 		}
-		if maxPen > 0 {
-			d := 1.0 - maxPen
+	})
+	for i, pen := range maxPens {
+		if pen > 0 {
+			d := 1.0 - pen
 			cands[i].DecayFactor, cands[i].FinalScore = cands[i].DecayFactor*d, cands[i].FinalScore*d
 		}
 	}
@@ -362,6 +338,7 @@ func (e *Engine) PickOne(ctx context.Context, opts SearchOptions) (*SearchHit, e
 	}
 	return &hits[0], nil
 }
+
 var stickerMoodBuckets = [][]string{
 	{"疑惑", "问号", "歪头", "懵", "啥", "不懂", "迷惑", "黑人问号"},
 	{"笑死", "哈哈", "爆笑", "笑哭", "大笑", "偷笑", "乐", "忍俊不禁"},
@@ -502,15 +479,14 @@ func (e *Engine) EnrichAndTag(ctx context.Context, tagUntagged bool) (int, int, 
 	if e.hub == nil {
 		return 0, 0, fmt.Errorf("sticker: inference hub required for enrich/tag")
 	}
-	rows, err := e.store.ListStickers(ctx, "")
+	stickers, err := e.store.ListStickersMeta(ctx, "")
 	if err != nil {
 		return 0, 0, err
 	}
 	var enrichedCnt, taggedCnt atomic.Int64
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(4)
-	for _, r := range rows {
-		st := r.Sticker
+	for _, st := range stickers {
 		if st.Status == "ready" && strings.TrimSpace(st.IntentText) == "" && strings.TrimSpace(st.ContentText+st.OCRText) != "" {
 			g.Go(func() error {
 				resp, cerr := e.hub.Chat(gctx, "fast", infer.ChatRequest{Messages: []infer.ChatMessage{
@@ -673,4 +649,25 @@ func (e *Engine) EvaluateBenchmark(ctx context.Context, alpha float64, queries [
 		rep.RecallAt5 = float64(hits) / float64(len(queries))
 	}
 	return rep
+}
+
+// DeleteStickerFile safely removes a sticker image file located strictly inside packDir.
+func DeleteStickerFile(packDir, relPath string) bool {
+	packDir, relPath = strings.TrimSpace(packDir), strings.TrimSpace(relPath)
+	if packDir == "" || relPath == "" {
+		return false
+	}
+	absDir, err := filepath.Abs(packDir)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(filepath.Join(absDir, relPath))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absDir, absTarget)
+	if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
+		return false
+	}
+	return os.Remove(absTarget) == nil
 }

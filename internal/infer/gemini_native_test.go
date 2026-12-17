@@ -109,6 +109,124 @@ func TestGeminiExplicitCacheCreateHitAndUnsupportedFallback(t *testing.T) {
 	if msgs, _ := lastChatBody["messages"].([]any); len(msgs) != 3 {
 		t.Fatalf("expected full 3 messages when explicit cache unsupported, got %d", len(msgs))
 	}
+	if st := hub2.GeminiCacheStats(); st.Failures != 1 || st.BackedOff != 1 || st.LastError == "" {
+		t.Fatalf("unexpected gemini cache stats after unsupported: %+v", st)
+	}
+}
+
+func TestGeminiExplicitCacheBackoffInvalidationAndReset(t *testing.T) {
+	var cacheCreates, chatCalls atomic.Int32
+	mode := atomic.Int32{} // 0 = 403 error, 1 = create succeeds but chat rejects cached_content, 2 = healthy
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/cachedContents") {
+			cacheCreates.Add(1)
+			if mode.Load() == 0 {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"code":403,"message":"CachedContent permission denied"}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "cachedContents/ephemeral-1"})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			chatCalls.Add(1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			eb, _ := body["extra_body"].(map[string]any)
+			gMap, _ := eb["google"].(map[string]any)
+			if mode.Load() == 1 && gMap["cached_content"] != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"code":400,"message":"INVALID_ARGUMENT: cached_content not found"}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "ok"}}},
+				"usage":   map[string]any{"prompt_tokens": 3000, "completion_tokens": 2},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cfg := config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{
+			BaseURL:       srv.URL + "/v1beta/openai",
+			APIKey:        "test-key",
+			Model:         "gemini-3.8-flash",
+			ExplicitCache: true,
+		},
+	}
+	hub := NewHub(cfg)
+	bigSys := strings.Repeat("Explicit cache negative backoff & invalidation guard. ", 80)
+	req := ChatRequest{
+		Messages: []ChatMessage{
+			{Role: "system", Content: bigSys},
+			{Role: "user", Content: "hi"},
+		},
+	}
+
+	// 1. Generic 403 triggers 15m negative backoff so 2nd turn does NOT re-hit /cachedContents.
+	for i := range 2 {
+		if _, err := hub.Chat(context.Background(), "primary", req); err != nil {
+			t.Fatalf("turn %d failed: %v", i, err)
+		}
+	}
+	if cacheCreates.Load() != 1 {
+		t.Fatalf("expected 403 negative backoff to limit /cachedContents to 1 call, got %d", cacheCreates.Load())
+	}
+
+	// 2. UpdateConfig clears negative backoff; 2 consecutive invalidations trip 1h circuit break.
+	mode.Store(1)
+	hub.UpdateConfig(cfg)
+	for i := range 3 {
+		if _, err := hub.Chat(context.Background(), "primary", req); err != nil {
+			t.Fatalf("invalidation turn %d failed: %v", i, err)
+		}
+	}
+	// Turn 0 creates+invalidates (count=1), turn 1 creates+invalidates (count=2 -> trips 1h pause), turn 2 skips /cachedContents.
+	if cacheCreates.Load() != 3 {
+		t.Fatalf("expected 1 (403) + 2 (invalidated) = 3 cache creates before 1h pause, got %d", cacheCreates.Load())
+	}
+	if st := hub.GeminiCacheStats(); st.Invalidations != 2 || st.BackedOff != 1 {
+		t.Fatalf("expected 2 invalidations and 1 backed-off model, got %+v", st)
+	}
+
+	// 3. Verify sanitizeGeminiSchema strips unsupported JSON Schema fields and empty properties.
+	cleaned := sanitizeGeminiSchema(map[string]any{
+		"$schema":              "https://json-schema.org/draft/2020-12/schema",
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties": map[string]any{
+			"q": map[string]any{
+				"type":             "string",
+				"default":          "x",
+				"exclusiveMinimum": 0,
+				"examples":         []string{"a"},
+			},
+			"empty_obj": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		"anyOf": []any{
+			map[string]any{"type": "string", "title": "t"},
+		},
+	})
+	if _, ok := cleaned["$schema"]; ok {
+		t.Fatalf("expected $schema stripped: %#v", cleaned)
+	}
+	props := cleaned["properties"].(map[string]any)
+	emptyObj := props["empty_obj"].(map[string]any)
+	if _, hasEmpty := emptyObj["properties"]; hasEmpty {
+		t.Fatalf("expected empty properties map stripped: %#v", emptyObj)
+	}
+	qProp := props["q"].(map[string]any)
+	if _, hasEx := qProp["exclusiveMinimum"]; hasEx {
+		t.Fatalf("expected exclusiveMinimum stripped: %#v", qProp)
+	}
 }
 
 func TestGeminiNativeGoogleSearchImageAndVideo(t *testing.T) {

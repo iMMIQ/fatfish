@@ -13,10 +13,10 @@ import (
 
 // TravelArgs defines the flat, $ref-free schema for the continuous world-travel tool.
 type TravelArgs struct {
-	Action string `json:"action" jsonschema:"required,enum=status,enum=history,enum=suggest_next,enum=errand,enum=complete_errand,enum=photo,enum=map,enum=ticket,enum=passport,description=Operation: status (current city/weather/local time/stay arc/planned next stop/luggage/recent diary), history (visited cities with highlights), suggest_next (record member suggestion for next stop), errand (record a channel-scoped local thing to try/check in the current city), complete_errand (mark this channel's pending local errand done after reporting back), photo (send a realistic candid smartphone snapshot from the current city/transit matching live weather and local time), map (send world footprint map PNG with day/night line), ticket (send flight boarding pass / rail ticket / stay postcard PNG), passport (send passport entry stamp book PNG)"`
-	City   string `json:"city,omitempty" jsonschema:"description=Target city or country name for action=suggest_next (e.g. 东京, 里斯本, 冰岛, New York)"`
-	Note   string `json:"note,omitempty" jsonschema:"description=Short reason/note for suggest_next, what to try/check locally for action=errand, or optional scene cue (e.g. 街头/吃的/夜景/窗外) for action=photo"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max visited cities to list for action=history (default 15, max 30)"`
+	Action string `json:"action" jsonschema:"required,enum=status,enum=history,enum=suggest_next,enum=errand,enum=complete_errand,enum=photo,enum=map,enum=ticket,enum=passport,description=status|history|suggest_next|errand|complete_errand|photo(candid snap)|map|ticket|passport"`
+	City   string `json:"city,omitempty" jsonschema:"description=City/country for suggest_next"`
+	Note   string `json:"note,omitempty" jsonschema:"description=Note for suggest_next/errand, or scene cue for photo"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max cities for history (default 15, max 30)"`
 }
 
 // TravelTool exposes the bot's continuous world-travel state, history, suggestions, errands, candid snapshots, and visual artifacts.
@@ -26,7 +26,7 @@ func NewTravelTool(svc *travel.Service) *TravelTool { return &TravelTool{svc: sv
 func (t *TravelTool) Name() string                  { return "travel" }
 func (t *TravelTool) ReadOnly() bool                { return false }
 func (t *TravelTool) Description() string {
-	return "Check your ongoing world-travel location/weather/stay-arc/planned-next/diary, view visited city history with impressions, record or complete a member's next-stop suggestion or current-city errand, send a candid smartphone travel photo matching current local weather and time, or send a world footprint map / ticket-postcard / passport stamp book image."
+	return "Query world-travel status/history, record/complete next-stop suggestions or local errands, or send candid travel photo / footprint map / ticket / passport PNGs."
 }
 func (t *TravelTool) ReadOnlyArgs(args TravelArgs) bool {
 	a := strings.ToLower(strings.TrimSpace(args.Action))

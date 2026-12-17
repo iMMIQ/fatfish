@@ -1,0 +1,416 @@
+package room
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"regexp"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+	"unicode"
+
+	"github.com/iMMIQ/fatfish/internal/agent"
+	"github.com/iMMIQ/fatfish/internal/config"
+	"github.com/iMMIQ/fatfish/internal/frame"
+	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/sticker"
+	"github.com/iMMIQ/fatfish/internal/store"
+	"github.com/iMMIQ/fatfish/internal/transport"
+	"github.com/iMMIQ/fatfish/internal/util"
+)
+
+func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan model.TurnPlan, newFrames []frame.StoredFramePayload, trimUpToIdx int, contentFilterRecovered bool, stats agent.TurnStats, trig triggerState, cfg *config.Config) bool {
+	return r.deliverPlanWithEarly(ctx, seg, plan, newFrames, trimUpToIdx, contentFilterRecovered, stats, trig, cfg, nil)
+}
+
+func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecord, plan model.TurnPlan, newFrames []frame.StoredFramePayload, trimUpToIdx int, contentFilterRecovered bool, stats agent.TurnStats, trig triggerState, cfg *config.Config, earlySent *model.SentItem) bool {
+	initStatus := pick(r.mgr.Transport != nil, model.DeliverySending, model.DeliveryPlanned)
+	delID, _ := r.mgr.Store.CreateDeliveryWithStatus(ctx, plan, initStatus)
+	var sent []model.SentItem
+	var deliveryErr error
+	status, stickerDispatched := model.DeliverySent, false
+
+	addSent := func(kind, pid, text, mediaID string) {
+		sent = append(sent, model.SentItem{Kind: kind, PlatformMsgID: pid, Text: text, MediaID: mediaID, SentAt: time.Now().UnixMilli()})
+	}
+	fail := func(err error) {
+		deliveryErr = err
+		status = pick(errors.Is(err, transport.ErrRiskMuted), model.DeliveryAbortedRisk, pick(len(sent) > 0, model.DeliveryPartial, model.DeliveryFailed))
+	}
+	waitReady := func(delay time.Duration) bool {
+		if (delay > 0 && !sleepOrCtx(ctx, delay)) || r.epoch.Load() != plan.Epoch {
+			status = pick(r.epoch.Load() != plan.Epoch, model.DeliveryAbortedEpoch, model.DeliveryPartial)
+			return false
+		}
+		if !r.ensureSlot(ctx, cfg) || r.epoch.Load() != plan.Epoch {
+			status = pick(r.epoch.Load() != plan.Epoch, model.DeliveryAbortedEpoch, pick(len(sent) > 0, model.DeliveryPartial, model.DeliveryFailed))
+			return false
+		}
+		return true
+	}
+
+	if r.mgr.Transport != nil {
+		botName, selfID, maxPerMin := r.botDisplayName(cfg), r.mgr.Transport.SelfID(), cfg.Policy.MaxMsgsPerMin
+		firstOpts := transport.SendOptions{ReplyToMsgID: plan.ReplyToMsgID, MentionUserID: plan.MentionUserID}
+		recordSent := func(kind, pid, text, mediaID string, part model.Part) {
+			addSent(kind, pid, text, mediaID)
+			r.recordBotMessage(ctx, pid, botName, part)
+		}
+
+		// Overlap sticker embedding/rerank/file-read with bubble delivery for non-sticker-only turns.
+		stickerOnly := len(plan.Bubbles) == 0 && len(plan.DirectMedia) == 0 && len(plan.ForwardNodes) < 2 && plan.StealMediaID == ""
+		var bubblesDoneCh chan struct{}
+		var bubblesOK atomic.Bool
+		if !stickerOnly && plan.StickerIntent != "" && r.mgr.Stickers != nil &&
+			(!r.ch.IsGroup() || r.outboundRemaining(time.Now(), maxPerMin) >= 2) {
+			bubblesDoneCh = make(chan struct{})
+			defer close(bubblesDoneCh)
+			ctxQ := trig.msg.PlainText() + " -> " + plan.RawText
+			stickerDispatched = true
+			r.dispatchStickerAsync(plan.Epoch, plan.StickerIntent, ctxQ, cfg, func(sctx context.Context) (bool, error) {
+				select {
+				case <-bubblesDoneCh:
+				case <-sctx.Done():
+					return false, sctx.Err()
+				}
+				if !bubblesOK.Load() {
+					return false, context.Canceled
+				}
+				if strings.TrimSpace(plan.RawText) != "" && !sleepOrCtx(sctx, secDur(0.35+rand.Float64()*0.65)) {
+					return false, sctx.Err()
+				}
+				if r.epoch.Load() != plan.Epoch {
+					return false, context.Canceled
+				}
+				return !r.ch.IsGroup() || maxPerMin <= 0 || r.outboundRemaining(time.Now(), maxPerMin) > 0, nil
+			})
+		}
+
+		if r.ch.IsGroup() && maxPerMin > 0 {
+			rem, needed := r.outboundRemaining(time.Now(), maxPerMin), len(plan.Bubbles)+len(plan.DirectMedia)
+			tight := pick(isExplicitTriggerKind(trig.kind), rem < needed, rem <= needed)
+			if len(plan.Bubbles) > 1 && tight && earlySent == nil {
+				plan.Bubbles = []string{strings.Join(plan.Bubbles, "\n")}
+				r.mgr.Logger.Info("collapsed bubbles for rate-limit headroom", "channel", r.ch, "remaining", rem, "needed", needed)
+			}
+			if rem <= 0 {
+				_ = r.ensureSlot(ctx, cfg)
+			}
+		}
+
+		// 1. Merged-forward guide card or plain text bubbles.
+		forwardDelivered := false
+		if len(plan.ForwardNodes) >= 2 && earlySent == nil && r.epoch.Load() == plan.Epoch {
+			_ = r.ensureSlot(ctx, cfg)
+			fnodes := make([]transport.ForwardNode, len(plan.ForwardNodes))
+			for i, txt := range plan.ForwardNodes {
+				fnodes[i] = transport.ForwardNode{SenderID: selfID, SenderName: botName, Text: txt}
+			}
+			fpid, ferr := r.sendOutbound(ctx, cfg, 0, func(c context.Context) (string, error) {
+				return r.mgr.Transport.SendForward(c, r.ch, fnodes, ExtractGuideTitle(plan.RawText, botName))
+			})
+			if ferr == nil {
+				forwardDelivered = true
+				addSent("forward", fpid, plan.RawText, "")
+				if strings.TrimSpace(plan.ForwardLead) != "" && r.epoch.Load() == plan.Epoch {
+					if lpid, lerr := r.sendText(ctx, cfg, 0, plan.ForwardLead, firstOpts); lerr == nil {
+						addSent("text", lpid, plan.ForwardLead, "")
+					} else if errors.Is(lerr, transport.ErrRiskMuted) {
+						deliveryErr, status = lerr, model.DeliveryAbortedRisk
+					}
+				}
+				r.recordBotMessage(ctx, fpid, botName, model.Part{Kind: model.PartText, Text: plan.RawText})
+			} else if errors.Is(ferr, transport.ErrRiskMuted) {
+				deliveryErr, status, forwardDelivered = ferr, model.DeliveryAbortedRisk, true
+			} else {
+				r.mgr.Logger.Warn("forward guide delivery failed, falling back to plain bubbles", "channel", r.ch, "err", ferr)
+			}
+		}
+		if !forwardDelivered {
+			startIdx := 0
+			if earlySent != nil {
+				sent = append(sent, *earlySent)
+				r.mgr.statEarlyBubbleSent.Add(1)
+				if len(plan.Bubbles) > 0 {
+					b0 := strings.TrimSpace(plan.Bubbles[0])
+					switch {
+					case b0 == earlySent.Text || (b0 != "" && strings.HasPrefix(earlySent.Text, b0)):
+						startIdx = 1
+					case strings.HasPrefix(b0, earlySent.Text):
+						rest := strings.TrimLeft(strings.TrimPrefix(b0, earlySent.Text), " \t\r\n")
+						if rest == "" {
+							startIdx = 1
+						} else {
+							plan.Bubbles[0] = rest
+						}
+					}
+				}
+			}
+			for i := startIdx; i < len(plan.Bubbles); i++ {
+				b := plan.Bubbles[i]
+				if !waitReady(pick(i > 0, bubbleDelay(b, cfg.Policy.BubbleTypingDelayMax), 0)) {
+					break
+				}
+				pid, err := r.sendText(ctx, cfg, 0, b, pick(i == 0, firstOpts, transport.SendOptions{}))
+				if err != nil {
+					fail(err)
+					break
+				}
+				recordSent("text", pid, b, "", model.Part{Kind: model.PartText, Text: b})
+			}
+		}
+
+		// 2. DirectMedia (e.g. PNG charts) if text succeeded.
+		if status == model.DeliverySent {
+			retention := time.Duration(cfg.Frame.MediaRetentionHours) * time.Hour
+			for di, dm := range plan.DirectMedia {
+				if !waitReady(pick(len(sent) > 0 || di > 0, 400*time.Millisecond, 0)) {
+					break
+				}
+				pid, err := r.sendImage(ctx, cfg, 0, dm.Data, dm.MimeType, transport.SendOptions{})
+				if err != nil {
+					fail(err)
+					break
+				}
+				mediaID, sha, mime := dm.MediaID, dm.SHA256, dm.MimeType
+				if mediaID == "" {
+					if asset, _, ok := r.storeImageAsset(ctx, selfID, dm.Data, retention); ok {
+						mediaID, sha, mime = asset.MediaID, asset.SHA256, asset.MimeType
+					}
+				}
+				recordSent("image", pid, "", mediaID, model.Part{Kind: model.PartImage, MediaID: mediaID, SHA256: sha, MimeType: mime, Text: dm.Caption})
+			}
+		}
+
+		// 2b. Zero-latency meme steal ([[steal: media_id]]).
+		if status == model.DeliverySent && plan.StealMediaID != "" && r.mgr.Store != nil {
+			if asset, aerr := r.mgr.Store.GetMediaAsset(ctx, r.ch, plan.StealMediaID); aerr == nil && asset.SHA256 != "" {
+				if raw, mimeType, rerr := r.blobs().ReadMediaBytes(asset.SHA256, asset.MimeType); rerr == nil && len(raw) > 0 {
+					if waitReady(pick(len(sent) > 0, secDur(0.4+rand.Float64()*0.4), 0)) {
+						if pid, err := r.sendImage(ctx, cfg, 0, raw, mimeType, transport.SendOptions{}); err != nil {
+							fail(err)
+						} else {
+							recordSent("image", pid, "", asset.MediaID, model.Part{Kind: model.PartImage, MediaID: asset.MediaID, SHA256: asset.SHA256, MimeType: mimeType, Text: "[偷图 media_id=" + asset.MediaID + "]"})
+						}
+					}
+				}
+			}
+		}
+
+		// 3. Reaction sticker: sync on sticker-only turns; non-sticker-only already prefetched above.
+		if status == model.DeliverySent && bubblesDoneCh != nil {
+			bubblesOK.Store(true)
+		}
+		if status == model.DeliverySent && stickerOnly && plan.StickerIntent != "" && r.mgr.Stickers != nil {
+			ctxQ := trig.msg.PlainText() + " -> " + plan.RawText
+			sCtx, sCancel := context.WithTimeout(ctx, 6*time.Second)
+			hit, serr := r.mgr.Stickers.PickOne(sCtx, sticker.SearchOptions{ChannelID: r.ch, Query: plan.StickerIntent, ContextQuery: ctxQ})
+			sCancel()
+			sendStickerTextFallback := func(warnMsg string, cause error) {
+				fbText := pick(util.ContainsAny(plan.StickerIntent, "疑惑", "问号", "歪头", "懵"), "？", "👀")
+				if pid, err := r.sendText(ctx, cfg, 0, fbText, firstOpts); err != nil {
+					fail(err)
+				} else {
+					r.mgr.Logger.Warn(warnMsg, "channel", r.ch, "intent", plan.StickerIntent, "fallback", fbText, "err", cause)
+					recordSent("text", pid, fbText, "", model.Part{Kind: model.PartText, Text: fbText})
+				}
+			}
+			if serr != nil || hit == nil {
+				if isExplicitTriggerKind(trig.kind) && waitReady(0) {
+					sendStickerTextFallback("sticker-only turn missed match, fell back to text", serr)
+				} else {
+					deliveryErr, status = cmp.Or(serr, errors.New("sticker: no matching sticker found")), model.DeliveryFailed
+				}
+			} else if waitReady(0) {
+				if raw, err := r.mgr.Stickers.ReadStickerFile(hit.Sticker); err != nil {
+					fail(err)
+				} else if pid, err := r.sendStickerImage(ctx, cfg, hit.Sticker, raw, plan.StickerIntent, botName, 25*time.Second); err != nil {
+					if isExplicitTriggerKind(trig.kind) && !errors.Is(err, transport.ErrRiskMuted) && ctx.Err() == nil && r.epoch.Load() == plan.Epoch {
+						sendStickerTextFallback("sticker-only image send failed, fell back to text", err)
+					} else {
+						fail(err)
+					}
+				} else {
+					_ = r.mgr.Store.RecordStickerUse(ctx, r.ch, hit.Sticker.StickerID)
+					addSent("sticker", pid, "[sticker:"+hit.Sticker.StickerID+"]", "")
+				}
+			}
+		}
+
+		// 3b. Zero-latency inline QQ emoji reaction ([[react: ...]]).
+		if status == model.DeliverySent && plan.ReactEmoji != "" && plan.TriggerMsgID != "" {
+			if len(sent) == 0 && !stickerDispatched {
+				if err := r.mgr.Transport.SendReaction(ctx, r.ch, plan.TriggerMsgID, plan.ReactEmoji); err != nil {
+					fail(err)
+				} else {
+					addSent("react", plan.TriggerMsgID, plan.ReactEmoji, "")
+				}
+			} else {
+				mid, emoji, expEp := plan.TriggerMsgID, plan.ReactEmoji, plan.Epoch
+				r.mgr.wg.Go(func() {
+					if sleepOrCtx(r.mgr.shutdownCtx, 350*time.Millisecond) && r.stillValid(expEp) {
+						doTimeout(r.mgr.shutdownCtx, 3*time.Second, func(c context.Context) { _ = r.mgr.Transport.SendReaction(c, r.ch, mid, emoji) })
+					}
+				})
+			}
+		}
+
+		// 4. Optional playful poke after concise reply.
+		if status == model.DeliverySent && plan.PokeAfterReply && plan.TriggerUserID != "" {
+			r.schedulePoke(plan.TriggerUserID, posOr(secDur(cfg.Policy.Poke.AfterReplyDelaySec), 500*time.Millisecond), plan.Epoch)
+		}
+	}
+
+	_ = r.mgr.Store.UpdateDelivery(ctx, delID, status, sent)
+	if status == model.DeliverySent && r.consecRiskHits.Load() > 0 && r.lastRiskAtNano.Load() > 0 && time.Since(time.Unix(0, r.lastRiskAtNano.Load())) > 5*time.Minute {
+		r.consecRiskHits.Store(0)
+	}
+	r.logTurnDelivered(seg.ID, trig.kind, plan, status, stats, len(sent), deliveryErr)
+
+	// Invariant (SPEC §3): ONLY delivered turns enter the FrozenFrame timeline and commit deferred trims.
+	if len(sent) == 0 && !stickerDispatched && r.mgr.Transport != nil {
+		return false
+	}
+	if contentFilterRecovered {
+		r.closeActiveSegment(ctx, seg.ID)
+		r.mgr.Logger.Warn("rotated poisoned segment after content-filter recovery", "channel", r.ch, "segment", seg.ID)
+		return true
+	}
+	if status != model.DeliverySent && len(newFrames) > 0 && newFrames[len(newFrames)-1].Role == "assistant" {
+		var parts []string
+		for _, s := range sent {
+			if s.Text != "" {
+				parts = append(parts, s.Text)
+			}
+		}
+		newFrames[len(newFrames)-1].Text = strings.Join(parts, "\n")
+	}
+	_ = r.mgr.Frames.AppendFrozenFramesWithTrim(ctx, seg, trimUpToIdx, newFrames...)
+	return true
+}
+
+func (r *Room) logTurnDelivered(segID int64, trigKind string, plan model.TurnPlan, status model.DeliveryStatus, stats agent.TurnStats, sentCount int, deliveryErr error) {
+	hitPct := pick(stats.PromptTokens > 0, float64(stats.CachedTokens)*100.0/float64(max(stats.PromptTokens, 1)), 0.0)
+	args := []any{
+		"channel", r.ch, "seg_id", segID, "trigger", trigKind, "advisory", plan.Advisory, "status", status,
+		"model", stats.ModelUsed, "fallback", stats.FallbackUsed, "iters", stats.Iterations,
+		"tools", strings.Join(stats.ToolNames, ","), "prompt_tok", stats.PromptTokens, "cached_tok", stats.CachedTokens,
+		"cache_hit_pct", fmt.Sprintf("%.1f%%", hitPct), "comp_tok", stats.CompletionTokens, "latency_ms", stats.TotalLatencyMs,
+		"bubbles", sentCount, "forward", len(plan.ForwardNodes) >= 2, "sticker", plan.StickerIntent != "",
+	}
+	if stats.FirstMissReason != "" {
+		args = append(args, "miss_reason", stats.FirstMissReason)
+	}
+	if stats.ToolErrors > 0 {
+		args = append(args, "tool_errs", stats.ToolErrors)
+	}
+	if deliveryErr != nil {
+		args = append(args, "err", deliveryErr.Error())
+	}
+	r.mgr.Logger.Info("turn delivered", args...)
+}
+
+// --- Natural Output Formatting & Text Heuristics ---
+
+func FormatBubbles(text string, pol config.PolicyConfig) []string {
+	return FormatBubblesWithMode(text, pol, false)
+}
+
+// FormatBubblesWithMode formats reply bubbles with awareness of casual vs advisory mode.
+func FormatBubblesWithMode(text string, pol config.PolicyConfig, advisory bool) []string {
+	if text = SanitizeReplyMarkdown(text); text == "" {
+		return nil
+	}
+	isCodeOrTable, isStructured := strings.Contains(text, "```") || containsMarkdownTable(text), IsStructuredReply(text)
+	casualProse := !advisory && !isCodeOrTable && !isStructured
+	periodLimit := pick(casualProse, 60, 25)
+	formatLine := func(s string) string {
+		if pol.SoftenCasualPunctuation && casualProse && util.ContainsAny(s, "——", "；") && !util.ContainsAny(s, "http://", "https://") {
+			s = strings.TrimSpace(casualPunctReplacer.Replace(s))
+			for strings.Contains(s, "  ") {
+				s = strings.ReplaceAll(s, "  ", " ")
+			}
+		}
+		if pol.StripTrailingPeriod {
+			if rn := []rune(s); len(rn) > 1 && len(rn) <= periodLimit && rn[len(rn)-1] == '。' && rn[len(rn)-2] != '。' {
+				return string(rn[:len(rn)-1])
+			}
+		}
+		return s
+	}
+	if !pol.SplitNewlineBubbles || isCodeOrTable {
+		return []string{formatLine(text)}
+	}
+	if isStructured {
+		if paras := nonEmptyStrings(strings.Split(text, "\n\n")); len(paras) == 2 && len([]rune(paras[0])) >= 20 && len([]rune(paras[1])) >= 12 {
+			return []string{formatLine(paras[0]), formatLine(paras[1])}
+		}
+		return []string{formatLine(text)}
+	}
+	bubbles, maxB := nonEmptyLines(text), posOr(pol.MaxReplyBubbles, 4)
+	if len(bubbles) > maxB {
+		tail := bubbles[maxB-1:]
+		bubbles = append(bubbles[:maxB-1], strings.Join(tail, pick(slices.ContainsFunc(tail, func(s string) bool { return len([]rune(s)) > 14 }), "\n", " ")))
+	}
+	for i := range bubbles {
+		bubbles[i] = formatLine(bubbles[i])
+	}
+	return bubbles
+}
+
+// SmartReplyDecoration omits quote/@ when directly below target, quotes when displaced, never quotes pokes.
+func SmartReplyDecoration(trig triggerState, msgsSinceTrigger int, pol config.PolicyConfig) (string, string) {
+	if pol.SmartReplyDecoration && (msgsSinceTrigger <= 0 || trig.kind == "poke" || trig.kind == "poke_bystander" || trig.kind == "cron" || trig.kind == "dm") {
+		return "", ""
+	}
+	return trig.msg.PlatformMsgID, ""
+}
+
+func bubbleDelay(bubble string, maxSec float64) time.Duration {
+	return secDur(min(max((0.35+float64(len([]rune(bubble)))*0.035)*(0.7+rand.Float64()*0.6), 0.25), posOr(maxSec, 1.4)))
+}
+func containsMarkdownTable(s string) bool { return util.ContainsAny(s, "|---", "| ---", "|:---") }
+
+var (
+	casualPunctReplacer = strings.NewReplacer("——", " ", "；", "，")
+	qqEmojiNames        = map[string]string{
+		"76": "赞", "66": "爱心", "182": "笑哭", "179": "doge", "271": "吃瓜",
+		"357": "裂开", "424": "续火", "181": "戳一戳", "269": "思考", "319": "比心",
+	}
+	qqEmojiAliases = map[string]string{
+		"赞": "76", "👍": "76", "like": "76", "爱心": "66", "❤": "66", "❤️": "66", "heart": "66",
+		"笑哭": "182", "😂": "182", "🤣": "182", "狗头": "179", "doge": "179", "🐶": "179",
+		"吃瓜": "271", "🍉": "271", "裂开": "357", "无语": "357", "💔": "357",
+		"续火": "424", "🔥": "424", "戳一戳": "181", "比心": "319",
+	}
+	trailingEmojiRe = regexp.MustCompile("[🌀-🫿☀-➿🀀-🀯][️🏻-🏿]*$")
+)
+
+func shouldSkipDuplicateReaction(emoji string, recent []string) bool {
+	return emoji != "" && len(recent) > 0 && (recent[len(recent)-1] == emoji || (emoji == "182" && slices.Contains(recent, "182")))
+}
+func qqEmojiDisplayName(id string) string {
+	return cmp.Or(qqEmojiNames[strings.TrimSpace(id)], "表情#"+strings.TrimSpace(id))
+}
+func normalizeQQEmojiID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s != "" && strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) == -1 {
+		return s
+	}
+	return qqEmojiAliases[strings.ToLower(s)]
+}
+
+func extractTrailingEmoji(s string) string {
+	return trailingEmojiRe.FindString(strings.TrimRightFunc(s, unicode.IsSpace))
+}
+func stripRepeatedTailEmoji(text string, recent []string) string {
+	tail := extractTrailingEmoji(text)
+	if tail == "" || len(recent) < 2 || recent[len(recent)-1] != tail || recent[len(recent)-2] != tail {
+		return text
+	}
+	return cmp.Or(strings.TrimRightFunc(strings.TrimSuffix(strings.TrimRightFunc(text, unicode.IsSpace), tail), unicode.IsSpace), text)
+}

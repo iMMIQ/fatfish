@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"mime/multipart"
 	"net"
@@ -180,16 +181,22 @@ var allRoles = []string{"primary", "primary_fallback", "fast", "distill", "embed
 
 // Hub manages all OpenAI-compatible & local inference clients, circuit breakers, and GPU concurrency limits.
 type Hub struct {
-	mu           sync.RWMutex
-	cfg          config.ModelsConfig
-	client       *http.Client
-	proxyClients map[string]*http.Client
-	heavySem     chan struct{}
-	fgActive     atomic.Int32
-	breakers     map[string]*CircuitBreaker
-	embCache     *lru.Cache[string, []float32]
-	rerankCache  *lru.Cache[string, rerankCacheEntry]
-	gemCache     *geminiCacheManager
+	mu               sync.RWMutex
+	cfg              config.ModelsConfig
+	log              atomic.Pointer[slog.Logger]
+	client           *http.Client
+	proxyClients     map[string]*http.Client
+	heavySem         chan struct{}
+	fgActive         atomic.Int32
+	lastActivityNano atomic.Int64
+	decisionCalls    atomic.Int64
+	decisionFBs      atomic.Int64
+	decisionErrs     atomic.Int64
+	decisionLatMs    atomic.Int64
+	breakers         map[string]*CircuitBreaker
+	embCache         *lru.Cache[string, []float32]
+	rerankCache      *lru.Cache[string, rerankCacheEntry]
+	gemCache         *geminiCacheManager
 }
 
 func NewHub(cfg config.ModelsConfig) *Hub {
@@ -211,7 +218,46 @@ func NewHub(cfg config.ModelsConfig) *Hub {
 	}
 }
 
-func (h *Hub) UpdateConfig(cfg config.ModelsConfig) { h.mu.Lock(); h.cfg = cfg; h.mu.Unlock() }
+func (h *Hub) SetLogger(l *slog.Logger) {
+	if h != nil {
+		h.log.Store(l)
+	}
+}
+
+func (h *Hub) logger() *slog.Logger {
+	if h != nil {
+		if l := h.log.Load(); l != nil {
+			return l
+		}
+	}
+	return slog.Default()
+}
+
+// NoteForegroundActivity records live foreground chat traffic so background distillation
+// briefly yields local GPU resources during active conversation bursts.
+func (h *Hub) NoteForegroundActivity() {
+	if h != nil {
+		h.lastActivityNano.Store(time.Now().UnixNano())
+	}
+}
+
+// HasRecentForegroundActivity reports whether live foreground chat occurred within window.
+func (h *Hub) HasRecentForegroundActivity(window time.Duration) bool {
+	if h == nil || window <= 0 {
+		return false
+	}
+	ns := h.lastActivityNano.Load()
+	return ns > 0 && time.Since(time.Unix(0, ns)) < window
+}
+
+func (h *Hub) UpdateConfig(cfg config.ModelsConfig) {
+	h.mu.Lock()
+	h.cfg = cfg
+	h.mu.Unlock()
+	if h.gemCache != nil {
+		h.gemCache.resetNegativeState()
+	}
+}
 func (h *Hub) breaker(role string) *CircuitBreaker {
 	if h == nil {
 		return nil
@@ -421,15 +467,29 @@ func doJSON[Resp any](ctx context.Context, h *Hub, ep config.ModelEndpointConfig
 	return out, nil
 }
 func (h *Hub) Chat(ctx context.Context, role string, req ChatRequest) (*ChatResponse, error) {
+	startPrimary := time.Now()
 	resp, err := h.chatOnce(ctx, role, req)
 	if err != nil && role == "primary" && ctx.Err() == nil && !IsContentFiltered(err) {
-		if _, _, fbErr := h.endpoint("primary_fallback"); fbErr == nil {
+		primaryMs := time.Since(startPrimary).Milliseconds()
+		if fbEp, _, fbErr := h.endpoint("primary_fallback"); fbErr == nil {
 			req.Model = ""
 			fbResp, err2 := h.chatOnce(ctx, "primary_fallback", req)
 			if err2 == nil {
 				fbResp.FallbackUsed = true
+				h.logger().Warn("primary chat failed, served by primary_fallback",
+					"primary_err", util.ClipRunes(err.Error(), 240),
+					"primary_latency_ms", primaryMs,
+					"fallback_model", fbEp.Model,
+					"fallback_latency_ms", fbResp.LatencyMs,
+				)
 				return fbResp, nil
 			}
+			h.logger().Warn("primary and primary_fallback chat both failed",
+				"primary_err", util.ClipRunes(err.Error(), 240),
+				"primary_latency_ms", primaryMs,
+				"fallback_model", fbEp.Model,
+				"fallback_err", util.ClipRunes(err2.Error(), 240),
+			)
 			return nil, fmt.Errorf("primary failed (%v); fallback failed: %w", err, err2)
 		}
 	}
@@ -482,7 +542,7 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 		timeout = req.PrimaryTimeout
 	}
 	isFg := role == "translate" || role == "fast"
-	sendReq, gemCacheKey, usedGemCache := h.attachGeminiExplicitCache(ctx, ep, req)
+	sendReq, gemModelKey, gemCacheKey, usedGemCache := h.attachGeminiExplicitCache(ctx, ep, req)
 
 	makeOnStatus := func(checkGemCache bool) func(int, []byte) error {
 		return func(code int, body []byte) error {
@@ -542,8 +602,10 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 	}
 
 	parsed, err := execChat(sendReq, usedGemCache)
-	if errors.Is(err, errGeminiCacheInvalid) && usedGemCache && ctx.Err() == nil {
-		h.invalidateGeminiCache(gemCacheKey)
+	if err == nil && usedGemCache {
+		h.recordGeminiCacheSuccess(gemModelKey)
+	} else if errors.Is(err, errGeminiCacheInvalid) && usedGemCache && ctx.Err() == nil {
+		h.recordGeminiCacheInvalidation(gemModelKey, gemCacheKey, err)
 		parsed, err = execChat(req, false)
 	}
 	if err != nil {
@@ -690,9 +752,13 @@ func normalizeChatRequest(ep config.ModelEndpointConfig, req *ChatRequest) {
 	req.Messages = cloned
 }
 func (h *Hub) yieldForForeground(ctx context.Context) error {
-	for deadline := time.Now().Add(1500 * time.Millisecond); h.fgActive.Load() > 0 && time.Now().Before(deadline); {
+	const quietWindow = 3 * time.Second
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); {
+		if h.fgActive.Load() <= 0 && !h.HasRecentForegroundActivity(quietWindow) {
+			return nil
+		}
 		select {
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(75 * time.Millisecond):
 		case <-ctx.Done():
 			return ctx.Err()
 		}

@@ -31,7 +31,7 @@ type Store struct {
 	calSampleCnt    atomic.Int64
 }
 
-const currentSchemaVersion = 2
+const currentSchemaVersion = 3
 
 // Open initializes SQLite WAL databases, runs schema migrations, and initializes BlobStore.
 func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
@@ -104,7 +104,6 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 			`ALTER TABLE travel_visits ADD COLUMN highlight TEXT NOT NULL DEFAULT ''`,
 			`ALTER TABLE travel_suggestions ADD COLUMN kind TEXT NOT NULL DEFAULT 'next_city'`,
 			`CREATE INDEX IF NOT EXISTS idx_deliveries_chan_status_ts_user ON deliveries(channel_id, status, created_at DESC, trigger_user_id)`,
-			`CREATE INDEX IF NOT EXISTS idx_messages_chan_sender_bot ON messages(channel_id, sender_id, from_bot, created_at DESC)`,
 			`CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(created_at, id)`,
 			`CREATE INDEX IF NOT EXISTS idx_episodes_embed_len ON episodes(COALESCE(length(embed_f16), 0), id DESC)`,
 			`CREATE INDEX IF NOT EXISTS idx_daily_digests_embed_len ON daily_digests(COALESCE(length(embed_f16), 0), created_at DESC)`,
@@ -113,6 +112,20 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 			_, _ = writeDB.Exec(mig)
 		}
 		_, _ = writeDB.Exec(`UPDATE deliveries SET trigger_user_id = COALESCE(json_extract(plan_json, '$.trigger_user_id'), '') WHERE trigger_user_id = '' AND plan_json LIKE '%trigger_user_id%'`)
+		if userVer < 3 {
+			for _, ddl := range [...]string{
+				`DROP INDEX IF EXISTS idx_messages_chan_sender_bot`,
+				`DROP INDEX IF EXISTS idx_messages_chan_sender`,
+				`CREATE INDEX IF NOT EXISTS idx_messages_chan_sender ON messages(channel_id, sender_id, created_at DESC, from_bot)`,
+				`DROP INDEX IF EXISTS idx_messages_platform_id`,
+				`CREATE INDEX IF NOT EXISTS idx_messages_platform_id ON messages(channel_id, platform_msg_id) WHERE platform_msg_id IS NOT NULL AND platform_msg_id != ''`,
+			} {
+				if _, err := writeDB.Exec(ddl); err != nil {
+					_ = writeDB.Close()
+					return nil, fmt.Errorf("store: migrate v3 indexes: %w", err)
+				}
+			}
+		}
 	}
 	readDB, err := openPool(true, 4)
 	if err != nil {
@@ -493,7 +506,7 @@ func (s *Store) AuditChannelMsgRange(ctx context.Context, ch model.ChannelID, si
 	return count, minSeq, maxSeq, err
 }
 func (s *Store) GetMessageByPlatformID(ctx context.Context, ch model.ChannelID, platformMsgID string) (*model.Message, error) {
-	msg, err := selectOnePtr[model.Message](ctx, s.readDB, msgSelect+` WHERE channel_id = ? AND platform_msg_id = ? LIMIT 1`, string(ch), platformMsgID)
+	msg, err := selectOnePtr[model.Message](ctx, s.readDB, msgSelect+` WHERE channel_id = ? AND platform_msg_id = ? AND platform_msg_id IS NOT NULL AND platform_msg_id != '' LIMIT 1`, string(ch), platformMsgID)
 	if err == nil {
 		hydrateMessage(msg)
 	}
@@ -1522,11 +1535,13 @@ func (s *Store) UpsertSticker(ctx context.Context, st model.Sticker, intentF16, 
 func (s *Store) UpdateStickerVectors(ctx context.Context, stickerID string, intentF16, contentF16 []byte) error {
 	return s.exec(ctx, `UPDATE stickers SET intent_f16 = ?, content_f16 = ? WHERE sticker_id = ?`, intentF16, contentF16, stickerID)
 }
+
 type StickerVectorUpdate struct {
 	StickerID  string
 	IntentF16  []byte
 	ContentF16 []byte
 }
+
 func (s *Store) BatchUpdateStickerVectors(ctx context.Context, updates []StickerVectorUpdate) error {
 	if len(updates) == 0 {
 		return nil
@@ -1571,6 +1586,74 @@ func (s *Store) GetStickerByID(ctx context.Context, stickerID string) (*StickerR
 func (s *Store) CountStickers(ctx context.Context, status string) (int, error) {
 	var args []any
 	return queryScalar[int](ctx, s.readDB, `SELECT COUNT(*) FROM stickers`+optClause(status != "", ` WHERE status = ?`, status, &args), args...)
+}
+func (s *Store) HasStickerSHA256(ctx context.Context, sha256 string) (bool, error) {
+	if sha256 == "" {
+		return false, nil
+	}
+	n, err := queryScalar[int](ctx, s.readDB, `SELECT EXISTS(SELECT 1 FROM stickers WHERE sha256 = ?)`, sha256)
+	return n != 0, err
+}
+func (s *Store) StickerRelPathRefs(ctx context.Context, relPath string) (int, error) {
+	if strings.TrimSpace(relPath) == "" {
+		return 0, nil
+	}
+	return queryScalar[int](ctx, s.readDB, `SELECT COUNT(*) FROM stickers WHERE rel_path = ? AND status != 'disabled'`, relPath)
+}
+
+// PruneStaleStickers deletes disabled stickers older than disabledDays and unreviewed needs_review
+// stickers older than reviewDays (plus their FTS rows), returning rel_paths safe to unlink from disk.
+func (s *Store) PruneStaleStickers(ctx context.Context, now time.Time, disabledDays, reviewDays int) ([]string, error) {
+	if disabledDays <= 0 && reviewDays <= 0 {
+		return nil, nil
+	}
+	disabledCut := now.AddDate(0, 0, -disabledDays).UnixMilli()
+	reviewCut := now.AddDate(0, 0, -reviewDays).UnixMilli()
+	type victim struct {
+		RowID   int64  `db:"rowid"`
+		RelPath string `db:"rel_path"`
+	}
+	var unreferenced []string
+	err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		var victims []victim
+		if disabledDays > 0 {
+			rows, err := selectAll[victim](ctx, tx, `SELECT rowid, rel_path FROM stickers WHERE status = 'disabled' AND created_at < ?`, disabledCut)
+			if err != nil {
+				return err
+			}
+			victims = append(victims, rows...)
+		}
+		if reviewDays > 0 {
+			rows, err := selectAll[victim](ctx, tx, `SELECT rowid, rel_path FROM stickers WHERE status = 'needs_review' AND created_at < ?`, reviewCut)
+			if err != nil {
+				return err
+			}
+			victims = append(victims, rows...)
+		}
+		if len(victims) == 0 {
+			return nil
+		}
+		candidatePaths := make(map[string]struct{}, len(victims))
+		for _, v := range victims {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM stickers_fts WHERE rowid = ?`, v.RowID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM stickers WHERE rowid = ?`, v.RowID); err != nil {
+				return err
+			}
+			if v.RelPath != "" {
+				candidatePaths[v.RelPath] = struct{}{}
+			}
+		}
+		for rp := range candidatePaths {
+			cnt, err := queryScalar[int](ctx, tx, `SELECT COUNT(*) FROM stickers WHERE rel_path = ?`, rp)
+			if err == nil && cnt == 0 {
+				unreferenced = append(unreferenced, rp)
+			}
+		}
+		return nil
+	})
+	return unreferenced, err
 }
 func (s *Store) StreamStickers(ctx context.Context, status string, fn func(r StickerRow)) (int, error) {
 	var args []any

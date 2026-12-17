@@ -31,15 +31,15 @@ import (
 // --- 3. web_search ---
 
 type WebSearchArgs struct {
-	Query  string `json:"query" jsonschema:"required,description=Search query string"`
-	Engine string `json:"engine,omitempty" jsonschema:"enum=bing,enum=baidu,enum=github,enum=hf_mirror,enum=arxiv,description=Search source (default bing)"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max results to return (default 5, max 10)"`
+	Query  string `json:"query" jsonschema:"required,description=Search query"`
+	Engine string `json:"engine,omitempty" jsonschema:"enum=bing,enum=baidu,enum=github,enum=hf_mirror,enum=arxiv,description=Source (default bing)"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max results (default 5, max 10)"`
 }
 
 type SpecializedWebSearchArgs struct {
-	Query  string `json:"query" jsonschema:"required,description=Search query string"`
-	Engine string `json:"engine,omitempty" jsonschema:"enum=github,enum=hf_mirror,enum=arxiv,description=Specialized search source (default github)"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max results to return (default 5, max 10)"`
+	Query  string `json:"query" jsonschema:"required,description=Search query"`
+	Engine string `json:"engine,omitempty" jsonschema:"enum=github,enum=hf_mirror,enum=arxiv,description=Source (default github)"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max results (default 5, max 10)"`
 }
 
 type SpecializedWebSearchTool struct{ *WebSearchTool }
@@ -48,7 +48,7 @@ func NewSpecializedWebSearchTool(base *WebSearchTool) *SpecializedWebSearchTool 
 	return &SpecializedWebSearchTool{WebSearchTool: base}
 }
 func (t *SpecializedWebSearchTool) Description() string {
-	return "Specialized search ONLY for GitHub repositories (github), HuggingFace models (hf_mirror), and academic papers (arxiv). For all general web, news, travel, restaurant, or local queries, use mcp_web_search_prime_web_search_prime instead."
+	return "Specialized search ONLY for github, hf_mirror, and arxiv. For general web queries use web_search_prime/google_search."
 }
 func (t *SpecializedWebSearchTool) Execute(ctx context.Context, tc ToolContext, args SpecializedWebSearchArgs) (ToolResult, error) {
 	return t.WebSearchTool.Execute(ctx, tc, WebSearchArgs{Query: args.Query, Engine: cmp.Or(strings.TrimSpace(args.Engine), "github"), Limit: args.Limit})
@@ -63,10 +63,10 @@ func (t *WebSearchTool) UpdateAllowHosts(allowHosts []string) { t.httpBox.Update
 func (t *WebSearchTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
 	t.httpBox.UpdateConfig(allowHosts, overseasProxyURL)
 }
-func (t *WebSearchTool) Name() string                         { return "web_search" }
-func (t *WebSearchTool) ReadOnly() bool                       { return true }
+func (t *WebSearchTool) Name() string   { return "web_search" }
+func (t *WebSearchTool) ReadOnly() bool { return true }
 func (t *WebSearchTool) Description() string {
-	return "Specialized search for github/hf_mirror/arxiv, or emergency fallback (bing/baidu) ONLY when mcp_web_search_prime_web_search_prime fails or errors. Do NOT call bing/baidu alongside web_search_prime for normal web, news, hotel, or travel queries."
+	return "Search github/hf_mirror/arxiv, or fallback bing/baidu ONLY if web_search_prime/google_search fails."
 }
 
 type searchSpec struct {
@@ -152,10 +152,10 @@ func (t *WebSearchTool) Execute(ctx context.Context, _ ToolContext, args WebSear
 // --- 4. read_source ---
 
 type ReadSourceArgs struct {
-	URL       string `json:"url" jsonschema:"required,description=URL to read (supports bilibili, douyin, xiaohongshu, weibo, kuaishou, netease music, github, arxiv, hf-mirror/huggingface, x/twitter, weixin articles, generic web pages, and .pdf/.xlsx/.docx/.txt files)"`
-	Query     string `json:"query,omitempty" jsonschema:"description=Optional question or keywords to semantically extract the most relevant sections from long video transcripts, financial reports, PDFs, or spreadsheets"`
-	Pages     string `json:"pages,omitempty" jsonschema:"description=Optional PDF page range e.g. '1-5' or '12-18' for targeted reading"`
-	Translate bool   `json:"translate,omitempty" jsonschema:"description=Optionally translate long foreign text to Simplified Chinese via internal translator"`
+	URL       string `json:"url" jsonschema:"required,description=Target URL (social video/posts, GitHub, arXiv, HF, WeChat, web page, or PDF/XLSX/DOCX/TXT)"`
+	Query     string `json:"query,omitempty" jsonschema:"description=Optional focus query to extract relevant sections/subtitles"`
+	Pages     string `json:"pages,omitempty" jsonschema:"description=Optional PDF page range e.g. '1-5'"`
+	Translate bool   `json:"translate,omitempty" jsonschema:"description=Translate long foreign text to Simplified Chinese"`
 }
 
 type ReadSourceTool struct {
@@ -228,7 +228,7 @@ func (t *ReadSourceTool) Name() string           { return "read_source" }
 func (t *ReadSourceTool) ReadOnly() bool         { return true }
 func (t *ReadSourceTool) Timeout() time.Duration { return 55 * time.Second }
 func (t *ReadSourceTool) Description() string {
-	return "Deep-read Bilibili videos (AI summary, timestamped subtitles, UP pinned comments, automatic local ASR fallback), Douyin/Xiaohongshu/Weibo/Kuaishou posts & short-video ASR, Netease Music, GitHub repos/issues/PRs, arXiv papers, HuggingFace models, X/Twitter posts, WeChat articles, web pages, and PDF/XLSX/DOCX/TXT documents."
+	return "Deep-read Bilibili/Douyin/XHS/Weibo/Kuaishou videos (subtitles/ASR/comments), GitHub, arXiv, HF, X, WeChat, web pages, and PDF/XLSX/DOCX/TXT."
 }
 
 func (t *ReadSourceTool) Execute(ctx context.Context, _ ToolContext, args ReadSourceArgs) (ToolResult, error) {

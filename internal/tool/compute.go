@@ -37,7 +37,7 @@ var (
 
 type (
 	ComputeArgs struct {
-		Code string `json:"code" jsonschema:"required,description=Starlark script to execute (top-level for/if allowed; NO f-strings/import/class/try—use % or +). Preloaded: math, json, time, stats, finance, chart. Chart signatures: chart.line/bar/scatter/compare(title, labels, data); chart.pie(title, labels, values); chart.kline(title, candles=[[label,o,h,l,c,vol?],...], subtitle='') OR chart.kline(title, labels=[...], open=[...], high=[...], low=[...], close=[...], volume=[...], subtitle=''); chart.table(title, headers=[...], rows=[[...]], subtitle='', highlight_col=-1); chart.card(title, sections=[{'heading':'...','items':['...']}], subtitle='', footer=''); chart.tree/org(title, root={'label':'...','sub':'...','children':[...]}, subtitle=''); chart.flow(title, nodes=[{'id':'A','label':'...','shape':'rect|rounded|diamond|pill|circle','group':'...'}], edges=[['A','B','label']], direction='TB|LR', subtitle=''); chart.mermaid(code='''graph TD\nA[...]-->B{...}''', title='', subtitle=''); chart.timeline(title, events=[{'date':'...','title':'...','desc':'...'}], subtitle=''). Use print() for text output."`
+		Code string `json:"code" jsonschema:"required,description=Starlark script (NO f-strings/import/class/try). Preloaded: math, json, time, stats, finance, chart. chart API: line/bar/scatter/compare(title,labels,data); pie(title,labels,values); kline(title,candles=[[label,o,h,l,c,vol?]],subtitle=''); table(title,headers,rows,subtitle='',highlight_col=-1); card(title,sections=[{'heading','items'}],subtitle='',footer=''); tree/org(title,root={'label','sub','children'},subtitle=''); flow(title,nodes=[{'id','label','shape','group'}],edges=[['A','B','lbl']],direction='TB|LR'); mermaid(code,title=''); timeline(title,events=[{'date','title','desc'}]). Use print() for text."`
 	}
 	ComputeTool struct {
 		renderer *ChartRenderer
@@ -53,7 +53,7 @@ func (t *ComputeTool) Renderer() *ChartRenderer { return t.renderer }
 func (t *ComputeTool) Name() string             { return "compute" }
 func (t *ComputeTool) ReadOnly() bool           { return true }
 func (t *ComputeTool) Description() string {
-	return "Execute pure-Go Starlark calculations with preloaded math, json, time, stats, finance, and chart PNG renderers: data charts (line/bar/pie/scatter/kline/compare), comparison tables & guide cards (table/card), and structural diagrams (tree/org for org charts & family trees, flow & mermaid for flowcharts/architecture/relationship graphs, timeline for chronological recaps)."
+	return "Run Starlark calculations (math/json/time/stats/finance) and render PNG charts (line/bar/pie/scatter/kline/compare), tables/cards, and diagrams (tree/org/flow/mermaid/timeline)."
 }
 func identName(e syntax.Expr) string {
 	if id, ok := e.(*syntax.Ident); ok {
