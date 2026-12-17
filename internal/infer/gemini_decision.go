@@ -386,7 +386,7 @@ func (h *Hub) decideOnce(ctx context.Context, role string, req DecisionRequest) 
 	resp, err := hc.Do(httpReq)
 	if err != nil {
 		if cb != nil {
-			if errors.Is(ctx.Err(), context.Canceled) {
+			if ctx.Err() != nil {
 				cb.AbortProbe()
 			} else {
 				cb.Record(err)

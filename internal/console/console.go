@@ -13,8 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/iMMIQ/fatfish/internal/config"
@@ -47,9 +49,11 @@ type (
 	}
 	// Server serves the embedded HTMX admin console on 127.0.0.1:6185 with constant-time Token Auth.
 	Server struct {
-		deps Dependencies
-		tmpl *template.Template
-		http *http.Server
+		deps         Dependencies
+		tmpl         *template.Template
+		http         *http.Server
+		shutdownCh   chan struct{}
+		shutdownOnce sync.Once
 	}
 )
 
@@ -64,12 +68,15 @@ func NewServer(deps Dependencies) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("console: parse templates: %w", err)
 	}
-	s := &Server{deps: deps, tmpl: t}
+	s := &Server{deps: deps, tmpl: t, shutdownCh: make(chan struct{})}
 	s.http = &http.Server{Addr: deps.Listen, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second}
 	return s, nil
 }
-func (s *Server) Handler() http.Handler              { return s.http.Handler }
-func (s *Server) Shutdown(ctx context.Context) error { return s.http.Shutdown(ctx) }
+func (s *Server) Handler() http.Handler { return s.http.Handler }
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
+	return s.http.Shutdown(ctx)
+}
 func (s *Server) Start() error {
 	if err := s.http.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -214,10 +221,7 @@ func (s *Server) routes() http.Handler {
 	p.HandleFunc("GET /stickers", func(w http.ResponseWriter, r *http.Request) {
 		var review []model.Sticker
 		if d.Store != nil {
-			rows, _ := d.Store.ListStickers(r.Context(), "needs_review")
-			for _, row := range rows {
-				review = append(review, row.Sticker)
-			}
+			review, _ = d.Store.ListStickersMeta(r.Context(), "needs_review")
 		}
 		s.render(w, "stickers", map[string]any{"ReviewStickers": review})
 	})
@@ -337,9 +341,19 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	rss := float64(ms.Sys) / (1 << 20)
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+	}
+	metrics.Read(samples)
+	var heapBytes, totalBytes uint64
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		heapBytes = samples[0].Value.Uint64()
+	}
+	if samples[1].Value.Kind() == metrics.KindUint64 {
+		totalBytes = samples[1].Value.Uint64()
+	}
+	rss := float64(totalBytes) / (1 << 20)
 	if raw, err := os.ReadFile("/proc/self/statm"); err == nil {
 		if fields := strings.Fields(string(raw)); len(fields) >= 2 {
 			if pages, err := strconv.ParseInt(fields[1], 10, 64); err == nil && pages > 0 {
@@ -347,7 +361,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	data := map[string]any{"RSSMiB": rss, "HeapMiB": float64(ms.Alloc) / (1 << 20), "Goroutines": runtime.NumGoroutine(), "ActiveRooms": 0}
+	data := map[string]any{"RSSMiB": rss, "HeapMiB": float64(heapBytes) / (1 << 20), "Goroutines": runtime.NumGoroutine(), "ActiveRooms": 0}
 	if s.deps.Hub != nil {
 		data["Breakers"] = s.deps.Hub.BreakerSnapshots()
 	}
@@ -395,7 +409,7 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 	if selected != "" && s.deps.Store != nil {
 		ch := model.ChannelID(selected)
 		data["Notes"], _ = s.deps.Store.ListNotes(ctx, ch, false)
-		data["Episodes"], _, _ = s.deps.Store.ListEpisodes(ctx, ch, 30)
+		data["Episodes"], _ = s.deps.Store.ListEpisodesMeta(ctx, ch, 30)
 		data["Profiles"], _ = s.deps.Store.ListProfiles(ctx, ch, 50)
 		data["MemberNames"], _ = s.deps.Store.GetMemberNames(ctx, ch)
 		data["Lore"], _ = s.deps.Store.ListLore(ctx, ch, 50)
@@ -448,6 +462,8 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.shutdownCh:
 			return
 		case line := <-ch:
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", line)

@@ -52,8 +52,9 @@ type GeneratedImage struct {
 }
 
 type geminiCacheEntry struct {
-	name      string
-	expiresAt time.Time
+	name          string
+	refreshAt     time.Time
+	hardExpiresAt time.Time
 }
 
 type geminiCacheManager struct {
@@ -61,6 +62,8 @@ type geminiCacheManager struct {
 	entries     map[string]geminiCacheEntry
 	unsupported map[string]time.Time
 	inflight    map[string]chan struct{}
+	refreshing  map[string]bool
+	declCache   map[string][]map[string]any
 }
 
 func newGeminiCacheManager() *geminiCacheManager {
@@ -68,6 +71,8 @@ func newGeminiCacheManager() *geminiCacheManager {
 		entries:     make(map[string]geminiCacheEntry),
 		unsupported: make(map[string]time.Time),
 		inflight:    make(map[string]chan struct{}),
+		refreshing:  make(map[string]bool),
+		declCache:   make(map[string][]map[string]any),
 	}
 }
 
@@ -271,10 +276,16 @@ func (h *Hub) GenerateImage(ctx context.Context, prompt string, inputs []ImageIn
 	if err != nil {
 		return nil, err
 	}
+	recorded := false
 	if cb != nil {
 		if err := cb.Allow(); err != nil {
 			return nil, err
 		}
+		defer func() {
+			if !recorded {
+				cb.AbortProbe()
+			}
+		}()
 	}
 	parts := make([]map[string]any, 0, len(inputs)+1)
 	for _, in := range inputs {
@@ -304,7 +315,8 @@ func (h *Hub) GenerateImage(ctx context.Context, prompt string, inputs []ImageIn
 	status, raw, err := h.doGeminiNativePOST(ctx, ep, "/models/"+url.PathEscape(ep.Model)+":generateContent", body, timeout, 24<<20)
 	if err != nil {
 		if cb != nil {
-			if errors.Is(ctx.Err(), context.Canceled) {
+			recorded = true
+			if ctx.Err() != nil {
 				cb.AbortProbe()
 			} else {
 				cb.Record(err)
@@ -315,6 +327,7 @@ func (h *Hub) GenerateImage(ctx context.Context, prompt string, inputs []ImageIn
 	if status < 200 || status >= 300 {
 		apiErr := fmt.Errorf("infer: generate_image HTTP %d: %s", status, util.ClipRunes(string(raw), 360))
 		if cb != nil {
+			recorded = true
 			if status == http.StatusBadRequest {
 				cb.AbortProbe()
 			} else {
@@ -339,6 +352,7 @@ func (h *Hub) GenerateImage(ctx context.Context, prompt string, inputs []ImageIn
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		if cb != nil {
+			recorded = true
 			cb.Record(err)
 		}
 		return nil, fmt.Errorf("infer: decode generate_image response: %w", err)
@@ -366,6 +380,7 @@ func (h *Hub) GenerateImage(ctx context.Context, prompt string, inputs []ImageIn
 		return nil, fmt.Errorf("infer: generate_image returned no image data (%s)", util.ClipRunes(reason, 200))
 	}
 	if cb != nil {
+		recorded = true
 		cb.Record(nil)
 	}
 	return &GeneratedImage{
@@ -523,9 +538,14 @@ func (h *Hub) attachGeminiExplicitCache(ctx context.Context, ep config.ModelEndp
 			return req, "", false
 		}
 	}
-	toolsJSON, _ := json.Marshal(req.Tools)
+	var toolsBytes []byte
+	if len(req.PreencodedTools) > 0 {
+		toolsBytes = req.PreencodedTools
+	} else if len(req.Tools) > 0 {
+		toolsBytes, _ = json.Marshal(req.Tools)
+	}
 	// Skip tiny utility prompts below Gemini's minimum cache threshold (~2048 tokens).
-	if len(sysText)+len(toolsJSON) < 2500 {
+	if len(sysText)+len(toolsBytes) < 2500 {
 		return req, "", false
 	}
 	modelKey := geminiNativeBaseURL(ep.BaseURL) + "|" + req.Model
@@ -534,16 +554,26 @@ func (h *Hub) attachGeminiExplicitCache(ctx context.Context, ep config.ModelEndp
 	sum.Write([]byte{0})
 	sum.Write([]byte(sysText))
 	sum.Write([]byte{0})
-	sum.Write(toolsJSON)
+	if req.ToolsHash != "" {
+		sum.Write([]byte(req.ToolsHash))
+	} else {
+		sum.Write(toolsBytes)
+	}
 	cacheKey := hex.EncodeToString(sum.Sum(nil))
+	declKey := req.ToolsHash
+	if declKey == "" && len(toolsBytes) > 0 {
+		ds := sha256.Sum256(toolsBytes)
+		declKey = hex.EncodeToString(ds[:8])
+	}
 
-	cacheName := h.getOrCreateGeminiCache(ctx, ep, req.Model, modelKey, cacheKey, sysText, req.Tools)
+	cacheName := h.getOrCreateGeminiCache(ctx, ep, req.Model, modelKey, cacheKey, declKey, sysText, req.Tools)
 	if cacheName == "" {
 		return req, "", false
 	}
 	cached := req
 	cached.Messages = req.Messages[1:]
 	cached.Tools = nil
+	cached.PreencodedTools = nil
 	eb := make(map[string]any, len(req.ExtraBody)+1)
 	for k, v := range req.ExtraBody {
 		eb[k] = v
@@ -569,7 +599,76 @@ func (h *Hub) invalidateGeminiCache(cacheKey string) {
 	h.gemCache.mu.Unlock()
 }
 
-func (h *Hub) getOrCreateGeminiCache(ctx context.Context, ep config.ModelEndpointConfig, modelName, modelKey, cacheKey, sysText string, tools []ToolDefinition) string {
+func (h *Hub) cachedGeminiDeclarations(declKey string, tools []ToolDefinition) []map[string]any {
+	if len(tools) == 0 {
+		return nil
+	}
+	cm := h.gemCache
+	if cm != nil && declKey != "" {
+		cm.mu.Lock()
+		if cached, ok := cm.declCache[declKey]; ok {
+			cm.mu.Unlock()
+			return cached
+		}
+		cm.mu.Unlock()
+	}
+	decls := convertToolsToGeminiDeclarations(tools)
+	if cm != nil && declKey != "" && len(decls) > 0 {
+		cm.mu.Lock()
+		if len(cm.declCache) >= 32 {
+			clear(cm.declCache)
+		}
+		cm.declCache[declKey] = decls
+		cm.mu.Unlock()
+	}
+	return decls
+}
+
+func (h *Hub) createGeminiCacheEntry(ctx context.Context, ep config.ModelEndpointConfig, modelName, declKey, sysText string, tools []ToolDefinition) (createdName string, ttlSec int, markUnsupported bool) {
+	ttlSec = cmp.Or(max(ep.ExplicitCacheTTLSec, 0), 3600)
+	if ttlSec < 300 {
+		ttlSec = 300
+	}
+	payload := map[string]any{
+		"model": "models/" + strings.TrimPrefix(modelName, "models/"),
+		"systemInstruction": map[string]any{
+			"parts": []map[string]any{{"text": sysText}},
+		},
+		"ttl": fmt.Sprintf("%ds", ttlSec),
+	}
+	if gTools := h.cachedGeminiDeclarations(declKey, tools); len(gTools) > 0 {
+		payload["tools"] = gTools
+	}
+	status, raw, err := h.doGeminiNativePOST(ctx, ep, "/cachedContents", payload, 10*time.Second, 256<<10)
+	if err == nil && status >= 200 && status < 300 {
+		var resp struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &resp) == nil && strings.TrimSpace(resp.Name) != "" {
+			createdName = strings.TrimSpace(resp.Name)
+		}
+	} else if err == nil && status == http.StatusBadRequest {
+		low := strings.ToLower(string(raw))
+		if util.ContainsAny(low, "explicit caching is not supported", "not supported for models/", "cached content is too small", "min_total_token_count") {
+			markUnsupported = true
+		}
+	}
+	return createdName, ttlSec, markUnsupported
+}
+
+func newGeminiCacheEntry(name string, ttlSec int) geminiCacheEntry {
+	ttl := time.Duration(ttlSec) * time.Second
+	refreshMargin := min(ttl/6, 5*time.Minute)
+	hardMargin := min(30*time.Second, refreshMargin/2)
+	now := time.Now()
+	return geminiCacheEntry{
+		name:          name,
+		refreshAt:     now.Add(ttl - refreshMargin),
+		hardExpiresAt: now.Add(ttl - hardMargin),
+	}
+}
+
+func (h *Hub) getOrCreateGeminiCache(ctx context.Context, ep config.ModelEndpointConfig, modelName, modelKey, cacheKey, declKey, sysText string, tools []ToolDefinition) string {
 	cm := h.gemCache
 	now := time.Now()
 	for {
@@ -578,8 +677,28 @@ func (h *Hub) getOrCreateGeminiCache(ctx context.Context, ep config.ModelEndpoin
 			cm.mu.Unlock()
 			return ""
 		}
-		if ent, ok := cm.entries[cacheKey]; ok && now.Before(ent.expiresAt) {
+		if ent, ok := cm.entries[cacheKey]; ok && now.Before(ent.hardExpiresAt) {
+			needBgRefresh := !now.Before(ent.refreshAt) && !cm.refreshing[cacheKey]
+			if needBgRefresh {
+				cm.refreshing[cacheKey] = true
+			}
 			cm.mu.Unlock()
+			if needBgRefresh {
+				go func() {
+					defer func() {
+						cm.mu.Lock()
+						delete(cm.refreshing, cacheKey)
+						cm.mu.Unlock()
+					}()
+					bgCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+					defer cancel()
+					if name, ttlSec, _ := h.createGeminiCacheEntry(bgCtx, ep, modelName, declKey, sysText, tools); name != "" {
+						cm.mu.Lock()
+						cm.entries[cacheKey] = newGeminiCacheEntry(name, ttlSec)
+						cm.mu.Unlock()
+					}
+				}()
+			}
 			return ent.name
 		}
 		if waitCh, busy := cm.inflight[cacheKey]; busy {
@@ -596,44 +715,11 @@ func (h *Hub) getOrCreateGeminiCache(ctx context.Context, ep config.ModelEndpoin
 		cm.inflight[cacheKey] = waitCh
 		cm.mu.Unlock()
 
-		ttlSec := cmp.Or(max(ep.ExplicitCacheTTLSec, 0), 3600)
-		if ttlSec < 300 {
-			ttlSec = 300
-		}
-		payload := map[string]any{
-			"model": "models/" + strings.TrimPrefix(modelName, "models/"),
-			"systemInstruction": map[string]any{
-				"parts": []map[string]any{{"text": sysText}},
-			},
-			"ttl": fmt.Sprintf("%ds", ttlSec),
-		}
-		if gTools := convertToolsToGeminiDeclarations(tools); len(gTools) > 0 {
-			payload["tools"] = gTools
-		}
-		status, raw, err := h.doGeminiNativePOST(ctx, ep, "/cachedContents", payload, 10*time.Second, 256<<10)
-		var createdName string
-		var markUnsupported bool
-		if err == nil && status >= 200 && status < 300 {
-			var resp struct {
-				Name string `json:"name"`
-			}
-			if json.Unmarshal(raw, &resp) == nil && strings.TrimSpace(resp.Name) != "" {
-				createdName = strings.TrimSpace(resp.Name)
-			}
-		} else if err == nil && status == http.StatusBadRequest {
-			low := strings.ToLower(string(raw))
-			if util.ContainsAny(low, "explicit caching is not supported", "not supported for models/", "cached content is too small", "min_total_token_count") {
-				markUnsupported = true
-			}
-		}
+		createdName, ttlSec, markUnsupported := h.createGeminiCacheEntry(ctx, ep, modelName, declKey, sysText, tools)
 
 		cm.mu.Lock()
 		if createdName != "" {
-			refreshMargin := min(time.Duration(ttlSec)*time.Second/6, 5*time.Minute)
-			cm.entries[cacheKey] = geminiCacheEntry{
-				name:      createdName,
-				expiresAt: time.Now().Add(time.Duration(ttlSec)*time.Second - refreshMargin),
-			}
+			cm.entries[cacheKey] = newGeminiCacheEntry(createdName, ttlSec)
 		} else if markUnsupported {
 			cm.unsupported[modelKey] = time.Now().Add(12 * time.Hour)
 		}

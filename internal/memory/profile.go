@@ -707,6 +707,7 @@ type ConsolidateOptions struct {
 	Role          string
 	ForceAll      bool
 	DryRun        bool
+	SkipPrune     bool
 }
 
 // ConsolidateProfile runs LLM Sleep Consolidation on one member profile, resolving contradictions,
@@ -975,7 +976,7 @@ func (s *Service) ConsolidateProfile(ctx context.Context, ch model.ChannelID, me
 // ConsolidateChannelProfiles runs hygiene pruning + bounded Sleep Consolidation across a channel.
 func (s *Service) ConsolidateChannelProfiles(ctx context.Context, opts ConsolidateOptions) (int, error) {
 	ch := opts.ChannelID
-	if !opts.DryRun {
+	if !opts.DryRun && !opts.SkipPrune {
 		_, _ = s.PruneDirtyProfiles(ctx, ch)
 	}
 	var targets []model.MemberProfile
@@ -1043,6 +1044,7 @@ func (s *Service) MaintainChannelProfiles(ctx context.Context, ch model.ChannelI
 			MaxProfiles:   maxConsolidate,
 			Concurrency:   1,
 			Role:          cmp.Or(role, "distill"),
+			SkipPrune:     true,
 		})
 	}
 	return pruned, behaviors, consolidated, err
@@ -1055,14 +1057,14 @@ func (s *Service) IsMemberQuiet(ctx context.Context, ch model.ChannelID, memberI
 	if s == nil || s.store == nil || strings.TrimSpace(memberID) == "" {
 		return false
 	}
-	p, err := s.store.GetProfile(ctx, ch, memberID)
-	if err != nil || p == nil {
+	quietUntil, err := s.store.GetMemberQuietUntil(ctx, ch, memberID)
+	if err != nil || quietUntil <= 0 {
 		return false
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
-	return p.QuietUntil > now.UnixMilli()
+	return quietUntil > now.UnixMilli()
 }
 
 // ClearMemberBoundary clears a member's dismissal boundary and proactive quiet window.
@@ -1205,17 +1207,27 @@ func (s *Service) SearchProfiles(ctx context.Context, ch model.ChannelID, query 
 	ftsIDs, _ := s.store.SearchProfilesFTS(ctx, ch, q, 24)
 	var profs []model.MemberProfile
 	var err error
+	var names map[string]string
+	var aliases map[string][]string
 	if len(ftsIDs) > 0 {
-		profs, err = s.store.GetProfilesByIDs(ctx, ch, ftsIDs)
-	} else {
-		// Fallback for newly migrated DBs before RebuildFTS or short alias queries.
+		util.RunParallel(
+			func() { profs, err = s.store.GetProfilesByIDs(ctx, ch, ftsIDs) },
+			func() { names, _ = s.store.GetMemberNamesByIDs(ctx, ch, ftsIDs) },
+			func() { aliases, _ = s.store.ListMemberAliasesByIDs(ctx, ch, ftsIDs) },
+		)
+	} else if !s.store.HasProfilesFTSForChannel(ctx, ch) {
+		// Fallback strictly for newly migrated DBs before RebuildFTS; once FTS is populated, 0-hit skips full scan.
 		profs, err = s.store.ListAllProfiles(ctx, ch)
+		if err == nil && len(profs) > 0 {
+			util.RunParallel(
+				func() { names, _ = s.store.GetMemberNames(ctx, ch) },
+				func() { aliases, _ = s.store.ListChannelMemberAliases(ctx, ch) },
+			)
+		}
 	}
 	if err != nil || len(profs) == 0 {
 		return nil
 	}
-	names, _ := s.store.GetMemberNames(ctx, ch)
-	aliases, _ := s.store.ListChannelMemberAliases(ctx, ch)
 	ignored := s.ignoredBotsSet()
 
 	qLow := strings.ToLower(q)

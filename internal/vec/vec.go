@@ -43,7 +43,17 @@ func NewFlatF16Index(dim int, docCenteringAlpha float32) *FlatF16Index {
 }
 func (idx *FlatF16Index) slot(s int) []uint16 { return idx.data[s*idx.dim : (s+1)*idx.dim] }
 func (idx *FlatF16Index) withLock(fn func())  { idx.mu.Lock(); defer idx.mu.Unlock(); fn() }
-func (idx *FlatF16Index) Len() int            { idx.mu.RLock(); defer idx.mu.RUnlock(); return len(idx.ids) }
+func (idx *FlatF16Index) Len() int { idx.mu.RLock(); defer idx.mu.RUnlock(); return len(idx.ids) }
+func (idx *FlatF16Index) Has(id string) bool {
+	idx.mu.RLock()
+	_, ok := idx.pos[id]
+	idx.mu.RUnlock()
+	return ok
+}
+func (idx *FlatF16Index) HasLocked(id string) bool {
+	_, ok := idx.pos[id]
+	return ok
+}
 func (idx *FlatF16Index) Reserve(n int) {
 	if n > 0 {
 		idx.withLock(func() {
@@ -272,13 +282,16 @@ func (idx *FlatF16Index) LookupF16Batch(ids []string) map[string][]uint16 {
 func DotF16(a, b []uint16) float32 {
 	n, lut := min(len(a), len(b)), &f16ToF32LUT
 	a, b = a[:n], b[:n]
-	var d0, d1 float32
+	var d0, d1, d2, d3 float32
 	i := 0
-	for ; i+3 < n; i += 4 {
-		d0 += lut[a[i]]*lut[b[i]] + lut[a[i+1]]*lut[b[i+1]]
-		d1 += lut[a[i+2]]*lut[b[i+2]] + lut[a[i+3]]*lut[b[i+3]]
+	for ; i+7 < n; i += 8 {
+		a8, b8 := a[i:i+8:i+8], b[i:i+8:i+8]
+		d0 += lut[a8[0]]*lut[b8[0]] + lut[a8[4]]*lut[b8[4]]
+		d1 += lut[a8[1]]*lut[b8[1]] + lut[a8[5]]*lut[b8[5]]
+		d2 += lut[a8[2]]*lut[b8[2]] + lut[a8[6]]*lut[b8[6]]
+		d3 += lut[a8[3]]*lut[b8[3]] + lut[a8[7]]*lut[b8[7]]
 	}
-	dot := d0 + d1
+	dot := (d0 + d1) + (d2 + d3)
 	for ; i < n; i++ {
 		dot += lut[a[i]] * lut[b[i]]
 	}
@@ -323,13 +336,16 @@ func (idx *FlatF16Index) scanRangeTopK(qn []float32, start, end, k int, filter f
 		if id := ids[s]; filter == nil || filter(id) {
 			v := data[s*dim : (s+1)*dim : (s+1)*dim]
 			_ = v[dim-1]
-			var d0, d1 float32
+			var d0, d1, d2, d3 float32
 			i := 0
 			for ; i+7 < dim; i += 8 {
-				d0 += qn[i]*lut[v[i]] + qn[i+1]*lut[v[i+1]] + qn[i+2]*lut[v[i+2]] + qn[i+3]*lut[v[i+3]]
-				d1 += qn[i+4]*lut[v[i+4]] + qn[i+5]*lut[v[i+5]] + qn[i+6]*lut[v[i+6]] + qn[i+7]*lut[v[i+7]]
+				q8, v8 := qn[i:i+8:i+8], v[i:i+8:i+8]
+				d0 += q8[0]*lut[v8[0]] + q8[4]*lut[v8[4]]
+				d1 += q8[1]*lut[v8[1]] + q8[5]*lut[v8[5]]
+				d2 += q8[2]*lut[v8[2]] + q8[6]*lut[v8[6]]
+				d3 += q8[3]*lut[v8[3]] + q8[7]*lut[v8[7]]
 			}
-			dot := d0 + d1
+			dot := (d0 + d1) + (d2 + d3)
 			for ; i < dim; i++ {
 				dot += qn[i] * lut[v[i]]
 			}
@@ -470,6 +486,140 @@ func MMRRerankF16(candidates []Hit, vecs map[string][]uint16, lambda float32, to
 			for i, c := range candidates {
 				if !used[i] && len(vecs[c.ID]) > 0 {
 					maxSim[i] = max(maxSim[i], DotF16(vecs[c.ID], vs))
+				}
+			}
+		}
+	}
+	return selected
+}
+
+// MMRRerank runs MMR directly against the index's in-place float16 slots under a single RLock
+// without allocating or copying a candidate vector slab.
+func (idx *FlatF16Index) MMRRerank(candidates []Hit, lambda float32, topK int) []Hit {
+	if idx == nil {
+		return candidates[:min(len(candidates), max(topK, 0))]
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return mmrRerankLookup(candidates, lambda, topK, func(id string) []uint16 {
+		if s, ok := idx.pos[id]; ok {
+			return idx.slot(s)
+		}
+		return nil
+	})
+}
+
+// MMRRerankPair runs zero-copy MMR looking up vectors in primary with optional fallback index.
+func MMRRerankPair(primary, fallback *FlatF16Index, candidates []Hit, lambda float32, topK int) []Hit {
+	if primary != nil {
+		primary.mu.RLock()
+		defer primary.mu.RUnlock()
+	}
+	if fallback != nil && fallback != primary {
+		fallback.mu.RLock()
+		defer fallback.mu.RUnlock()
+	}
+	return mmrRerankLookup(candidates, lambda, topK, func(id string) []uint16 {
+		if primary != nil {
+			if s, ok := primary.pos[id]; ok {
+				return primary.slot(s)
+			}
+		}
+		if fallback != nil {
+			if s, ok := fallback.pos[id]; ok {
+				return fallback.slot(s)
+			}
+		}
+		return nil
+	})
+}
+
+// PairwiseDotsPair computes dot products between each candID and each refID directly in-place under RLock
+// without allocating/copying vector slabs. Returns nil if no vectors exist.
+func PairwiseDotsPair(primary, fallback *FlatF16Index, candIDs, refIDs []string, onDot func(candIdx, refIdx int, dot float32)) {
+	if len(candIDs) == 0 || len(refIDs) == 0 || onDot == nil {
+		return
+	}
+	if primary != nil {
+		primary.mu.RLock()
+		defer primary.mu.RUnlock()
+	}
+	if fallback != nil && fallback != primary {
+		fallback.mu.RLock()
+		defer fallback.mu.RUnlock()
+	}
+	lookup := func(id string) []uint16 {
+		if primary != nil {
+			if s, ok := primary.pos[id]; ok {
+				return primary.slot(s)
+			}
+		}
+		if fallback != nil {
+			if s, ok := fallback.pos[id]; ok {
+				return fallback.slot(s)
+			}
+		}
+		return nil
+	}
+	refVecs := make([][]uint16, len(refIDs))
+	hasRef := false
+	for j, rid := range refIDs {
+		if rv := lookup(rid); len(rv) > 0 {
+			refVecs[j] = rv
+			hasRef = true
+		}
+	}
+	if !hasRef {
+		return
+	}
+	for i, cid := range candIDs {
+		cv := lookup(cid)
+		if len(cv) == 0 {
+			continue
+		}
+		for j, rv := range refVecs {
+			if len(rv) == len(cv) && refIDs[j] != cid {
+				onDot(i, j, DotF16(cv, rv))
+			}
+		}
+	}
+}
+
+func mmrRerankLookup(candidates []Hit, lambda float32, topK int, lookup func(id string) []uint16) []Hit {
+	if len(candidates) == 0 || topK <= 0 {
+		return nil
+	}
+	topK, lambda = min(topK, len(candidates)), min(cmp.Or(max(lambda, 0), float32(0.7)), 1)
+	minS, maxS := candidates[0].Score, candidates[0].Score
+	for _, c := range candidates[1:] {
+		minS, maxS = min(minS, c.Score), max(maxS, c.Score)
+	}
+	vecs := make([][]uint16, len(candidates))
+	for i, c := range candidates {
+		vecs[i] = lookup(c.ID)
+	}
+	selected, used, maxSim := make([]Hit, 0, topK), make([]bool, len(candidates)), make([]float32, len(candidates))
+	for range topK {
+		bestIdx, bestVal := -1, float32(math.Inf(-1))
+		for i, c := range candidates {
+			if !used[i] {
+				rel := float32(1)
+				if maxS != minS {
+					rel = (c.Score - minS) / (maxS - minS)
+				}
+				if score := lambda*rel - (1-lambda)*maxSim[i]; score > bestVal {
+					bestVal, bestIdx = score, i
+				}
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		used[bestIdx], selected = true, append(selected, candidates[bestIdx])
+		if vs := vecs[bestIdx]; len(vs) > 0 && len(selected) < topK {
+			for i := range candidates {
+				if !used[i] && len(vecs[i]) > 0 {
+					maxSim[i] = max(maxSim[i], DotF16(vecs[i], vs))
 				}
 			}
 		}

@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/iMMIQ/fatfish/internal/agent"
@@ -59,18 +60,25 @@ type Dependencies struct {
 	Logger    *slog.Logger
 }
 
+type decisionThumbEntry struct {
+	data []byte
+	mime string
+}
+
 // Manager owns all Per-Channel Room Actors and routes events non-blockingly.
 type Manager struct {
 	Dependencies
-	frames            *frame.Builder // intra-package test compatibility
-	httpBox           *netutil.ClientBox
-	mu                sync.RWMutex
-	rooms             map[model.ChannelID]*Room
-	draining          atomic.Bool
-	wg                sync.WaitGroup
-	percSem, videoSem, videoPercSem chan struct{}
-	shutdownCtx       context.Context
-	shutdownCancel    context.CancelFunc
+	frames                                                *frame.Builder // intra-package test compatibility
+	httpBox                                               *netutil.ClientBox
+	mu                                                    sync.RWMutex
+	rooms                                                 map[model.ChannelID]*Room
+	draining                                              atomic.Bool
+	wg                                                    sync.WaitGroup
+	percSem, videoSem, videoPercSem, sumSem, autoCollSem  chan struct{}
+	decThumbMu                                            sync.Mutex
+	decThumbCache                                         *simplelru.LRU[string, decisionThumbEntry]
+	shutdownCtx                                           context.Context
+	shutdownCancel                                        context.CancelFunc
 }
 
 func NewManager(deps Dependencies) *Manager {
@@ -86,12 +94,41 @@ func NewManager(deps Dependencies) *Manager {
 		}
 	}
 	sdCtx, sdCancel := context.WithCancel(context.Background())
+	decThumbs, _ := simplelru.NewLRU[string, decisionThumbEntry](64, nil)
 	return &Manager{
 		Dependencies: deps, frames: deps.Frames,
-		httpBox: netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 10 * time.Second, AllowHosts: allowHosts, OverseasProxyURL: overseasProxy}),
-		rooms:   make(map[model.ChannelID]*Room), percSem: make(chan struct{}, 16), videoSem: make(chan struct{}, 1), videoPercSem: make(chan struct{}, 2),
-		shutdownCtx: sdCtx, shutdownCancel: sdCancel,
+		httpBox:       netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 10 * time.Second, AllowHosts: allowHosts, OverseasProxyURL: overseasProxy}),
+		rooms:         make(map[model.ChannelID]*Room),
+		percSem:       make(chan struct{}, 16),
+		videoSem:      make(chan struct{}, 1),
+		videoPercSem:  make(chan struct{}, 2),
+		sumSem:        make(chan struct{}, 2),
+		autoCollSem:   make(chan struct{}, 2),
+		decThumbCache: decThumbs,
+		shutdownCtx:   sdCtx, shutdownCancel: sdCancel,
 	}
+}
+
+func (m *Manager) getDecisionThumb(sha string) ([]byte, string, bool) {
+	if m == nil || m.decThumbCache == nil || sha == "" {
+		return nil, "", false
+	}
+	m.decThumbMu.Lock()
+	ent, ok := m.decThumbCache.Get(sha)
+	m.decThumbMu.Unlock()
+	if !ok {
+		return nil, "", false
+	}
+	return ent.data, ent.mime, true
+}
+
+func (m *Manager) putDecisionThumb(sha string, data []byte, mime string) {
+	if m == nil || m.decThumbCache == nil || sha == "" || len(data) == 0 {
+		return
+	}
+	m.decThumbMu.Lock()
+	m.decThumbCache.Add(sha, decisionThumbEntry{data: data, mime: mime})
+	m.decThumbMu.Unlock()
 }
 
 func (m *Manager) UpdateHTTPClient(allowHosts []string) { m.httpBox.UpdateAllowHosts(allowHosts) }
@@ -157,7 +194,15 @@ func (m *Manager) PrecloseIdleSegmentsDetailed(ctx context.Context, now time.Tim
 		}
 		seg.SummaryText = summary
 		closedChs = append(closedChs, seg.ChannelID)
-		m.wg.Go(func() { m.summarizeClosedSegment(seg) })
+		m.wg.Go(func() {
+			select {
+			case m.sumSem <- struct{}{}:
+				defer func() { <-m.sumSem }()
+			case <-m.shutdownCtx.Done():
+				return
+			}
+			m.summarizeClosedSegment(seg)
+		})
 	}
 	return closedChs
 }
@@ -313,7 +358,7 @@ type Room struct {
 	plusOnePhrase, lastHumanShortPhrase                               string
 	threadAdvisoryDomain                                              AdvisoryDomain
 	percLocalSeq, lastSegID                                           int64
-	recentLinks, botCommandPhrases, lastReactByUser, recentBotPhrases, recentPlusOnePhrases ttlSet
+	recentLinks, botCommandPhrases, lastReactByUser, recentBotPhrases, recentPlusOnePhrases, missingMsgCache ttlSet
 	recentReactEmojis, recentTailEmojis, loreTerms                    []string
 	loreLoadedAt                                                      time.Time
 	seenInSegment                                                     map[string]bool
@@ -848,7 +893,7 @@ func (r *Room) sendLinkPreviewContent(cfg *config.Config, cardItem *parsedLink, 
 				return b
 			})
 		}
-		if pngBytes, rerr := parser.RenderLinkCard(res, cover, cfg.Tools.ChartFontPath); rerr == nil && len(pngBytes) > 0 {
+		if pngBytes, rerr := parser.RenderLinkCardWithContext(r.mgr.shutdownCtx, res, cover, cfg.Tools.ChartFontPath); rerr == nil && len(pngBytes) > 0 {
 			if pid, err := r.sendImage(r.mgr.shutdownCtx, cfg, 15*time.Second, pngBytes, "image/png", opts); err == nil || errors.Is(err, transport.ErrRiskMuted) {
 				return pid, err == nil, err
 			}
@@ -1509,8 +1554,11 @@ func (r *Room) resolveQuoteChain(ctx context.Context, msg *model.Message, maxDep
 	var chain []string
 	for depth := 0; depth < posOr(maxDepth, 3) && curID != ""; depth++ {
 		prev, err := r.mgr.Store.GetMessageByPlatformID(ctx, r.ch, curID)
-		if depth == 0 && (err != nil || prev == nil) && r.mgr.Transport != nil {
-			doTimeout(ctx, 1500*time.Millisecond, func(c context.Context) { prev, err = r.mgr.Transport.GetMessage(c, r.ch, curID) })
+		if depth == 0 && (err != nil || prev == nil) && r.mgr.Transport != nil && !r.missingMsgCache.has(curID, time.Now(), 5*time.Minute) {
+			doTimeout(ctx, 600*time.Millisecond, func(c context.Context) { prev, err = r.mgr.Transport.GetMessage(c, r.ch, curID) })
+			if err != nil || prev == nil {
+				r.missingMsgCache.set(curID, time.Now(), 128, 5*time.Minute)
+			}
 		}
 		if err != nil || prev == nil {
 			break
@@ -1639,7 +1687,7 @@ func (r *Room) perceiveVideoPart(ctx context.Context, senderID string, p *model.
 		}
 		p.ASRStatus = "failed"
 		if analysis, aerr := r.mgr.Parser.AnalyzeVideoBytes(ctx, rawVid, parser.VideoAnalyzeOptions{
-			MaxFrames: 1, MaxDim: 512, ExtractAudio: true, MaxAudioDurationSec: cfg.Frame.MaxVideoDurationSec,
+			MaxFrames: 0, AudioOnly: true, ExtractAudio: true, MaxAudioDurationSec: cfg.Frame.MaxVideoDurationSec,
 		}); aerr == nil && analysis != nil && len(analysis.AudioBytes) > 0 {
 			if tr, terr := r.mgr.Hub.TranscribeWithTimeout(ctx, analysis.AudioFilename, analysis.AudioBytes, 20*time.Second); terr == nil && strings.TrimSpace(tr) != "" {
 				p.Transcript, p.ASRStatus = strings.TrimSpace(tr), "ok"
@@ -1800,10 +1848,12 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTur
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(4)
+	qrScanned := make([]bool, len(msg.Parts))
 	for i := range msg.Parts {
 		switch p := &msg.Parts[i]; p.Kind {
 		case model.PartImage:
 			if p.SHA256 == "" {
+				idx := i
 				g.Go(func() error {
 					raw := r.fetchInboundImage(gctx, p, int64(cfg.Frame.MaxImageMiB)<<20)
 					asset, blob, ok := r.storeImageAssetBlob(gctx, msg.SenderID, raw, retention)
@@ -1813,7 +1863,8 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTur
 					p.MediaID, p.SHA256, p.MimeType, p.Width, p.Height = asset.MediaID, asset.SHA256, asset.MimeType, asset.Width, asset.Height
 					p.FrameCount, p.DurationMs = blob.FrameCount, blob.DurationMs
 					changedFlag.Store(true)
-					if linksOn {
+					qrScanned[idx] = true
+					if linksOn && blob.FrameCount <= 1 {
 						r.decodeAndAnnotateQR(p, raw, cfg, recordQR)
 					}
 					if cfg.Sticker.AutoCollect && r.mgr.Policy != nil && !r.isMentionOnly() {
@@ -1822,7 +1873,18 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTur
 							IsGroup: r.ch.IsGroup(), FromBot: msg.FromBot, IsAdmin: cfg.IsAdmin(msg.SenderID),
 							IsNight: isNightHour(hour), Hour: hour, ImageKB: len(raw) / 1024, Rand: rand.Float64(),
 						}); err == nil && ok {
-							r.autoCollectSticker(gctx, cfg, raw, blob.Ext, asset.SHA256, asset.MimeType)
+							rawCopy := raw
+							ext, sha, mime := blob.Ext, asset.SHA256, asset.MimeType
+							select {
+							case r.mgr.autoCollSem <- struct{}{}:
+								r.mgr.wg.Go(func() {
+									defer func() { <-r.mgr.autoCollSem }()
+									acCtx, acCancel := context.WithTimeout(r.mgr.shutdownCtx, 15*time.Second)
+									defer acCancel()
+									r.autoCollectSticker(acCtx, cfg, rawCopy, ext, sha, mime)
+								})
+							default:
+							}
 						}
 					}
 					return nil
@@ -1873,15 +1935,25 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTur
 			if len(p.Nodes) == 0 && p.FileID != "" && r.mgr.Transport != nil {
 				g.Go(func() error {
 					if nodes, err := r.mgr.Transport.GetForward(gctx, p.FileID, 20); err == nil && len(nodes) > 0 {
+						fg, fgCtx := errgroup.WithContext(gctx)
+						fg.SetLimit(3)
 						for ni := range nodes {
-							if nodes[ni].Kind == model.PartImage && nodes[ni].URL != "" && nodes[ni].SHA256 == "" {
-								if fetched, _, ok := r.fetchLinkImagePartWithRaw(gctx, msg.SenderID, nodes[ni].URL, nil, cfg, retention); ok {
-									fetched.Text, nodes[ni] = nodes[ni].Text, fetched
-								}
-							} else if nodes[ni].Kind == model.PartVideo && nodes[ni].SHA256 == "" && cfg.Frame.IsVideoEnabled() {
-								r.perceiveVideoPart(gctx, msg.SenderID, &nodes[ni], cfg, retention, blockingTurn && cfg.Frame.IsVideoASREnabled())
+							idx := ni
+							if nodes[idx].Kind == model.PartImage && nodes[idx].URL != "" && nodes[idx].SHA256 == "" {
+								fg.Go(func() error {
+									if fetched, _, ok := r.fetchLinkImagePartWithRaw(fgCtx, msg.SenderID, nodes[idx].URL, nil, cfg, retention); ok {
+										fetched.Text, nodes[idx] = nodes[idx].Text, fetched
+									}
+									return nil
+								})
+							} else if nodes[idx].Kind == model.PartVideo && nodes[idx].SHA256 == "" && cfg.Frame.IsVideoEnabled() {
+								fg.Go(func() error {
+									r.perceiveVideoPart(fgCtx, msg.SenderID, &nodes[idx], cfg, retention, blockingTurn && cfg.Frame.IsVideoASREnabled())
+									return nil
+								})
 							}
 						}
+						_ = fg.Wait()
 						p.Nodes = nodes
 						changedFlag.Store(true)
 					}
@@ -1903,7 +1975,10 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTur
 
 	if blobs := r.blobs(); linksOn && len(linkResults) == 0 && len(qrURLs) == 0 && !hasLinkPart && blobs != nil {
 		for i := range msg.Parts {
-			if p := &msg.Parts[i]; p.Kind == model.PartImage && p.SHA256 != "" && p.MimeType != "" {
+			if qrScanned[i] {
+				continue
+			}
+			if p := &msg.Parts[i]; p.Kind == model.PartImage && p.SHA256 != "" && p.MimeType != "" && p.FrameCount <= 1 {
 				if raw, err := os.ReadFile(blobs.PathFor(p.SHA256, p.MimeType)); err == nil && len(raw) > 0 && r.decodeAndAnnotateQR(p, raw, cfg, recordQR) {
 					changedFlag.Store(true)
 					break
@@ -2411,6 +2486,10 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			}
 			return outcome
 		}
+		if r.epoch.Load() != startEpoch || r.isStale(trig, cfg) {
+			r.mgr.Logger.Info("turn dropped stale", "channel", r.ch, "trigger", trig.kind, "stage", "post_gate")
+			return outcome
+		}
 	}
 
 	var regexDomain AdvisoryDomain
@@ -2433,10 +2512,14 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	// Run bounded pre-turn recall concurrently with decision routing + segment setup so
 	// its latency (15..400ms) is hidden behind the routing call instead of serialized.
 	var recallCh chan memory.QuickRecallMeta
+	var cancelRecall context.CancelFunc
 	if r.mgr.Memory != nil && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread") && (routeCh != nil || regexDomain != AdvisoryDomainNone || regexRecall) {
 		if qText := buildQuickRecallQuery(trig, batch); qText != "" {
+			var recallCtx context.Context
+			recallCtx, cancelRecall = context.WithCancel(ctx)
+			defer cancelRecall()
 			recallCh = make(chan memory.QuickRecallMeta, 1)
-			go func() { recallCh <- r.mgr.Memory.QuickRecallWithMeta(ctx, r.ch, qText, 3) }()
+			go func() { recallCh <- r.mgr.Memory.QuickRecallWithMeta(recallCtx, r.ch, qText, 3) }()
 		}
 	}
 
@@ -2474,30 +2557,32 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			seenInSegment[id] = true
 		}
 	} else {
+		var unseen []memory.MemberDeltaInput
 		for _, m := range batch {
 			if !m.FromBot && isHumanID(m.SenderID) && m.SenderRole != "ignored_bot" && !seenInSegment[m.SenderID] {
 				seenInSegment[m.SenderID] = true
-				if r.mgr.Memory != nil {
-					if delta := r.mgr.Memory.MemberCardDelta(ctx, r.ch, m.SenderID, m.SenderName); delta != "" {
-						newMemberDelta = append(newMemberDelta, delta)
-					}
-				}
+				unseen = append(unseen, memory.MemberDeltaInput{MemberID: m.SenderID, DisplayName: m.SenderName})
 			}
 		}
 		// Also inject profiles for mentioned or replied-to humans (up to 2) not yet seen in this segment.
+		var missingTargetIDs []string
 		for _, tid := range referencedTargets {
 			if !seenInSegment[tid] {
 				seenInSegment[tid] = true
-				if r.mgr.Memory != nil {
-					var tName string
-					if r.mgr.Store != nil {
-						tName, _ = r.mgr.Store.GetMemberName(ctx, r.ch, tid)
-					}
-					if delta := r.mgr.Memory.MemberCardDelta(ctx, r.ch, tid, tName); delta != "" {
-						newMemberDelta = append(newMemberDelta, delta)
-					}
-				}
+				missingTargetIDs = append(missingTargetIDs, tid)
 			}
+		}
+		if len(missingTargetIDs) > 0 {
+			var nameMap map[string]string
+			if r.mgr.Store != nil {
+				nameMap, _ = r.mgr.Store.GetMemberNamesByIDs(ctx, r.ch, missingTargetIDs)
+			}
+			for _, tid := range missingTargetIDs {
+				unseen = append(unseen, memory.MemberDeltaInput{MemberID: tid, DisplayName: nameMap[tid]})
+			}
+		}
+		if len(unseen) > 0 && r.mgr.Memory != nil {
+			newMemberDelta = r.mgr.Memory.MemberCardDeltas(ctx, r.ch, unseen)
 		}
 	}
 	outcome.seenMembers = slices.Collect(maps.Keys(seenInSegment))
@@ -2531,6 +2616,9 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 
 	// Commit compact pre-turn memory recall directly into the user FrozenFrame (capped) so
 	// Turn N and Turn N+1 remain 100% byte-identical and never bust the cross-turn KV prefix cache.
+	if !needQuickRecall && cancelRecall != nil {
+		cancelRecall()
+	}
 	if needQuickRecall && recallCh != nil {
 		var qr memory.QuickRecallMeta
 		select {
@@ -2577,6 +2665,34 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		if r.mgr.Hub != nil && r.mgr.Hub.HasPrimaryFallback() {
 			// Cap casual-chat primary latency so upstream tail stalls fail over promptly to primary_fallback.
 			turnIn.PrimaryTimeout = 35 * time.Second
+		}
+	}
+	var earlySentItem *model.SentItem
+	if !advisoryMode && isExplicitTriggerKind(trig.kind) && !trig.soloMonologue && r.mgr.Transport != nil && cfg.Policy.MaxReplyBubbles != 1 {
+		turnIn.OnEarlyBubble = func(cand string) bool {
+			if r.epoch.Load() != startEpoch || r.isStale(trig, cfg) {
+				return false
+			}
+			if r.ch.IsGroup() && cfg.Policy.MaxMsgsPerMin > 0 && r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin) < 3 {
+				return false
+			}
+			sanitized := SanitizeReplyMarkdown(cand)
+			sanitized = stripRepeatedTailEmoji(sanitized, recentTailEmojis)
+			if sanitized != cand || sanitized == "" {
+				return false
+			}
+			replyTo, mentionUser := SmartReplyDecoration(trig, int(r.msgCount.Load()-trig.enqMsgCnt), cfg.Policy)
+			if !r.ensureSlot(ctx, cfg) || r.epoch.Load() != startEpoch {
+				return false
+			}
+			pid, serr := r.sendText(ctx, cfg, 0, sanitized, transport.SendOptions{ReplyToMsgID: replyTo, MentionUserID: mentionUser})
+			if serr != nil {
+				return false
+			}
+			botName := r.botDisplayName(cfg)
+			r.recordBotMessage(ctx, pid, botName, model.Part{Kind: model.PartText, Text: sanitized})
+			earlySentItem = &model.SentItem{Kind: "text", PlatformMsgID: pid, Text: sanitized, SentAt: time.Now().UnixMilli()}
+			return true
 		}
 	}
 	out, err := r.mgr.Runner.Run(ctx, turnIn)
@@ -2673,7 +2789,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	if !r.turnPhase.CompareAndSwap(turnPhaseGenerating, turnPhaseDelivering) || ctx.Err() != nil {
 		return outcome
 	}
-	if r.deliverPlan(ctx, seg, plan, out.NewFrames, out.TrimUpToIndex, out.ContentFilterRecovered, out.Stats, trig, cfg) {
+	if r.deliverPlanWithEarly(ctx, seg, plan, out.NewFrames, out.TrimUpToIndex, out.ContentFilterRecovered, out.Stats, trig, cfg, earlySentItem) {
 		outcome.committed, outcome.uncommittedBatch, outcome.botPhrases = true, nil, plan.Bubbles
 		if plan.ReactEmoji != "" && trig.msg.PlatformMsgID != "" {
 			outcome.proactiveReactEmoji, outcome.proactiveReactTarget = plan.ReactEmoji, trig.msg.SenderName
@@ -2686,7 +2802,12 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 }
 
 func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan model.TurnPlan, newFrames []frame.StoredFramePayload, trimUpToIdx int, contentFilterRecovered bool, stats agent.TurnStats, trig triggerState, cfg *config.Config) bool {
-	delID, _ := r.mgr.Store.CreateDelivery(ctx, plan)
+	return r.deliverPlanWithEarly(ctx, seg, plan, newFrames, trimUpToIdx, contentFilterRecovered, stats, trig, cfg, nil)
+}
+
+func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecord, plan model.TurnPlan, newFrames []frame.StoredFramePayload, trimUpToIdx int, contentFilterRecovered bool, stats agent.TurnStats, trig triggerState, cfg *config.Config, earlySent *model.SentItem) bool {
+	initStatus := pick(r.mgr.Transport != nil, model.DeliverySending, model.DeliveryPlanned)
+	delID, _ := r.mgr.Store.CreateDeliveryWithStatus(ctx, plan, initStatus)
 	var sent []model.SentItem
 	var deliveryErr error
 	status, stickerDispatched := model.DeliverySent, false
@@ -2703,12 +2824,14 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 			status = pick(r.epoch.Load() != plan.Epoch, model.DeliveryAbortedEpoch, model.DeliveryPartial)
 			return false
 		}
-		_ = r.ensureSlot(ctx, cfg)
+		if !r.ensureSlot(ctx, cfg) || r.epoch.Load() != plan.Epoch {
+			status = pick(r.epoch.Load() != plan.Epoch, model.DeliveryAbortedEpoch, pick(len(sent) > 0, model.DeliveryPartial, model.DeliveryFailed))
+			return false
+		}
 		return true
 	}
 
 	if r.mgr.Transport != nil {
-		_ = r.mgr.Store.UpdateDelivery(ctx, delID, model.DeliverySending, nil)
 		botName, selfID, maxPerMin := r.botDisplayName(cfg), r.mgr.Transport.SelfID(), cfg.Policy.MaxMsgsPerMin
 		firstOpts := transport.SendOptions{ReplyToMsgID: plan.ReplyToMsgID, MentionUserID: plan.MentionUserID}
 		recordSent := func(kind, pid, text, mediaID string, part model.Part) {
@@ -2716,10 +2839,39 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 			r.recordBotMessage(ctx, pid, botName, part)
 		}
 
+		// Overlap sticker embedding/rerank/file-read with bubble delivery for non-sticker-only turns.
+		stickerOnly := len(plan.Bubbles) == 0 && len(plan.DirectMedia) == 0 && len(plan.ForwardNodes) < 2 && plan.StealMediaID == ""
+		var bubblesDoneCh chan struct{}
+		var bubblesOK atomic.Bool
+		if !stickerOnly && plan.StickerIntent != "" && r.mgr.Stickers != nil &&
+			(!r.ch.IsGroup() || r.outboundRemaining(time.Now(), maxPerMin) >= 2) {
+			bubblesDoneCh = make(chan struct{})
+			defer close(bubblesDoneCh)
+			ctxQ := trig.msg.PlainText() + " -> " + plan.RawText
+			stickerDispatched = true
+			r.dispatchStickerAsync(plan.Epoch, plan.StickerIntent, ctxQ, cfg, func(sctx context.Context) (bool, error) {
+				select {
+				case <-bubblesDoneCh:
+				case <-sctx.Done():
+					return false, sctx.Err()
+				}
+				if !bubblesOK.Load() {
+					return false, context.Canceled
+				}
+				if strings.TrimSpace(plan.RawText) != "" && !sleepOrCtx(sctx, secDur(0.35+rand.Float64()*0.65)) {
+					return false, sctx.Err()
+				}
+				if r.epoch.Load() != plan.Epoch {
+					return false, context.Canceled
+				}
+				return !r.ch.IsGroup() || maxPerMin <= 0 || r.outboundRemaining(time.Now(), maxPerMin) > 0, nil
+			})
+		}
+
 		if r.ch.IsGroup() && maxPerMin > 0 {
 			rem, needed := r.outboundRemaining(time.Now(), maxPerMin), len(plan.Bubbles)+len(plan.DirectMedia)
 			tight := pick(isExplicitTriggerKind(trig.kind), rem < needed, rem <= needed)
-			if len(plan.Bubbles) > 1 && tight {
+			if len(plan.Bubbles) > 1 && tight && earlySent == nil {
 				plan.Bubbles = []string{strings.Join(plan.Bubbles, "\n")}
 				r.mgr.Logger.Info("collapsed bubbles for rate-limit headroom", "channel", r.ch, "remaining", rem, "needed", needed)
 			}
@@ -2730,7 +2882,7 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 
 		// 1. Merged-forward guide card or plain text bubbles.
 		forwardDelivered := false
-		if len(plan.ForwardNodes) >= 2 && r.epoch.Load() == plan.Epoch {
+		if len(plan.ForwardNodes) >= 2 && earlySent == nil && r.epoch.Load() == plan.Epoch {
 			_ = r.ensureSlot(ctx, cfg)
 			fnodes := make([]transport.ForwardNode, len(plan.ForwardNodes))
 			for i, txt := range plan.ForwardNodes {
@@ -2757,7 +2909,15 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 			}
 		}
 		if !forwardDelivered {
-			for i, b := range plan.Bubbles {
+			startIdx := 0
+			if earlySent != nil {
+				sent = append(sent, *earlySent)
+				if len(plan.Bubbles) > 0 && strings.TrimSpace(plan.Bubbles[0]) == earlySent.Text {
+					startIdx = 1
+				}
+			}
+			for i := startIdx; i < len(plan.Bubbles); i++ {
+				b := plan.Bubbles[i]
 				if !waitReady(pick(i > 0, bubbleDelay(b, cfg.Policy.BubbleTypingDelayMax), 0)) {
 					break
 				}
@@ -2807,55 +2967,43 @@ func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan m
 			}
 		}
 
-		// 3. Reaction sticker: sync on sticker-only turns, zero-latency post-ACK async otherwise.
-		stickerOnly := len(plan.Bubbles) == 0 && len(plan.DirectMedia) == 0 && len(plan.ForwardNodes) < 2 && plan.StealMediaID == ""
-		if status == model.DeliverySent && plan.StickerIntent != "" && r.mgr.Stickers != nil &&
-			(!r.ch.IsGroup() || stickerOnly || r.outboundRemaining(time.Now(), maxPerMin) >= 2) {
+		// 3. Reaction sticker: sync on sticker-only turns; non-sticker-only already prefetched above.
+		if status == model.DeliverySent && bubblesDoneCh != nil {
+			bubblesOK.Store(true)
+		}
+		if status == model.DeliverySent && stickerOnly && plan.StickerIntent != "" && r.mgr.Stickers != nil {
 			ctxQ := trig.msg.PlainText() + " -> " + plan.RawText
-			if stickerOnly {
-				sCtx, sCancel := context.WithTimeout(ctx, 6*time.Second)
-				hit, serr := r.mgr.Stickers.PickOne(sCtx, sticker.SearchOptions{ChannelID: r.ch, Query: plan.StickerIntent, ContextQuery: ctxQ})
-				sCancel()
-				sendStickerTextFallback := func(warnMsg string, cause error) {
-					fbText := pick(util.ContainsAny(plan.StickerIntent, "疑惑", "问号", "歪头", "懵"), "？", "👀")
-					if pid, err := r.sendText(ctx, cfg, 0, fbText, firstOpts); err != nil {
-						fail(err)
-					} else {
-						r.mgr.Logger.Warn(warnMsg, "channel", r.ch, "intent", plan.StickerIntent, "fallback", fbText, "err", cause)
-						recordSent("text", pid, fbText, "", model.Part{Kind: model.PartText, Text: fbText})
-					}
+			sCtx, sCancel := context.WithTimeout(ctx, 6*time.Second)
+			hit, serr := r.mgr.Stickers.PickOne(sCtx, sticker.SearchOptions{ChannelID: r.ch, Query: plan.StickerIntent, ContextQuery: ctxQ})
+			sCancel()
+			sendStickerTextFallback := func(warnMsg string, cause error) {
+				fbText := pick(util.ContainsAny(plan.StickerIntent, "疑惑", "问号", "歪头", "懵"), "？", "👀")
+				if pid, err := r.sendText(ctx, cfg, 0, fbText, firstOpts); err != nil {
+					fail(err)
+				} else {
+					r.mgr.Logger.Warn(warnMsg, "channel", r.ch, "intent", plan.StickerIntent, "fallback", fbText, "err", cause)
+					recordSent("text", pid, fbText, "", model.Part{Kind: model.PartText, Text: fbText})
 				}
-				if serr != nil || hit == nil {
-					if isExplicitTriggerKind(trig.kind) && waitReady(0) {
-						sendStickerTextFallback("sticker-only turn missed match, fell back to text", serr)
-					} else {
-						deliveryErr, status = cmp.Or(serr, errors.New("sticker: no matching sticker found")), model.DeliveryFailed
-					}
-				} else if waitReady(0) {
-					if raw, err := r.mgr.Stickers.ReadStickerFile(hit.Sticker); err != nil {
-						fail(err)
-					} else if pid, err := r.sendStickerImage(ctx, cfg, hit.Sticker, raw, plan.StickerIntent, botName, 25*time.Second); err != nil {
-						if isExplicitTriggerKind(trig.kind) && !errors.Is(err, transport.ErrRiskMuted) && ctx.Err() == nil && r.epoch.Load() == plan.Epoch {
-							sendStickerTextFallback("sticker-only image send failed, fell back to text", err)
-						} else {
-							fail(err)
-						}
-					} else {
-						_ = r.mgr.Store.RecordStickerUse(ctx, r.ch, hit.Sticker.StickerID)
-						addSent("sticker", pid, "[sticker:"+hit.Sticker.StickerID+"]", "")
-					}
+			}
+			if serr != nil || hit == nil {
+				if isExplicitTriggerKind(trig.kind) && waitReady(0) {
+					sendStickerTextFallback("sticker-only turn missed match, fell back to text", serr)
+				} else {
+					deliveryErr, status = cmp.Or(serr, errors.New("sticker: no matching sticker found")), model.DeliveryFailed
 				}
-			} else {
-				stickerDispatched = true
-				r.dispatchStickerAsync(plan.Epoch, plan.StickerIntent, ctxQ, cfg, func(sctx context.Context) (bool, error) {
-					if strings.TrimSpace(plan.RawText) != "" && !sleepOrCtx(sctx, secDur(0.35+rand.Float64()*0.65)) {
-						return false, sctx.Err()
+			} else if waitReady(0) {
+				if raw, err := r.mgr.Stickers.ReadStickerFile(hit.Sticker); err != nil {
+					fail(err)
+				} else if pid, err := r.sendStickerImage(ctx, cfg, hit.Sticker, raw, plan.StickerIntent, botName, 25*time.Second); err != nil {
+					if isExplicitTriggerKind(trig.kind) && !errors.Is(err, transport.ErrRiskMuted) && ctx.Err() == nil && r.epoch.Load() == plan.Epoch {
+						sendStickerTextFallback("sticker-only image send failed, fell back to text", err)
+					} else {
+						fail(err)
 					}
-					if r.epoch.Load() != plan.Epoch {
-						return false, context.Canceled
-					}
-					return !r.ch.IsGroup() || maxPerMin <= 0 || r.outboundRemaining(time.Now(), maxPerMin) > 0, nil
-				})
+				} else {
+					_ = r.mgr.Store.RecordStickerUse(ctx, r.ch, hit.Sticker.StickerID)
+					addSent("sticker", pid, "[sticker:"+hit.Sticker.StickerID+"]", "")
+				}
 			}
 		}
 
@@ -3251,13 +3399,20 @@ func (r *Room) lookupMemberName(ctx context.Context, memberID string) string {
 	if memberID == "" {
 		return ""
 	}
-	if item, ok := r.memberCache[memberID]; ok && item.displayName != "" {
-		return item.displayName
+	now := time.Now()
+	if item, ok := r.memberCache[memberID]; ok {
+		if item.displayName != "" {
+			return item.displayName
+		}
+		if now.Sub(item.updatedAt) < 5*time.Minute {
+			return ""
+		}
 	}
 	if name, err := r.mgr.Store.GetMemberName(ctx, r.ch, memberID); err == nil && name != "" {
-		r.memberCache[memberID] = memberCacheItem{displayName: name}
+		r.memberCache[memberID] = memberCacheItem{displayName: name, updatedAt: now}
 		return name
 	}
+	r.memberCache[memberID] = memberCacheItem{updatedAt: now}
 	return ""
 }
 

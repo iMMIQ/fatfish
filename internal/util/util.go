@@ -5,22 +5,35 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // ClipRunes truncates s to at most maxRunes runes, appending "..." when truncated.
 func ClipRunes(s string, maxRunes int) string {
 	s = strings.TrimSpace(s)
-	if maxRunes <= 0 {
+	if maxRunes <= 0 || s == "" {
 		return ""
 	}
-	r := []rune(s)
-	if len(r) <= maxRunes {
+	if len(s) <= maxRunes {
 		return s
 	}
-	if maxRunes <= 3 {
-		return string(r[:maxRunes])
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
 	}
-	return string(r[:maxRunes-3]) + "..."
+	keep := maxRunes
+	appendDots := maxRunes > 3
+	if appendDots {
+		keep = maxRunes - 3
+	}
+	byteIdx := 0
+	for n := 0; n < keep && byteIdx < len(s); n++ {
+		_, sz := utf8.DecodeRuneInString(s[byteIdx:])
+		byteIdx += sz
+	}
+	if appendDots {
+		return s[:byteIdx] + "..."
+	}
+	return s[:byteIdx]
 }
 
 // ClipSingleLine collapses whitespace into single spaces and truncates to maxRunes runes.

@@ -30,6 +30,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/transport"
 	"github.com/iMMIQ/fatfish/internal/transport/onebot"
 	"github.com/iMMIQ/fatfish/internal/travel"
+	"github.com/iMMIQ/fatfish/internal/util"
 )
 
 // App wires all fatfish subsystems together and manages lifecycle, hot-reload, and graceful drain.
@@ -121,13 +122,12 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	a.Store.Blobs().SetAnimatedMaxFrames(cfg.Frame.AnimatedMaxFrames)
 	a.Store.Blobs().SetAnimatedFallback(linkParser.AnalyzeAnimatedBytes)
 	webSearchTool := tool.NewWebSearchTool(cfg.Tools.SSRFAllowHosts)
-	readSourceTool := tool.NewReadSourceTool(a.Hub, cfg.Tools.SSRFAllowHosts)
-	readSourceTool.SetParser(linkParser)
+	readSourceTool := tool.NewReadSourceToolWithParser(a.Hub, cfg.Tools.SSRFAllowHosts, linkParser)
 	inspectVideoTool := tool.NewInspectVideoTool(a.Store, a.Hub, linkParser, cfg.Frame.MaxInboundVideoMiB, cfg.Frame.VideoNativeURL)
 	quoteTool := tool.NewQuoteTool(cfg.Tools.SSRFAllowHosts, a.Compute.Renderer())
 	a.Sched.SetPriceFetcher(quoteTool)
 	weatherTool := tool.NewWeatherTool(cfg.Tools.SSRFAllowHosts)
-	httpConfigUpdaters := []interface{ UpdateHTTPConfig([]string, string) }{webSearchTool, readSourceTool, quoteTool, weatherTool}
+	httpConfigUpdaters := []interface{ UpdateHTTPConfig([]string, string) }{webSearchTool, readSourceTool, quoteTool, weatherTool, a.Travel}
 	if cfg.Tools.OverseasProxyURL != "" {
 		for _, u := range httpConfigUpdaters {
 			u.UpdateHTTPConfig(cfg.Tools.SSRFAllowHosts, cfg.Tools.OverseasProxyURL)
@@ -265,11 +265,17 @@ func (a *App) Serve(ctx context.Context) error {
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if n, err := a.Memory.LoadIndex(ctx); err == nil {
-		a.Logger.Info("loaded episode vectors", "count", n)
+	var epCount, stkCount int
+	var epErr, stkErr error
+	util.RunParallel(
+		func() { epCount, epErr = a.Memory.LoadIndex(ctx) },
+		func() { stkCount, stkErr = a.Stickers.LoadIndex(ctx) },
+	)
+	if epErr == nil {
+		a.Logger.Info("loaded episode vectors", "count", epCount)
 	}
-	if n, err := a.Stickers.LoadIndex(ctx); err == nil {
-		a.Logger.Info("loaded sticker vectors", "count", n)
+	if stkErr == nil {
+		a.Logger.Info("loaded sticker vectors", "count", stkCount)
 	}
 	if err := a.Config.Watch(ctx, func(err error) { a.Logger.Warn("config hot-reload rejected", "err", err) }); err != nil {
 		a.Logger.Warn("config fsnotify watch disabled", "err", err)
@@ -376,6 +382,9 @@ func (a *App) Check(ctx context.Context) error {
 }
 
 func (a *App) closeErr() error {
+	if a.Travel != nil {
+		a.Travel.Close()
+	}
 	if a.MCP != nil {
 		a.MCP.Close()
 	}
@@ -417,7 +426,7 @@ func (k kbGuideAdapter) LookupCityGuides(ctx context.Context, city model.TravelC
 	}
 	for _, q := range queries {
 		chunks, err := k.svc.Search(ctx, kb.SearchOptions{
-			Query: q[1], Entity: city.NameZH, Category: q[0], Limit: 1,
+			Query: q[1], Entity: city.NameZH, Category: q[0], Limit: 1, SkipRerank: true,
 		})
 		if err == nil && len(chunks) > 0 {
 			addChunk(chunks[0])
@@ -430,7 +439,7 @@ func (k kbGuideAdapter) LookupCityGuides(ctx context.Context, city model.TravelC
 			city.NameZH + " 街区 美食 咖啡 交通",
 			city.Name + " " + city.CountryZH,
 		} {
-			if chunks, err := k.svc.Search(ctx, kb.SearchOptions{Query: q, Limit: 2}); err == nil {
+			if chunks, err := k.svc.Search(ctx, kb.SearchOptions{Query: q, Limit: 2, SkipRerank: true}); err == nil {
 				for _, c := range chunks {
 					if strings.Contains(c.Content, city.NameZH) || strings.Contains(c.Breadcrumb, city.NameZH) ||
 						(city.Name != "" && strings.Contains(strings.ToLower(c.Content), strings.ToLower(city.Name))) {

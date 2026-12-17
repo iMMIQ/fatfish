@@ -34,6 +34,7 @@ type Chunk struct {
 type SearchOptions struct {
 	Query, Entity, Category string
 	Limit                   int
+	SkipRerank              bool
 }
 
 // Service provides zero-RAM read-only FTS5 retrieval + optional local Rerank against kb.db,
@@ -106,7 +107,7 @@ func (s *Service) ensureDB() (*sql.DB, error) {
 		return s.db, nil
 	}
 	_ = s.closeLocked()
-	u := &url.URL{Scheme: "file", Path: s.path, RawQuery: "mode=ro&_busy_timeout=2000"}
+	u := &url.URL{Scheme: "file", Path: s.path, RawQuery: "mode=ro&immutable=1&_pragma=temp_store(MEMORY)&_pragma=cache_size(-4000)&_pragma=mmap_size(33554432)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, fmt.Errorf("kb: open sqlite: %w", err)
@@ -159,8 +160,14 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 		return nil, fmt.Errorf("kb: query or entity is required")
 	}
 
-	qExpr, eExpr := store.BuildFTSQuery(query, false), store.BuildFTSQuery(entity, false)
-	combExpr := store.BuildFTSQuery(strings.TrimSpace(entity+" "+query), false)
+	buildQ := func(raw string) string {
+		if qf, _ := store.BuildFTSQueryFiltered(raw, false); qf != "" {
+			return qf
+		}
+		return store.BuildFTSQuery(raw, false)
+	}
+	qExpr, eExpr := buildQ(query), buildQ(entity)
+	combExpr := buildQ(strings.TrimSpace(entity + " " + query))
 	var entOnly, entAndQ string
 	if eExpr != "" {
 		entOnly = fmt.Sprintf("entity_tokens : (%s)", eExpr)
@@ -188,7 +195,7 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 	}
 	// Progressive fallback: strict entity+query -> entity-only -> relax category -> global FTS.
 	addStage(1, entAndQ, category)
-	addStage(limit*2, entOnly, category)
+	addStage(limit, entOnly, category)
 	if category != "" {
 		addStage(limit, cmp.Or(entAndQ, entOnly), "")
 	}
@@ -201,16 +208,22 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 	}
 	cands = cands[:min(len(cands), candLimit)]
 
-	if rerankQ := strings.TrimSpace(entity + " " + query); s.hub != nil && len(cands) > 1 && rerankQ != "" {
-		docs := make([]string, len(cands))
-		for i, c := range cands {
+	if rerankQ := strings.TrimSpace(entity + " " + query); !opts.SkipRerank && s.hub != nil && len(cands) > 1 && rerankQ != "" {
+		rrN := min(len(cands), 16)
+		docs := make([]string, rrN)
+		for i := range rrN {
+			c := cands[i]
 			docs[i] = fmt.Sprintf("[%s | %s]\n%s", c.BookTitle, c.Breadcrumb, util.ClipRunes(c.Content, 600))
 		}
-		if rres, rerr := s.hub.Rerank(ctx, rerankQ, docs); rerr == nil && len(rres) > 0 {
-			cands = vec.RerankItems(cands, rres, func(r infer.RerankResult) (int, float64) { return r.Index, r.Score }, func(c *Chunk, sc float64) float64 {
+		rrCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		rres, rerr := s.hub.Rerank(rrCtx, rerankQ, docs)
+		cancel()
+		if rerr == nil && len(rres) > 0 {
+			reranked := vec.RerankItems(cands[:rrN], rres, func(r infer.RerankResult) (int, float64) { return r.Index, r.Score }, func(c *Chunk, sc float64) float64 {
 				c.Score = sc + float64(c.Priority)/100.0*0.06
 				return c.Score
 			})
+			cands = append(reranked, cands[rrN:]...)
 		}
 	}
 
@@ -227,15 +240,19 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 }
 
 func queryFTS(ctx context.Context, db *sql.DB, matchExpr, category string, limit int) ([]Chunk, error) {
-	q := `SELECT c.id, c.source, c.book_id, c.book_title, c.entity, c.breadcrumb, c.category, c.pub_year, c.priority, c.content,
-		bm25(kb_chunks_fts, 1.0, 2.5) AS score
+	sub := `SELECT c.id, bm25(kb_chunks_fts, 1.0, 2.5) AS score, c.priority
 		FROM kb_chunks_fts f JOIN kb_chunks c ON c.id = f.rowid WHERE kb_chunks_fts MATCH ?`
 	args := []any{matchExpr}
 	if category != "" {
-		q += ` AND c.category = ?`
+		sub += ` AND c.category = ?`
 		args = append(args, category)
 	}
-	rows, err := db.QueryContext(ctx, q+` ORDER BY score - (c.priority * 0.05) ASC LIMIT ?`, append(args, limit)...)
+	// Defer fetching multi-KB c.content until after top-K ranking completes.
+	q := `SELECT c.id, c.source, c.book_id, c.book_title, c.entity, c.breadcrumb, c.category, c.pub_year, c.priority, c.content, top.score
+		FROM (` + sub + ` ORDER BY score - (c.priority * 0.05) ASC LIMIT ?) top
+		JOIN kb_chunks c ON c.id = top.id
+		ORDER BY top.score - (top.priority * 0.05) ASC`
+	rows, err := db.QueryContext(ctx, q, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

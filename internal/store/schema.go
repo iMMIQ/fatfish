@@ -43,7 +43,9 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chan_ts ON messages(channel_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_chan_sender ON messages(channel_id, sender_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_chan_sender_bot ON messages(channel_id, sender_id, from_bot, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_platform_id ON messages(channel_id, platform_msg_id);
+CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(created_at, id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     tokens,
@@ -98,16 +100,18 @@ CREATE TABLE IF NOT EXISTS frames (
 );
 
 CREATE TABLE IF NOT EXISTS deliveries (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    channel_id   TEXT NOT NULL,
-    epoch        INTEGER NOT NULL,
-    segment_id   INTEGER NOT NULL,
-    status       TEXT NOT NULL,
-    plan_json    TEXT NOT NULL,
-    sent_json    TEXT NOT NULL DEFAULT '[]',
-    created_at   INTEGER NOT NULL
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id      TEXT NOT NULL,
+    epoch           INTEGER NOT NULL,
+    segment_id      INTEGER NOT NULL,
+    status          TEXT NOT NULL,
+    trigger_user_id TEXT NOT NULL DEFAULT '',
+    plan_json       TEXT NOT NULL,
+    sent_json       TEXT NOT NULL DEFAULT '[]',
+    created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_deliveries_ts ON deliveries(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_deliveries_chan_status_ts_user ON deliveries(channel_id, status, created_at DESC, trigger_user_id);
 
 CREATE TABLE IF NOT EXISTS kv_metrics (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -141,9 +145,10 @@ CREATE TABLE IF NOT EXISTS episodes (
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_chan_ts ON episodes(channel_id, end_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_episodes_chan_seq ON episodes(channel_id, end_seq DESC, start_seq);
+CREATE INDEX IF NOT EXISTS idx_episodes_embed_len ON episodes(COALESCE(length(embed_f16), 0), id DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
-    tokens, channel_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'
+    tokens, ch_key, channel_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'
 );
 
 CREATE TABLE IF NOT EXISTS profiles (
@@ -169,7 +174,7 @@ CREATE TABLE IF NOT EXISTS profiles (
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS profiles_fts USING fts5(
-    tokens, channel_id UNINDEXED, member_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'
+    tokens, ch_key, channel_id UNINDEXED, member_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'
 );
 
 CREATE TABLE IF NOT EXISTS lore (
@@ -183,7 +188,7 @@ CREATE TABLE IF NOT EXISTS lore (
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS lore_fts USING fts5(
-    tokens, channel_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'
+    tokens, ch_key, channel_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'
 );
 
 CREATE TABLE IF NOT EXISTS notes (
@@ -264,6 +269,7 @@ CREATE TABLE IF NOT EXISTS daily_digests (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (channel_id, day_key)
 );
+CREATE INDEX IF NOT EXISTS idx_daily_digests_embed_len ON daily_digests(COALESCE(length(embed_f16), 0), created_at DESC);
 
 CREATE TABLE IF NOT EXISTS mcp_tool_cache (
     server_name TEXT PRIMARY KEY,
@@ -387,4 +393,5 @@ CREATE TABLE IF NOT EXISTS travel_suggestions (
 );
 CREATE INDEX IF NOT EXISTS idx_travel_suggestions_status ON travel_suggestions(status, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_travel_suggestions_chan_city ON travel_suggestions(channel_id, city_id, status);
+CREATE INDEX IF NOT EXISTS idx_travel_suggestions_errands ON travel_suggestions(city_id, kind, status, created_at);
 `

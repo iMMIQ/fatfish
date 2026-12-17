@@ -25,6 +25,7 @@ const (
 var (
 	fcMu          sync.Mutex
 	fcFiles       = map[string]string{}
+	fcEnvCache    = map[string][]string{}
 	renderSem     = make(chan struct{}, 2)
 	detectBackend = sync.OnceValues(func() (string, string) {
 		for _, c := range [][2]string{{"rsvg", "rsvg-convert"}, {"resvg", "resvg"}, {"magick", "convert"}} {
@@ -34,12 +35,21 @@ var (
 		}
 		return "", ""
 	})
+	detectDOT = sync.OnceValues(func() (string, error) {
+		return exec.LookPath("dot")
+	})
 )
 
 func fontConfigEnv(fontPath string) ([]string, error) {
 	if strings.TrimSpace(fontPath) == "" {
 		return nil, nil
 	}
+	fcMu.Lock()
+	if env, ok := fcEnvCache[fontPath]; ok {
+		fcMu.Unlock()
+		return env, nil
+	}
+	fcMu.Unlock()
 	abs, err := filepath.Abs(fontPath)
 	if err == nil {
 		_, err = os.Stat(abs)
@@ -49,6 +59,10 @@ func fontConfigEnv(fontPath string) ([]string, error) {
 	}
 	dir := filepath.Dir(abs)
 	fcMu.Lock()
+	defer fcMu.Unlock()
+	if env, ok := fcEnvCache[fontPath]; ok {
+		return env, nil
+	}
 	fc := fcFiles[dir]
 	if fc == "" {
 		if f, e := os.CreateTemp("", "fatfish-fonts-*.conf"); e == nil {
@@ -58,11 +72,12 @@ func fontConfigEnv(fontPath string) ([]string, error) {
 			fc, fcFiles[dir] = f.Name(), f.Name()
 		}
 	}
-	fcMu.Unlock()
 	if fc == "" {
 		return nil, nil
 	}
-	return append(os.Environ(), "FONTCONFIG_FILE="+fc), nil
+	env := append(os.Environ(), "FONTCONFIG_FILE="+fc)
+	fcEnvCache[fontPath] = env
+	return env, nil
 }
 
 func runCmd(ctx context.Context, label, fontPath, stdin, bin string, args ...string) ([]byte, error) {
@@ -89,7 +104,11 @@ func runCmd(ctx context.Context, label, fontPath, stdin, bin string, args ...str
 }
 
 func runDOT(ctx context.Context, dotSrc, fontPath string) ([]byte, error) {
-	return runCmd(ctx, "dot", fontPath, dotSrc, "dot", "-Tsvg")
+	bin, err := detectDOT()
+	if err != nil {
+		return nil, fmt.Errorf("svgrender(dot): %w", err)
+	}
+	return runCmd(ctx, "dot", fontPath, dotSrc, bin, "-Tsvg")
 }
 
 // RenderSVG rasterizes an SVG document to PNG bytes using rsvg-convert, resvg, or ImageMagick convert.
@@ -191,9 +210,18 @@ func New(w, h int, bg string) *Builder {
 }
 
 func (s *Builder) Raw(fragment string) { s.b.WriteString(fragment) }
-func (s *Builder) String() string      { return s.b.String() + "</svg>" }
+func (s *Builder) String() string {
+	var out strings.Builder
+	out.Grow(s.b.Len() + 6)
+	out.WriteString(s.b.String())
+	out.WriteString("</svg>")
+	return out.String()
+}
 func (s *Builder) PNG(ctx context.Context, fp string) ([]byte, error) {
-	return RenderSVG(ctx, s.String(), fp)
+	// Avoid duplicating a multi-MiB builder buffer when closing the SVG tag.
+	s.b.WriteString("</svg>")
+	svg := s.b.String()
+	return RenderSVG(ctx, svg, fp)
 }
 
 func optAttr(k, v string) string {
@@ -242,8 +270,12 @@ func (s *Builder) Image(x, y, w, h float64, mime string, raw []byte, rx float64)
 		fmt.Fprintf(&s.b, `<defs><clipPath id="cp%d"><rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="%.1f"/></clipPath></defs>`, s.clipID, x, y, w, h, rx)
 		clip = fmt.Sprintf(` clip-path="url(#cp%d)"`, s.clipID)
 	}
-	fmt.Fprintf(&s.b, `<image x="%.1f" y="%.1f" width="%.1f" height="%.1f" preserveAspectRatio="xMidYMid slice"%s href="data:%s;base64,%s"/>`,
-		x, y, w, h, clip, cmp.Or(mime, "image/png"), base64.StdEncoding.EncodeToString(raw))
+	fmt.Fprintf(&s.b, `<image x="%.1f" y="%.1f" width="%.1f" height="%.1f" preserveAspectRatio="xMidYMid slice"%s href="data:%s;base64,`,
+		x, y, w, h, clip, cmp.Or(mime, "image/png"))
+	enc := base64.NewEncoder(base64.StdEncoding, &s.b)
+	_, _ = enc.Write(raw)
+	_ = enc.Close()
+	s.b.WriteString(`"/>`)
 }
 func (s *Builder) Header(bg, title, subtitle string) int {
 	h := HeaderHeight(subtitle)

@@ -52,8 +52,9 @@ func (t *InspectVideoTool) UpdateConfig(maxVideoMiB int, nativeVideoURL bool) {
 	t.nativeVideoURL.Store(nativeVideoURL)
 }
 
-func (t *InspectVideoTool) Name() string   { return "inspect_video" }
-func (t *InspectVideoTool) ReadOnly() bool { return true }
+func (t *InspectVideoTool) Name() string           { return "inspect_video" }
+func (t *InspectVideoTool) ReadOnly() bool         { return true }
+func (t *InspectVideoTool) Timeout() time.Duration { return 75 * time.Second }
 func (t *InspectVideoTool) Description() string {
 	return "Inspect a channel video (by media_id) or external video URL in high detail, optionally zooming into [start_sec, end_sec] to read small on-screen text, actions, or visual details without polluting chat context."
 }
@@ -81,6 +82,7 @@ func (t *InspectVideoTool) Execute(ctx context.Context, tc ToolContext, args Ins
 		ExtractAudio:           true,
 		MaxAudioDurationSec:    120,
 		ReturnIndividualFrames: true,
+		SkipStoryboard:         true,
 		MaxBytes:               maxBytes,
 	}
 
@@ -172,9 +174,19 @@ func (t *InspectVideoTool) Execute(ctx context.Context, tc ToolContext, args Ins
 	parts = append(parts, infer.ContentPart{Type: "text", Text: hdr.String()})
 
 	attached := 0
-	if analysis != nil && len(analysis.FramesJPEG) > 0 {
-		for i, fb := range analysis.FramesJPEG {
-			if i >= 6 || len(fb) == 0 {
+	if analysis != nil && (len(analysis.FramesB64) > 0 || len(analysis.FramesJPEG) > 0) {
+		n := len(analysis.FramesB64)
+		if n == 0 {
+			n = len(analysis.FramesJPEG)
+		}
+		for i := 0; i < n && i < 6; i++ {
+			var b64 string
+			if i < len(analysis.FramesB64) && analysis.FramesB64[i] != "" {
+				b64 = analysis.FramesB64[i]
+			} else if i < len(analysis.FramesJPEG) && len(analysis.FramesJPEG[i]) > 0 {
+				b64 = base64.StdEncoding.EncodeToString(analysis.FramesJPEG[i])
+			}
+			if b64 == "" {
 				break
 			}
 			lbl := fmt.Sprintf("[帧 #%d]", i+1)
@@ -183,7 +195,7 @@ func (t *InspectVideoTool) Execute(ctx context.Context, tc ToolContext, args Ins
 			}
 			parts = append(parts,
 				infer.ContentPart{Type: "text", Text: lbl},
-				infer.ContentPart{Type: "image_url", ImageURL: &infer.ImageURL{URL: "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(fb)}},
+				infer.ContentPart{Type: "image_url", ImageURL: &infer.ImageURL{URL: "data:image/jpeg;base64," + b64}},
 			)
 			attached++
 		}

@@ -73,6 +73,7 @@ type (
 		Temperature, TopP, PresencePenalty, FrequencyPenalty     *float64
 		MaxToolIterations                                        int
 		PrimaryTimeout                                           time.Duration
+		OnEarlyBubble                                            func(bubble string) bool
 	}
 	// TurnStats summarizes inference telemetry across all iterations of a turn.
 	TurnStats struct {
@@ -85,6 +86,7 @@ type (
 	// TurnOutput returns reply text, direct media, optional zero-latency tags, deferred trim index, and new FrozenFrames.
 	TurnOutput struct {
 		Text, StickerIntent, ReactEmoji, StealMediaID string
+		EarlyBubbleSent                               string
 		DirectMedia                                   []model.DirectMedia
 		Skipped, ContentFilterRecovered               bool
 		NewFrames                                     []frame.StoredFramePayload
@@ -143,8 +145,13 @@ func (r *Runner) cachedToolTokens() int {
 	r.toolTok.Store(&toolTokenCache{hash: h, tok: tok})
 	return tok
 }
-func (in TurnInput) chatReq(msgs []infer.ChatMessage, tools []infer.ToolDefinition) infer.ChatRequest {
-	req := infer.ChatRequest{Messages: msgs, Tools: tools, ReasoningEffort: strings.TrimSpace(in.ReasoningEffort), Temperature: in.Temperature, TopP: in.TopP, PresencePenalty: in.PresencePenalty, FrequencyPenalty: in.FrequencyPenalty, PrimaryTimeout: in.PrimaryTimeout}
+func (in TurnInput) chatReq(msgs []infer.ChatMessage, tools []infer.ToolDefinition, preencodedTools json.RawMessage, toolsHash string) infer.ChatRequest {
+	req := infer.ChatRequest{
+		Messages: msgs, Tools: tools, PreencodedTools: preencodedTools, ToolsHash: toolsHash,
+		ReasoningEffort: strings.TrimSpace(in.ReasoningEffort), Temperature: in.Temperature, TopP: in.TopP,
+		PresencePenalty: in.PresencePenalty, FrequencyPenalty: in.FrequencyPenalty, PrimaryTimeout: in.PrimaryTimeout,
+		Stream: true,
+	}
 	if tt := strings.TrimSpace(in.ThinkingType); tt != "" {
 		req.Thinking = map[string]any{"type": tt}
 	}
@@ -162,9 +169,14 @@ func (s *TurnStats) add(resp *infer.ChatResponse) {
 // Run executes the agent loop and returns a TurnOutput without mutating the public timeline yet.
 func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	var defs []infer.ToolDefinition
+	var preencodedTools json.RawMessage
+	var toolsHash string
 	var toolTokens int
 	if r.registry != nil {
-		defs, toolTokens = r.registry.Definitions(), r.cachedToolTokens()
+		defs = r.registry.Definitions()
+		preencodedTools = r.registry.FrozenJSON()
+		toolsHash = r.registry.Hash()
+		toolTokens = r.cachedToolTokens()
 	}
 	modelKey := r.hub.ModelKey("primary")
 	assembled, err := r.frames.AssemblePlan(ctx, in.Segment, in.PersonaText, &in.UserPayload, modelKey, toolTokens)
@@ -182,10 +194,11 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	tc := tool.ToolContext{ChannelID: in.ChannelID, SenderID: in.SenderID, SenderName: in.SenderName, IsAdmin: in.IsAdmin, TriggerMsgID: in.TriggerMsgID, Epoch: in.Epoch, SegmentID: in.Segment.ID, PokedThisTurn: &atomic.Bool{}}
 	var (
 		directMedia                                                               []model.DirectMedia
-		finalText                                                                 string
+		finalText, earlyBubbleSent                                                string
 		stats                                                                     TurnStats
 		exhaustedTools, contentFilterRecovered, usedPrimeSearch, usedGoogleSearch bool
 		webSearchCalls                                                            int
+		preencodedForLoop                                                         bool
 	)
 	maxWebSearches := 3
 	if in.AdvisoryMode {
@@ -201,7 +214,8 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		h.Write([]byte(assembled.PrefixHash))
 		for _, nf := range newFrames[:len(newFrames)-1] {
 			pb, _ := json.Marshal(nf)
-			h.Write(append([]byte{0}, pb...))
+			h.Write([]byte{0})
+			h.Write(pb)
 		}
 		return hex.EncodeToString(h.Sum(nil))
 	}
@@ -210,16 +224,47 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		iterPrefixHash := assembled.PrefixHash
 		if iter > 1 {
 			iterPrefixHash = computeIterHash()
+			if !preencodedForLoop {
+				// Lazily cache wire JSON for multimodal history frames only when entering a multi-iter tool loop.
+				for i := range msgs {
+					if _, isParts := msgs[i].Content.([]infer.ContentPart); isParts && len(msgs[i].PreencodedJSON) == 0 {
+						if raw, merr := json.Marshal(msgs[i]); merr == nil {
+							msgs[i].PreencodedJSON = raw
+						}
+					}
+				}
+				preencodedForLoop = true
+			}
 		}
-		req := in.chatReq(msgs, defs)
+		req := in.chatReq(msgs, defs, preencodedTools, toolsHash)
 		// If casual turn started with reasoning_effort=none and actually invoked tools,
 		// upgrade tool-synthesis iterations to low for sharper multi-step grounding.
 		if iter > 1 && strings.EqualFold(req.ReasoningEffort, "none") {
 			req.ReasoningEffort = "low"
 		}
+		if iter == 1 && in.OnEarlyBubble != nil && earlyBubbleSent == "" {
+			var streamBuf strings.Builder
+			earlyTried := false
+			req.OnTextDelta = func(delta string) {
+				if earlyTried || delta == "" {
+					return
+				}
+				streamBuf.WriteString(delta)
+				s := streamBuf.String()
+				nl := strings.IndexByte(s, '\n')
+				if nl < 0 {
+					return
+				}
+				earlyTried = true
+				cand := strings.TrimSpace(s[:nl])
+				if isSafeEarlyBubble(cand, in.UserPayload.Text) && in.OnEarlyBubble(cand) {
+					earlyBubbleSent = cand
+				}
+			}
+		}
 		resp, err := r.hub.Chat(ctx, "primary", req)
 		if err != nil && iter == 1 && infer.IsContentFiltered(err) && len(msgs) >= 2 {
-			resp, msgs, contentFilterRecovered, err = r.recoverContentFilter(ctx, in, msgs, defs, err)
+			resp, msgs, contentFilterRecovered, err = r.recoverContentFilter(ctx, in, msgs, defs, preencodedTools, toolsHash, err)
 		}
 		if err != nil {
 			return nil, err
@@ -237,7 +282,9 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		usedPrimeSearch = usedPrimeSearch || slices.ContainsFunc(resp.ToolCalls, func(c infer.ToolCall) bool { return isPrimeSearch(c.Function.Name) })
 		usedGoogleSearch = usedGoogleSearch || slices.ContainsFunc(resp.ToolCalls, func(c infer.ToolCall) bool { return isGoogleSearch(c.Function.Name) })
 		results := make([]tool.ToolResult, len(resp.ToolCalls))
-		execCalls, execIdx := make([]infer.ToolCall, 0, len(resp.ToolCalls)), make([]int, 0, len(resp.ToolCalls))
+		execCalls := make([]infer.ToolCall, 0, len(resp.ToolCalls))
+		execIdx := make([]int, 0, len(resp.ToolCalls))
+		execRO := make([]bool, 0, len(resp.ToolCalls))
 		for i, call := range resp.ToolCalls {
 			if (usedPrimeSearch || usedGoogleSearch) && isGeneralWebSearchCall(call.Function.Name, call.Function.Arguments) {
 				results[i].TextForLLM = "[System: skipped redundant web_search(bing/baidu) because web_search_prime/google_search is already covering this search in the same turn; reuse those results or specify engine=github/hf_mirror/arxiv for specialized search.]"
@@ -255,7 +302,8 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 				results[i].TextForLLM = fmt.Sprintf("[System: %s already failed 3 times in this turn; stop retrying this tool and answer concisely with available information.]", call.Function.Name)
 				continue
 			}
-			if r.registry != nil && r.registry.IsReadOnlyCall(call.Function.Name, call.Function.Arguments) {
+			isRO := r.registry != nil && r.registry.IsReadOnlyCall(call.Function.Name, call.Function.Arguments)
+			if isRO {
 				key := canonicalToolCallKey(call.Function.Name, call.Function.Arguments)
 				if _, dup := seenReadOnly[key]; dup {
 					results[i].TextForLLM = "[System: identical read-only tool call already executed earlier in this turn; reuse the previous result above and answer directly.]"
@@ -266,10 +314,10 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			if isAnyWebSearchCall(call.Function.Name, call.Function.Arguments) {
 				webSearchCalls++
 			}
-			execCalls, execIdx = append(execCalls, call), append(execIdx, i)
+			execCalls, execIdx, execRO = append(execCalls, call), append(execIdx, i), append(execRO, isRO)
 		}
 		if len(execCalls) > 0 {
-			for j, res := range r.executeToolBatch(ctx, tc, execCalls) {
+			for j, res := range r.executeToolBatchWithFlags(ctx, tc, execCalls, execRO) {
 				results[execIdx[j]] = res
 			}
 		}
@@ -309,13 +357,13 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	}
 
 	if exhaustedTools && finalText == "" && ctx.Err() == nil {
-		synthReq := in.chatReq(msgs, defs)
+		synthReq := in.chatReq(msgs, defs, preencodedTools, toolsHash)
 		if len(defs) > 0 {
 			synthReq.ToolChoice = "none"
 		}
 		resp, err := r.hub.Chat(ctx, "primary", synthReq)
 		if err != nil && len(defs) > 0 {
-			resp, err = r.hub.Chat(ctx, "primary", in.chatReq(msgs, nil))
+			resp, err = r.hub.Chat(ctx, "primary", in.chatReq(msgs, nil, nil, ""))
 		}
 		if err == nil {
 			stats.add(resp)
@@ -353,12 +401,32 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		}
 		newFrames = append(newFrames, frame.StoredFramePayload{Role: "assistant", Text: assistantText})
 	}
-	return &TurnOutput{Text: cleanText, DirectMedia: directMedia, StickerIntent: stickerIntent, ReactEmoji: reactEmoji, StealMediaID: stealMediaID, Skipped: skipped, ContentFilterRecovered: contentFilterRecovered, NewFrames: newFrames, TrimUpToIndex: assembled.TrimUpToIndex, Stats: stats}, nil
+	return &TurnOutput{Text: cleanText, EarlyBubbleSent: earlyBubbleSent, DirectMedia: directMedia, StickerIntent: stickerIntent, ReactEmoji: reactEmoji, StealMediaID: stealMediaID, Skipped: skipped, ContentFilterRecovered: contentFilterRecovered, NewFrames: newFrames, TrimUpToIndex: assembled.TrimUpToIndex, Stats: stats}, nil
+}
+
+func isSafeEarlyBubble(line, userInput string) bool {
+	if line == "" {
+		return false
+	}
+	n := utf8.RuneCountInString(line)
+	if n < 2 || n > 120 {
+		return false
+	}
+	if strings.ContainsAny(line, "[]【】`") || strings.Contains(line, "http://") || strings.Contains(line, "https://") {
+		return false
+	}
+	if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "1.") {
+		return false
+	}
+	if containsCyrillic(line) || leakedSkipNarrationRe.MatchString(line) || isEnglishAIRefusal(line, userInput) {
+		return false
+	}
+	return true
 }
 
 // recoverContentFilter self-heals content filter rejections (e.g. Zhipu 1301):
 // assistant-side conservative retry -> drop pinned history -> strip media & external previews.
-func (r *Runner) recoverContentFilter(ctx context.Context, in TurnInput, msgs []infer.ChatMessage, defs []infer.ToolDefinition, origErr error) (*infer.ChatResponse, []infer.ChatMessage, bool, error) {
+func (r *Runner) recoverContentFilter(ctx context.Context, in TurnInput, msgs []infer.ChatMessage, defs []infer.ToolDefinition, preencodedTools json.RawMessage, toolsHash string, origErr error) (*infer.ChatResponse, []infer.ChatMessage, bool, error) {
 	type attempt struct {
 		role, logMsg                    string
 		msgs                            []infer.ChatMessage
@@ -384,7 +452,7 @@ func (r *Runner) recoverContentFilter(ctx context.Context, in TurnInput, msgs []
 		if a.logMsg != "" {
 			r.log.Warn(a.logMsg, "channel", in.ChannelID, "segment", in.Segment.ID)
 		}
-		req := in.chatReq(a.msgs, defs)
+		req := in.chatReq(a.msgs, defs, preencodedTools, toolsHash)
 		req.Temperature = cmp.Or(a.temp, req.Temperature)
 		if resp, err := r.hub.Chat(ctx, a.role, req); err == nil {
 			resp.FallbackUsed = resp.FallbackUsed || a.markFB
@@ -432,6 +500,10 @@ func (r *Runner) recordTelemetry(in TurnInput, assembled *frame.AssembleResult, 
 }
 
 func (r *Runner) executeToolBatch(ctx context.Context, tc tool.ToolContext, calls []infer.ToolCall) []tool.ToolResult {
+	return r.executeToolBatchWithFlags(ctx, tc, calls, nil)
+}
+
+func (r *Runner) executeToolBatchWithFlags(ctx context.Context, tc tool.ToolContext, calls []infer.ToolCall, readOnlyFlags []bool) []tool.ToolResult {
 	out := make([]tool.ToolResult, len(calls))
 	if r.registry == nil {
 		for i := range calls {
@@ -439,10 +511,16 @@ func (r *Runner) executeToolBatch(ctx context.Context, tc tool.ToolContext, call
 		}
 		return out
 	}
+	isRO := func(idx int) bool {
+		if idx < len(readOnlyFlags) {
+			return readOnlyFlags[idx]
+		}
+		return r.registry.IsReadOnlyCall(calls[idx].Function.Name, calls[idx].Function.Arguments)
+	}
 	// Partition calls into maximal contiguous read-only segments separated by side-effect barriers.
 	for i := 0; i < len(calls); {
 		j := i
-		for j < len(calls) && r.registry.IsReadOnlyCall(calls[j].Function.Name, calls[j].Function.Arguments) {
+		for j < len(calls) && isRO(j) {
 			j++
 		}
 		if j-i >= 2 {

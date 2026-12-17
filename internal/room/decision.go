@@ -1,14 +1,24 @@
 package room
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
+	"math"
 	"math/rand"
 	"os"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 
 	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/infer"
@@ -16,7 +26,10 @@ import (
 	"github.com/iMMIQ/fatfish/internal/util"
 )
 
-const maxDecisionImageBytes = 2 << 20
+const (
+	maxDecisionImageBytes = 2 << 20
+	maxDecisionImageDim   = 512
+)
 
 var decisionEmojiCriteria = map[string]string{
 	"271": "吃瓜/围观/八卦/反转看戏",
@@ -71,7 +84,48 @@ func (r *Room) decisionEnabled(cfg *config.Config) bool {
 	return r.decisionConfigured(cfg) && r.mgr.Hub.CanDecide()
 }
 
-// loadMessageDecisionImage reads up to 1 canonical resized image or video storyboard blob from msg.
+// downscaleDecisionImage produces a compact <=512px JPEG thumbnail (~25-45 KiB) for fast
+// multimodal Decision API uploads without decoding or touching images already small enough.
+func downscaleDecisionImage(raw []byte, mime string) ([]byte, string) {
+	if len(raw) == 0 {
+		return raw, mime
+	}
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+		if cfg.Width <= maxDecisionImageDim && cfg.Height <= maxDecisionImageDim && len(raw) <= 96<<10 {
+			return raw, cmp.Or(mime, "image/jpeg")
+		}
+		if int64(cfg.Width)*int64(cfg.Height) > 36_000_000 {
+			return raw, cmp.Or(mime, "image/jpeg")
+		}
+	} else {
+		return raw, cmp.Or(mime, "image/jpeg")
+	}
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return raw, cmp.Or(mime, "image/jpeg")
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return raw, cmp.Or(mime, "image/jpeg")
+	}
+	nw, nh := w, h
+	if m := max(w, h); m > maxDecisionImageDim {
+		scale := float64(maxDecisionImageDim) / float64(m)
+		nw, nh = max(1, int(math.Round(float64(w)*scale))), max(1, int(math.Round(float64(h)*scale)))
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), src, b, draw.Src, nil)
+	var out bytes.Buffer
+	out.Grow(32 << 10)
+	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 80}); err != nil {
+		return raw, cmp.Or(mime, "image/jpeg")
+	}
+	return out.Bytes(), "image/jpeg"
+}
+
+// loadMessageDecisionImage reads up to 1 canonical image or video storyboard blob from msg,
+// returning a cached <=512px JPEG thumbnail for low-latency multimodal Decision uploads.
 func (r *Room) loadMessageDecisionImage(msg model.Message) ([]byte, string) {
 	blobs := r.blobs()
 	if blobs == nil {
@@ -79,9 +133,18 @@ func (r *Room) loadMessageDecisionImage(msg model.Message) ([]byte, string) {
 	}
 	for _, p := range msg.Parts {
 		if (p.Kind == model.PartImage || p.Kind == model.PartVideo) && p.SHA256 != "" && p.MimeType != "" {
+			if r.mgr != nil {
+				if cached, mime, ok := r.mgr.getDecisionThumb(p.SHA256); ok {
+					return cached, mime
+				}
+			}
 			data, err := os.ReadFile(blobs.PathFor(p.SHA256, p.MimeType))
 			if err == nil && len(data) > 0 && len(data) <= maxDecisionImageBytes {
-				return data, p.MimeType
+				thumb, tmime := downscaleDecisionImage(data, p.MimeType)
+				if r.mgr != nil {
+					r.mgr.putDecisionThumb(p.SHA256, thumb, tmime)
+				}
+				return thumb, tmime
 			}
 		}
 	}
@@ -347,6 +410,7 @@ var trivialRoutingSignals = []string{
 	"?", "？", "http://", "https://",
 	"咋办", "怎么", "推荐", "求助", "请问", "查", "多少", "哪个", "哪家",
 	"攻略", "行情", "股价", "天气", "报错", "对比", "预算", "行程", "值得", "靠谱",
+	"吗", "呢", "啥", "什么", "为什么", "是不是", "有没有", "帮我", "分析", "解释",
 }
 
 // shouldSkipDecisionRouting avoids spending ~450ms on remote decision routing for
@@ -362,7 +426,7 @@ func shouldSkipDecisionRouting(trig triggerState, regexDomain AdvisoryDomain) bo
 		return false
 	}
 	txt := strings.TrimSpace(trig.msg.TextOnly())
-	if len([]rune(txt)) > 10 || hasMemoryRecallCue(txt) || util.ContainsAny(strings.ToLower(txt), trivialRoutingSignals...) {
+	if utf8.RuneCountInString(txt) > 16 || hasMemoryRecallCue(txt) || util.ContainsAny(strings.ToLower(txt), trivialRoutingSignals...) {
 		return false
 	}
 	return true
@@ -452,6 +516,7 @@ func (r *Room) checkAutoCollectStickerDecision(ctx context.Context, cfg *config.
 	if len(imgBytes) == 0 || len(imgBytes) > maxDecisionImageBytes {
 		return false, ""
 	}
+	imgBytes, imgMime = downscaleDecisionImage(imgBytes, imgMime)
 	resp, err := r.mgr.Hub.Decide(ctx, infer.DecisionRequest{
 		InputParts: []infer.DecisionInputPart{
 			infer.TextPart("判断这张群聊图片是否适合收录进表情包库："),
@@ -491,13 +556,14 @@ func (r *Room) checkLinkPreviewDecision(ctx context.Context, previewBody string,
 		return linkExpandAll
 	}
 	var cover []byte
+	var coverMime string
 	for _, it := range fresh {
 		if len(it.cover) > 0 && len(it.cover) <= maxDecisionImageBytes {
-			cover = it.cover
+			cover, coverMime = downscaleDecisionImage(it.cover, "image/jpeg")
 			break
 		}
 	}
-	inputText, inputParts := buildDecisionInput("群友分享的链接解析内容:\n"+util.ClipRunes(previewBody, 1200), cover, "image/jpeg")
+	inputText, inputParts := buildDecisionInput("群友分享的链接解析内容:\n"+util.ClipRunes(previewBody, 1200), cover, cmp.Or(coverMime, "image/jpeg"))
 	resp, err := r.mgr.Hub.Decide(ctx, infer.DecisionRequest{
 		InputText:       inputText,
 		InputParts:      inputParts,

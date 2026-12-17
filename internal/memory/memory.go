@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/sync/errgroup"
 
@@ -144,7 +145,10 @@ func extractParticipantIDs(ps []model.EpisodeParticipant) []string {
 }
 
 func (s *Service) upsertEpisodeVecLocked(ep *model.Episode, rawVec []float32) {
-	getOrNewIndex(s.epIndices, ep.ChannelID, s.dim).Upsert(episodeKey(ep.ID), rawVec)
+	idx := getOrNewIndex(s.epIndices, ep.ChannelID, s.dim)
+	key := episodeKey(ep.ID)
+	existed := idx.Has(key)
+	idx.Upsert(key, rawVec)
 	if s.epMeta == nil {
 		s.epMeta = make(map[int64]episodeMeta)
 	}
@@ -154,10 +158,23 @@ func (s *Service) upsertEpisodeVecLocked(ep *model.Episode, rawVec []float32) {
 		endTS:        ep.EndTS.UnixMilli(),
 		participants: extractParticipantIDs(ep.Participants),
 	}
-	s.epLoadedCnt, s.epLoadedMaxID = s.epLoadedCnt+1, max(s.epLoadedMaxID, ep.ID)
+	if !existed {
+		s.epLoadedCnt++
+	}
+	s.epLoadedMaxID = max(s.epLoadedMaxID, ep.ID)
 }
 
 func (s *Service) UpsertDailyDigestVec(ch model.ChannelID, dayKey string, rawVec []float32) {
+	var createdMs int64
+	if s != nil && s.store != nil {
+		if _, maxTS, err := s.store.DailyDigestEmbedStats(context.Background()); err == nil {
+			createdMs = maxTS
+		}
+	}
+	s.UpsertDailyDigestVecWithTS(ch, dayKey, rawVec, createdMs)
+}
+
+func (s *Service) UpsertDailyDigestVecWithTS(ch model.ChannelID, dayKey string, rawVec []float32, createdAtMs int64) {
 	if s == nil || len(rawVec) != s.dim || strings.TrimSpace(dayKey) == "" {
 		return
 	}
@@ -165,28 +182,56 @@ func (s *Service) UpsertDailyDigestVec(ch model.ChannelID, dayKey string, rawVec
 	if s.digestIndices == nil {
 		s.digestIndices = make(map[model.ChannelID]*vec.FlatF16Index)
 	}
-	getOrNewIndex(s.digestIndices, ch, s.dim).Upsert(dayKey, rawVec)
-	s.dgLoadedCnt++
+	idx := getOrNewIndex(s.digestIndices, ch, s.dim)
+	existed := idx.Has(dayKey)
+	idx.Upsert(dayKey, rawVec)
+	if !existed {
+		s.dgLoadedCnt++
+	}
+	if createdAtMs > s.dgLoadedMaxTS {
+		s.dgLoadedMaxTS = createdAtMs
+	}
 	s.mu.Unlock()
 }
 
 // LoadIndex streams float16 episode & daily-digest vectors plus lightweight episode metadata
-// from SQLite into RAM outside the write lock, applies per-channel Doc-Centering, and swaps in O(1).
+// from SQLite into RAM outside the write lock, pre-reserving per-channel slabs to prevent
+// slices.Grow reallocation spikes, applies per-channel Doc-Centering, and swaps in O(1).
 func (s *Service) LoadIndex(ctx context.Context) (int, error) {
 	s.mu.RLock()
 	alpha := s.epCenterAlpha
 	s.mu.RUnlock()
 
-	newIndices := make(map[model.ChannelID]*vec.FlatF16Index)
-	newMeta := make(map[int64]episodeMeta)
+	epCounts, _ := s.store.CountEpisodesByChannel(ctx)
+	totalEst := 0
+	newIndices := make(map[model.ChannelID]*vec.FlatF16Index, len(epCounts))
+	for ch, cnt := range epCounts {
+		totalEst += cnt
+		idx := vec.NewFlatF16Index(s.dim, 0)
+		idx.Reserve(cnt)
+		newIndices[ch] = idx
+	}
+	newMeta := make(map[int64]episodeMeta, totalEst)
+	internPool := make(map[string]string, 256)
+	intern := func(v string) string {
+		if existing, ok := internPool[v]; ok {
+			return existing
+		}
+		internPool[v] = v
+		return v
+	}
 	loaded, maxID := 0, int64(0)
 	if _, err := s.store.StreamEpisodeIndexRows(ctx, func(r store.EpisodeIndexRow) {
 		if len(r.EmbedF16) == s.dim*2 && getOrNewIndex(newIndices, r.ChannelID, s.dim).UpsertPreencoded(episodeKey(r.ID), r.EmbedF16) {
+			pids := extractParticipantIDs(r.Participants)
+			for i, id := range pids {
+				pids[i] = intern(id)
+			}
 			newMeta[r.ID] = episodeMeta{
 				channelID:    r.ChannelID,
 				startTS:      r.StartTS.UnixMilli(),
 				endTS:        r.EndTS.UnixMilli(),
-				participants: extractParticipantIDs(r.Participants),
+				participants: pids,
 			}
 			loaded, maxID = loaded+1, max(maxID, r.ID)
 		}
@@ -199,7 +244,13 @@ func (s *Service) LoadIndex(ctx context.Context) (int, error) {
 		}
 	}
 
-	newDgIndices := make(map[model.ChannelID]*vec.FlatF16Index)
+	dgCounts, _ := s.store.CountDailyDigestsByChannel(ctx)
+	newDgIndices := make(map[model.ChannelID]*vec.FlatF16Index, len(dgCounts))
+	for ch, cnt := range dgCounts {
+		idx := vec.NewFlatF16Index(s.dim, 0)
+		idx.Reserve(cnt)
+		newDgIndices[ch] = idx
+	}
 	dgLoaded := 0
 	if _, derr := s.store.StreamDailyDigestEmbeds(ctx, func(ch model.ChannelID, dayKey string, blob []byte) {
 		if len(blob) == s.dim*2 && getOrNewIndex(newDgIndices, ch, s.dim).UpsertPreencoded(dayKey, blob) {
@@ -509,16 +560,66 @@ func familiarityLabelWithBot(groupMsgs, botTurns int) string {
 	return ""
 }
 func (s *Service) MemberCardDelta(ctx context.Context, ch model.ChannelID, memberID, displayName string) string {
-	if p, err := s.store.GetProfile(ctx, ch, memberID); err == nil && p != nil && !s.ignoredBotsSet()[memberID] {
-		since := time.Now().AddDate(0, 0, -30)
-		var counts, botCounts map[string]int
-		util.RunParallel(
-			func() { counts, _ = s.store.MemberActivityCounts(ctx, ch, []string{memberID}, since) },
-			func() { botCounts, _ = s.store.MemberBotInteractionCounts(ctx, ch, []string{memberID}, since) },
-		)
-		return FormatMemberCardWithFamiliarity(*p, displayName, familiarityLabelWithBot(counts[memberID], botCounts[memberID]))
+	cards := s.MemberCardDeltas(ctx, ch, []MemberDeltaInput{{MemberID: memberID, DisplayName: displayName}})
+	if len(cards) == 0 {
+		return ""
 	}
-	return ""
+	return cards[0]
+}
+
+// MemberDeltaInput specifies one newly-seen channel speaker for batched mid-segment card delta rendering.
+type MemberDeltaInput struct {
+	MemberID    string
+	DisplayName string
+}
+
+// MemberCardDeltas batches profile, activity, and bot-interaction lookups for multiple speakers into 3 parallel queries.
+func (s *Service) MemberCardDeltas(ctx context.Context, ch model.ChannelID, members []MemberDeltaInput) []string {
+	if len(members) == 0 || s == nil || s.store == nil {
+		return nil
+	}
+	ignored := s.ignoredBotsSet()
+	valid := make([]MemberDeltaInput, 0, len(members))
+	ids := make([]string, 0, len(members))
+	seen := make(map[string]bool, len(members))
+	for _, m := range members {
+		id := strings.TrimSpace(m.MemberID)
+		if id == "" || ignored[id] || seen[id] {
+			continue
+		}
+		seen[id] = true
+		valid = append(valid, MemberDeltaInput{MemberID: id, DisplayName: m.DisplayName})
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	since := time.Now().AddDate(0, 0, -30)
+	var (
+		profs     []model.MemberProfile
+		counts    map[string]int
+		botCounts map[string]int
+	)
+	util.RunParallel(
+		func() { profs, _ = s.store.GetProfilesByIDs(ctx, ch, ids) },
+		func() { counts, _ = s.store.MemberActivityCounts(ctx, ch, ids, since) },
+		func() { botCounts, _ = s.store.MemberBotInteractionCounts(ctx, ch, ids, since) },
+	)
+	profMap := make(map[string]model.MemberProfile, len(profs))
+	for _, p := range profs {
+		profMap[p.MemberID] = p
+	}
+	out := make([]string, 0, len(valid))
+	for _, m := range valid {
+		p, ok := profMap[m.MemberID]
+		if !ok {
+			p = model.MemberProfile{ChannelID: ch, MemberID: m.MemberID}
+		}
+		if card := FormatMemberCardWithFamiliarity(p, m.DisplayName, familiarityLabelWithBot(counts[m.MemberID], botCounts[m.MemberID])); card != "" {
+			out = append(out, card)
+		}
+	}
+	return out
 }
 
 type RecallOptions struct {
@@ -969,20 +1070,12 @@ func (s *Service) recallHybridMemory(ctx context.Context, opts RecallOptions) (R
 			}
 		}
 	}
-	// Apply MMR diversity over top episodes so consecutive segments of one incident don't monopolize all slots.
+	// Apply zero-copy MMR diversity over top episodes directly against the index under RLock.
 	if len(candidates) > 3 {
 		s.mu.RLock()
 		idx := s.epIndices[opts.ChannelID]
-		var vecMap map[string][]uint16
-		if idx != nil {
-			ids := make([]string, len(candidates))
-			for i, ep := range candidates {
-				ids[i] = episodeKey(ep.ID)
-			}
-			vecMap = idx.LookupF16Batch(ids)
-		}
 		s.mu.RUnlock()
-		if len(vecMap) > 1 {
+		if idx != nil && idx.Len() > 1 {
 			hits := make([]vec.Hit, len(candidates))
 			byKey := make(map[string]model.Episode, len(candidates))
 			for i, ep := range candidates {
@@ -990,7 +1083,7 @@ func (s *Service) recallHybridMemory(ctx context.Context, opts RecallOptions) (R
 				hits[i] = vec.Hit{ID: k, Score: candScores[i]}
 				byKey[k] = ep
 			}
-			mmr := vec.MMRRerankF16(hits, vecMap, 0.72, min(len(candidates), opts.Limit))
+			mmr := idx.MMRRerank(hits, 0.72, min(len(candidates), opts.Limit))
 			reordered := make([]model.Episode, 0, len(mmr))
 			for _, h := range mmr {
 				if ep, ok := byKey[h.ID]; ok {
@@ -1151,16 +1244,17 @@ func PartitionWindows(msgs []model.Message, maxGap time.Duration, maxMsgs, minMs
 	}
 	for _, m := range msgs {
 		txt := strings.TrimSpace(m.PlainText())
-		if len([]rune(txt)) <= 1 && len(m.Parts) == 1 && m.Parts[0].Kind == model.PartText {
+		txtRunes := utf8.RuneCountInString(txt)
+		if txtRunes <= 1 && len(m.Parts) == 1 && m.Parts[0].Kind == model.PartText {
 			continue
 		}
-		msgRunes := min(len([]rune(txt)), maxDistillMsgRunes) + 32
+		msgRunes := min(txtRunes, maxDistillMsgRunes) + 32
 		if len(cur) > 0 && (m.CreatedAt.Sub(cur[len(cur)-1].CreatedAt) > maxGap || len(cur) >= maxMsgs || (len(cur) >= minMsgs && curRunes+msgRunes > maxDistillTranscriptRunes)) {
 			flush()
 		}
 		cur, curRunes = append(cur, m), curRunes+msgRunes
 		if slices.ContainsFunc(m.Parts, func(p model.Part) bool {
-			return (p.Kind == model.PartText && len([]rune(strings.TrimSpace(p.Text))) > 1) || (p.Kind == model.PartAudio && len([]rune(strings.TrimSpace(p.Transcript))) > 1) || (p.Kind == model.PartCard && strings.TrimSpace(p.Title) != "")
+			return (p.Kind == model.PartText && utf8.RuneCountInString(strings.TrimSpace(p.Text)) > 1) || (p.Kind == model.PartAudio && utf8.RuneCountInString(strings.TrimSpace(p.Transcript)) > 1) || (p.Kind == model.PartCard && strings.TrimSpace(p.Title) != "")
 		}) {
 			curText++
 		}
@@ -1253,14 +1347,36 @@ func (s *Service) distillChannelLocked(ctx context.Context, ch model.ChannelID, 
 	if opts.SinceDays > 0 {
 		sinceMs = time.Now().AddDate(0, 0, -opts.SinceDays).UnixMilli()
 	}
-	msgs, err := s.store.MessagesAfterSeqSince(ctx, ch, afterSeq, sinceMs, 100000)
-	if err != nil {
-		return 0, err
-	}
 	covered, _ := s.store.ListEpisodeSeqRangesSince(ctx, ch, afterSeq+1)
-	windows := PartitionWindowsUncovered(msgs, covered, 30*time.Minute, 100, 8)
+	var msgs []model.Message
+	var windows [][]model.Message
 	if opts.MaxEpisodes > 0 {
+		// Page incrementally so hourly incremental distill (<=5 episodes) never loads 100k messages into RAM.
+		pageLimit := max(opts.MaxEpisodes*300, 1500)
+		cursorSeq := afterSeq
+		for len(msgs) < 100000 {
+			page, perr := s.store.MessagesAfterSeqSince(ctx, ch, cursorSeq, sinceMs, pageLimit)
+			if perr != nil {
+				return 0, perr
+			}
+			if len(page) == 0 {
+				break
+			}
+			msgs = append(msgs, page...)
+			cursorSeq = page[len(page)-1].Seq
+			windows = PartitionWindowsUncovered(msgs, covered, 30*time.Minute, 100, 8)
+			if len(windows) > opts.MaxEpisodes || len(page) < pageLimit {
+				break
+			}
+			pageLimit = min(pageLimit*2, 10000)
+		}
 		windows = windows[:min(len(windows), opts.MaxEpisodes)]
+	} else {
+		msgs, err = s.store.MessagesAfterSeqSince(ctx, ch, afterSeq, sinceMs, 100000)
+		if err != nil {
+			return 0, err
+		}
+		windows = PartitionWindowsUncovered(msgs, covered, 30*time.Minute, 100, 8)
 	}
 	if len(windows) == 0 {
 		// Advance checkpoint past sealed non-distillable (e.g. image-only or already-covered) messages
@@ -1427,8 +1543,7 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 	if err != nil {
 		return nil, err
 	}
-	s.gateDistillExtraction(ctx, ch, transcript, &ext, validHumanSenders, uniqueNameToID, botIDs)
-	// Normalize participant IDs so episode participant lookup stays strictly canonical.
+	// Normalize participant IDs upfront so Embed (local GPU) can run in parallel with remote gateDistillExtraction.
 	for i := range ext.Participants {
 		if norm := normalizeDistillMemberID(ext.Participants[i].MemberID, validHumanSenders, uniqueNameToID); norm != "" {
 			ext.Participants[i].MemberID = norm
@@ -1442,15 +1557,22 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 	embedInput := buildEpisodeEmbedText(ep, validHumanSenders)
 	var embedBlob []byte
 	var rawVec []float32
-	if s.hub != nil {
-		if embs, embErr := s.hub.Embed(ctx, []string{embedInput}); embErr == nil && len(embs) == 1 && len(embs[0]) == s.dim {
-			rawVec = embs[0]
-			vec.NormalizeInPlace(rawVec)
-			embedBlob = vec.EncodeFloat16(rawVec)
-		} else {
-			s.log.Warn("episode embed failed during distill; will backfill later", "channel", ch, "start_seq", startSeq, "end_seq", endSeq, "err", embErr)
-		}
-	}
+	util.RunParallel(
+		func() {
+			s.gateDistillExtraction(ctx, ch, transcript, &ext, validHumanSenders, uniqueNameToID, botIDs)
+		},
+		func() {
+			if s.hub != nil {
+				if embs, embErr := s.hub.Embed(ctx, []string{embedInput}); embErr == nil && len(embs) == 1 && len(embs[0]) == s.dim {
+					rawVec = embs[0]
+					vec.NormalizeInPlace(rawVec)
+					embedBlob = vec.EncodeFloat16(rawVec)
+				} else {
+					s.log.Warn("episode embed failed during distill; will backfill later", "channel", ch, "start_seq", startSeq, "end_seq", endSeq, "err", embErr)
+				}
+			}
+		},
+	)
 	if err := s.store.SaveEpisodeWithSearchText(ctx, ep, embedBlob, participantSearch); err != nil {
 		return nil, err
 	}
@@ -1939,18 +2061,30 @@ func (s *Service) BackfillMissingEmbeddings(ctx context.Context, limit int) (int
 		if eerr != nil {
 			return 0, eerr
 		}
-		s.mu.Lock()
+		type readyEp struct {
+			ep  model.Episode
+			vec []float32
+		}
+		dbUpdates := make(map[int64][]byte, len(missing))
+		ready := make([]readyEp, 0, len(missing))
 		for i, ep := range missing {
 			if i < len(embs) && len(embs[i]) == s.dim {
 				vec.NormalizeInPlace(embs[i])
-				if s.store.UpdateEpisodeEmbed(ctx, ep.ID, vec.EncodeFloat16(embs[i])) == nil {
-					epCopy := ep
-					s.upsertEpisodeVecLocked(&epCopy, embs[i])
-					filled++
-				}
+				dbUpdates[ep.ID] = vec.EncodeFloat16(embs[i])
+				ready = append(ready, readyEp{ep: ep, vec: embs[i]})
 			}
 		}
-		s.mu.Unlock()
+		if len(dbUpdates) > 0 {
+			// Persist all episode vectors in one write transaction OUTSIDE s.mu.Lock() to prevent read stalls.
+			if uerr := s.store.BatchUpdateEpisodeEmbeds(ctx, dbUpdates); uerr == nil {
+				s.mu.Lock()
+				for i := range ready {
+					s.upsertEpisodeVecLocked(&ready[i].ep, ready[i].vec)
+					filled++
+				}
+				s.mu.Unlock()
+			}
+		}
 	}
 	if digests, derr := s.store.DailyDigestsMissingEmbed(ctx, s.dim*2, lim); derr == nil && len(digests) > 0 {
 		if dembs, eerr := s.hub.Embed(ctx, fmtLines(digests, func(d model.DailyDigest) string { return d.DayKey + " " + d.Report })); eerr == nil {
@@ -1958,7 +2092,7 @@ func (s *Service) BackfillMissingEmbeddings(ctx context.Context, limit int) (int
 				if i < len(dembs) && len(dembs[i]) == s.dim {
 					vec.NormalizeInPlace(dembs[i])
 					if s.store.UpdateDailyDigestEmbed(ctx, d.ChannelID, d.DayKey, vec.EncodeFloat16(dembs[i])) == nil {
-						s.UpsertDailyDigestVec(d.ChannelID, d.DayKey, dembs[i])
+						s.UpsertDailyDigestVecWithTS(d.ChannelID, d.DayKey, dembs[i], d.CreatedAt.UnixMilli())
 						filled++
 					}
 				}

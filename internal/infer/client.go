@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -28,6 +31,7 @@ var (
 	ErrContentFiltered      = errors.New("infer: content filtered")
 	ErrCapacityUnavailable  = errors.New("infer: upstream capacity unavailable")
 	ErrDeviceMemoryExceeded = errors.New("infer: request exceeds available device memory")
+	errGeminiCacheInvalid   = errors.New("infer: gemini cached_content invalid or expired")
 )
 
 func IsCapacityUnavailable(err error) bool  { return errors.Is(err, ErrCapacityUnavailable) }
@@ -115,7 +119,39 @@ type (
 		ExtraBody          map[string]any   `json:"extra_body,omitempty"`
 		ResponseFormat     map[string]any   `json:"response_format,omitempty"`
 		ChatTemplateKwargs map[string]any   `json:"chat_template_kwargs,omitempty"`
+		PreencodedTools    json.RawMessage  `json:"-"`
+		ToolsHash          string           `json:"-"`
+		Stream             bool             `json:"-"`
+		StreamOptions      map[string]any   `json:"-"`
+		OnTextDelta        func(string)     `json:"-"`
 		PrimaryTimeout     time.Duration    `json:"-"`
+		TTFTTimeout        time.Duration    `json:"-"`
+		IdleTimeout        time.Duration    `json:"-"`
+	}
+	wireChatUsage struct {
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		TotalTokens         int `json:"total_tokens"`
+		PromptCacheHitTok   int `json:"prompt_cache_hit_tokens"`
+		PromptTokensDetails struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+	}
+	wireChatResp struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content          string          `json:"content"`
+				ReasoningContent string          `json:"reasoning_content"`
+				ExtraContent     json.RawMessage `json:"extra_content"`
+				ToolCalls        []ToolCall      `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage wireChatUsage `json:"usage"`
+	}
+	rerankCacheEntry struct {
+		results   []RerankResult
+		expiresAt time.Time
 	}
 	ChatUsage    struct{ PromptTokens, CachedTokens, CompletionTokens, TotalTokens int }
 	ChatResponse struct {
@@ -133,7 +169,12 @@ type (
 	}
 )
 
-const defaultEmbedCacheEntries, maxCachedEmbedFloats = 512, 1 << 18
+const (
+	defaultEmbedCacheEntries  = 512
+	defaultRerankCacheEntries = 128
+	rerankCacheTTL            = 5 * time.Minute
+	maxCachedEmbedFloats      = 1 << 18
+)
 
 var allRoles = []string{"primary", "primary_fallback", "fast", "distill", "embed", "rerank", "asr", "translate", "image", "decision", "decision_fallback"}
 
@@ -147,6 +188,7 @@ type Hub struct {
 	fgActive     atomic.Int32
 	breakers     map[string]*CircuitBreaker
 	embCache     *lru.Cache[string, []float32]
+	rerankCache  *lru.Cache[string, rerankCacheEntry]
 	gemCache     *geminiCacheManager
 }
 
@@ -156,9 +198,14 @@ func NewHub(cfg config.ModelsConfig) *Hub {
 		breakers[r] = NewCircuitBreaker(r, 3, 30*time.Second)
 	}
 	embCache, _ := lru.New[string, []float32](defaultEmbedCacheEntries)
+	rerankCache, _ := lru.New[string, rerankCacheEntry](defaultRerankCacheEntries)
+	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 	return &Hub{
-		cfg: cfg, heavySem: make(chan struct{}, max(cfg.Distill.MaxConcurrent, 1)), breakers: breakers, embCache: embCache,
-		client:       &http.Client{Transport: &http.Transport{Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second}},
+		cfg: cfg, heavySem: make(chan struct{}, max(cfg.Distill.MaxConcurrent, 1)), breakers: breakers, embCache: embCache, rerankCache: rerankCache,
+		client: &http.Client{Transport: &http.Transport{
+			DialContext: dialer.DialContext, Proxy: nil, ForceAttemptHTTP2: true,
+			MaxIdleConns: 64, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
+		}},
 		proxyClients: make(map[string]*http.Client),
 		gemCache:     newGeminiCacheManager(),
 	}
@@ -194,13 +241,30 @@ func (h *Hub) endpoint(role string) (ep config.ModelEndpointConfig, cb *CircuitB
 	h.mu.RLock()
 	cfg := h.cfg
 	h.mu.RUnlock()
-	eps := map[string]config.ModelEndpointConfig{
-		"primary": cfg.Primary, "primary_fallback": cfg.PrimaryFallback, "fast": cfg.Fast,
-		"distill": cfg.Distill, "embed": cfg.Embed, "rerank": cfg.Rerank, "asr": cfg.ASR,
-		"translate": cfg.Translate, "image": cfg.Image, "decision": cfg.Decision, "decision_fallback": cfg.DecisionFallback,
-	}
-	ep, ok := eps[role]
-	if !ok {
+	switch role {
+	case "primary":
+		ep = cfg.Primary
+	case "primary_fallback":
+		ep = cfg.PrimaryFallback
+	case "fast":
+		ep = cfg.Fast
+	case "distill":
+		ep = cfg.Distill
+	case "embed":
+		ep = cfg.Embed
+	case "rerank":
+		ep = cfg.Rerank
+	case "asr":
+		ep = cfg.ASR
+	case "translate":
+		ep = cfg.Translate
+	case "image":
+		ep = cfg.Image
+	case "decision":
+		ep = cfg.Decision
+	case "decision_fallback":
+		ep = cfg.DecisionFallback
+	default:
 		return ep, nil, fmt.Errorf("infer: unknown role %q", role)
 	}
 	if (role == "primary_fallback" || role == "image" || role == "decision") && (ep.Model != "" || (ep.Enabled != nil && *ep.Enabled)) {
@@ -267,8 +331,9 @@ func (h *Hub) httpClientFor(proxyURL string) (*http.Client, error) {
 	if hc = h.proxyClients[p]; hc != nil {
 		return hc, nil
 	}
+	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 	hc = &http.Client{Transport: &http.Transport{
-		Proxy: http.ProxyURL(pu), ForceAttemptHTTP2: true, MaxIdleConns: 32, MaxIdleConnsPerHost: 16,
+		DialContext: dialer.DialContext, Proxy: http.ProxyURL(pu), ForceAttemptHTTP2: true, MaxIdleConns: 32, MaxIdleConnsPerHost: 16,
 		IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
 	}}
 	h.proxyClients[p] = hc
@@ -316,7 +381,7 @@ func (h *Hub) doPost(ctx context.Context, ep config.ModelEndpointConfig, cb *Cir
 	status, respBytes, err := h.doHTTP(ctx, ep, http.MethodPost, path, contentType, body, timeout, maxRespBytes)
 	if err != nil {
 		if cb != nil {
-			if errors.Is(ctx.Err(), context.Canceled) {
+			if ctx.Err() != nil {
 				cb.AbortProbe()
 			} else {
 				cb.Record(err)
@@ -411,61 +476,75 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 	}
 	normalizeChatRequest(ep, &req)
 
-	type wireResp struct {
-		Choices []struct {
-			FinishReason string `json:"finish_reason"`
-			Message      struct {
-				Content          string          `json:"content"`
-				ReasoningContent string          `json:"reasoning_content"`
-				ExtraContent     json.RawMessage `json:"extra_content"`
-				ToolCalls        []ToolCall      `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens        int `json:"prompt_tokens"`
-			CompletionTokens    int `json:"completion_tokens"`
-			TotalTokens         int `json:"total_tokens"`
-			PromptCacheHitTok   int `json:"prompt_cache_hit_tokens"`
-			PromptTokensDetails struct {
-				CachedTokens int `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-		} `json:"usage"`
-	}
-	onStatus := func(code int, body []byte) error {
-		s := string(body)
-		wrap := func(sentinel error) error {
-			return fmt.Errorf("%w: chat %s HTTP %d: %s", sentinel, role, code, util.ClipRunes(s, 400))
-		}
-		if code == http.StatusBadRequest && hasContentFilterMarker(s) {
-			cb.AbortProbe()
-			return wrap(ErrContentFiltered)
-		}
-		if code == http.StatusServiceUnavailable {
-			if low := strings.ToLower(s); util.ContainsAny(low, "exceeds available device memory", "exceeds device memory") {
-				cb.AbortProbe()
-				return wrap(ErrDeviceMemoryExceeded)
-			} else if util.ContainsAny(low, "service_unavailable", "insufficient unified memory", "loaded-model capacity", "resource lock is busy", "overloaded") {
-				apiErr := wrap(ErrCapacityUnavailable)
-				if role == "distill" {
-					cb.Trip(apiErr, 3*time.Minute)
-				} else {
-					cb.Record(apiErr)
-				}
-				return apiErr
-			}
-		}
-		return nil
-	}
 	start := time.Now()
 	timeout := endpointTimeout(ep, 60*time.Second)
 	if role == "primary" && req.PrimaryTimeout > 0 && req.PrimaryTimeout < timeout {
 		timeout = req.PrimaryTimeout
 	}
+	isFg := role == "translate" || role == "fast"
 	sendReq, gemCacheKey, usedGemCache := h.attachGeminiExplicitCache(ctx, ep, req)
-	parsed, err := doJSON[wireResp](ctx, h, ep, cb, role == "translate", "chat "+role, "/chat/completions", sendReq, timeout, 16<<20, onStatus)
-	if err != nil && usedGemCache && ctx.Err() == nil && !IsContentFiltered(err) {
+
+	makeOnStatus := func(checkGemCache bool) func(int, []byte) error {
+		return func(code int, body []byte) error {
+			s := string(body)
+			wrap := func(sentinel error) error {
+				return fmt.Errorf("%w: chat %s HTTP %d: %s", sentinel, role, code, util.ClipRunes(s, 400))
+			}
+			if code == http.StatusBadRequest && hasContentFilterMarker(s) {
+				cb.AbortProbe()
+				return wrap(ErrContentFiltered)
+			}
+			if checkGemCache && (code == http.StatusBadRequest || code == http.StatusNotFound) {
+				if low := strings.ToLower(s); util.ContainsAny(low, "cached_content", "cachedcontent", "not_found", "not found", "expired", "invalid_argument") {
+					cb.AbortProbe()
+					return wrap(errGeminiCacheInvalid)
+				}
+			}
+			if code == http.StatusServiceUnavailable {
+				if low := strings.ToLower(s); util.ContainsAny(low, "exceeds available device memory", "exceeds device memory") {
+					cb.AbortProbe()
+					return wrap(ErrDeviceMemoryExceeded)
+				} else if util.ContainsAny(low, "service_unavailable", "insufficient unified memory", "loaded-model capacity", "resource lock is busy", "overloaded") {
+					apiErr := wrap(ErrCapacityUnavailable)
+					if role == "distill" {
+						cb.Trip(apiErr, 3*time.Minute)
+					} else {
+						cb.Record(apiErr)
+					}
+					return apiErr
+				}
+			}
+			return nil
+		}
+	}
+
+	execChat := func(r ChatRequest, checkGemCache bool) (wireChatResp, error) {
+		onStatus := makeOnStatus(checkGemCache)
+		if r.Stream {
+			return h.doChatStream(ctx, ep, cb, isFg, "chat "+role, r, timeout, onStatus)
+		}
+		payload, merr := marshalChatRequest(r, false)
+		if merr != nil {
+			return wireChatResp{}, merr
+		}
+		respBytes, perr := h.doPost(ctx, ep, cb, isFg, "chat "+role, "/chat/completions", "application/json", bytes.NewReader(payload), timeout, 16<<20, onStatus)
+		if perr != nil {
+			return wireChatResp{}, perr
+		}
+		var out wireChatResp
+		if uerr := json.Unmarshal(respBytes, &out); uerr != nil {
+			if cb != nil {
+				cb.Record(uerr)
+			}
+			return out, fmt.Errorf("infer: decode chat %s response: %w", role, uerr)
+		}
+		return out, nil
+	}
+
+	parsed, err := execChat(sendReq, usedGemCache)
+	if errors.Is(err, errGeminiCacheInvalid) && usedGemCache && ctx.Err() == nil {
 		h.invalidateGeminiCache(gemCacheKey)
-		parsed, err = doJSON[wireResp](ctx, h, ep, cb, role == "translate", "chat "+role, "/chat/completions", req, timeout, 16<<20, onStatus)
+		parsed, err = execChat(req, false)
 	}
 	if err != nil {
 		return nil, err
@@ -701,6 +780,23 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 		}
 		return nil, err
 	}
+	var cacheKey string
+	if h.rerankCache != nil {
+		sum := sha256.New()
+		sum.Write([]byte(strings.TrimRight(ep.BaseURL, "/")))
+		sum.Write([]byte{0})
+		sum.Write([]byte(ep.Model))
+		sum.Write([]byte{0})
+		sum.Write([]byte(query))
+		for _, d := range docs {
+			sum.Write([]byte{0})
+			sum.Write([]byte(d))
+		}
+		cacheKey = hex.EncodeToString(sum.Sum(nil))
+		if ent, ok := h.rerankCache.Get(cacheKey); ok && time.Now().Before(ent.expiresAt) {
+			return slices.Clone(ent.results), nil
+		}
+	}
 	type wireResp struct {
 		Results []struct {
 			Index          int     `json:"index"`
@@ -735,6 +831,9 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 		}
 		cb.Record(nil)
 		all, offset = append(all, part...), offset+len(batch)
+	}
+	if h.rerankCache != nil && cacheKey != "" && len(all) > 0 {
+		h.rerankCache.Add(cacheKey, rerankCacheEntry{results: slices.Clone(all), expiresAt: time.Now().Add(rerankCacheTTL)})
 	}
 	return all, nil
 }

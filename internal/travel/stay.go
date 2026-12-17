@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tidwall/gjson"
@@ -109,19 +110,29 @@ func (s *Service) lookupLocalFX(ctx context.Context, currency string) string {
 		if r := cached.rates[cur]; r > 0 {
 			return formatFXHint(cur, r)
 		}
+		return ""
 	}
 	if cli == nil || fxURL == "disabled" {
 		return ""
+	}
+	cacheNeg := func() {
+		s.mu.Lock()
+		if s.fxCache == nil || !now.Before(s.fxCache.expiresAt) {
+			s.fxCache = &fxRateCache{expiresAt: now.Add(15 * time.Minute)}
+		}
+		s.mu.Unlock()
 	}
 	u := cmp.Or(strings.TrimSpace(fxURL), "https://open.er-api.com/v6/latest/CNY")
 	fCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	raw, _, code, err := netutil.FetchLimited(fCtx, cli, u, 128<<10, travelWeatherHeaders)
 	if err != nil || code != http.StatusOK || !gjson.ValidBytes(raw) {
+		cacheNeg()
 		return ""
 	}
 	ratesObj := gjson.GetBytes(raw, "rates")
 	if !ratesObj.IsObject() {
+		cacheNeg()
 		return ""
 	}
 	rates := make(map[string]float64, 160)
@@ -132,6 +143,7 @@ func (s *Service) lookupLocalFX(ctx context.Context, currency string) string {
 		return true
 	})
 	if len(rates) == 0 {
+		cacheNeg()
 		return ""
 	}
 	s.mu.Lock()
@@ -181,17 +193,16 @@ func (s *Service) ensureStayProfile(ctx context.Context, st *model.TravelState, 
 	if !st.DepartAt.IsZero() && !st.ArrivedAt.IsZero() {
 		stayDays = min(max(int(st.DepartAt.Sub(st.ArrivedAt).Hours()/24+0.5), 1), 10)
 	}
-	fx := s.lookupLocalFX(ctx, city.Currency)
-	prof := &TravelStayProfile{
-		CityID:   city.ID,
-		LocalFX:  fx,
-		StayDays: stayDays,
-		Spots:    slices.Clone(city.Tags),
-	}
 	if strings.EqualFold(strings.TrimSpace(cfg.HomeCity), strings.TrimSpace(city.ID)) {
-		prof.BaseArea = city.NameZH + "常驻住处"
-		prof.DayPlans = []string{"回常驻地躺平洗衣服补觉", "在熟悉片区喝茶逛街吃口顺口的", "慢悠悠休整顺便想想下一站"}
-		prof.CarryStatus = "回到常驻窝里休整，箱子摊在地上还没全收"
+		prof := &TravelStayProfile{
+			CityID:      city.ID,
+			LocalFX:     s.lookupLocalFX(ctx, city.Currency),
+			StayDays:    stayDays,
+			Spots:       slices.Clone(city.Tags),
+			BaseArea:    city.NameZH + "常驻住处",
+			DayPlans:    []string{"回常驻地躺平洗衣服补觉", "在熟悉片区喝茶逛街吃口顺口的", "慢悠悠休整顺便想想下一站"},
+			CarryStatus: "回到常驻窝里休整，箱子摊在地上还没全收",
+		}
 		st.StayJSON = encodeStayProfile(prof)
 		return prof
 	}
@@ -199,17 +210,45 @@ func (s *Service) ensureStayProfile(ctx context.Context, st *model.TravelState, 
 	s.mu.RLock()
 	guides := s.guideLookup
 	s.mu.RUnlock()
-	var guideSnippets []string
+	curLoc := loadCityLocation(city.Timezone)
+	localNow := now.In(curLoc)
+
+	var (
+		fx            string
+		guideSnippets []string
+		buzz          string
+		wg            sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		fx = s.lookupLocalFX(ctx, city.Currency)
+	}()
 	if guides != nil {
-		guideSnippets = guides.LookupCityGuides(ctx, city)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			guideSnippets = guides.LookupCityGuides(ctx, city)
+		}()
+	}
+	if s.hub != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buzz = s.lookupCityBuzz(ctx, city, localNow)
+		}()
+	}
+	wg.Wait()
+
+	prof := &TravelStayProfile{
+		CityID:    city.ID,
+		LocalFX:   fx,
+		LocalBuzz: buzz,
+		StayDays:  stayDays,
+		Spots:     slices.Clone(city.Tags),
 	}
 	if s.hub != nil {
 		role := cmp.Or(strings.TrimSpace(cfg.JournalModel), "primary")
-		curLoc := loadCityLocation(city.Timezone)
-		localNow := now.In(curLoc)
-		if buzz := s.lookupCityBuzz(ctx, city, localNow); buzz != "" {
-			prof.LocalBuzz = buzz
-		}
 		var ub strings.Builder
 		fmt.Fprintf(&ub, "城市：%s·%s\n月份与季节：%d月（%s）\n停留天数：%d天\n当前天气：%s\n城市标签：%s\n基础印象：%s\n",
 			city.CountryZH, city.NameZH, localNow.Month(), LocalSeasonZH(city.Lat, localNow.Month()),
@@ -313,6 +352,11 @@ func (s *Service) lookupAuroraKp(ctx context.Context, city model.TravelCity, loc
 	}
 	kp, err := FetchAuroraKp(ctx, cli, u)
 	if err != nil {
+		s.mu.Lock()
+		if s.auroraCache == nil || !now.Before(s.auroraCache.expiresAt) {
+			s.auroraCache = &auroraCache{kp: 0, expiresAt: now.Add(15 * time.Minute)}
+		}
+		s.mu.Unlock()
 		return 0
 	}
 	s.mu.Lock()

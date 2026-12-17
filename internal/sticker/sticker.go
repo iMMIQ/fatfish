@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log/slog"
-	"maps"
 	"math"
 	"math/rand"
 	"os"
@@ -39,16 +38,17 @@ type (
 		DecayFactor  float64       `json:"decay_factor"`
 	}
 	Engine struct {
-		store    *store.Store
-		hub      *infer.Hub
-		cfg      config.StickerConfig
-		dim      int
-		log      *slog.Logger
-		mu       sync.RWMutex
-		stickers map[string]model.Sticker
-		idxs     [2]*vec.FlatF16Index
-		asyncSem chan struct{}
-		asyncWG  sync.WaitGroup
+		store     *store.Store
+		hub       *infer.Hub
+		cfg       config.StickerConfig
+		dim       int
+		log       *slog.Logger
+		mu        sync.RWMutex
+		stickers  map[string]model.Sticker
+		fileSizes map[string]int64
+		idxs      [2]*vec.FlatF16Index
+		asyncSem  chan struct{}
+		asyncWG   sync.WaitGroup
 	}
 	SearchOptions struct {
 		ChannelID                   model.ChannelID
@@ -71,7 +71,8 @@ var stickerMimeByExt, meanMetaKeys = map[string]string{".gif": "image/gif", ".jp
 func NewEngine(st *store.Store, hub *infer.Hub, cfg config.StickerConfig, dim int, logger *slog.Logger) *Engine {
 	dim, alpha := cmp.Or(max(dim, 0), 2048), float32(cfg.DocCenteringAlpha)
 	return &Engine{
-		store: st, hub: hub, cfg: cfg, dim: dim, log: cmp.Or(logger, slog.Default()), stickers: make(map[string]model.Sticker),
+		store: st, hub: hub, cfg: cfg, dim: dim, log: cmp.Or(logger, slog.Default()),
+		stickers: make(map[string]model.Sticker), fileSizes: make(map[string]int64),
 		idxs: [2]*vec.FlatF16Index{vec.NewFlatF16Index(dim, alpha), vec.NewFlatF16Index(dim, alpha)}, asyncSem: make(chan struct{}, 32),
 	}
 }
@@ -101,12 +102,17 @@ func (e *Engine) LoadIndex(ctx context.Context) (int, error) {
 		idxs[i].Reserve(cnt)
 	}
 	stMap := make(map[string]model.Sticker, cnt)
+	sizeMap := make(map[string]int64, cnt)
 	if _, err := e.store.StreamStickers(ctx, "ready", func(r store.StickerRow) {
-		if maxBytes > 0 && e.stickerFileSize(r.Sticker) > maxBytes {
+		sz := e.statStickerFileSize(r.Sticker)
+		if maxBytes > 0 && sz > maxBytes {
 			skipped++
 			return
 		}
 		stMap[r.Sticker.StickerID] = r.Sticker
+		if sz > 0 {
+			sizeMap[r.Sticker.StickerID] = sz
+		}
 		idxs[0].UpsertPreencoded(r.Sticker.StickerID, r.IntentF16)
 		idxs[1].UpsertPreencoded(r.Sticker.StickerID, r.ContentF16)
 	}); err != nil {
@@ -119,7 +125,7 @@ func (e *Engine) LoadIndex(ctx context.Context) (int, error) {
 		idxs[i].SetMean(e.loadMeanMeta(ctx, key), alpha)
 	}
 	e.mu.Lock()
-	e.stickers, e.idxs = stMap, idxs
+	e.stickers, e.fileSizes, e.idxs = stMap, sizeMap, idxs
 	e.mu.Unlock()
 	return len(stMap), nil
 }
@@ -236,22 +242,26 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 		candIDs[i] = c.Sticker.StickerID
 	}
 	recentMoodIDs := recentDistinctIDs(recent, 4)
-	lookupIDs := candIDs
-	if !opts.ExplicitLookup && len(recentMoodIDs) > 0 {
-		lookupIDs = append(slices.Clone(candIDs), recentMoodIDs...)
-	}
 	e.mu.RLock()
-	vecs := e.idxs[0].LookupF16Batch(lookupIDs)
-	if len(vecs) < len(candIDs) {
-		if extra := e.idxs[1].LookupF16Batch(slices.DeleteFunc(slices.Clone(candIDs), func(id string) bool { return vecs[id] != nil })); vecs == nil {
-			vecs = extra
-		} else {
-			maps.Copy(vecs, extra)
-		}
-	}
+	idx0, idx1 := e.idxs[0], e.idxs[1]
 	e.mu.RUnlock()
-	if !opts.ExplicitLookup && len(recentMoodIDs) > 0 && len(vecs) > 0 {
-		applyRecentMoodClusterDecay(cands, recentMoodIDs, vecs)
+	if !opts.ExplicitLookup && len(recentMoodIDs) > 0 {
+		const simThresh, maxStrength, tau = 0.70, 0.38, 2.5
+		maxPens := make([]float64, len(cands))
+		vec.PairwiseDotsPair(idx0, idx1, candIDs, recentMoodIDs, func(ci, pos int, dot float32) {
+			if sim := float64(dot); sim > simThresh {
+				excess := min((sim-simThresh)/(1.0-simThresh), 1.0)
+				if pen := maxStrength * excess * math.Exp(-float64(pos)/tau); pen > maxPens[ci] {
+					maxPens[ci] = pen
+				}
+			}
+		})
+		for i, pen := range maxPens {
+			if pen > 0 {
+				d := 1.0 - pen
+				cands[i].DecayFactor, cands[i].FinalScore = cands[i].DecayFactor*d, cands[i].FinalScore*d
+			}
+		}
 	}
 	slices.SortFunc(cands, func(a, b SearchHit) int {
 		return cmp.Or(cmp.Compare(b.FinalScore, a.FinalScore), cmp.Compare(a.Sticker.StickerID, b.Sticker.StickerID))
@@ -260,7 +270,7 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 	for i, c := range cands {
 		mmrIn[i], candByID[c.Sticker.StickerID] = vec.Hit{ID: c.Sticker.StickerID, Score: float32(c.FinalScore)}, c
 	}
-	diverse := vec.MMRRerankF16(mmrIn, vecs, float32(cfg.MMRLambda), opts.TopK)
+	diverse := vec.MMRRerankPair(idx0, idx1, mmrIn, float32(cfg.MMRLambda), opts.TopK)
 	out := make([]SearchHit, len(diverse))
 	for i, d := range diverse {
 		out[i] = candByID[d.ID]
@@ -418,11 +428,29 @@ func (e *Engine) stickerPath(st model.Sticker) string {
 	}
 	return filepath.Join(e.getConfig().PackDir, st.RelPath)
 }
-func (e *Engine) stickerFileSize(st model.Sticker) int64 {
+func (e *Engine) statStickerFileSize(st model.Sticker) int64 {
 	if fi, err := os.Stat(e.stickerPath(st)); err == nil {
 		return fi.Size()
 	}
 	return 0
+}
+func (e *Engine) stickerFileSize(st model.Sticker) int64 {
+	e.mu.RLock()
+	sz, ok := e.fileSizes[st.StickerID]
+	e.mu.RUnlock()
+	if ok {
+		return sz
+	}
+	sz = e.statStickerFileSize(st)
+	if sz > 0 {
+		e.mu.Lock()
+		if e.fileSizes == nil {
+			e.fileSizes = make(map[string]int64)
+		}
+		e.fileSizes[st.StickerID] = sz
+		e.mu.Unlock()
+	}
+	return sz
 }
 func (e *Engine) ReadStickerFile(st model.Sticker) ([]byte, error) {
 	return os.ReadFile(e.stickerPath(st))
@@ -545,8 +573,15 @@ func (e *Engine) ReindexOne(ctx context.Context, stickerID string) error {
 			}
 		}
 	}
+	sz := e.statStickerFileSize(row.Sticker)
 	e.mu.Lock()
 	e.stickers[stickerID] = row.Sticker
+	if sz > 0 {
+		if e.fileSizes == nil {
+			e.fileSizes = make(map[string]int64)
+		}
+		e.fileSizes[stickerID] = sz
+	}
 	for k, idx := range e.idxs {
 		if len(fresh) == 2 {
 			idx.SetMean(means[k], alpha)
@@ -592,15 +627,35 @@ func (e *Engine) Reindex(ctx context.Context, alpha float64) (int, error) {
 		}
 		idxs[k] = vec.NewFlatF16Index(e.dim, float32(alpha))
 		e.saveMeanMeta(ctx, meanMetaKeys[k], idxs[k].RebuildCentering(raw, float32(alpha)))
+		embs[k] = nil // release float32 embedding memory early
 	}
+	updates := make([]store.StickerVectorUpdate, 0, len(rows))
+	cfg := e.getConfig()
+	maxBytes := int64(max(cfg.MaxSendMiB, 0)) << 20
+	stMap := make(map[string]model.Sticker, len(rows))
+	sizeMap := make(map[string]int64, len(rows))
 	for _, r := range rows {
 		ib, _ := idxs[0].EncodeID(r.Sticker.StickerID)
 		cb, _ := idxs[1].EncodeID(r.Sticker.StickerID)
-		if err := e.store.UpdateStickerVectors(ctx, r.Sticker.StickerID, ib, cb); err != nil {
-			return 0, err
+		updates = append(updates, store.StickerVectorUpdate{StickerID: r.Sticker.StickerID, IntentF16: ib, ContentF16: cb})
+		sz := e.statStickerFileSize(r.Sticker)
+		if maxBytes > 0 && sz > maxBytes {
+			idxs[0].Delete(r.Sticker.StickerID)
+			idxs[1].Delete(r.Sticker.StickerID)
+			continue
+		}
+		stMap[r.Sticker.StickerID] = r.Sticker
+		if sz > 0 {
+			sizeMap[r.Sticker.StickerID] = sz
 		}
 	}
-	return e.LoadIndex(ctx)
+	if err := e.store.BatchUpdateStickerVectors(ctx, updates); err != nil {
+		return 0, err
+	}
+	e.mu.Lock()
+	e.stickers, e.fileSizes, e.idxs = stMap, sizeMap, idxs
+	e.mu.Unlock()
+	return len(stMap), nil
 }
 
 func (e *Engine) EvaluateBenchmark(ctx context.Context, alpha float64, queries []EvalQuery) EvalReport {

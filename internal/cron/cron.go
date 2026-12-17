@@ -53,7 +53,9 @@ type (
 		roomMediaMiB, totalMediaMiB, ftsRetentionDays                      int
 		priceFetcher                                                       PriceFetcher
 		lastDigestDayKey                                                   string
-		nextSchedWake, nextSchedChecked                                    time.Time
+		nextSchedWake, nextSchedChecked, alertsCheckedAt                   time.Time
+		alertsKnownEmpty                                                   bool
+		bgGPUSem                                                           chan struct{}
 		distillBusy, digestBusy, maintBusy, alertBusy, travelBusy, segBusy atomic.Bool
 	}
 )
@@ -89,7 +91,19 @@ func NewScheduler(st *store.Store, hub *infer.Hub, disp Dispatcher, loc *time.Lo
 	return &Scheduler{
 		store: st, hub: hub, dispatcher: disp, loc: cmp.Or(loc, time.UTC),
 		maxPerChannel: posOr(maxPerChannel, 10), minIntervalMin: posOr(minIntervalMin, 5), embedDim: posOr(embedDim, 2048),
-		roomMediaMiB: 256, totalMediaMiB: 1024, log: cmp.Or(logger, slog.Default()),
+		roomMediaMiB: 256, totalMediaMiB: 1024, bgGPUSem: make(chan struct{}, 1), log: cmp.Or(logger, slog.Default()),
+	}
+}
+
+func (s *Scheduler) acquireBGGPU(ctx context.Context) (func(), bool) {
+	if s.bgGPUSem == nil {
+		return func() {}, true
+	}
+	select {
+	case s.bgGPUSem <- struct{}{}:
+		return func() { <-s.bgGPUSem }, true
+	case <-ctx.Done():
+		return nil, false
 	}
 }
 
@@ -168,13 +182,21 @@ func (s *Scheduler) CreateScheduleWithMarket(ctx context.Context, ch model.Chann
 // Start runs the background scheduler loop until ctx is cancelled, waiting for active jobs before returning.
 func (s *Scheduler) Start(ctx context.Context) {
 	ticker, alertTicker, travelTicker := time.NewTicker(10*time.Second), time.NewTicker(time.Minute), time.NewTicker(5*time.Minute)
-	distillTicker, maintTicker := time.NewTicker(time.Hour), time.NewTicker(6*time.Hour)
+	distillTicker := time.NewTicker(time.Hour)
+	// Offset maintenance by 3h25m so 6h maintenance never collides with hourly distill on the local GPU.
+	maintBoot := time.NewTimer(3*time.Hour + 25*time.Minute)
+	var maintTicker *time.Ticker
+	var maintCh <-chan time.Time
 	travelBoot, distillRetryTimer := time.NewTimer(15*time.Second), time.NewTimer(time.Hour)
 	distillRetryTimer.Stop()
 	defer func() {
-		for _, tk := range []*time.Ticker{ticker, alertTicker, travelTicker, distillTicker, maintTicker} {
+		for _, tk := range []*time.Ticker{ticker, alertTicker, travelTicker, distillTicker} {
 			tk.Stop()
 		}
+		if maintTicker != nil {
+			maintTicker.Stop()
+		}
+		maintBoot.Stop()
 		travelBoot.Stop()
 		distillRetryTimer.Stop()
 	}()
@@ -253,7 +275,11 @@ func (s *Scheduler) Start(ctx context.Context) {
 		case <-distillRetryCh:
 			distillRetryCh = nil
 			launchDistill(true)
-		case now := <-maintTicker.C:
+		case now := <-maintBoot.C:
+			maintTicker = time.NewTicker(6 * time.Hour)
+			maintCh = maintTicker.C
+			spawn(&s.maintBusy, func() { s.runMaintenance(ctx, now) })
+		case now := <-maintCh:
 			spawn(&s.maintBusy, func() { s.runMaintenance(ctx, now) })
 		}
 	}
@@ -292,6 +318,11 @@ func (s *Scheduler) runIncrementalDistillWithMode(ctx context.Context, isRetry b
 	if s.memHooks == nil {
 		return false
 	}
+	release, ok := s.acquireBGGPU(ctx)
+	if !ok {
+		return false
+	}
+	defer release()
 	backfilled := s.backfillEmbeddings(ctx)
 	fastHooks, hasFastHooks := s.memHooks.(interface {
 		DistillIncrementalWithRole(context.Context, model.ChannelID, string, int) (int, error)
@@ -452,14 +483,16 @@ func (s *Scheduler) runMaintenance(ctx context.Context, now time.Time) {
 	if n, err := s.store.PruneStaleLore(ctx, 120, 30); err == nil && n > 0 {
 		s.log.Info("pruned stale lore entries", "count", n)
 	}
-	s.maintainLore(ctx)
+	if release, ok := s.acquireBGGPU(ctx); ok {
+		defer release()
+		s.maintainLore(ctx)
+		s.maintainProfiles(ctx, now)
+	}
 	ftsDays := rlockGet(&s.mu, &s.ftsRetentionDays)
 	if n, err := s.store.PruneHistoricalDataWithRetention(ctx, now, ftsDays); err == nil && n > 0 {
 		s.log.Info("pruned historical telemetry/frames", "rows", n)
 	}
-	s.maintainProfiles(ctx, now)
-	s.backfillEmbeddings(ctx)
-	if err := s.store.Checkpoint(ctx, "TRUNCATE"); err != nil {
+	if err := s.store.Checkpoint(ctx, "PASSIVE"); err != nil {
 		s.log.Warn("wal checkpoint failed", "err", err)
 	}
 }
@@ -542,7 +575,7 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 	d := day.In(loc)
 	start := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, loc)
 	dayKey := start.Format("2006-01-02")
-	msgs, err := s.store.MessagesInRange(ctx, ch, start, start.Add(24*time.Hour-time.Nanosecond), 20000)
+	msgs, err := s.store.MessagesPlainInRange(ctx, ch, start, start.Add(24*time.Hour-time.Nanosecond), 20000)
 	if err != nil || len(msgs) == 0 {
 		return nil, err
 	}
@@ -557,7 +590,7 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 		if !m.FromBot {
 			counts[m.SenderID], names[m.SenderID] = counts[m.SenderID]+1, m.SenderName
 		}
-		if txt := strings.TrimSpace(m.PlainText()); txt != "" {
+		if txt := strings.TrimSpace(m.PlainText); txt != "" {
 			allLines = append(allLines, fmt.Sprintf("[%s] %s: %s", m.CreatedAt.In(loc).Format("15:04"), m.SenderName, txt))
 		}
 	}

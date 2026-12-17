@@ -1,6 +1,7 @@
 package netutil
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -30,7 +31,17 @@ var (
 	extraBlockedPrefixes = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("240.0.0.0/4")}
 	sharedTrMu           sync.RWMutex
 	sharedTrs            = make(map[string]*http.Transport)
+	sharedProxyTrMu      sync.RWMutex
+	sharedProxyTrs       = make(map[string]*http.Transport)
+	overseasHostSet      map[string]struct{}
 )
+
+func init() {
+	overseasHostSet = make(map[string]struct{}, len(overseasHostSuffixes))
+	for _, s := range overseasHostSuffixes {
+		overseasHostSet[s] = struct{}{}
+	}
+}
 
 type (
 	// RateLimiter wraps golang.org/x/time/rate.Limiter with nil-safety for outbound HTTP throttling.
@@ -173,6 +184,36 @@ func SharedSafeTransport(allowHosts []string) *http.Transport {
 	return tr
 }
 
+// SharedProxyTransport returns a shared pooled *http.Transport for proxyURL and dialTimeout.
+func SharedProxyTransport(pu *url.URL, dialTimeout time.Duration) *http.Transport {
+	if pu == nil {
+		return nil
+	}
+	dialTimeout = cmp.Or(max(dialTimeout, 0), 10*time.Second)
+	key := pu.String() + "|" + dialTimeout.String()
+	sharedProxyTrMu.RLock()
+	tr, ok := sharedProxyTrs[key]
+	sharedProxyTrMu.RUnlock()
+	if ok {
+		return tr
+	}
+	sharedProxyTrMu.Lock()
+	defer sharedProxyTrMu.Unlock()
+	if tr, ok = sharedProxyTrs[key]; ok {
+		return tr
+	}
+	if len(sharedProxyTrs) >= 8 {
+		for _, old := range sharedProxyTrs {
+			old.CloseIdleConnections()
+		}
+		clear(sharedProxyTrs)
+	}
+	tr = baseTransport((&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext)
+	tr.Proxy = http.ProxyURL(pu)
+	sharedProxyTrs[key] = tr
+	return tr
+}
+
 var overseasHostSuffixes = []string{
 	"google.com", "googleapis.com", "gstatic.com", "googleusercontent.com",
 	"youtube.com", "youtu.be", "ytimg.com",
@@ -197,12 +238,16 @@ func IsOverseasHost(host string) bool {
 	if _, err := netip.ParseAddr(h); err == nil {
 		return false
 	}
-	for _, suf := range overseasHostSuffixes {
-		if h == suf || strings.HasSuffix(h, "."+suf) {
+	for {
+		if _, ok := overseasHostSet[h]; ok {
 			return true
 		}
+		dot := strings.IndexByte(h, '.')
+		if dot < 0 {
+			return false
+		}
+		h = h[dot+1:]
 	}
-	return false
 }
 
 func (o *overseasRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -234,9 +279,7 @@ func NewSafeHTTPClient(opts SafeClientOptions) *http.Client {
 	dialTimeout := min(opts.Timeout, 10*time.Second)
 	var rt http.RoundTripper
 	if pu, ok := parseProxyURL(opts.ProxyURL); ok {
-		tr := baseTransport((&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext)
-		tr.Proxy = http.ProxyURL(pu)
-		rt = tr
+		rt = SharedProxyTransport(pu, dialTimeout)
 	} else {
 		var direct *http.Transport
 		if dialTimeout == 10*time.Second {
@@ -245,9 +288,7 @@ func NewSafeHTTPClient(opts SafeClientOptions) *http.Client {
 			direct = newSafeTransport(dialTimeout, opts.AllowHosts)
 		}
 		if pu, ok := parseProxyURL(opts.OverseasProxyURL); ok {
-			pTr := baseTransport((&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext)
-			pTr.Proxy = http.ProxyURL(pu)
-			rt = &overseasRoundTripper{direct: direct, proxy: pTr}
+			rt = &overseasRoundTripper{direct: direct, proxy: SharedProxyTransport(pu, dialTimeout)}
 		} else {
 			rt = direct
 		}
@@ -278,17 +319,41 @@ func NewClientBox(opts SafeClientOptions) *ClientBox {
 	return b
 }
 func (b *ClientBox) Get() *http.Client { return b.cur.Load() }
+func normalizeHostKey(hosts []string) string {
+	if len(hosts) == 0 {
+		return ""
+	}
+	norm := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		if s := strings.ToLower(strings.TrimSpace(h)); s != "" {
+			norm = append(norm, s)
+		}
+	}
+	slices.Sort(norm)
+	return strings.Join(norm, ",")
+}
+
 func (b *ClientBox) UpdateAllowHosts(allowHosts []string) {
 	b.mu.Lock()
+	if normalizeHostKey(b.baseOpts.AllowHosts) == normalizeHostKey(allowHosts) {
+		b.mu.Unlock()
+		return
+	}
 	b.baseOpts.AllowHosts = slices.Clone(allowHosts)
 	opts := b.baseOpts
 	b.mu.Unlock()
 	b.cur.Store(NewSafeHTTPClient(opts))
 }
 func (b *ClientBox) UpdateConfig(allowHosts []string, overseasProxyURL string) {
+	overseasProxyURL = strings.TrimSpace(overseasProxyURL)
 	b.mu.Lock()
+	if normalizeHostKey(b.baseOpts.AllowHosts) == normalizeHostKey(allowHosts) &&
+		strings.TrimSpace(b.baseOpts.OverseasProxyURL) == overseasProxyURL {
+		b.mu.Unlock()
+		return
+	}
 	b.baseOpts.AllowHosts = slices.Clone(allowHosts)
-	b.baseOpts.OverseasProxyURL = strings.TrimSpace(overseasProxyURL)
+	b.baseOpts.OverseasProxyURL = overseasProxyURL
 	opts := b.baseOpts
 	b.mu.Unlock()
 	b.cur.Store(NewSafeHTTPClient(opts))
@@ -329,14 +394,33 @@ func FetchLimited(ctx context.Context, client *http.Client, rawURL string, maxBy
 	if resp.ContentLength > maxBytes {
 		return nil, ct, resp.StatusCode, fmt.Errorf("%w: Content-Length %d > %d bytes", ErrResponseTooLarge, resp.ContentLength, maxBytes)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	data, err := ReadLimited(resp.Body, maxBytes, resp.ContentLength)
 	if err != nil {
 		return nil, ct, resp.StatusCode, err
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, ct, resp.StatusCode, fmt.Errorf("%w: >%d bytes", ErrResponseTooLarge, maxBytes)
-	}
 	return data, ct, resp.StatusCode, nil
+}
+
+// ReadLimited reads up to maxBytes from r, pre-sizing the buffer when contentLength is known
+// to avoid repeated doubling reallocations on multi-MiB payloads.
+func ReadLimited(r io.Reader, maxBytes, contentLength int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = 10 << 20
+	}
+	if contentLength > maxBytes {
+		return nil, fmt.Errorf("%w: Content-Length %d > %d bytes", ErrResponseTooLarge, contentLength, maxBytes)
+	}
+	var buf bytes.Buffer
+	if contentLength > 0 {
+		buf.Grow(int(min(contentLength, maxBytes)) + 1)
+	}
+	if _, err := io.Copy(&buf, io.LimitReader(r, maxBytes+1)); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) > maxBytes {
+		return nil, fmt.Errorf("%w: >%d bytes", ErrResponseTooLarge, maxBytes)
+	}
+	return buf.Bytes(), nil
 }
 func FetchJSON[T any](ctx context.Context, client *http.Client, rawURL string, maxBytes int64, headers map[string]string) (out T, err error) {
 	body, _, code, err := FetchLimited(ctx, client, rawURL, maxBytes, headers)

@@ -2,7 +2,6 @@ package tool
 
 import (
 	"cmp"
-	"context"
 	"errors"
 	"fmt"
 	"html"
@@ -80,7 +79,7 @@ func (c *ChartRenderer) renderDOT(title, subtitle, rankdir, defaults, body strin
 		"  node [fontname=\"Noto Sans SC\", fontsize=12, fontcolor=\"#0F172A\", margin=\"0.18,0.11\"];\n"+
 		"  edge [fontname=\"Noto Sans SC\", fontsize=10, fontcolor=\"#334155\", arrowsize=0.72];\n  %s\n%s}\n",
 		rankdir, defaults, body)
-	return svgrender.RenderDOTWithHeader(context.Background(), c.sanitizeText(title), c.sanitizeText(subtitle), dot, c.fontPath, 840, minH)
+	return svgrender.RenderDOTWithHeader(c.ctxOrBg(), c.sanitizeText(title), c.sanitizeText(subtitle), dot, c.fontPath, 840, minH)
 }
 
 // RenderTreeWithStats renders a top-down hierarchical org chart / tree via Graphviz DOT.

@@ -13,12 +13,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/tidwall/gjson"
-	"github.com/xuri/excelize/v2"
 
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/netutil"
@@ -161,13 +162,39 @@ type ReadSourceTool struct {
 	httpBox      *netutil.ClientBox
 	parser       atomic.Pointer[parser.Service]
 	sharedParser atomic.Bool
+	parserMu     sync.Mutex
+	allowHosts   []string
 	hub          *infer.Hub
 }
 
 func NewReadSourceTool(hub *infer.Hub, allowHosts []string) *ReadSourceTool {
-	t := &ReadSourceTool{httpBox: netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 25 * time.Second, AllowHosts: allowHosts}), hub: hub}
-	t.parser.Store(parser.NewService(parser.Options{AllowHosts: allowHosts, Timeout: 15 * time.Second}))
+	return NewReadSourceToolWithParser(hub, allowHosts, nil)
+}
+
+func NewReadSourceToolWithParser(hub *infer.Hub, allowHosts []string, shared *parser.Service) *ReadSourceTool {
+	t := &ReadSourceTool{
+		httpBox:    netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 25 * time.Second, AllowHosts: allowHosts}),
+		allowHosts: slices.Clone(allowHosts),
+		hub:        hub,
+	}
+	if shared != nil {
+		t.parser.Store(shared)
+		t.sharedParser.Store(true)
+	}
 	return t
+}
+func (t *ReadSourceTool) ensureParser() *parser.Service {
+	if p := t.parser.Load(); p != nil {
+		return p
+	}
+	t.parserMu.Lock()
+	defer t.parserMu.Unlock()
+	if p := t.parser.Load(); p != nil {
+		return p
+	}
+	p := parser.NewService(parser.Options{AllowHosts: t.allowHosts, Timeout: 15 * time.Second})
+	t.parser.Store(p)
+	return p
 }
 func (t *ReadSourceTool) SetParser(p *parser.Service) {
 	if p != nil {
@@ -177,6 +204,9 @@ func (t *ReadSourceTool) SetParser(p *parser.Service) {
 }
 func (t *ReadSourceTool) UpdateAllowHosts(allowHosts []string) {
 	t.httpBox.UpdateAllowHosts(allowHosts)
+	t.parserMu.Lock()
+	t.allowHosts = slices.Clone(allowHosts)
+	t.parserMu.Unlock()
 	if !t.sharedParser.Load() {
 		if p := t.parser.Load(); p != nil {
 			p.UpdateOptions(parser.Options{AllowHosts: allowHosts, Timeout: 15 * time.Second})
@@ -185,14 +215,18 @@ func (t *ReadSourceTool) UpdateAllowHosts(allowHosts []string) {
 }
 func (t *ReadSourceTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
 	t.httpBox.UpdateConfig(allowHosts, overseasProxyURL)
+	t.parserMu.Lock()
+	t.allowHosts = slices.Clone(allowHosts)
+	t.parserMu.Unlock()
 	if !t.sharedParser.Load() {
 		if p := t.parser.Load(); p != nil {
 			p.UpdateOptions(parser.Options{AllowHosts: allowHosts, ProxyURL: overseasProxyURL, Timeout: 15 * time.Second})
 		}
 	}
 }
-func (t *ReadSourceTool) Name() string   { return "read_source" }
-func (t *ReadSourceTool) ReadOnly() bool { return true }
+func (t *ReadSourceTool) Name() string           { return "read_source" }
+func (t *ReadSourceTool) ReadOnly() bool         { return true }
+func (t *ReadSourceTool) Timeout() time.Duration { return 55 * time.Second }
 func (t *ReadSourceTool) Description() string {
 	return "Deep-read Bilibili videos (AI summary, timestamped subtitles, UP pinned comments, automatic local ASR fallback), Douyin/Xiaohongshu/Weibo/Kuaishou posts & short-video ASR, Netease Music, GitHub repos/issues/PRs, arXiv papers, HuggingFace models, X/Twitter posts, WeChat articles, web pages, and PDF/XLSX/DOCX/TXT documents."
 }
@@ -205,7 +239,7 @@ func (t *ReadSourceTool) Execute(ctx context.Context, _ ToolContext, args ReadSo
 	u, _ := url.Parse(rawURL)
 	host, lowPath := strings.ToLower(u.Hostname()), strings.ToLower(u.Path)
 	firstPage, lastPage := parsePageRange(args.Pages)
-	psvc := t.parser.Load()
+	psvc := t.ensureParser()
 	needDoc := psvc == nil || firstPage > 0 || lastPage > 0 || strings.HasSuffix(lowPath, ".xlsx") || strings.HasSuffix(lowPath, ".docx") || (strings.HasSuffix(lowPath, ".pdf") && !strings.Contains(host, "arxiv.org"))
 	var content string
 	if !needDoc {
@@ -226,12 +260,15 @@ func (t *ReadSourceTool) Execute(ctx context.Context, _ ToolContext, args ReadSo
 			return ToolResult{}, err
 		}
 	}
-	if q := strings.TrimSpace(args.Query); q != "" && len([]rune(content)) > 5000 {
+	contentRunes := utf8.RuneCountInString(content)
+	if q := strings.TrimSpace(args.Query); q != "" && contentRunes > 5000 {
 		content = selectRelevantChunksWithHub(ctx, t.hub, content, q, 6, 7500)
-	} else if len([]rune(content)) > 8000 && strings.Contains(content, "\nSubtitles") {
+		contentRunes = utf8.RuneCountInString(content)
+	} else if contentRunes > 8000 && strings.Contains(content, "\nSubtitles") {
 		content = clipBilibiliTranscriptBalanced(content, 8000)
+		contentRunes = utf8.RuneCountInString(content)
 	}
-	if args.Translate && t.hub != nil && len([]rune(content)) > 40 {
+	if args.Translate && t.hub != nil && contentRunes > 40 {
 		if tr, err := t.hub.Translate(ctx, clipRunes(content, 4000), "Simplified Chinese"); err == nil && tr != "" {
 			content = tr
 		}
@@ -351,24 +388,50 @@ func selectRelevantChunksWithHub(ctx context.Context, hub *infer.Hub, content, q
 		idx   int
 		score float64
 	}
+	qLow, qTerms := buildQueryTerms(query)
 	scores := make([]scored, len(chunks))
 	for i, c := range chunks {
-		scores[i] = scored{idx: i, score: lexicalOverlapScore(c, query)}
+		scores[i] = scored{idx: i, score: lexicalOverlapScorePrecomputed(c, qLow, qTerms)}
 	}
 	if hub != nil {
-		if rres, err := hub.Rerank(ctx, query, chunks); err == nil && len(rres) > 0 {
+		// Pre-filter via lexical score to at most 18 candidate chunks (always keeping chunk 0)
+		// before calling local Rerank/Embed so 64k-char documents never stall the GPU.
+		candIdx := make([]int, len(scores))
+		for i := range scores {
+			candIdx[i] = i
+		}
+		if len(candIdx) > 18 {
+			slices.SortFunc(candIdx, func(a, b int) int {
+				if a == 0 {
+					return -1
+				}
+				if b == 0 {
+					return 1
+				}
+				return cmp.Or(cmp.Compare(scores[b].score, scores[a].score), cmp.Compare(a, b))
+			})
+			candIdx = candIdx[:18]
+		}
+		candDocs := make([]string, len(candIdx))
+		for i, ci := range candIdx {
+			candDocs[i] = chunks[ci]
+		}
+		rrCtx, rrCancel := context.WithTimeout(ctx, 8*time.Second)
+		if rres, err := hub.Rerank(rrCtx, query, candDocs); err == nil && len(rres) > 0 {
 			for _, rr := range rres {
-				if rr.Index >= 0 && rr.Index < len(scores) {
-					scores[rr.Index].score = rr.Score*0.85 + scores[rr.Index].score*0.15
+				if rr.Index >= 0 && rr.Index < len(candIdx) {
+					ci := candIdx[rr.Index]
+					scores[ci].score = rr.Score*0.85 + scores[ci].score*0.15
 				}
 			}
-		} else if embs, err := hub.Embed(ctx, append([]string{query}, chunks...)); err == nil && len(embs) == len(chunks)+1 {
+		} else if embs, err := hub.Embed(rrCtx, append([]string{query}, candDocs...)); err == nil && len(embs) == len(candDocs)+1 {
 			vec.NormalizeInPlace(embs[0])
-			for i := range chunks {
+			for i, ci := range candIdx {
 				vec.NormalizeInPlace(embs[i+1])
-				scores[i].score = float64(vec.Dot(embs[0], embs[i+1]))*0.80 + scores[i].score*0.20
+				scores[ci].score = float64(vec.Dot(embs[0], embs[i+1]))*0.80 + scores[ci].score*0.20
 			}
 		}
+		rrCancel()
 	}
 	slices.SortFunc(scores, func(a, b scored) int { return cmp.Compare(b.score, a.score) })
 	scores = scores[:min(len(scores), topK)]
@@ -385,32 +448,52 @@ func selectRelevantChunksWithHub(ctx context.Context, hub *infer.Hub, content, q
 	return clipRunes(strings.TrimSpace(b.String()), maxRunes)
 }
 
-func lexicalOverlapScore(chunk, query string) float64 {
-	cLow, qLow := strings.ToLower(chunk), strings.ToLower(strings.TrimSpace(query))
+func buildQueryTerms(query string) (string, []string) {
+	qLow := strings.ToLower(strings.TrimSpace(query))
 	if qLow == "" {
-		return 0
+		return "", nil
 	}
-	terms := map[string]struct{}{}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(t string) {
+		if _, ok := seen[t]; !ok {
+			seen[t] = struct{}{}
+			out = append(out, t)
+		}
+	}
 	for tok := range strings.FieldsSeq(qLow) {
 		if rs := []rune(tok); len(rs) >= 2 {
-			terms[tok] = struct{}{}
+			add(tok)
 			for i := 0; i+1 < len(rs); i++ {
 				if rs[i] > 127 && rs[i+1] > 127 {
-					terms[string(rs[i:i+2])] = struct{}{}
+					add(string(rs[i : i+2]))
 				}
 			}
 		}
 	}
+	return qLow, out
+}
+
+func lexicalOverlapScorePrecomputed(chunk, qLow string, terms []string) float64 {
+	if qLow == "" {
+		return 0
+	}
+	cLow := strings.ToLower(chunk)
 	if len(terms) == 0 {
 		return pick(strings.Contains(cLow, qLow), 1.0, 0.0)
 	}
 	hits := 0
-	for term := range terms {
+	for _, term := range terms {
 		if strings.Contains(cLow, term) {
 			hits++
 		}
 	}
 	return float64(hits) / float64(len(terms))
+}
+
+func lexicalOverlapScore(chunk, query string) float64 {
+	qLow, terms := buildQueryTerms(query)
+	return lexicalOverlapScorePrecomputed(chunk, qLow, terms)
 }
 
 const (
@@ -420,27 +503,7 @@ const (
 )
 
 func extractXLSXText(xlsxBytes []byte) (string, error) {
-	f, err := excelize.OpenReader(bytes.NewReader(xlsxBytes), excelize.Options{UnzipSizeLimit: maxDocUnzipBytes, UnzipXMLSizeLimit: maxDocXMLBytes})
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	var b strings.Builder
-	for _, sheet := range f.GetSheetList() {
-		fmt.Fprintf(&b, "## Sheet: %s\n", sheet)
-		rows, err := f.GetRows(sheet)
-		if err != nil {
-			continue
-		}
-		for i, row := range rows {
-			if i >= 120 || b.Len() >= maxDocOutputBytes {
-				b.WriteString("...(truncated rows)\n")
-				break
-			}
-			b.WriteString(strings.Join(row, "\t") + "\n")
-		}
-	}
-	return b.String(), nil
+	return parser.ExtractXLSXText(xlsxBytes, 120, maxDocOutputBytes)
 }
 
 func extractDOCXText(docxBytes []byte) (string, error) {
@@ -484,9 +547,14 @@ func isAllDigits(s string) bool {
 	return s != "" && !strings.ContainsFunc(s, func(r rune) bool { return r < '0' || r > '9' })
 }
 
-func clipRunes(s string, max int) string {
-	if r := []rune(s); len(r) > max {
-		return string(r[:max]) + "\n...(truncated)"
+func clipRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes || utf8.RuneCountInString(s) <= maxRunes {
+		return s
 	}
-	return s
+	byteIdx := 0
+	for n := 0; n < maxRunes && byteIdx < len(s); n++ {
+		_, sz := utf8.DecodeRuneInString(s[byteIdx:])
+		byteIdx += sz
+	}
+	return s[:byteIdx] + "\n...(truncated)"
 }

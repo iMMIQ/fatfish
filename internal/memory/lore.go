@@ -276,9 +276,7 @@ func (s *Service) ConsolidateChannelLore(ctx context.Context, ch model.ChannelID
 	if _, err := s.store.DeleteLoreByIDs(ctx, poolIDs); err != nil {
 		return rep, err
 	}
-	for _, c := range curated {
-		_ = s.store.ReplaceLoreEntry(ctx, c)
-	}
+	_ = s.store.ReplaceLoreEntriesBatch(ctx, curated)
 	_ = s.store.SetMeta(ctx, metaKey, strconv.FormatInt(nowMs, 10))
 	rep.ConsolidatedTo = len(curated)
 	return rep, nil
@@ -380,13 +378,7 @@ func (s *Service) AuditChannelMemory(ctx context.Context, ch model.ChannelID, si
 		}
 	}
 
-	eps, blobs, _ := s.store.ListEpisodes(ctx, ch, 100000)
-	rep.EpisodesTotal = len(eps)
-	for _, b := range blobs {
-		if len(b) != s.dim*2 {
-			rep.EpisodesMissingEmb++
-		}
-	}
+	rep.EpisodesTotal, rep.EpisodesMissingEmb, _ = s.store.AuditChannelEpisodeStats(ctx, ch, s.dim*2)
 	if digests, err := s.store.ListDailyDigests(ctx, ch, 365); err == nil {
 		rep.DigestsTotal = len(digests)
 	}

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iMMIQ/fatfish/internal/netutil"
 	"github.com/iMMIQ/fatfish/internal/util"
 )
 
@@ -76,9 +76,13 @@ func (s *Service) postSidecar(ctx context.Context, base, endpoint string, payloa
 	if resp.StatusCode == http.StatusRequestEntityTooLarge || (maxBytes > 0 && resp.ContentLength > maxBytes) {
 		return nil, nil, ErrVideoTooLarge
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, cmp.Or(maxBytes, int64(4<<20))+1))
-	if err != nil || (maxBytes > 0 && int64(len(body)) > maxBytes) {
-		return nil, nil, cmp.Or(err, ErrVideoTooLarge)
+	limit := cmp.Or(maxBytes, int64(4<<20))
+	body, err := netutil.ReadLimited(resp.Body, limit, resp.ContentLength)
+	if err != nil {
+		if errors.Is(err, netutil.ErrResponseTooLarge) {
+			return nil, nil, ErrVideoTooLarge
+		}
+		return nil, nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var eb struct {
@@ -181,21 +185,24 @@ type VideoAnalyzeOptions struct {
 	ExtractAudio           bool
 	MaxAudioDurationSec    int
 	ReturnIndividualFrames bool
+	SkipStoryboard         bool
+	AudioOnly              bool
 	MaxBytes               int64
 }
 
 // VideoAnalysis holds the extracted storyboard JPEG, optional individual keyframes, and audio track.
 type VideoAnalysis struct {
-	Width, Height            int
-	VideoWidth, VideoHeight  int
-	DurationMs               int
-	HasAudio                 bool
-	FrameCount               int
-	FrameTimestampsSec       []float64
-	StoryboardJPEG           []byte
-	FramesJPEG               [][]byte
-	AudioBytes               []byte
-	AudioFilename            string
+	Width, Height           int
+	VideoWidth, VideoHeight int
+	DurationMs              int
+	HasAudio                bool
+	FrameCount              int
+	FrameTimestampsSec      []float64
+	StoryboardJPEG          []byte
+	FramesJPEG              [][]byte
+	FramesB64               []string
+	AudioBytes              []byte
+	AudioFilename           string
 }
 
 type sidecarVideoAnalyzeWire struct {
@@ -230,9 +237,16 @@ func decodeVideoAnalysisWire(body []byte) (*VideoAnalysis, error) {
 		}
 		res.StoryboardJPEG = b
 	}
-	for _, fb := range w.FramesB64 {
-		if b, err := base64.StdEncoding.DecodeString(fb); err == nil && len(b) > 0 {
-			res.FramesJPEG = append(res.FramesJPEG, b)
+	if len(w.FramesB64) > 0 {
+		res.FramesB64 = make([]string, 0, len(w.FramesB64))
+		for _, fb := range w.FramesB64 {
+			if fb == "" {
+				continue
+			}
+			res.FramesB64 = append(res.FramesB64, fb)
+			if b, err := base64.StdEncoding.DecodeString(fb); err == nil && len(b) > 0 {
+				res.FramesJPEG = append(res.FramesJPEG, b)
+			}
 		}
 	}
 	if w.AudioB64 != "" {
@@ -261,8 +275,11 @@ func (s *Service) postSidecarRaw(ctx context.Context, endpoint, contentType stri
 	if resp.StatusCode == http.StatusRequestEntityTooLarge {
 		return nil, ErrVideoTooLarge
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, cmp.Or(maxRespBytes, int64(24<<20))+1))
+	body, err := netutil.ReadLimited(resp.Body, cmp.Or(maxRespBytes, int64(24<<20)), resp.ContentLength)
 	if err != nil {
+		if errors.Is(err, netutil.ErrResponseTooLarge) {
+			return nil, ErrVideoTooLarge
+		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -283,6 +300,17 @@ func (s *Service) HasSidecar() bool {
 	return s != nil && strings.TrimSpace(s.st.Load().opts.SidecarURL) != ""
 }
 
+func remainingTimeoutSec(ctx context.Context, fallback int) int {
+	if dl, ok := ctx.Deadline(); ok {
+		rem := int(time.Until(dl).Seconds())
+		if rem < 2 {
+			return 2
+		}
+		return rem
+	}
+	return fallback
+}
+
 // AnalyzeVideoBytes uploads raw video bytes to the sidecar /analyze-video endpoint to extract
 // a timestamped storyboard JPEG, optional individual keyframes, and optional 16kHz audio track.
 func (s *Service) AnalyzeVideoBytes(ctx context.Context, raw []byte, opts VideoAnalyzeOptions) (*VideoAnalysis, error) {
@@ -290,7 +318,9 @@ func (s *Service) AnalyzeVideoBytes(ctx context.Context, raw []byte, opts VideoA
 		return nil, ErrEmptyContent
 	}
 	q := url.Values{}
-	if opts.MaxFrames > 0 {
+	if opts.AudioOnly {
+		q.Set("max_frames", "0")
+	} else if opts.MaxFrames > 0 {
 		q.Set("max_frames", strconv.Itoa(opts.MaxFrames))
 	}
 	if opts.MaxDim > 0 {
@@ -309,6 +339,10 @@ func (s *Service) AnalyzeVideoBytes(ctx context.Context, raw []byte, opts VideoA
 	if opts.ReturnIndividualFrames {
 		q.Set("return_individual_frames", "1")
 	}
+	if opts.SkipStoryboard {
+		q.Set("skip_storyboard", "1")
+	}
+	q.Set("timeout_sec", strconv.Itoa(remainingTimeoutSec(ctx, 45)))
 	body, err := s.postSidecarRaw(ctx, "/analyze-video?"+q.Encode(), "video/mp4", raw, 24<<20)
 	if err != nil {
 		return nil, err
@@ -319,6 +353,10 @@ func (s *Service) AnalyzeVideoBytes(ctx context.Context, raw []byte, opts VideoA
 // AnalyzeVideoRemote asks the sidecar to download and analyze a remote video URL or Bilibili BVID/CID directly.
 func (s *Service) AnalyzeVideoRemote(ctx context.Context, targetURL, bvid string, cid int64, headers map[string]string, opts VideoAnalyzeOptions) (*VideoAnalysis, error) {
 	st := s.st.Load().opts
+	maxFrames := cmp.Or(max(opts.MaxFrames, 0), 6)
+	if opts.AudioOnly {
+		maxFrames = 0
+	}
 	payload := map[string]any{
 		"url":                      strings.TrimSpace(targetURL),
 		"bvid":                     strings.TrimSpace(bvid),
@@ -327,13 +365,15 @@ func (s *Service) AnalyzeVideoRemote(ctx context.Context, targetURL, bvid string
 		"cookies":                  sidecarCookies(st),
 		"proxy_url":                strings.TrimSpace(st.ProxyURL),
 		"max_bytes":                min(cmp.Or(max(opts.MaxBytes, 0), int64(25<<20)), int64(50<<20)),
-		"max_frames":               cmp.Or(max(opts.MaxFrames, 0), 6),
+		"max_frames":               maxFrames,
 		"max_dim":                  cmp.Or(max(opts.MaxDim, 0), 1280),
 		"start_sec":                opts.StartSec,
 		"end_sec":                  opts.EndSec,
 		"extract_audio":            opts.ExtractAudio,
 		"max_audio_duration_sec":   cmp.Or(max(opts.MaxAudioDurationSec, 0), 180),
 		"return_individual_frames": opts.ReturnIndividualFrames,
+		"skip_storyboard":          opts.SkipStoryboard,
+		"timeout_sec":              remainingTimeoutSec(ctx, 45),
 	}
 	body, _, err := s.postSidecar(ctx, st.SidecarURL, "/analyze-video", payload, 24<<20)
 	if err != nil {

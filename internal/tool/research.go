@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -26,16 +27,19 @@ type DeepResearchArgs struct {
 // DeepResearchTool runs an isolated read-only sub-agent loop across search/reader/KB/quote/weather tools
 // so heavy multi-source investigation returns one dense, source-cited brief without bloating the main KV cache.
 type DeepResearchTool struct {
-	hub *infer.Hub
-	reg *Registry
+	hub      *infer.Hub
+	reg      *Registry
+	defsOnce sync.Once
+	cached   []infer.ToolDefinition
 }
 
 func NewDeepResearchTool(hub *infer.Hub, reg *Registry) *DeepResearchTool {
 	return &DeepResearchTool{hub: hub, reg: reg}
 }
 
-func (t *DeepResearchTool) Name() string   { return "deep_research" }
-func (t *DeepResearchTool) ReadOnly() bool { return true }
+func (t *DeepResearchTool) Name() string           { return "deep_research" }
+func (t *DeepResearchTool) ReadOnly() bool         { return true }
+func (t *DeepResearchTool) Timeout() time.Duration { return 75 * time.Second }
 func (t *DeepResearchTool) Description() string {
 	return "Run an isolated multi-step deep research sub-agent (parallel web/Google search, page reading, KB, quotes, weather) and return a concise source-cited brief without polluting main chat context. Use for complex multi-item comparisons, deep company/industry briefs, or multi-source travel/policy verification."
 }
@@ -53,14 +57,17 @@ func (t *DeepResearchTool) subDefinitions() []infer.ToolDefinition {
 	if t.reg == nil {
 		return nil
 	}
-	all := t.reg.Definitions()
-	out := make([]infer.ToolDefinition, 0, len(all))
-	for _, d := range all {
-		if isResearchAllowedTool(d.Function.Name) {
-			out = append(out, d)
+	t.defsOnce.Do(func() {
+		all := t.reg.Definitions()
+		out := make([]infer.ToolDefinition, 0, len(all))
+		for _, d := range all {
+			if isResearchAllowedTool(d.Function.Name) {
+				out = append(out, d)
+			}
 		}
-	}
-	return out
+		t.cached = out
+	})
+	return t.cached
 }
 
 func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args DeepResearchArgs) (ToolResult, error) {
@@ -98,6 +105,12 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 	for step := 1; step <= maxSteps; step++ {
 		if subCtx.Err() != nil {
 			break
+		}
+		// Reserve at least 12s for final synthesis if we already collected tool evidence.
+		if step > 1 {
+			if dl, ok := subCtx.Deadline(); ok && time.Until(dl) < 12*time.Second {
+				break
+			}
 		}
 		resp, err := t.hub.Chat(subCtx, "primary", infer.ChatRequest{
 			Messages:        msgs,

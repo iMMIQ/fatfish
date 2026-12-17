@@ -51,8 +51,9 @@ func (t *ImageGenTool) UpdateCooldowns(userCooldownSec, chanCooldownSec int) {
 	t.mu.Unlock()
 }
 
-func (t *ImageGenTool) Name() string   { return "generate_image" }
-func (t *ImageGenTool) ReadOnly() bool { return false }
+func (t *ImageGenTool) Name() string           { return "generate_image" }
+func (t *ImageGenTool) ReadOnly() bool         { return false }
+func (t *ImageGenTool) Timeout() time.Duration { return 60 * time.Second }
 func (t *ImageGenTool) Description() string {
 	return "Generate a custom AI image or edit/remix an existing channel image (by passing its media_id, e.g. m_0042) and deliver it directly to the chat. Use ONLY when members explicitly ask to draw, generate, P-图, or edit an image (NOT for data charts/tables/diagrams — use compute for those)."
 }

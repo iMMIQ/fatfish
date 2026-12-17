@@ -20,7 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hashicorp/golang-lru/v2/expirable"
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/iMMIQ/fatfish/internal/config"
@@ -299,13 +299,55 @@ func hostDomain(host string, domains ...string) bool {
 // --- Service & Caching ---
 
 type cacheEntry struct {
-	res  *Result
-	deep bool
+	res       *Result
+	deep      bool
+	expiresAt time.Time
 }
+
+// ttlLRU is a goroutine-free bounded LRU with lazy per-entry TTL expiration (avoiding expirable.NewLRU's immortal goroutine leak).
+type ttlLRU struct {
+	mu  sync.Mutex
+	ttl time.Duration
+	lru *simplelru.LRU[string, cacheEntry]
+}
+
+func newTTLLRU(size int, ttl time.Duration) *ttlLRU {
+	l, _ := simplelru.NewLRU[string, cacheEntry](max(size, 1), nil)
+	return &ttlLRU{ttl: ttl, lru: l}
+}
+
+func (c *ttlLRU) Get(key string) (cacheEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.lru.Get(key)
+	if !ok {
+		return cacheEntry{}, false
+	}
+	if !ent.expiresAt.IsZero() && time.Now().After(ent.expiresAt) {
+		c.lru.Remove(key)
+		return cacheEntry{}, false
+	}
+	return ent, true
+}
+
+func (c *ttlLRU) PutIfBetter(key string, res *Result, deep bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if prev, ok := c.lru.Peek(key); ok && (prev.expiresAt.IsZero() || now.Before(prev.expiresAt)) && prev.deep && !deep {
+		return
+	}
+	var exp time.Time
+	if c.ttl > 0 {
+		exp = now.Add(c.ttl)
+	}
+	c.lru.Add(key, cacheEntry{res: cloneResult(res), deep: deep, expiresAt: exp})
+}
+
 type svcState struct {
 	opts                                   Options
 	fastClient, deepClient, overseasClient *http.Client
-	cache                                  *expirable.LRU[string, cacheEntry]
+	cache                                  *ttlLRU
 }
 type Service struct {
 	st            atomic.Pointer[svcState]
@@ -350,18 +392,26 @@ func (s *Service) UpdateOptions(opts Options) {
 		}
 		opts.PlatformCookies = ck
 	}
-	ns := &svcState{
-		opts:       opts,
-		fastClient: netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: opts.Timeout, AllowHosts: opts.AllowHosts, RateLimitPerSec: 6, RateBurst: 12}),
-		deepClient: netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: effectiveTimeout(opts.Timeout, true), AllowHosts: opts.AllowHosts}),
+	prev := s.st.Load()
+	sameHTTP := prev != nil &&
+		prev.opts.Timeout == opts.Timeout &&
+		strings.TrimSpace(prev.opts.ProxyURL) == strings.TrimSpace(opts.ProxyURL) &&
+		slices.Equal(prev.opts.AllowHosts, opts.AllowHosts)
+	ns := &svcState{opts: opts}
+	if sameHTTP {
+		ns.fastClient, ns.deepClient, ns.overseasClient = prev.fastClient, prev.deepClient, prev.overseasClient
+	} else {
+		p := strings.TrimSpace(opts.ProxyURL)
+		ns.fastClient = netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: opts.Timeout, AllowHosts: opts.AllowHosts, OverseasProxyURL: p, RateLimitPerSec: 6, RateBurst: 12})
+		ns.deepClient = netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: effectiveTimeout(opts.Timeout, true), AllowHosts: opts.AllowHosts, OverseasProxyURL: p})
+		if p != "" {
+			ns.overseasClient = netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: opts.Timeout, AllowHosts: opts.AllowHosts, ProxyURL: p, RateLimitPerSec: 6, RateBurst: 12})
+		}
 	}
-	if p := strings.TrimSpace(opts.ProxyURL); p != "" {
-		ns.overseasClient = netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: opts.Timeout, AllowHosts: opts.AllowHosts, ProxyURL: p, RateLimitPerSec: 6, RateBurst: 12})
-	}
-	if prev := s.st.Load(); prev != nil && prev.cache != nil && prev.opts.CacheTTL == opts.CacheTTL && prev.opts.MaxCacheEntries == opts.MaxCacheEntries {
+	if prev != nil && prev.cache != nil && prev.opts.CacheTTL == opts.CacheTTL && prev.opts.MaxCacheEntries == opts.MaxCacheEntries {
 		ns.cache = prev.cache
 	} else {
-		ns.cache = expirable.NewLRU[string, cacheEntry](opts.MaxCacheEntries, nil, opts.CacheTTL)
+		ns.cache = newTTLLRU(opts.MaxCacheEntries, opts.CacheTTL)
 	}
 	s.st.Store(ns)
 	s.SetEndpointForTest("twitter", cmp.Or(strings.TrimSpace(opts.TwitterAPIBase), defaultEndpoints["twitter"]))
@@ -378,10 +428,13 @@ func (s *Service) cacheGet(key string, needDeep bool) (*Result, bool) {
 	return nil, false
 }
 func (s *Service) cachePut(res *Result, deep bool, keys ...string) {
+	if res == nil {
+		return
+	}
 	c := s.st.Load().cache
 	for _, key := range keys {
-		if prev, ok := c.Peek(key); res != nil && key != "" && (!ok || !prev.deep || deep) {
-			c.Add(key, cacheEntry{res: cloneResult(res), deep: deep})
+		if key != "" {
+			c.PutIfBetter(key, res, deep)
 		}
 	}
 }

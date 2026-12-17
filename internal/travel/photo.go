@@ -14,14 +14,20 @@ import (
 
 const maxPhotosPerCityStay = 3
 
-// CachedStayPhotoBytes returns the latest cached travel snapshot for the active city stay without generating a new image.
-func (s *Service) CachedStayPhotoBytes(ctx context.Context) ([]byte, string, *model.TravelPhoto) {
-	if s == nil || s.store == nil || s.store.Blobs() == nil {
-		return nil, "", nil
+// CachedStayPhotoMeta returns the latest cached travel photo metadata for the active stay without reading blob bytes.
+func (s *Service) CachedStayPhotoMeta(ctx context.Context, st *model.TravelState) *model.TravelPhoto {
+	if s == nil || s.store == nil {
+		return nil
 	}
-	st, err := s.store.GetTravelState(ctx)
-	if err != nil || st == nil || st.CurrentCityID == "" {
-		return nil, "", nil
+	if st == nil {
+		var err error
+		st, err = s.store.GetTravelState(ctx)
+		if err != nil || st == nil {
+			return nil
+		}
+	}
+	if st.CurrentCityID == "" {
+		return nil
 	}
 	since := st.ArrivedAt.Add(-5 * time.Minute)
 	if st.Status == "in_transit" && !st.DepartAt.IsZero() {
@@ -29,6 +35,23 @@ func (s *Service) CachedStayPhotoBytes(ctx context.Context) ([]byte, string, *mo
 	}
 	p, err := s.store.LatestTravelPhoto(ctx, st.CurrentCityID, since)
 	if err != nil || p == nil || p.SHA256 == "" {
+		return nil
+	}
+	return p
+}
+
+// CachedStayPhotoBytes returns the latest cached travel snapshot for the active city stay without generating a new image.
+func (s *Service) CachedStayPhotoBytes(ctx context.Context) ([]byte, string, *model.TravelPhoto) {
+	return s.CachedStayPhotoBytesForState(ctx, nil)
+}
+
+// CachedStayPhotoBytesForState returns the latest cached travel snapshot reusing an already-loaded TravelState when provided.
+func (s *Service) CachedStayPhotoBytesForState(ctx context.Context, st *model.TravelState) ([]byte, string, *model.TravelPhoto) {
+	if s == nil || s.store == nil || s.store.Blobs() == nil {
+		return nil, "", nil
+	}
+	p := s.CachedStayPhotoMeta(ctx, st)
+	if p == nil {
 		return nil, "", nil
 	}
 	raw, mime, err := s.store.Blobs().ReadMediaBytes(p.SHA256, p.MimeType)

@@ -1,18 +1,109 @@
 package travel
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
 	"hash/fnv"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"math"
 	"slices"
 	"strings"
 	"time"
 
+	"golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
+
 	"github.com/iMMIQ/fatfish/internal/model"
 	"github.com/iMMIQ/fatfish/internal/svgrender"
 )
+
+const (
+	miniInsetX, miniInsetY, miniInsetW, miniInsetH = 36.0, 376.0, 196.0, 90.0 // mapX+12, mapY+mapH-102
+)
+
+var miniInsetLandPath string
+
+func init() {
+	gProj := func(lat, lon float64) (float64, float64) {
+		return miniInsetX + (lon+180)/360*miniInsetW, miniInsetY + (82-max(-62.0, min(82.0, lat)))/144*miniInsetH
+	}
+	var mLand strings.Builder
+	mLand.Grow(8192)
+	for _, poly := range worldPolygons {
+		for i, p := range poly {
+			x, y := gProj(p[1], p[0])
+			appendPt(&mLand, i == 0, x, y)
+		}
+		mLand.WriteByte('Z')
+	}
+	miniInsetLandPath = strings.TrimLeft(mLand.String(), " ")
+}
+
+func (s *Service) getRenderCache(key string) ([]byte, bool) {
+	s.renderCacheMu.Lock()
+	defer s.renderCacheMu.Unlock()
+	if s.renderCache == nil {
+		return nil, false
+	}
+	b, ok := s.renderCache[key]
+	return b, ok
+}
+
+func (s *Service) putRenderCache(key string, png []byte) {
+	if len(png) == 0 {
+		return
+	}
+	s.renderCacheMu.Lock()
+	defer s.renderCacheMu.Unlock()
+	if s.renderCache == nil {
+		s.renderCache = make(map[string][]byte, 8)
+	} else if len(s.renderCache) >= 8 {
+		clear(s.renderCache)
+	}
+	s.renderCache[key] = png
+}
+
+func downscalePostcardPhoto(raw []byte, mime string) ([]byte, string) {
+	if len(raw) == 0 {
+		return raw, mime
+	}
+	const maxW, maxH = 384, 280
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+		if cfg.Width <= maxW && cfg.Height <= maxH && len(raw) <= 64<<10 {
+			return raw, mime
+		}
+		if int64(cfg.Width)*int64(cfg.Height) > 36_000_000 {
+			return raw, mime
+		}
+	}
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return raw, mime
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return raw, mime
+	}
+	scale := min(float64(maxW)/float64(w), float64(maxH)/float64(h))
+	nw, nh := w, h
+	if scale < 1.0 {
+		nw, nh = max(1, int(math.Round(float64(w)*scale))), max(1, int(math.Round(float64(h)*scale)))
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), src, b, draw.Src, nil)
+	var out bytes.Buffer
+	out.Grow(32 << 10)
+	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 85}); err != nil {
+		return raw, mime
+	}
+	return out.Bytes(), "image/jpeg"
+}
 
 // OverviewData bundles current travel state, Stay Arc, city, visits, journal, and suggestions for Console & rendering.
 type OverviewData struct {
@@ -65,7 +156,7 @@ func (s *Service) Overview(ctx context.Context) (*OverviewData, error) {
 			d.LayoverCity = &lc
 		}
 	}
-	if raw, _, ph := s.CachedStayPhotoBytes(ctx); len(raw) > 0 && ph != nil {
+	if ph := s.CachedStayPhotoMeta(ctx, st); ph != nil {
 		d.HasCachedPhoto = true
 		d.CachedPhotoCaption = ph.Caption
 	}
@@ -100,6 +191,12 @@ func (s *Service) RenderMapPNG(ctx context.Context) ([]byte, error) {
 	}
 	visits, _ := s.store.ListTravelVisits(ctx, 200, true)
 	citiesCnt, countriesCnt, _ := s.store.CountTravelStats(ctx)
+	cacheKey := fmt.Sprintf("map|%s|%s|%s|%d|%.0f|%d|%d|%s|%d",
+		st.Status, st.CurrentCityID, st.NextCityID, st.LegCount, st.TotalDistanceKm,
+		len(visits), citiesCnt, st.WeatherSummary, now.Unix()/300)
+	if cached, ok := s.getRenderCache(cacheKey); ok {
+		return cached, nil
+	}
 
 	const mapX, mapY, mapW, mapH = 24.0, 58.0, 912.0, 420.0
 	minLon, maxLon, minLat, maxLat, zoomed := computeMapViewport(visits, cur, nc, inTransit, mapW/mapH)
@@ -234,20 +331,12 @@ func (s *Service) RenderMapPNG(ctx context.Context) ([]byte, error) {
 
 	// Render mini global locator inset when main map is regionally focused.
 	if zoomed {
-		ix, iy, iw, ih := mapX+12, mapY+mapH-102, 196.0, 90.0
+		ix, iy, iw, ih := miniInsetX, miniInsetY, miniInsetW, miniInsetH
 		gProj := func(lat, lon float64) (float64, float64) {
 			return ix + (lon+180)/360*iw, iy + (82-max(-62.0, min(82.0, lat)))/144*ih
 		}
 		b.Rect(ix, iy, iw, ih, "#0B132B", "#334155", 1.0, 6)
-		var mLand strings.Builder
-		for _, poly := range worldPolygons {
-			for i, p := range poly {
-				x, y := gProj(p[1], p[0])
-				appendPt(&mLand, i == 0, x, y)
-			}
-			mLand.WriteByte('Z')
-		}
-		b.Path(strings.TrimLeft(mLand.String(), " "), "#1E3256", "", 0)
+		b.Path(miniInsetLandPath, "#1E3256", "", 0)
 		bx1, by1 := gProj(maxLat, minLon)
 		bx2, by2 := gProj(minLat, maxLon)
 		b.Rect(bx1, by1, max(4, bx2-bx1), max(4, by2-by1), "", "#F59E0B", 1.1, 2)
@@ -278,7 +367,11 @@ func (s *Service) RenderMapPNG(ctx context.Context) ([]byte, error) {
 	b.Text(mapX+164, 532, 11, "#94A3B8", "", "", "渡轮")
 	b.Line(mapX+204, 528, mapX+226, 528, "#F59E0B", 1.6, "")
 	b.Text(mapX+232, 532, 11, "#94A3B8", "", "", "实时太阳晨昏线（暗部为黑夜）")
-	return b.PNG(ctx, fontPath)
+	pngBytes, rerr := b.PNG(ctx, fontPath)
+	if rerr == nil {
+		s.putRenderCache(cacheKey, pngBytes)
+	}
+	return pngBytes, rerr
 }
 
 func computeMapViewport(visits []model.TravelVisit, cur, nc model.TravelCity, inTransit bool, aspect float64) (minLon, maxLon, minLat, maxLat float64, zoomed bool) {
@@ -346,13 +439,32 @@ func (s *Service) RenderBoardingPassPNG(ctx context.Context) ([]byte, error) {
 	}
 	journal, _ := s.store.ListTravelJournal(ctx, 1)
 	note := "正在世界各地慢悠悠摸鱼中。"
+	var journalID int64
 	if len(journal) > 0 && journal[0].Content != "" {
-		note = journal[0].Content
+		note, journalID = journal[0].Content, journal[0].ID
 	}
+	photoSHA := ""
 	if !inTransit {
-		return s.renderPostcardPNG(ctx, now, st, cur, note, fontPath)
+		if ph := s.CachedStayPhotoMeta(ctx, st); ph != nil {
+			photoSHA = ph.SHA256
+		}
 	}
-	return s.renderTransitTicketPNG(ctx, now, st, cur, nc, note, fontPath)
+	cacheKey := fmt.Sprintf("bp|%s|%s|%s|%s|%d|%.0f|%d|%s|%s|%d",
+		st.Status, st.CurrentCityID, st.NextCityID, st.TransportMode, st.LegCount, st.TotalDistanceKm,
+		journalID, st.WeatherSummary, photoSHA, now.Unix()/60)
+	if cached, ok := s.getRenderCache(cacheKey); ok {
+		return cached, nil
+	}
+	var pngBytes []byte
+	if !inTransit {
+		pngBytes, err = s.renderPostcardPNG(ctx, now, st, cur, note, fontPath)
+	} else {
+		pngBytes, err = s.renderTransitTicketPNG(ctx, now, st, cur, nc, note, fontPath)
+	}
+	if err == nil {
+		s.putRenderCache(cacheKey, pngBytes)
+	}
+	return pngBytes, err
 }
 
 func (s *Service) renderTransitTicketPNG(ctx context.Context, now time.Time, st *model.TravelState, from, to model.TravelCity, note, fontPath string) ([]byte, error) {
@@ -479,10 +591,11 @@ func (s *Service) renderPostcardPNG(ctx context.Context, now time.Time, st *mode
 	}
 
 	b.Line(52, 194, 524, 194, "#E7DFD1", 1.0, "")
-	if photoRaw, photoMime, _ := s.CachedStayPhotoBytes(ctx); len(photoRaw) > 0 {
+	if photoRaw, photoMime, _ := s.CachedStayPhotoBytesForState(ctx, st); len(photoRaw) > 0 {
+		thumbRaw, thumbMime := downscalePostcardPhoto(photoRaw, photoMime)
 		// Scenic Polaroid-style photo inset + compact editorial note alongside it.
 		b.Rect(52, 206, 204, 152, "#FFFFFF", "#D6CBB8", 1.2, 6)
-		b.Image(58, 212, 192, 140, photoMime, photoRaw, 4)
+		b.Image(58, 212, 192, 140, thumbMime, thumbRaw, 4)
 		qLines, _ := svgrender.WrapText("“"+note+"”", 256, 15, 5)
 		b.TextLines(272, 226, 15, 25, "#1E293B", "", qLines)
 	} else {
@@ -542,6 +655,14 @@ func (s *Service) RenderPassportPNG(ctx context.Context) ([]byte, error) {
 	}
 	visits, _ := s.store.ListTravelVisits(ctx, 100, false)
 	citiesCnt, countriesCnt, _ := s.store.CountTravelStats(ctx)
+	var topVisitID int64
+	if len(visits) > 0 {
+		topVisitID = visits[0].ID
+	}
+	cacheKey := fmt.Sprintf("passport|%d|%d|%d|%.0f|%d", len(visits), topVisitID, citiesCnt, st.TotalDistanceKm, countriesCnt)
+	if cached, ok := s.getRenderCache(cacheKey); ok {
+		return cached, nil
+	}
 
 	// Deduplicate keeping the most recent visit per city (up to 12 stamps on the spread).
 	seen := make(map[string]bool, 12)
@@ -636,7 +757,11 @@ func (s *Service) RenderPassportPNG(ctx context.Context) ([]byte, error) {
 	} else {
 		b.Text(44, 520, 12, "#786852", "", "", "WORLD TRAVEL PASSPORT  ·  每一次落地都会留下一枚真实印记")
 	}
-	return b.PNG(ctx, fontPath)
+	pngBytes, rerr := b.PNG(ctx, fontPath)
+	if rerr == nil {
+		s.putRenderCache(cacheKey, pngBytes)
+	}
+	return pngBytes, rerr
 }
 
 func drawBarcode(b *svgrender.Builder, x, y, w, h float64, seed string) {

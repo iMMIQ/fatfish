@@ -19,13 +19,23 @@ const (
 // e.g. "onebot:100000001:group:123456789"
 type ChannelID string
 
-// ParseChannelID parses a canonical channel ID into its components.
+// ParseChannelID parses a canonical channel ID into its components with zero allocations.
 func ParseChannelID(id ChannelID) (platform, botID string, kind ChannelKind, nativeID string, ok bool) {
-	parts := strings.SplitN(string(id), ":", 4)
-	if len(parts) != 4 {
+	s := string(id)
+	var rest string
+	platform, rest, ok = strings.Cut(s, ":")
+	if !ok {
 		return "", "", "", "", false
 	}
-	return parts[0], parts[1], ChannelKind(parts[2]), parts[3], true
+	botID, rest, ok = strings.Cut(rest, ":")
+	if !ok {
+		return "", "", "", "", false
+	}
+	kindStr, native, ok := strings.Cut(rest, ":")
+	if !ok {
+		return "", "", "", "", false
+	}
+	return platform, botID, ChannelKind(kindStr), native, true
 }
 
 // MakeChannelID builds a canonical ChannelID.
@@ -45,13 +55,23 @@ func (c ChannelID) NativeID() string {
 	return nativeID
 }
 
-// ShortKey returns "<kind>:<native_id>" (e.g. "group:123456789") if valid, or "".
+// ShortKey returns "<kind>:<native_id>" (e.g. "group:123456789") if valid, or "" with zero allocations.
 func (c ChannelID) ShortKey() string {
-	_, _, kind, nativeID, ok := ParseChannelID(c)
-	if !ok {
+	s := string(c)
+	i1 := strings.IndexByte(s, ':')
+	if i1 < 0 {
 		return ""
 	}
-	return string(kind) + ":" + nativeID
+	rest := s[i1+1:]
+	i2 := strings.IndexByte(rest, ':')
+	if i2 < 0 {
+		return ""
+	}
+	short := rest[i2+1:]
+	if strings.IndexByte(short, ':') < 0 {
+		return ""
+	}
+	return short
 }
 
 // MatchesAny reports whether c matches any entry in set by full ID, native ID, or short key.

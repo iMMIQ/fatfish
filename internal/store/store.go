@@ -31,6 +31,8 @@ type Store struct {
 	calSampleCnt    atomic.Int64
 }
 
+const currentSchemaVersion = 2
+
 // Open initializes SQLite WAL databases, runs schema migrations, and initializes BlobStore.
 func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
@@ -38,10 +40,11 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 	}
 	dbPath := filepath.Join(dataDir, "fatfish.db")
 	openPool := func(readOnly bool, conns int) (*sqlx.DB, error) {
-		q := url.Values{"_pragma": {"busy_timeout(5000)", "temp_store(MEMORY)", pick(readOnly, "cache_size(-2000)", "cache_size(-8000)")}}
+		q := url.Values{"_pragma": {"busy_timeout(5000)", "temp_store(MEMORY)", "mmap_size(33554432)", pick(readOnly, "cache_size(-4000)", "cache_size(-8000)")}}
 		q.Set("mode", pick(readOnly, "ro", "rwc"))
 		if !readOnly {
-			q["_pragma"] = append(q["_pragma"], "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(ON)")
+			q.Set("_txlock", "immediate")
+			q["_pragma"] = append(q["_pragma"], "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(ON)", "journal_size_limit(33554432)")
 		}
 		db, err := sqlx.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?"+q.Encode())
 		if err == nil {
@@ -54,52 +57,64 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open writeDB: %w", err)
 	}
-	if _, err := writeDB.Exec(schemaSQL); err != nil {
-		_ = writeDB.Close()
-		return nil, fmt.Errorf("store: migrate schema: %w", err)
+	var userVer int
+	_ = writeDB.QueryRow(`PRAGMA user_version`).Scan(&userVer)
+	if userVer < currentSchemaVersion {
+		if _, err := writeDB.Exec(schemaSQL); err != nil {
+			_ = writeDB.Close()
+			return nil, fmt.Errorf("store: migrate schema: %w", err)
+		}
+		for _, mig := range [...]string{
+			`ALTER TABLE profiles ADD COLUMN style_note TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE profiles ADD COLUMN events_json TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE profiles ADD COLUMN relation_note TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE profiles ADD COLUMN summary TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE profiles ADD COLUMN style_history_json TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE profiles ADD COLUMN relation_history_json TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE profiles ADD COLUMN boundary_note TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE profiles ADD COLUMN dismiss_count INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE profiles ADD COLUMN last_dismissed_at INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE profiles ADD COLUMN quiet_until INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE profiles ADD COLUMN behavior_tag TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE profiles ADD COLUMN pending_obs INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE profiles ADD COLUMN last_consolidated_at INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE schedules ADD COLUMN market_days_only TEXT NOT NULL DEFAULT ''`,
+			`DROP INDEX IF EXISTS idx_messages_dedup`,
+			`ALTER TABLE deliveries ADD COLUMN trigger_user_id TEXT NOT NULL DEFAULT ''`,
+			`CREATE INDEX IF NOT EXISTS idx_deliveries_chan_status_ts_user ON deliveries(channel_id, status, created_at DESC, trigger_user_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_messages_chan_sender_bot ON messages(channel_id, sender_id, from_bot, created_at DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(created_at, id)`,
+			`CREATE INDEX IF NOT EXISTS idx_episodes_embed_len ON episodes(COALESCE(length(embed_f16), 0), id DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_daily_digests_embed_len ON daily_digests(COALESCE(length(embed_f16), 0), created_at DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_travel_suggestions_errands ON travel_suggestions(city_id, kind, status, created_at)`,
+			`ALTER TABLE travel_state ADD COLUMN weather_humidity INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE travel_state ADD COLUMN weather_temp_max_c REAL NOT NULL DEFAULT 0`,
+			`ALTER TABLE travel_state ADD COLUMN weather_temp_min_c REAL NOT NULL DEFAULT 0`,
+			`ALTER TABLE travel_state ADD COLUMN sunrise_local TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE travel_state ADD COLUMN sunset_local TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE travel_state ADD COLUMN prev_weather_code INTEGER NOT NULL DEFAULT -1`,
+			`ALTER TABLE travel_state ADD COLUMN prev_weather_temp_c REAL NOT NULL DEFAULT 0`,
+			`ALTER TABLE travel_state ADD COLUMN rain_streak INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE travel_state ADD COLUMN prev_tz_offset_sec INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE travel_state ADD COLUMN pending_arrival_post INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE travel_state ADD COLUMN next_journal_at INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE travel_state ADD COLUMN stay_json TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE travel_state ADD COLUMN trips_since_home INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE travel_state ADD COLUMN planned_next_city_id TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE travel_state ADD COLUMN transit_layover_city_id TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE travel_state ADD COLUMN transit_delay_min INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE travel_state ADD COLUMN luggage_json TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE travel_state ADD COLUMN trip_arc_json TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE travel_state ADD COLUMN last_journal_facet TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE travel_state ADD COLUMN carry_status_ttl INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE travel_visits ADD COLUMN highlight TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE travel_suggestions ADD COLUMN kind TEXT NOT NULL DEFAULT 'next_city'`,
+		} {
+			_, _ = writeDB.Exec(mig)
+		}
+		_, _ = writeDB.Exec(`UPDATE deliveries SET trigger_user_id = COALESCE(json_extract(plan_json, '$.trigger_user_id'), '') WHERE trigger_user_id = '' AND plan_json LIKE '%trigger_user_id%'`)
 	}
-	for _, mig := range [...]string{
-		`ALTER TABLE profiles ADD COLUMN style_note TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE profiles ADD COLUMN events_json TEXT NOT NULL DEFAULT '[]'`,
-		`ALTER TABLE profiles ADD COLUMN relation_note TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE profiles ADD COLUMN summary TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE profiles ADD COLUMN style_history_json TEXT NOT NULL DEFAULT '[]'`,
-		`ALTER TABLE profiles ADD COLUMN relation_history_json TEXT NOT NULL DEFAULT '[]'`,
-		`ALTER TABLE profiles ADD COLUMN boundary_note TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE profiles ADD COLUMN dismiss_count INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE profiles ADD COLUMN last_dismissed_at INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE profiles ADD COLUMN quiet_until INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE profiles ADD COLUMN behavior_tag TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE profiles ADD COLUMN pending_obs INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE profiles ADD COLUMN last_consolidated_at INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE schedules ADD COLUMN market_days_only TEXT NOT NULL DEFAULT ''`,
-		`DROP INDEX IF EXISTS idx_messages_dedup`,
-		`ALTER TABLE travel_state ADD COLUMN weather_humidity INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE travel_state ADD COLUMN weather_temp_max_c REAL NOT NULL DEFAULT 0`,
-		`ALTER TABLE travel_state ADD COLUMN weather_temp_min_c REAL NOT NULL DEFAULT 0`,
-		`ALTER TABLE travel_state ADD COLUMN sunrise_local TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE travel_state ADD COLUMN sunset_local TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE travel_state ADD COLUMN prev_weather_code INTEGER NOT NULL DEFAULT -1`,
-		`ALTER TABLE travel_state ADD COLUMN prev_weather_temp_c REAL NOT NULL DEFAULT 0`,
-		`ALTER TABLE travel_state ADD COLUMN rain_streak INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE travel_state ADD COLUMN prev_tz_offset_sec INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE travel_state ADD COLUMN pending_arrival_post INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE travel_state ADD COLUMN next_journal_at INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE travel_state ADD COLUMN stay_json TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE travel_state ADD COLUMN trips_since_home INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE travel_state ADD COLUMN planned_next_city_id TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE travel_state ADD COLUMN transit_layover_city_id TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE travel_state ADD COLUMN transit_delay_min INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE travel_state ADD COLUMN luggage_json TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE travel_state ADD COLUMN trip_arc_json TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE travel_state ADD COLUMN last_journal_facet TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE travel_state ADD COLUMN carry_status_ttl INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE travel_visits ADD COLUMN highlight TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE travel_suggestions ADD COLUMN kind TEXT NOT NULL DEFAULT 'next_city'`,
-	} {
-		_, _ = writeDB.Exec(mig)
-	}
-	readDB, err := openPool(true, 6)
+	readDB, err := openPool(true, 4)
 	if err != nil {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("store: open readDB: %w", err)
@@ -110,13 +125,58 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 		_ = writeDB.Close()
 		return nil, err
 	}
-	return &Store{writeDB: writeDB, readDB: readDB, blobs: blobs}, nil
+	st := &Store{writeDB: writeDB, readDB: readDB, blobs: blobs}
+	if userVer < currentSchemaVersion {
+		if err := st.migrateScopedFTSTables(context.Background()); err != nil {
+			_ = st.Close()
+			return nil, fmt.Errorf("store: migrate fts: %w", err)
+		}
+		_, _ = writeDB.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, currentSchemaVersion))
+	}
+	return st, nil
+}
+
+// migrateScopedFTSTables upgrades legacy episodes_fts / profiles_fts / lore_fts tables lacking indexed ch_key.
+func (s *Store) migrateScopedFTSTables(ctx context.Context) error {
+	needsUpgrade := func(table string) bool {
+		var ddl string
+		if err := s.writeDB.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&ddl); err != nil || ddl == "" {
+			return false
+		}
+		return !strings.Contains(ddl, "ch_key")
+	}
+	if needsUpgrade("episodes_fts") {
+		if _, err := s.writeDB.ExecContext(ctx, `DROP TABLE IF EXISTS episodes_fts; CREATE VIRTUAL TABLE episodes_fts USING fts5(tokens, ch_key, channel_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61')`); err != nil {
+			return err
+		}
+		if err := s.rebuildEpisodesFTS(ctx); err != nil {
+			return err
+		}
+	}
+	if needsUpgrade("lore_fts") {
+		if _, err := s.writeDB.ExecContext(ctx, `DROP TABLE IF EXISTS lore_fts; CREATE VIRTUAL TABLE lore_fts USING fts5(tokens, ch_key, channel_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61')`); err != nil {
+			return err
+		}
+		if err := s.rebuildLoreFTS(ctx); err != nil {
+			return err
+		}
+	}
+	if needsUpgrade("profiles_fts") {
+		if _, err := s.writeDB.ExecContext(ctx, `DROP TABLE IF EXISTS profiles_fts; CREATE VIRTUAL TABLE profiles_fts USING fts5(tokens, ch_key, channel_id UNINDEXED, member_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61')`); err != nil {
+			return err
+		}
+		if err := s.rebuildProfilesFTS(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Blobs() *BlobStore { return s.blobs }
 
 func (s *Store) Checkpoint(ctx context.Context, mode string) error {
-	return s.exec(ctx, "PRAGMA wal_checkpoint("+pick(mode == "TRUNCATE", "TRUNCATE", "PASSIVE")+")")
+	var busy, logPages, checkpointed int
+	return s.writeDB.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+pick(mode == "TRUNCATE", "TRUNCATE", "PASSIVE")+")").Scan(&busy, &logPages, &checkpointed)
 }
 
 func (s *Store) Close() error {
@@ -150,11 +210,17 @@ const (
 	episodeSelect    = `SELECT ` + episodeCols + ` FROM episodes`
 	profileSelect    = `SELECT channel_id, member_id, summary, facts_json, jokes_json, events_json, style_note, style_history_json, relation_note, relation_history_json, boundary_note, dismiss_count, last_dismissed_at, quiet_until, behavior_tag, pending_obs, last_consolidated_at, updated_at FROM profiles`
 	stickerSelect    = `SELECT sticker_id, pack_id, sha256, rel_path, status, ocr_text, intent_text, content_text, intent_f16, content_f16, created_at FROM stickers`
+	stickerMetaSel   = `SELECT sticker_id, pack_id, sha256, rel_path, status, ocr_text, intent_text, content_text, created_at FROM stickers`
 	scheduleSelect   = `SELECT id, channel_id, creator_id, kind, cron_expr, market_days_only, next_run_at, prompt, enabled, created_at FROM schedules`
 	priceAlertSelect = `SELECT id, channel_id, creator_id, symbol, display_name, market, condition, threshold, cooldown_min, last_triggered_at, prompt, enabled, created_at FROM price_alerts`
 )
 
 func (s *Store) EnsureChannel(ctx context.Context, ch model.ChannelID) (ChannelState, error) {
+	if st, err := selectOne[ChannelState](ctx, s.readDB, channelSelect+` WHERE channel_id = ?`, string(ch)); err == nil {
+		return st, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return ChannelState{}, err
+	}
 	if err := s.exec(ctx, insertChanSQL, string(ch), nowMs()); err != nil {
 		return ChannelState{}, err
 	}
@@ -208,6 +274,12 @@ func (s *Store) ResolveMembersByAlias(ctx context.Context, ch model.ChannelID, a
 }
 func (s *Store) GetMemberNames(ctx context.Context, ch model.ChannelID) (map[string]string, error) {
 	return queryMap[string, string](ctx, s.readDB, `SELECT member_id AS k, display_name AS v FROM members WHERE channel_id = ?`, string(ch))
+}
+func (s *Store) GetMemberNamesByIDs(ctx context.Context, ch model.ChannelID, memberIDs []string) (map[string]string, error) {
+	if len(memberIDs) == 0 {
+		return make(map[string]string), nil
+	}
+	return queryMap[string, string](ctx, s.readDB, `SELECT member_id AS k, display_name AS v FROM members WHERE channel_id = ? AND member_id IN (?)`, string(ch), memberIDs)
 }
 func (s *Store) GetMemberName(ctx context.Context, ch model.ChannelID, memberID string) (string, error) {
 	if memberID == "" {
@@ -359,6 +431,21 @@ func (s *Store) MessagesAfterSeqSince(ctx context.Context, ch model.ChannelID, a
 func (s *Store) MessagesInRange(ctx context.Context, ch model.ChannelID, startTS, endTS time.Time, limit int) ([]model.Message, error) {
 	return s.queryMessages(ctx, msgSelect+` WHERE channel_id = ? AND created_at >= ? AND created_at <= ? ORDER BY seq ASC LIMIT ?`, string(ch), startTS.UnixMilli(), endTS.UnixMilli(), defaultLimit(limit, 500))
 }
+
+// PlainMessageRow holds lightweight message metadata without decoding parts_json (for daily digests).
+type PlainMessageRow struct {
+	SenderID   string    `db:"sender_id"`
+	SenderName string    `db:"sender_name"`
+	FromBot    bool      `db:"from_bot"`
+	PlainText  string    `db:"plain_text"`
+	CreatedAt  time.Time `db:"created_at"`
+}
+
+func (s *Store) MessagesPlainInRange(ctx context.Context, ch model.ChannelID, startTS, endTS time.Time, limit int) ([]PlainMessageRow, error) {
+	return selectAll[PlainMessageRow](ctx, s.readDB,
+		`SELECT sender_id, sender_name, from_bot, plain_text, created_at FROM messages WHERE channel_id = ? AND created_at >= ? AND created_at <= ? ORDER BY seq ASC LIMIT ?`,
+		string(ch), startTS.UnixMilli(), endTS.UnixMilli(), defaultLimit(limit, 500))
+}
 func (s *Store) MessagesInSeqRange(ctx context.Context, ch model.ChannelID, startSeq, endSeq int64, limit int) ([]model.Message, error) {
 	return s.queryMessages(ctx, msgSelect+` WHERE channel_id = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?`, string(ch), startSeq, endSeq, defaultLimit(limit, 500))
 }
@@ -437,7 +524,7 @@ func (s *Store) SearchMessagesFTS(ctx context.Context, ch model.ChannelID, query
 				}
 			}
 		}
-		if len(out) < lim {
+		if len(out) < min(lim, 5) {
 			hits, err := s.queryMessages(ctx, ftsSQL, append(append([]any{orQ}, args...), lim)...)
 			if err != nil {
 				return out, err
@@ -508,9 +595,25 @@ func (s *Store) deleteMediaByQuery(ctx context.Context, query string, args ...an
 	}); err != nil {
 		return 0, err
 	}
-	for sha, mime := range shaMime {
-		if refs, err := queryScalar[int](ctx, s.readDB, `SELECT COUNT(*) FROM media_assets WHERE sha256 = ?`, sha); err == nil && refs == 0 {
-			_ = s.blobs.Delete(sha, mime)
+	if len(shaMime) > 0 {
+		shas := make([]string, 0, len(shaMime))
+		for sha := range shaMime {
+			shas = append(shas, sha)
+		}
+		stillRef := make(map[string]bool, len(shas))
+		for chunk := range slices.Chunk(shas, 200) {
+			if q, qArgs, qerr := sqlx.In(`SELECT DISTINCT sha256 FROM media_assets WHERE sha256 IN (?)`, chunk); qerr == nil {
+				if refs, rerr := queryCol[string](ctx, s.readDB, q, qArgs...); rerr == nil {
+					for _, r := range refs {
+						stillRef[r] = true
+					}
+				}
+			}
+		}
+		for sha, mime := range shaMime {
+			if !stillRef[sha] {
+				_ = s.blobs.Delete(sha, mime)
+			}
 		}
 	}
 	return deleted, nil
@@ -703,12 +806,15 @@ func (s *Store) CommitTurnFrames(ctx context.Context, segID int64, trimUpToIdx i
 // --- Delivery Ledger & KV Metrics ---
 
 func (s *Store) CreateDelivery(ctx context.Context, plan model.TurnPlan) (int64, error) {
+	return s.CreateDeliveryWithStatus(ctx, plan, model.DeliveryPlanned)
+}
+func (s *Store) CreateDeliveryWithStatus(ctx context.Context, plan model.TurnPlan, status model.DeliveryStatus) (int64, error) {
 	b, err := json.Marshal(plan)
 	if err != nil {
 		return 0, err
 	}
-	return execInsertID(ctx, s.writeDB, `INSERT INTO deliveries (channel_id, epoch, segment_id, status, plan_json, sent_json, created_at) VALUES (?, ?, ?, ?, ?, '[]', ?)`,
-		string(plan.ChannelID), plan.Epoch, plan.SegmentID, string(model.DeliveryPlanned), string(b), nowMs())
+	return execInsertID(ctx, s.writeDB, `INSERT INTO deliveries (channel_id, epoch, segment_id, status, trigger_user_id, plan_json, sent_json, created_at) VALUES (?, ?, ?, ?, ?, ?, '[]', ?)`,
+		string(plan.ChannelID), plan.Epoch, plan.SegmentID, string(status), plan.TriggerUserID, string(b), nowMs())
 }
 func (s *Store) UpdateDelivery(ctx context.Context, id int64, status model.DeliveryStatus, sent []model.SentItem) error {
 	b, err := json.Marshal(sent)
@@ -808,7 +914,7 @@ func (s *Store) SaveEpisodeWithSearchText(ctx context.Context, ep *model.Episode
 			searchText += " " + extra
 		}
 		if toks := TokenizeCJK(searchText); toks != "" {
-			_, err = tx.ExecContext(ctx, `INSERT INTO episodes_fts (rowid, tokens, channel_id) VALUES (?, ?, ?)`, id, toks, string(ep.ChannelID))
+			_, err = tx.ExecContext(ctx, `INSERT INTO episodes_fts (rowid, tokens, ch_key, channel_id) VALUES (?, ?, ?, ?)`, id, toks, FTSChannelKey(string(ep.ChannelID)), string(ep.ChannelID))
 		}
 		return err
 	})
@@ -831,8 +937,38 @@ func (s *Store) StreamEpisodeIndexRows(ctx context.Context, fn func(r EpisodeInd
 func (s *Store) UpdateEpisodeEmbed(ctx context.Context, id int64, embedF16 []byte) error {
 	return s.exec(ctx, `UPDATE episodes SET embed_f16 = ? WHERE id = ?`, embedF16, id)
 }
+func (s *Store) BatchUpdateEpisodeEmbeds(ctx context.Context, updates map[int64][]byte) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `UPDATE episodes SET embed_f16 = ? WHERE id = ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for id, blob := range updates {
+			if _, err := stmt.ExecContext(ctx, blob, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
 func (s *Store) ListEpisodes(ctx context.Context, ch model.ChannelID, limit int) ([]model.Episode, [][]byte, error) {
 	return s.selectEpisodesWithEmbeds(ctx, `SELECT `+episodeCols+`, embed_f16 FROM episodes WHERE channel_id = ? ORDER BY end_ts DESC LIMIT ?`, string(ch), defaultLimit(limit, 200))
+}
+func (s *Store) ListEpisodesMeta(ctx context.Context, ch model.ChannelID, limit int) ([]model.Episode, error) {
+	return selectAll[model.Episode](ctx, s.readDB, episodeSelect+` WHERE channel_id = ? ORDER BY end_ts DESC LIMIT ?`, string(ch), defaultLimit(limit, 200))
+}
+func (s *Store) CountEpisodesByChannel(ctx context.Context) (map[model.ChannelID]int, error) {
+	return queryMap[model.ChannelID, int](ctx, s.readDB, `SELECT channel_id AS k, COUNT(*) AS v FROM episodes WHERE COALESCE(length(embed_f16), 0) > 0 GROUP BY channel_id`)
+}
+func (s *Store) AuditChannelEpisodeStats(ctx context.Context, ch model.ChannelID, expectedBytes int) (total, missing int, err error) {
+	err = s.readDB.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN COALESCE(length(embed_f16), 0) != ? THEN 1 ELSE 0 END), 0) FROM episodes WHERE channel_id = ?`,
+		expectedBytes, string(ch)).Scan(&total, &missing)
+	return total, missing, err
 }
 func (s *Store) RecentEpisodesSince(ctx context.Context, ch model.ChannelID, sinceTS time.Time, limit int) ([]model.Episode, error) {
 	return selectAll[model.Episode](ctx, s.readDB, episodeSelect+` WHERE channel_id = ? AND end_ts >= ? ORDER BY end_ts DESC LIMIT ?`, string(ch), sinceTS.UnixMilli(), defaultLimit(limit, 3))
@@ -841,11 +977,11 @@ func (s *Store) AllEpisodesWithEmbeds(ctx context.Context) ([]model.Episode, [][
 	return s.selectEpisodesWithEmbeds(ctx, `SELECT `+episodeCols+`, embed_f16 FROM episodes ORDER BY id ASC`)
 }
 func (s *Store) EpisodeEmbedStats(ctx context.Context) (count int, maxID int64, err error) {
-	err = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(id), 0) FROM episodes WHERE embed_f16 IS NOT NULL`).Scan(&count, &maxID)
+	err = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(id), 0) FROM episodes WHERE COALESCE(length(embed_f16), 0) > 0`).Scan(&count, &maxID)
 	return count, maxID, err
 }
 func (s *Store) EpisodesMissingEmbed(ctx context.Context, expectedBytes, limit int) ([]model.Episode, error) {
-	return selectAll[model.Episode](ctx, s.readDB, episodeSelect+` WHERE embed_f16 IS NULL OR length(embed_f16) != ? ORDER BY id DESC LIMIT ?`, expectedBytes, defaultLimit(limit, 20))
+	return selectAll[model.Episode](ctx, s.readDB, episodeSelect+` WHERE COALESCE(length(embed_f16), 0) < ? OR COALESCE(length(embed_f16), 0) > ? ORDER BY id DESC LIMIT ?`, expectedBytes, expectedBytes, defaultLimit(limit, 20))
 }
 func (s *Store) StreamEpisodeEmbeds(ctx context.Context, fn func(id int64, ch model.ChannelID, blob []byte)) (int, error) {
 	type row struct {
@@ -886,9 +1022,10 @@ func (s *Store) SearchEpisodesFTSFiltered(ctx context.Context, ch model.ChannelI
 	if ftsQ == "" {
 		return selectAll[model.Episode](ctx, s.readDB, `SELECT `+epColsE+` FROM episodes e WHERE `+cond+` ORDER BY e.end_ts DESC LIMIT ?`, append(args, lim)...)
 	}
+	scopedMatch := fmt.Sprintf(`ch_key : "%s" AND tokens : (%s)`, FTSChannelKey(string(ch)), ftsQ)
 	return selectAll[model.Episode](ctx, s.readDB,
-		`SELECT `+epColsE+` FROM episodes_fts f JOIN episodes e ON e.id = f.rowid WHERE f.tokens MATCH ? AND `+cond+` ORDER BY bm25(episodes_fts), e.end_ts DESC LIMIT ?`,
-		append(append([]any{ftsQ}, args...), lim)...)
+		`SELECT `+epColsE+` FROM episodes_fts f JOIN episodes e ON e.id = f.rowid WHERE episodes_fts MATCH ? AND `+cond+` ORDER BY bm25(episodes_fts, 1.0, 0.0), e.end_ts DESC LIMIT ?`,
+		append(append([]any{scopedMatch}, args...), lim)...)
 }
 
 func (s *Store) GetEpisodesByIDs(ctx context.Context, ch model.ChannelID, ids []int64) (map[int64]model.Episode, error) {
@@ -916,6 +1053,12 @@ func (s *Store) GetProfile(ctx context.Context, ch model.ChannelID, memberID str
 		return &model.MemberProfile{ChannelID: ch, MemberID: memberID}, nil
 	}
 	return p, err
+}
+func (s *Store) GetMemberQuietUntil(ctx context.Context, ch model.ChannelID, memberID string) (int64, error) {
+	if memberID == "" {
+		return 0, nil
+	}
+	return queryScalarOrZero[int64](ctx, s.readDB, `SELECT quiet_until FROM profiles WHERE channel_id = ? AND member_id = ?`, string(ch), memberID)
 }
 func buildProfileFTSText(p *model.MemberProfile, displayName string, aliases []string, nowMs int64) string {
 	var parts []string
@@ -972,7 +1115,7 @@ func (s *Store) SaveProfile(ctx context.Context, p *model.MemberProfile) error {
 		var aliases []string
 		_ = tx.SelectContext(ctx, &aliases, `SELECT alias FROM member_aliases WHERE channel_id = ? AND member_id = ? ORDER BY last_seen DESC LIMIT 6`, string(p.ChannelID), p.MemberID)
 		if toks := TokenizeCJK(buildProfileFTSText(p, dn, aliases, now)); toks != "" {
-			_, err = tx.ExecContext(ctx, `INSERT INTO profiles_fts (rowid, tokens, channel_id, member_id) VALUES (?, ?, ?, ?)`, rowid, toks, string(p.ChannelID), p.MemberID)
+			_, err = tx.ExecContext(ctx, `INSERT INTO profiles_fts (rowid, tokens, ch_key, channel_id, member_id) VALUES (?, ?, ?, ?, ?)`, rowid, toks, FTSChannelKey(string(p.ChannelID)), string(p.ChannelID), p.MemberID)
 		}
 		return err
 	})
@@ -999,9 +1142,15 @@ func (s *Store) SearchProfilesFTS(ctx context.Context, ch model.ChannelID, query
 	if ftsQ == "" {
 		return nil, nil
 	}
+	scopedMatch := fmt.Sprintf(`ch_key : "%s" AND tokens : (%s)`, FTSChannelKey(string(ch)), ftsQ)
 	return queryCol[string](ctx, s.readDB,
-		`SELECT p.member_id FROM profiles_fts f JOIN profiles p ON p.rowid = f.rowid WHERE f.tokens MATCH ? AND p.channel_id = ? ORDER BY bm25(profiles_fts) LIMIT ?`,
-		ftsQ, string(ch), defaultLimit(limit, 15))
+		`SELECT p.member_id FROM profiles_fts f JOIN profiles p ON p.rowid = f.rowid WHERE profiles_fts MATCH ? AND p.channel_id = ? ORDER BY bm25(profiles_fts, 1.0, 0.0) LIMIT ?`,
+		scopedMatch, string(ch), defaultLimit(limit, 15))
+}
+func (s *Store) HasProfilesFTSForChannel(ctx context.Context, ch model.ChannelID) bool {
+	var hit int
+	err := s.readDB.QueryRowContext(ctx, `SELECT 1 FROM profiles_fts WHERE profiles_fts MATCH ? LIMIT 1`, `ch_key : "`+FTSChannelKey(string(ch))+`"`).Scan(&hit)
+	return err == nil && hit == 1
 }
 func (s *Store) DeleteProfile(ctx context.Context, ch model.ChannelID, memberID string) error {
 	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
@@ -1051,6 +1200,23 @@ func (s *Store) ListChannelMemberAliases(ctx context.Context, ch model.ChannelID
 	}, `SELECT member_id, alias FROM member_aliases WHERE channel_id = ? ORDER BY last_seen DESC`, string(ch))
 	return out, err
 }
+func (s *Store) ListMemberAliasesByIDs(ctx context.Context, ch model.ChannelID, memberIDs []string) (map[string][]string, error) {
+	out := make(map[string][]string, len(memberIDs))
+	if len(memberIDs) == 0 {
+		return out, nil
+	}
+	type row struct {
+		MemberID string `db:"member_id"`
+		Alias    string `db:"alias"`
+	}
+	_, err := streamRows(ctx, s.readDB, func(r row) bool {
+		if a := strings.TrimSpace(r.Alias); a != "" {
+			out[r.MemberID] = append(out[r.MemberID], a)
+		}
+		return true
+	}, `SELECT member_id, alias FROM member_aliases WHERE channel_id = ? AND member_id IN (?) ORDER BY last_seen DESC`, string(ch), memberIDs)
+	return out, err
+}
 func (s *Store) ListEpisodesForMember(ctx context.Context, ch model.ChannelID, memberID string, limit int) ([]model.Episode, error) {
 	if strings.TrimSpace(memberID) == "" {
 		return nil, nil
@@ -1085,7 +1251,7 @@ func (s *Store) UpsertLore(ctx context.Context, entry model.LoreEntry) error {
 		}
 		_, _ = tx.ExecContext(ctx, `DELETE FROM lore_fts WHERE rowid = ?`, id)
 		if toks := TokenizeCJK(entry.Term + " " + meaning); toks != "" {
-			_, err := tx.ExecContext(ctx, `INSERT INTO lore_fts (rowid, tokens, channel_id) VALUES (?, ?, ?)`, id, toks, string(entry.ChannelID))
+			_, err := tx.ExecContext(ctx, `INSERT INTO lore_fts (rowid, tokens, ch_key, channel_id) VALUES (?, ?, ?, ?)`, id, toks, FTSChannelKey(string(entry.ChannelID)), string(entry.ChannelID))
 			return err
 		}
 		return nil
@@ -1104,8 +1270,33 @@ func (s *Store) ReplaceLoreEntry(ctx context.Context, entry model.LoreEntry) err
 		}
 		_, _ = tx.ExecContext(ctx, `DELETE FROM lore_fts WHERE rowid = ?`, id)
 		if toks := TokenizeCJK(entry.Term + " " + entry.Meaning); toks != "" {
-			_, err := tx.ExecContext(ctx, `INSERT INTO lore_fts (rowid, tokens, channel_id) VALUES (?, ?, ?)`, id, toks, string(entry.ChannelID))
+			_, err := tx.ExecContext(ctx, `INSERT INTO lore_fts (rowid, tokens, ch_key, channel_id) VALUES (?, ?, ?, ?)`, id, toks, FTSChannelKey(string(entry.ChannelID)), string(entry.ChannelID))
 			return err
+		}
+		return nil
+	})
+}
+
+// ReplaceLoreEntriesBatch atomically replaces multiple curated lore entries in a single transaction.
+func (s *Store) ReplaceLoreEntriesBatch(ctx context.Context, entries []model.LoreEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		for _, entry := range entries {
+			ts := tsOrNow(entry.UpdatedAt)
+			var id int64
+			if err := tx.QueryRowContext(ctx,
+				`INSERT INTO lore (channel_id, term, meaning, confidence, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(channel_id, term) DO UPDATE SET meaning = excluded.meaning, confidence = excluded.confidence, updated_at = excluded.updated_at RETURNING id`,
+				string(entry.ChannelID), entry.Term, entry.Meaning, cmp.Or(max(entry.Confidence, 0), 0.55), ts).Scan(&id); err != nil {
+				return err
+			}
+			_, _ = tx.ExecContext(ctx, `DELETE FROM lore_fts WHERE rowid = ?`, id)
+			if toks := TokenizeCJK(entry.Term + " " + entry.Meaning); toks != "" {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO lore_fts (rowid, tokens, ch_key, channel_id) VALUES (?, ?, ?, ?)`, id, toks, FTSChannelKey(string(entry.ChannelID)), string(entry.ChannelID)); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})
@@ -1267,9 +1458,10 @@ func (s *Store) SearchLoreFTS(ctx context.Context, ch model.ChannelID, query str
 	if ftsQ == "" {
 		return s.ListLore(ctx, ch, lim)
 	}
+	scopedMatch := fmt.Sprintf(`ch_key : "%s" AND tokens : (%s)`, FTSChannelKey(string(ch)), ftsQ)
 	return selectAll[model.LoreEntry](ctx, s.readDB,
-		`SELECT l.id, l.channel_id, l.term, l.meaning, l.confidence, l.updated_at FROM lore_fts f JOIN lore l ON l.id = f.rowid WHERE f.tokens MATCH ? AND l.channel_id = ? ORDER BY bm25(lore_fts), l.confidence DESC, l.updated_at DESC LIMIT ?`,
-		ftsQ, string(ch), lim)
+		`SELECT l.id, l.channel_id, l.term, l.meaning, l.confidence, l.updated_at FROM lore_fts f JOIN lore l ON l.id = f.rowid WHERE lore_fts MATCH ? AND l.channel_id = ? ORDER BY bm25(lore_fts, 1.0, 0.0), l.confidence DESC, l.updated_at DESC LIMIT ?`,
+		scopedMatch, string(ch), lim)
 }
 
 func (s *Store) checkChannelLimit(ctx context.Context, query string, ch model.ChannelID, limit int, kind string) error {
@@ -1330,6 +1522,29 @@ func (s *Store) UpsertSticker(ctx context.Context, st model.Sticker, intentF16, 
 func (s *Store) UpdateStickerVectors(ctx context.Context, stickerID string, intentF16, contentF16 []byte) error {
 	return s.exec(ctx, `UPDATE stickers SET intent_f16 = ?, content_f16 = ? WHERE sticker_id = ?`, intentF16, contentF16, stickerID)
 }
+type StickerVectorUpdate struct {
+	StickerID  string
+	IntentF16  []byte
+	ContentF16 []byte
+}
+func (s *Store) BatchUpdateStickerVectors(ctx context.Context, updates []StickerVectorUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `UPDATE stickers SET intent_f16 = ?, content_f16 = ? WHERE sticker_id = ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, u := range updates {
+			if _, err := stmt.ExecContext(ctx, u.IntentF16, u.ContentF16, u.StickerID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
 
 func (s *Store) UpdateStickerStatus(ctx context.Context, stickerID, status, ocr, intent, content string) error {
 	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
@@ -1345,6 +1560,10 @@ func (s *Store) UpdateStickerStatus(ctx context.Context, stickerID, status, ocr,
 func (s *Store) ListStickers(ctx context.Context, status string) (out []StickerRow, err error) {
 	_, err = s.StreamStickers(ctx, status, func(r StickerRow) { out = append(out, r) })
 	return out, err
+}
+func (s *Store) ListStickersMeta(ctx context.Context, status string) ([]model.Sticker, error) {
+	var args []any
+	return selectAll[model.Sticker](ctx, s.readDB, stickerMetaSel+optClause(status != "", ` WHERE status = ?`, status, &args)+` ORDER BY sticker_id ASC`, args...)
 }
 func (s *Store) GetStickerByID(ctx context.Context, stickerID string) (*StickerRow, error) {
 	return selectOnePtr[StickerRow](ctx, s.readDB, stickerSelect+` WHERE sticker_id = ?`, stickerID)
@@ -1393,7 +1612,7 @@ func (s *Store) MemberBotInteractionCounts(ctx context.Context, ch model.Channel
 	if len(memberIDs) == 0 {
 		return make(map[string]int), nil
 	}
-	return queryMap[string, int](ctx, s.readDB, `SELECT json_extract(plan_json, '$.trigger_user_id') AS k, COUNT(*) AS v FROM deliveries WHERE channel_id = ? AND status = 'sent' AND created_at >= ? AND json_extract(plan_json, '$.trigger_user_id') IN (?) GROUP BY k`, string(ch), since.UnixMilli(), memberIDs)
+	return queryMap[string, int](ctx, s.readDB, `SELECT trigger_user_id AS k, COUNT(*) AS v FROM deliveries WHERE channel_id = ? AND status = 'sent' AND created_at >= ? AND trigger_user_id IN (?) GROUP BY trigger_user_id`, string(ch), since.UnixMilli(), memberIDs)
 }
 
 // MemberBehavioralStats computes zero-LLM deterministic 30-day behavioral metrics per channel member.
@@ -1428,8 +1647,8 @@ func (s *Store) MemberBehavioralStats(ctx context.Context, ch model.ChannelID, s
 		return true
 	}, `SELECT sender_id,
 		COUNT(*) AS total,
-		SUM(CASE WHEN CAST(strftime('%H', (created_at/1000) + ?, 'unixepoch') AS INTEGER) BETWEEN 0 AND 5 THEN 1 ELSE 0 END) AS late_night,
-		SUM(CASE WHEN CAST(strftime('%H', (created_at/1000) + ?, 'unixepoch') AS INTEGER) BETWEEN 8 AND 19 THEN 1 ELSE 0 END) AS daytime,
+		SUM(CASE WHEN ((((created_at/1000) + ?) / 3600) % 24 + 24) % 24 BETWEEN 0 AND 5 THEN 1 ELSE 0 END) AS late_night,
+		SUM(CASE WHEN ((((created_at/1000) + ?) / 3600) % 24 + 24) % 24 BETWEEN 8 AND 19 THEN 1 ELSE 0 END) AS daytime,
 		SUM(CASE WHEN LENGTH(plain_text) >= 45 THEN 1 ELSE 0 END) AS long_cnt,
 		SUM(CASE WHEN plain_text LIKE '%?%' OR plain_text LIKE '%？%' OR plain_text LIKE '%推荐%' OR plain_text LIKE '%怎么%' OR plain_text LIKE '%请问%' THEN 1 ELSE 0 END) AS quest_cnt,
 		MAX(created_at) AS last_ts
@@ -1437,18 +1656,10 @@ func (s *Store) MemberBehavioralStats(ctx context.Context, ch model.ChannelID, s
 	if err != nil {
 		return nil, err
 	}
-	if botMap, berr := queryMap[string, int](ctx, s.readDB, `SELECT json_extract(plan_json, '$.trigger_user_id') AS k, COUNT(*) AS v FROM deliveries WHERE channel_id = ? AND status = 'sent' AND created_at >= ? GROUP BY k`, string(ch), since.UnixMilli()); berr == nil {
+	if botMap, berr := queryMap[string, int](ctx, s.readDB, `SELECT trigger_user_id AS k, COUNT(*) AS v FROM deliveries WHERE channel_id = ? AND status = 'sent' AND created_at >= ? AND trigger_user_id != '' GROUP BY trigger_user_id`, string(ch), since.UnixMilli()); berr == nil {
 		for id, cnt := range botMap {
 			if st, ok := out[id]; ok {
 				st.BotTurns30d = cnt
-				out[id] = st
-			}
-		}
-	}
-	if aliasMap, aerr := queryMap[string, int](ctx, s.readDB, `SELECT member_id AS k, COUNT(*) AS v FROM member_aliases WHERE channel_id = ? GROUP BY member_id`, string(ch)); aerr == nil {
-		for id, cnt := range aliasMap {
-			if st, ok := out[id]; ok {
-				st.AliasCount = cnt
 				out[id] = st
 			}
 		}
@@ -1527,14 +1738,17 @@ func (s *Store) ListDailyDigests(ctx context.Context, ch model.ChannelID, limit 
 	return selectAll[model.DailyDigest](ctx, s.readDB, `SELECT channel_id, day_key, report, stats_json, created_at FROM daily_digests WHERE channel_id = ? ORDER BY day_key DESC LIMIT ?`, string(ch), defaultLimit(limit, 14))
 }
 func (s *Store) DailyDigestsMissingEmbed(ctx context.Context, expectedBytes, limit int) ([]model.DailyDigest, error) {
-	return selectAll[model.DailyDigest](ctx, s.readDB, `SELECT channel_id, day_key, report, stats_json, created_at FROM daily_digests WHERE embed_f16 IS NULL OR length(embed_f16) != ? ORDER BY day_key DESC LIMIT ?`, expectedBytes, defaultLimit(limit, 20))
+	return selectAll[model.DailyDigest](ctx, s.readDB, `SELECT channel_id, day_key, report, stats_json, created_at FROM daily_digests WHERE COALESCE(length(embed_f16), 0) < ? OR COALESCE(length(embed_f16), 0) > ? ORDER BY day_key DESC LIMIT ?`, expectedBytes, expectedBytes, defaultLimit(limit, 20))
 }
 func (s *Store) UpdateDailyDigestEmbed(ctx context.Context, ch model.ChannelID, dayKey string, embedF16 []byte) error {
 	return s.exec(ctx, `UPDATE daily_digests SET embed_f16 = ? WHERE channel_id = ? AND day_key = ?`, embedF16, string(ch), dayKey)
 }
 func (s *Store) DailyDigestEmbedStats(ctx context.Context) (count int, maxCreatedAt int64, err error) {
-	err = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(created_at), 0) FROM daily_digests WHERE embed_f16 IS NOT NULL`).Scan(&count, &maxCreatedAt)
+	err = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(created_at), 0) FROM daily_digests WHERE COALESCE(length(embed_f16), 0) > 0`).Scan(&count, &maxCreatedAt)
 	return count, maxCreatedAt, err
+}
+func (s *Store) CountDailyDigestsByChannel(ctx context.Context) (map[model.ChannelID]int, error) {
+	return queryMap[model.ChannelID, int](ctx, s.readDB, `SELECT channel_id AS k, COUNT(*) AS v FROM daily_digests WHERE COALESCE(length(embed_f16), 0) > 0 GROUP BY channel_id`)
 }
 func (s *Store) StreamDailyDigestEmbeds(ctx context.Context, fn func(ch model.ChannelID, dayKey string, blob []byte)) (int, error) {
 	type row struct {
@@ -1647,101 +1861,103 @@ func (s *Store) PruneHistoricalDataWithRetention(ctx context.Context, now time.T
 		// advancing a monotonic cursor so large historical tables drain incrementally across maintenance ticks.
 		var oldIDs []int64
 		if err := s.readDB.SelectContext(ctx, &oldIDs, `SELECT id FROM messages WHERE id > ? AND created_at < ? ORDER BY id ASC LIMIT 20000`, lastPrunedID, ftsCut); err == nil && len(oldIDs) > 0 {
-			var ftsDeleted int64
-			if txErr := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
-				stmt, serr := tx.PrepareContext(ctx, `DELETE FROM messages_fts WHERE rowid = ?`)
-				if serr != nil {
-					return serr
+			for chunk := range slices.Chunk(oldIDs, 400) {
+				if ctx.Err() != nil {
+					break
 				}
-				defer stmt.Close()
-				for _, id := range oldIDs {
-					if res, derr := stmt.ExecContext(ctx, id); derr == nil {
-						if n, _ := res.RowsAffected(); n > 0 {
-							ftsDeleted += n
+				var ftsDeleted int64
+				if txErr := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+					stmt, serr := tx.PrepareContext(ctx, `DELETE FROM messages_fts WHERE rowid = ?`)
+					if serr != nil {
+						return serr
+					}
+					defer stmt.Close()
+					for _, id := range chunk {
+						if res, derr := stmt.ExecContext(ctx, id); derr == nil {
+							if n, _ := res.RowsAffected(); n > 0 {
+								ftsDeleted += n
+							}
 						}
 					}
+					return nil
+				}); txErr == nil {
+					total += ftsDeleted
+					_ = s.SetMeta(ctx, "fts_pruned_max_msg_id", strconv.FormatInt(chunk[len(chunk)-1], 10))
+				} else {
+					break
 				}
-				return nil
-			}); txErr == nil {
-				total += ftsDeleted
-				_ = s.SetMeta(ctx, "fts_pruned_max_msg_id", strconv.FormatInt(oldIDs[len(oldIDs)-1], 10))
+				if len(oldIDs) > 400 {
+					select {
+					case <-ctx.Done():
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
 			}
 		}
 	}
+	_ = s.exec(ctx, `PRAGMA analysis_limit = 400`)
 	_ = s.exec(ctx, `PRAGMA optimize`)
 	return total, nil
 }
 
-// RebuildFTS rebuilds messages_fts, episodes_fts, stickers_fts, lore_fts, and profiles_fts in bounded streaming batches.
-func (s *Store) RebuildFTS(ctx context.Context) error {
-	type ftsRow struct {
-		ID   int64  `db:"id"`
-		Text string `db:"text"`
-		A    string `db:"a"`
-		B    string `db:"b"`
-		TS   int64  `db:"ts"`
-	}
-	specs := [4]struct {
-		table, sel, ins string
-		bind            func(ftsRow, string) []any
-	}{
-		{"messages_fts", `SELECT id, sender_name || ' ' || plain_text AS text, channel_id AS a, sender_id AS b, created_at AS ts FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?`, insertMsgFTSSQL,
-			func(r ftsRow, toks string) []any { return []any{r.ID, toks, r.A, r.B, r.TS} }},
-		{"episodes_fts", `SELECT e.id, e.topic || ' ' || e.summary || CASE WHEN json_valid(e.notable_json) AND json_type(e.notable_json) = 'array' THEN ' ' || COALESCE((SELECT group_concat(value, ' ') FROM json_each(e.notable_json)), '') ELSE '' END || CASE WHEN json_valid(e.participants_json) AND json_type(e.participants_json) = 'array' THEN ' ' || COALESCE((SELECT group_concat(COALESCE(m.display_name, json_extract(j.value, '$.id')), ' ') FROM json_each(e.participants_json) j LEFT JOIN members m ON m.channel_id = e.channel_id AND m.member_id = json_extract(j.value, '$.id')), '') ELSE '' END AS text, e.channel_id AS a FROM episodes e WHERE e.id > ? ORDER BY e.id ASC LIMIT ?`, `INSERT INTO episodes_fts (rowid, tokens, channel_id) VALUES (?, ?, ?)`,
-			func(r ftsRow, toks string) []any { return []any{r.ID, toks, r.A} }},
-		{"stickers_fts", `SELECT rowid AS id, ocr_text || ' ' || intent_text || ' ' || content_text AS text, pack_id AS a FROM stickers WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`, `INSERT INTO stickers_fts (rowid, tokens, pack_id) VALUES (?, ?, ?)`,
-			func(r ftsRow, toks string) []any { return []any{r.ID, toks, r.A} }},
-		{"lore_fts", `SELECT id, term || ' ' || meaning AS text, channel_id AS a FROM lore WHERE id > ? ORDER BY id ASC LIMIT ?`, `INSERT INTO lore_fts (rowid, tokens, channel_id) VALUES (?, ?, ?)`,
-			func(r ftsRow, toks string) []any { return []any{r.ID, toks, r.A} }},
-	}
-	if err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
-		for _, sp := range specs {
-			if _, err := tx.ExecContext(ctx, "INSERT INTO "+sp.table+"("+sp.table+") VALUES('delete-all')"); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO profiles_fts(profiles_fts) VALUES('delete-all')`); err != nil {
+type ftsRebuildRow struct {
+	ID   int64  `db:"id"`
+	Text string `db:"text"`
+	A    string `db:"a"`
+	B    string `db:"b"`
+	TS   int64  `db:"ts"`
+}
+
+func (s *Store) rebuildFTSTable(ctx context.Context, sel, ins string, bind func(ftsRebuildRow, string) []any) error {
+	const batchSize = 2000
+	for lastID := int64(0); ; {
+		batch, err := selectAll[ftsRebuildRow](ctx, s.readDB, sel, lastID, batchSize)
+		if err != nil {
 			return err
 		}
-		_, _ = tx.ExecContext(ctx, `DELETE FROM kv_meta WHERE key = 'fts_pruned_max_msg_id'`)
-		return nil
-	}); err != nil {
-		return err
-	}
-	const batchSize = 2000
-	for _, sp := range specs {
-		for lastID := int64(0); ; {
-			batch, err := selectAll[ftsRow](ctx, s.readDB, sp.sel, lastID, batchSize)
+		if len(batch) == 0 {
+			break
+		}
+		lastID = batch[len(batch)-1].ID
+		if err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+			stmt, err := tx.PrepareContext(ctx, ins)
 			if err != nil {
 				return err
 			}
-			if len(batch) == 0 {
-				break
-			}
-			lastID = batch[len(batch)-1].ID
-			if err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
-				stmt, err := tx.PrepareContext(ctx, sp.ins)
-				if err != nil {
-					return err
-				}
-				defer stmt.Close()
-				for _, r := range batch {
-					if toks := TokenizeCJK(r.Text); toks != "" {
-						if _, err := stmt.ExecContext(ctx, sp.bind(r, toks)...); err != nil {
-							return err
-						}
+			defer stmt.Close()
+			for _, r := range batch {
+				if toks := TokenizeCJK(r.Text); toks != "" {
+					if _, err := stmt.ExecContext(ctx, bind(r, toks)...); err != nil {
+						return err
 					}
 				}
-				return nil
-			}); err != nil {
-				return err
 			}
-			if len(batch) < batchSize {
-				break
-			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(batch) < batchSize {
+			break
 		}
 	}
-	// Rebuild profiles_fts in batches using structured profile filtering (confirmed facts, active events, corroborated jokes).
+	return nil
+}
+
+func (s *Store) rebuildEpisodesFTS(ctx context.Context) error {
+	return s.rebuildFTSTable(ctx,
+		`SELECT e.id, e.topic || ' ' || e.summary || CASE WHEN json_valid(e.notable_json) AND json_type(e.notable_json) = 'array' THEN ' ' || COALESCE((SELECT group_concat(value, ' ') FROM json_each(e.notable_json)), '') ELSE '' END || CASE WHEN json_valid(e.participants_json) AND json_type(e.participants_json) = 'array' THEN ' ' || COALESCE((SELECT group_concat(COALESCE(m.display_name, json_extract(j.value, '$.id')), ' ') FROM json_each(e.participants_json) j LEFT JOIN members m ON m.channel_id = e.channel_id AND m.member_id = json_extract(j.value, '$.id')), '') ELSE '' END AS text, e.channel_id AS a FROM episodes e WHERE e.id > ? ORDER BY e.id ASC LIMIT ?`,
+		`INSERT INTO episodes_fts (rowid, tokens, ch_key, channel_id) VALUES (?, ?, ?, ?)`,
+		func(r ftsRebuildRow, toks string) []any { return []any{r.ID, toks, FTSChannelKey(r.A), r.A} })
+}
+
+func (s *Store) rebuildLoreFTS(ctx context.Context) error {
+	return s.rebuildFTSTable(ctx,
+		`SELECT id, term || ' ' || meaning AS text, channel_id AS a FROM lore WHERE id > ? ORDER BY id ASC LIMIT ?`,
+		`INSERT INTO lore_fts (rowid, tokens, ch_key, channel_id) VALUES (?, ?, ?, ?)`,
+		func(r ftsRebuildRow, toks string) []any { return []any{r.ID, toks, FTSChannelKey(r.A), r.A} })
+}
+
+func (s *Store) rebuildProfilesFTS(ctx context.Context) error {
 	type profFTSRow struct {
 		RowID int64 `db:"rowid"`
 		model.MemberProfile
@@ -1758,29 +1974,75 @@ func (s *Store) RebuildFTS(ctx context.Context) error {
 			break
 		}
 		lastID = batch[len(batch)-1].RowID
-		if err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
-			stmt, err := tx.PrepareContext(ctx, `INSERT INTO profiles_fts (rowid, tokens, channel_id, member_id) VALUES (?, ?, ?, ?)`)
-			if err != nil {
-				return err
+		type preparedProf struct {
+			rowID int64
+			ch    string
+			mid   string
+			toks  string
+		}
+		prepped := make([]preparedProf, 0, len(batch))
+		for _, r := range batch {
+			dn, _ := queryScalarOrZero[string](ctx, s.readDB, `SELECT display_name FROM members WHERE channel_id = ? AND member_id = ?`, string(r.ChannelID), r.MemberID)
+			var aliases []string
+			_ = s.readDB.SelectContext(ctx, &aliases, `SELECT alias FROM member_aliases WHERE channel_id = ? AND member_id = ? ORDER BY last_seen DESC LIMIT 6`, string(r.ChannelID), r.MemberID)
+			if toks := TokenizeCJK(buildProfileFTSText(&r.MemberProfile, dn, aliases, nowMillis)); toks != "" {
+				prepped = append(prepped, preparedProf{rowID: r.RowID, ch: string(r.ChannelID), mid: r.MemberID, toks: toks})
 			}
-			defer stmt.Close()
-			for _, r := range batch {
-				dn, _ := queryScalarOrZero[string](ctx, tx, `SELECT display_name FROM members WHERE channel_id = ? AND member_id = ?`, string(r.ChannelID), r.MemberID)
-				var aliases []string
-				_ = tx.SelectContext(ctx, &aliases, `SELECT alias FROM member_aliases WHERE channel_id = ? AND member_id = ? ORDER BY last_seen DESC LIMIT 6`, string(r.ChannelID), r.MemberID)
-				if toks := TokenizeCJK(buildProfileFTSText(&r.MemberProfile, dn, aliases, nowMillis)); toks != "" {
-					if _, err := stmt.ExecContext(ctx, r.RowID, toks, string(r.ChannelID), r.MemberID); err != nil {
+		}
+		if len(prepped) > 0 {
+			if err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+				stmt, err := tx.PrepareContext(ctx, `INSERT INTO profiles_fts (rowid, tokens, ch_key, channel_id, member_id) VALUES (?, ?, ?, ?, ?)`)
+				if err != nil {
+					return err
+				}
+				defer stmt.Close()
+				for _, p := range prepped {
+					if _, err := stmt.ExecContext(ctx, p.rowID, p.toks, FTSChannelKey(p.ch), p.ch, p.mid); err != nil {
 						return err
 					}
 				}
+				return nil
+			}); err != nil {
+				return err
 			}
-			return nil
-		}); err != nil {
-			return err
 		}
 		if len(batch) < 500 {
 			break
 		}
 	}
 	return nil
+}
+
+// RebuildFTS rebuilds messages_fts, episodes_fts, stickers_fts, lore_fts, and profiles_fts in bounded streaming batches.
+func (s *Store) RebuildFTS(ctx context.Context) error {
+	if err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		for _, tbl := range [...]string{"messages_fts", "episodes_fts", "stickers_fts", "lore_fts", "profiles_fts"} {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO "+tbl+"("+tbl+") VALUES('delete-all')"); err != nil {
+				return err
+			}
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM kv_meta WHERE key = 'fts_pruned_max_msg_id'`)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := s.rebuildFTSTable(ctx,
+		`SELECT id, sender_name || ' ' || plain_text AS text, channel_id AS a, sender_id AS b, created_at AS ts FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?`,
+		insertMsgFTSSQL,
+		func(r ftsRebuildRow, toks string) []any { return []any{r.ID, toks, r.A, r.B, r.TS} }); err != nil {
+		return err
+	}
+	if err := s.rebuildEpisodesFTS(ctx); err != nil {
+		return err
+	}
+	if err := s.rebuildFTSTable(ctx,
+		`SELECT rowid AS id, ocr_text || ' ' || intent_text || ' ' || content_text AS text, pack_id AS a FROM stickers WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`,
+		`INSERT INTO stickers_fts (rowid, tokens, pack_id) VALUES (?, ?, ?)`,
+		func(r ftsRebuildRow, toks string) []any { return []any{r.ID, toks, r.A} }); err != nil {
+		return err
+	}
+	if err := s.rebuildLoreFTS(ctx); err != nil {
+		return err
+	}
+	return s.rebuildProfilesFTS(ctx)
 }

@@ -17,7 +17,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	readability "codeberg.org/readeck/go-readability/v2"
 	"github.com/PuerkitoBio/goquery"
@@ -26,6 +28,11 @@ import (
 
 	"github.com/iMMIQ/fatfish/internal/netutil"
 	"github.com/iMMIQ/fatfish/internal/util"
+)
+
+var (
+	pdfSem          = make(chan struct{}, 2)
+	detectPDFToText = sync.OnceValues(func() (string, error) { return exec.LookPath("pdftotext") })
 )
 
 const defaultBrowserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -152,17 +159,27 @@ func (s *Service) fetchGitHub(ctx context.Context, cli *http.Client, owner, repo
 		}
 		return mk(fmt.Sprintf("%s/blob/%s/%s", webBase, ref, fp), fmt.Sprintf("%s/%s: %s", owner, repo, fp), "", "", "ref "+ref, txt, txt), nil
 	}
-	j, err := getJSON("", "full_name")
+	var (
+		j      gjson.Result
+		err    error
+		readme string
+	)
+	if deep {
+		util.RunParallel(
+			func() { j, err = getJSON("", "full_name") },
+			func() { readme, _ = getRaw("/readme", 2<<20) },
+		)
+	} else {
+		j, err = getJSON("", "full_name")
+	}
 	if err != nil {
 		return nil, err
 	}
 	full, desc := j.Get("full_name").String(), strings.TrimSpace(j.Get("description").String())
 	stats := joinNonEmpty(" · ", j.Get("language").String(), "★"+formatCountEN(int(j.Get("stargazers_count").Int())), "Forks "+formatCountEN(int(j.Get("forks_count").Int())), strings.TrimPrefix(j.Get("license.spdx_id").String(), "NOASSERTION"))
 	body := fmt.Sprintf("Open Issues: %d\nDescription: %s", j.Get("open_issues_count").Int(), desc)
-	if deep {
-		if rb, err := getRaw("/readme", 2<<20); err == nil && rb != "" {
-			body += "\n\nREADME:\n" + rb
-		}
+	if deep && readme != "" {
+		body += "\n\nREADME:\n" + readme
 	}
 	return mk(cmp.Or(j.Get("html_url").String(), webBase), full, "", j.Get("pushed_at").String(), stats,
 		joinNonEmpty(" | ", desc, prefixed("Tags: ", strings.Join(gjsonStrings(j.Get("topics"), 5), ", "))), body), nil
@@ -175,7 +192,26 @@ func (s *Service) extractArxiv(ctx context.Context, cli *http.Client, targetURL 
 	if id == "" {
 		return s.extractGenericHTML(ctx, cli, targetURL, deep)
 	}
-	body, _, err := fetchOK(ctx, cli, s.endpoint("arxiv")+"/api/query?id_list="+url.QueryEscape(id), 2<<20, nil)
+	var (
+		body    []byte
+		err     error
+		pdfText string
+	)
+	_, pdfErr := detectPDFToText()
+	if deep && pdfErr == nil {
+		util.RunParallel(
+			func() { body, _, err = fetchOK(ctx, cli, s.endpoint("arxiv")+"/api/query?id_list="+url.QueryEscape(id), 2<<20, nil) },
+			func() {
+				if pdf, _, perr := fetchOK(ctx, cli, s.endpoint("arxivPDF")+"/pdf/"+id+".pdf", 10<<20, nil); perr == nil && len(pdf) > 0 {
+					if txt, eerr := ExtractPDFPages(ctx, pdf, 1, 4); eerr == nil {
+						pdfText = txt
+					}
+				}
+			},
+		)
+	} else {
+		body, _, err = fetchOK(ctx, cli, s.endpoint("arxiv")+"/api/query?id_list="+url.QueryEscape(id), 2<<20, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -213,12 +249,8 @@ func (s *Service) extractArxiv(ctx context.Context, cli *http.Client, targetURL 
 		shortAuthors = strings.Join(authors[:4], ", ") + fmt.Sprintf(" et al. (%d人)", len(authors))
 	}
 	raw := fmt.Sprintf("arXiv:%s (%s)\nTitle: %s\nAuthors: %s\nAbstract: %s", id, clipDate(e.Published), title, strings.Join(authors, ", "), abstract)
-	if _, lerr := exec.LookPath("pdftotext"); deep && lerr == nil {
-		if pdf, _, perr := fetchOK(ctx, cli, s.endpoint("arxivPDF")+"/pdf/"+id+".pdf", 10<<20, nil); perr == nil && len(pdf) > 0 {
-			if txt, eerr := ExtractPDFPages(ctx, pdf, 1, 4); eerr == nil && txt != "" {
-				raw += "\n\nPDF Excerpt (pages 1-4):\n" + util.ClipRunes(txt, 5000)
-			}
-		}
+	if pdfText != "" {
+		raw += "\n\nPDF Excerpt (pages 1-4):\n" + util.ClipRunes(pdfText, 5000)
 	}
 	return &Result{
 		Platform: "arxiv", CanonicalURL: "https://arxiv.org/abs/" + id, Title: title, Author: shortAuthors,
@@ -227,8 +259,18 @@ func (s *Service) extractArxiv(ctx context.Context, cli *http.Client, targetURL 
 	}, nil
 }
 
-// ExtractPDFPages extracts text from pdfBytes using pdftotext (shared by parser and read_source).
+// ExtractPDFPages extracts text from pdfBytes using pdftotext with bounded concurrency and stdout cap.
 func ExtractPDFPages(ctx context.Context, pdfBytes []byte, firstPage, lastPage int) (string, error) {
+	bin, err := detectPDFToText()
+	if err != nil {
+		return "", fmt.Errorf("pdftotext unavailable: %w", err)
+	}
+	select {
+	case pdfSem <- struct{}{}:
+		defer func() { <-pdfSem }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 	tmp, err := os.CreateTemp("", "fatfish-*.pdf")
 	if err != nil {
 		return "", err
@@ -245,9 +287,22 @@ func ExtractPDFPages(ctx context.Context, pdfBytes []byte, firstPage, lastPage i
 	if lastPage > 0 {
 		args = append(args, "-l", strconv.Itoa(lastPage))
 	}
-	out, err := exec.CommandContext(ctx, "pdftotext", append(args, tmp.Name(), "-")...).Output()
+	cmd := exec.CommandContext(ctx, bin, append(args, tmp.Name(), "-")...)
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", fmt.Errorf("pdftotext failed: %w", err)
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("pdftotext start: %w", err)
+	}
+	out, rerr := io.ReadAll(io.LimitReader(stdout, 512<<10))
+	_, _ = io.Copy(io.Discard, stdout)
+	wErr := cmd.Wait()
+	if rerr != nil {
+		return "", fmt.Errorf("pdftotext read: %w", rerr)
+	}
+	if wErr != nil && len(out) == 0 {
+		return "", fmt.Errorf("pdftotext failed: %w", wErr)
 	}
 	return strings.TrimSpace(string(out)), nil
 }
@@ -263,27 +318,55 @@ func (s *Service) extractHuggingFace(ctx context.Context, cli *http.Client, u *u
 	if (parts[0] == "datasets" || parts[0] == "spaces") && len(parts) >= 3 {
 		kind, repoID, rawPrefix = parts[0], parts[1]+"/"+parts[2], parts[0]+"/"+parts[1]+"/"+parts[2]
 	}
-	var metaBody []byte
+	var metaBody, readmeBody []byte
 	var usedBase string
 	var lastErr error
-	for _, base := range []string{s.endpoint("hfMirror"), s.endpoint("hfOrigin")} {
-		if base != "" {
-			if b, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/api/%s/%s", base, kind, repoID), 2<<20, nil); err == nil {
-				metaBody, usedBase = b, base
-				break
-			} else {
-				lastErr = err
-			}
+	firstBase := cmp.Or(s.endpoint("hfMirror"), s.endpoint("hfOrigin"))
+	if firstBase != "" {
+		util.RunParallel(
+			func() {
+				if b, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/api/%s/%s", firstBase, kind, repoID), 2<<20, nil); err == nil {
+					metaBody, usedBase = b, firstBase
+				} else {
+					lastErr = err
+				}
+			},
+			func() {
+				if rb, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/%s/raw/main/README.md", firstBase, rawPrefix), 2<<20, nil); err == nil {
+					readmeBody = rb
+				}
+			},
+		)
+	}
+	if len(metaBody) == 0 {
+		if fb := s.endpoint("hfOrigin"); fb != "" && fb != firstBase {
+			util.RunParallel(
+				func() {
+					if b, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/api/%s/%s", fb, kind, repoID), 2<<20, nil); err == nil {
+						metaBody, usedBase = b, fb
+					} else {
+						lastErr = err
+					}
+				},
+				func() {
+					if len(readmeBody) == 0 {
+						if rb, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/%s/raw/main/README.md", fb, rawPrefix), 2<<20, nil); err == nil {
+							readmeBody = rb
+						}
+					}
+				},
+			)
 		}
 	}
 	if len(metaBody) == 0 {
 		return nil, cmp.Or(lastErr, ErrEmptyContent)
 	}
+	_ = usedBase
 	j := gjson.ParseBytes(metaBody)
 	stats := joinNonEmpty(" · ", j.Get("pipeline_tag").String(), posStat("dl ", int(j.Get("downloads").Int()), ""), posStat("♥", int(j.Get("likes").Int()), ""))
 	readme := ""
-	if rb, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/%s/raw/main/README.md", usedBase, rawPrefix), 2<<20, nil); err == nil {
-		readme = strings.TrimSpace(string(rb))
+	if len(readmeBody) > 0 {
+		readme = strings.TrimSpace(string(readmeBody))
 		if rest, ok := strings.CutPrefix(readme, "---"); ok {
 			if _, body, ok := strings.Cut(rest, "\n---"); ok {
 				readme = strings.TrimSpace(body)
@@ -389,15 +472,34 @@ func (s *Service) extractWeixin(ctx context.Context, cli *http.Client, targetURL
 	if err != nil {
 		return nil, err
 	}
-	title := cmp.Or(cleanMetaText(doc.Find("#activity-name").First().Text()), metaAttr(doc, true, "og:title", "twitter:title"), cleanMetaText(findSubmatch(wxMsgTitleRe, utf8HTML)))
-	author := cmp.Or(cleanMetaText(doc.Find("#js_name").First().Text()), metaAttr(doc, true, "author"), cleanMetaText(findSubmatch(wxNickRe, utf8HTML)))
-	desc := cmp.Or(metaAttr(doc, true, "og:description", "description"), cleanMetaText(findSubmatch(wxMsgDescRe, utf8HTML)))
+	metas := collectMetaMap(doc)
+	title := cleanMetaText(doc.Find("#activity-name").First().Text())
+	if title == "" {
+		title = metaFromMap(metas, true, "og:title", "twitter:title")
+	}
+	if title == "" {
+		title = cleanMetaText(findSubmatch(wxMsgTitleRe, utf8HTML))
+	}
+	author := cleanMetaText(doc.Find("#js_name").First().Text())
+	if author == "" {
+		author = metaFromMap(metas, true, "author")
+	}
+	if author == "" {
+		author = cleanMetaText(findSubmatch(wxNickRe, utf8HTML))
+	}
+	desc := metaFromMap(metas, true, "og:description", "description")
+	if desc == "" {
+		desc = cleanMetaText(findSubmatch(wxMsgDescRe, utf8HTML))
+	}
 	pubStr := ""
 	if ts, perr := strconv.ParseInt(findSubmatch(wxCreateRe, utf8HTML), 10, 64); perr == nil && ts > 1_000_000_000 {
 		pubStr = time.Unix(ts, 0).Format("2006-01-02")
 	}
 	wxHdr := map[string]string{"User-Agent": defaultBrowserUA, "Referer": "https://mp.weixin.qq.com/"}
-	coverURL := cmp.Or(normalizeHTTPS(metaAttr(doc, false, "og:image", "twitter:image")), normalizeHTTPS(decodeWeixinJSURL(findSubmatch(wxCoverRe, utf8HTML))))
+	coverURL := normalizeHTTPS(metaFromMap(metas, false, "og:image", "twitter:image"))
+	if coverURL == "" {
+		coverURL = normalizeHTTPS(decodeWeixinJSURL(findSubmatch(wxCoverRe, utf8HTML)))
+	}
 	var imgs []MediaAsset
 	seen := make(map[string]struct{})
 	if blk := findSubmatch(wxPicBlockRe, utf8HTML); strings.Contains(blk, "cdn_url") {
@@ -458,7 +560,30 @@ func (s *Service) extractGenericHTML(ctx context.Context, cli *http.Client, targ
 	if err != nil {
 		return nil, err
 	}
-	art, rerr := readability.FromReader(strings.NewReader(utf8Text), baseU)
+	// Extract metadata, h1, title, and primary-container images in one pass BEFORE mutating the DOM with readability.
+	metas := collectMetaMap(doc)
+	docTitle := cleanMetaText(doc.Find("head title").First().Text())
+	if docTitle == "" {
+		docTitle = cleanMetaText(doc.Find("title").First().Text())
+	}
+	h1Text := cleanMetaText(doc.Find("h1").First().Text())
+	coverHdr := map[string]string{"User-Agent": defaultBrowserUA, "Referer": targetURL}
+	var imgs []MediaAsset
+	seen := make(map[string]struct{})
+	imgRoot := doc.Find("article, main, [role='main'], .article-content, .post-content, #content").First()
+	hadImgRoot := imgRoot.Length() > 0
+	if hadImgRoot {
+		imgRoot.Find("img").Each(func(_ int, sel *goquery.Selection) {
+			u := resolveImgURL(baseU, cmp.Or(sel.AttrOr("data-original", ""), sel.AttrOr("data-src", ""), sel.AttrOr("src", "")))
+			w, h := parseIntAttr(sel, "data-w", "width"), parseIntAttr(sel, "data-h", "height")
+			if isLikelyContentImageURL(u) && (w == 0 || w >= 160) && (h == 0 || h >= 100) {
+				appendImg(&imgs, seen, u, coverHdr, w, h, 6)
+			}
+		})
+	}
+	rp := readability.NewParser()
+	rp.MaxElemsToParse = 25000
+	art, rerr := rp.ParseAndMutate(doc.Nodes[0], baseU)
 	mainText := ""
 	if rerr == nil && art.Node != nil {
 		var tb bytes.Buffer
@@ -466,49 +591,65 @@ func (s *Service) extractGenericHTML(ctx context.Context, cli *http.Client, targ
 			mainText = collapseSpaces(tb.String())
 		}
 	}
-	h1Text := cleanMetaText(doc.Find("h1").First().Text())
-	title := cmp.Or(metaAttr(doc, true, "og:title", "twitter:title"), cleanMetaText(doc.Find("title").First().Text()), cleanMetaText(art.Title()), h1Text)
+	title := metaFromMap(metas, true, "og:title", "twitter:title")
+	if title == "" {
+		title = docTitle
+	}
+	if title == "" {
+		title = cleanMetaText(art.Title())
+	}
+	if title == "" {
+		title = h1Text
+	}
 	if isBlockedPageTitle(title) {
 		return nil, ErrBlockedBySite
 	}
-	author := cmp.Or(metaAttr(doc, true, "author", "article:author", "og:site_name"), cleanMetaText(art.Byline()), cleanMetaText(art.SiteName()))
-	desc := cmp.Or(metaAttr(doc, true, "og:description", "twitter:description", "description"), cleanMetaText(art.Excerpt()))
-	if h1Text != "" && len([]rune(title)) <= 6 && len([]rune(h1Text)) >= 8 && len([]rune(h1Text)) <= 90 {
+	author := metaFromMap(metas, true, "author", "article:author", "og:site_name")
+	if author == "" {
+		author = cmp.Or(cleanMetaText(art.Byline()), cleanMetaText(art.SiteName()))
+	}
+	desc := metaFromMap(metas, true, "og:description", "twitter:description", "description")
+	if desc == "" {
+		desc = cleanMetaText(art.Excerpt())
+	}
+	if h1Text != "" && utf8.RuneCountInString(title) <= 6 && utf8.RuneCountInString(h1Text) >= 8 && utf8.RuneCountInString(h1Text) <= 90 {
 		author, title = cmp.Or(author, title), h1Text
 	}
-	if len([]rune(mainText)) < 40 {
-		doc.Find("script, style, noscript, svg, nav, footer, header, aside, iframe, form").Remove()
-		if bt := collapseSpaces(doc.Find("body").Text()); len([]rune(bt)) > len([]rune(mainText)) {
-			mainText = bt
+	if utf8.RuneCountInString(mainText) < 40 {
+		if fbDoc, ferr := goquery.NewDocumentFromReader(strings.NewReader(utf8Text)); ferr == nil {
+			fbDoc.Find("script, style, noscript, svg, nav, footer, header, aside, iframe, form").Remove()
+			if bt := collapseSpaces(fbDoc.Find("body").Text()); utf8.RuneCountInString(bt) > utf8.RuneCountInString(mainText) {
+				mainText = bt
+			}
 		}
 	}
-	if title == "" && desc == "" && len([]rune(mainText)) < 20 {
+	mainRunes := utf8.RuneCountInString(mainText)
+	if title == "" && desc == "" && mainRunes < 20 {
 		return nil, ErrEmptyContent
 	}
-	if (len([]rune(mainText)) <= 200 && util.ContainsAny(strings.ToLower(title+" "+mainText), "enable javascript and cookies to continue", "checking your browser before accessing", "please verify you are a human", "cloudflare ray id")) || isLowValueGenericPage(title, desc, mainText) {
+	if (mainRunes <= 200 && util.ContainsAny(strings.ToLower(title+" "+mainText), "enable javascript and cookies to continue", "checking your browser before accessing", "please verify you are a human", "cloudflare ray id")) || isLowValueGenericPage(title, desc, mainText) {
 		return nil, ErrBlockedBySite
 	}
-	coverHdr := map[string]string{"User-Agent": defaultBrowserUA, "Referer": targetURL}
-	coverURL := resolveImgURL(baseU, cmp.Or(metaAttr(doc, false, "og:image", "twitter:image", "twitter:image:src"), art.ImageURL()))
+	coverRaw := metaFromMap(metas, false, "og:image", "twitter:image", "twitter:image:src")
+	if coverRaw == "" {
+		coverRaw = art.ImageURL()
+	}
+	coverURL := resolveImgURL(baseU, coverRaw)
 	if !isLikelyContentImageURL(coverURL) {
 		coverURL = ""
 	}
-	var imgs []MediaAsset
-	seen := make(map[string]struct{})
-	imgRoot := doc.Find("article, main, [role='main'], .article-content, .post-content, #content").First()
-	if imgRoot.Length() == 0 && rerr == nil && art.Node != nil {
-		imgRoot = goquery.NewDocumentFromNode(art.Node).Selection
+	if !hadImgRoot && rerr == nil && art.Node != nil {
+		goquery.NewDocumentFromNode(art.Node).Find("img").Each(func(_ int, sel *goquery.Selection) {
+			u := resolveImgURL(baseU, cmp.Or(sel.AttrOr("data-original", ""), sel.AttrOr("data-src", ""), sel.AttrOr("src", "")))
+			w, h := parseIntAttr(sel, "data-w", "width"), parseIntAttr(sel, "data-h", "height")
+			if isLikelyContentImageURL(u) && (w == 0 || w >= 160) && (h == 0 || h >= 100) {
+				appendImg(&imgs, seen, u, coverHdr, w, h, 6)
+			}
+		})
 	}
-	imgRoot.Find("img").Each(func(_ int, sel *goquery.Selection) {
-		u := resolveImgURL(baseU, cmp.Or(sel.AttrOr("data-original", ""), sel.AttrOr("data-src", ""), sel.AttrOr("src", "")))
-		w, h := parseIntAttr(sel, "data-w", "width"), parseIntAttr(sel, "data-h", "height")
-		if isLikelyContentImageURL(u) && (w == 0 || w >= 160) && (h == 0 || h >= 100) {
-			appendImg(&imgs, seen, u, coverHdr, w, h, 6)
-		}
-	})
 	summary := collapseSpaces(desc)
 	switch {
-	case summary == "" || (mainText != "" && strings.Contains(mainText, summary) && len([]rune(mainText)) > len([]rune(summary))+60):
+	case summary == "" || (mainText != "" && strings.Contains(mainText, summary) && mainRunes > utf8.RuneCountInString(summary)+60):
 		summary = mainText
 	case mainText != "" && !strings.Contains(mainText, summary):
 		summary += " | " + util.ClipRunes(mainText, 240)
@@ -541,6 +682,17 @@ func splitPathParts(p string) []string {
 }
 
 func decodeHTMLToUTF8(data []byte, ct string) string {
+	lowCT := strings.ToLower(ct)
+	// Fast-path: skip charset transcoding buffer copies when already declared or valid UTF-8 without non-UTF-8 meta charset.
+	if strings.Contains(lowCT, "utf-8") || strings.Contains(lowCT, "utf8") {
+		return string(data)
+	}
+	if utf8.Valid(data) {
+		head := strings.ToLower(string(data[:min(len(data), 4096)]))
+		if !util.ContainsAny(head, "gbk", "gb2312", "gb18030", "big5", "shift_jis", "euc-jp", "iso-8859", "windows-125") {
+			return string(data)
+		}
+	}
 	if r, err := charset.NewReader(bytes.NewReader(data), ct); err == nil {
 		if b, err := io.ReadAll(r); err == nil {
 			return string(b)
@@ -570,9 +722,37 @@ func cleanMetaText(s string) string {
 	return collapseSpaces(html.UnescapeString(s))
 }
 
-func metaAttr(doc *goquery.Document, clean bool, keys ...string) string {
+// collectMetaMap scans <meta> tags once (scoping to <head> when present) instead of 7-11 full-DOM selector walks.
+func collectMetaMap(doc *goquery.Document) map[string]string {
+	m := make(map[string]string, 16)
+	scope := doc.Find("head meta")
+	if scope.Length() == 0 {
+		scope = doc.Find("meta")
+	}
+	scope.Each(func(_ int, sel *goquery.Selection) {
+		val, ok := sel.Attr("content")
+		if !ok || strings.TrimSpace(val) == "" {
+			return
+		}
+		if prop, ok := sel.Attr("property"); ok {
+			k := strings.ToLower(strings.TrimSpace(prop))
+			if k != "" && m[k] == "" {
+				m[k] = val
+			}
+		}
+		if name, ok := sel.Attr("name"); ok {
+			k := strings.ToLower(strings.TrimSpace(name))
+			if k != "" && m[k] == "" {
+				m[k] = val
+			}
+		}
+	})
+	return m
+}
+
+func metaFromMap(m map[string]string, clean bool, keys ...string) string {
 	for _, k := range keys {
-		if v, ok := doc.Find("meta[property='" + k + "'], meta[name='" + k + "']").First().Attr("content"); ok {
+		if v := m[strings.ToLower(k)]; v != "" {
 			if t := pick(clean, cleanMetaText(v), strings.TrimSpace(html.UnescapeString(v))); t != "" {
 				return t
 			}

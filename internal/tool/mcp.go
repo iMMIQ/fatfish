@@ -87,7 +87,7 @@ func (c *mcpServerConn) release(ms *mcpSession, invalidate bool) {
 	}
 	c.mu.Unlock()
 	if toClose != nil {
-		_ = toClose.Close()
+		go func(s *mcp.ClientSession) { _ = s.Close() }(toClose)
 	}
 }
 func NewMCPBridge(st *store.Store, logger *slog.Logger) *MCPBridge {
@@ -124,14 +124,23 @@ func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPSer
 		b.mu.Lock()
 		b.servers[scfg.Name] = conn
 		b.mu.Unlock()
-		tools, err := b.discoverServer(gctx, conn, mcpTimeout(scfg.TimeoutSec))
+		var cachedTools []CachedMCPTool
+		if b.store != nil {
+			if raw, lerr := b.store.LoadMCPToolCache(gctx, scfg.Name); lerr == nil && raw != "" {
+				_ = json.Unmarshal([]byte(raw), &cachedTools)
+			}
+		}
+		discoverTO := mcpTimeout(scfg.TimeoutSec)
+		if len(cachedTools) > 0 && discoverTO > 4*time.Second {
+			// When a cached manifest exists in SQLite, cap boot discovery to 4s so slow MCP servers never delay /healthz.
+			discoverTO = 4 * time.Second
+		}
+		dctx, dcancel := context.WithTimeout(gctx, discoverTO)
+		tools, err := b.discoverServer(dctx, conn, discoverTO)
+		dcancel()
 		if err != nil {
 			b.log.Warn("mcp server unavailable at boot, loading cached manifest", "server", scfg.Name, "err", err)
-			if b.store != nil {
-				if raw, lerr := b.store.LoadMCPToolCache(gctx, scfg.Name); lerr == nil {
-					_ = json.Unmarshal([]byte(raw), &tools)
-				}
-			}
+			tools = cachedTools
 		} else if len(tools) > 0 && b.store != nil {
 			if raw, merr := json.Marshal(tools); merr == nil {
 				_ = b.store.SaveMCPToolCache(gctx, scfg.Name, string(raw))
@@ -145,6 +154,7 @@ func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPSer
 			_ = reg.RegisterRaw(Entry{
 				Name: ct.FullName, Description: ct.Description, Parameters: ct.Parameters,
 				ReadOnly: ct.ReadOnly || scfg.ReadOnly || isKnownReadOnlyMCP(scfg.Name, ct.RemoteName),
+				Timeout:  timeout,
 				Invoke: func(callCtx context.Context, _ ToolContext, rawArgs json.RawMessage) (ToolResult, error) {
 					return b.invoke(callCtx, scfg.Name, ct.RemoteName, rawArgs, timeout, maxRunes)
 				},
@@ -254,7 +264,9 @@ func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, r
 			continue
 		}
 		res, err := ms.sess.CallTool(callCtx, &mcp.CallToolParams{Name: remoteName, Arguments: argMap})
-		conn.release(ms, err != nil)
+		// Do not tear down the shared session for peers on caller cancel or a single slow per-call deadline.
+		shouldInvalidate := err != nil && callCtx.Err() == nil
+		conn.release(ms, shouldInvalidate)
 		if err != nil {
 			last = ToolResult{TextForLLM: fmt.Sprintf("MCP tool %s.%s temporarily failed: %v", serverName, remoteName, err), SoftError: fmt.Sprintf("call %s.%s: %v", serverName, remoteName, err)}
 			if callCtx.Err() != nil {
@@ -375,7 +387,7 @@ func (b *MCPBridge) connect(ctx context.Context, scfg config.MCPServerConfig) (*
 				return base.RoundTrip(clone)
 			}),
 		}
-		return cli.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: scfg.URL, HTTPClient: httpCli, DisableStandaloneSSE: true}, nil)
+		return cli.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: scfg.URL, HTTPClient: httpCli, DisableStandaloneSSE: true, MaxRetries: -1}, nil)
 	default:
 		return nil, fmt.Errorf("mcp: unsupported transport %q", scfg.Transport)
 	}

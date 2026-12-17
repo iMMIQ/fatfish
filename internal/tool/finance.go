@@ -15,10 +15,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
 	"github.com/tidwall/gjson"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/transform"
 
@@ -44,11 +47,13 @@ type (
 		expiresAt time.Time
 	}
 	QuoteTool struct {
-		httpBox   *netutil.ClientBox
-		renderer  *ChartRenderer
-		fxBaseURL string
-		fxMu      sync.Mutex
-		fxCache   map[string]fxCacheEntry
+		httpBox       *netutil.ClientBox
+		renderer      *ChartRenderer
+		fxBaseURL     string
+		fxMu          sync.Mutex
+		fxCache       map[string]fxCacheEntry
+		fxSF          singleflight.Group
+		cryptoPrefIdx atomic.Int32
 	}
 	quoteSnapshot struct {
 		Symbol, Name, Code, Market                           string
@@ -105,7 +110,8 @@ var (
 		"RUB": "俄罗斯卢布", "AED": "阿联酋迪拉姆", "MOP": "澳门元", "TRY": "土耳其里拉",
 	}
 	gateKlineCols = klineCols{o: 5, h: 3, l: 4, c: 2, v: 6, tsInSec: true}
-	cryptoMirrors = []struct {
+	symbolSplitReplacer = strings.NewReplacer("，", ",", "、", ",", ";", ",", "；", ",")
+	cryptoMirrors       = []struct {
 		timeout             time.Duration
 		tickerFmt, klineFmt string
 		intervals           [3]string
@@ -114,8 +120,8 @@ var (
 		klineSpec           klineCols
 		isOKX               bool
 	}{
-		{0, "https://data-api.binance.vision/api/v3/ticker/24hr?symbol=%sUSDT", "https://data-api.binance.vision/api/v3/klines?symbol=%sUSDT&interval=%s&limit=%d", [3]string{"1d", "1w", "1M"}, 0, parseBinanceTicker, klineCols{o: 1, h: 2, l: 3, c: 4, v: 5}, false},
-		{0, "https://api.gateio.ws/api/v4/spot/tickers?currency_pair=%s_USDT", "https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=%s_USDT&interval=%s&limit=%d", [3]string{"1d", "7d", "30d"}, 0, parseGateIOTicker, gateKlineCols, false},
+		{3500 * time.Millisecond, "https://data-api.binance.vision/api/v3/ticker/24hr?symbol=%sUSDT", "https://data-api.binance.vision/api/v3/klines?symbol=%sUSDT&interval=%s&limit=%d", [3]string{"1d", "1w", "1M"}, 0, parseBinanceTicker, klineCols{o: 1, h: 2, l: 3, c: 4, v: 5}, false},
+		{3500 * time.Millisecond, "https://api.gateio.ws/api/v4/spot/tickers?currency_pair=%s_USDT", "https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=%s_USDT&interval=%s&limit=%d", [3]string{"1d", "7d", "30d"}, 0, parseGateIOTicker, gateKlineCols, false},
 		{4 * time.Second, "https://www.okx.com/api/v5/market/ticker?instId=%s-USDT", "https://www.okx.com/api/v5/market/candles?instId=%s-USDT&bar=%s&limit=%d", [3]string{"1D", "1W", "1M"}, 100, parseOKXTicker, klineCols{path: "data", o: 1, h: 2, l: 3, c: 4, v: 5, reverseOrder: true}, true},
 		{4 * time.Second, "https://api.binance.com/api/v3/ticker/24hr?symbol=%sUSDT", "https://api.binance.com/api/v3/klines?symbol=%sUSDT&interval=%s&limit=%d", [3]string{"1d", "1w", "1M"}, 0, parseBinanceTicker, klineCols{o: 1, h: 2, l: 3, c: 4, v: 5}, false},
 	}
@@ -224,11 +230,42 @@ func (t *QuoteTool) execQuotes(ctx context.Context, args QuoteArgs) (ToolResult,
 	days := min(max(pick(args.Days > 0, args.Days, 20), pick(chartMode == "kline" || chartMode == "compare", 30, 0)), 250)
 
 	snaps, errs := make([]*quoteSnapshot, len(rawList)), make([]error, len(rawList))
-	var wg sync.WaitGroup
-	for i, raw := range rawList {
-		wg.Go(func() { snaps[i], errs[i] = t.fetchOne(ctx, raw, period, days, true) })
+	if len(rawList) > 1 {
+		// Pre-resolve symbols in parallel and batch all Tencent-backed symbols into a single HTTP request.
+		syms, resErrs := make([]string, len(rawList)), make([]error, len(rawList))
+		var rwg sync.WaitGroup
+		for i, raw := range rawList {
+			rwg.Go(func() { syms[i], resErrs[i] = t.resolveSymbol(ctx, raw) })
+		}
+		rwg.Wait()
+		var tcSyms []string
+		for i, s := range syms {
+			if resErrs[i] == nil && s != "" && !strings.ContainsRune(s, ':') {
+				tcSyms = append(tcSyms, s)
+			}
+		}
+		var tcBatch map[string]*quoteSnapshot
+		if len(tcSyms) > 1 {
+			tcBatch, _ = t.fetchTencentBatch(ctx, tcSyms)
+		}
+		var wg sync.WaitGroup
+		for i, raw := range rawList {
+			wg.Go(func() {
+				if resErrs[i] != nil {
+					errs[i] = resErrs[i]
+					return
+				}
+				if pre := tcBatch[syms[i]]; pre != nil {
+					snaps[i] = t.finishTencentSnapshot(ctx, raw, syms[i], pre, period, days, true)
+					return
+				}
+				snaps[i], errs[i] = t.fetchOne(ctx, raw, period, days, true)
+			})
+		}
+		wg.Wait()
+	} else {
+		snaps[0], errs[0] = t.fetchOne(ctx, rawList[0], period, days, true)
 	}
-	wg.Wait()
 
 	var okSnaps []*quoteSnapshot
 	var b strings.Builder
@@ -253,14 +290,32 @@ func (t *QuoteTool) execQuotes(ctx context.Context, args QuoteArgs) (ToolResult,
 		}
 	}
 	if t.renderer != nil {
+		rend := t.renderer.WithContext(ctx)
 		switch chartMode {
 		case "kline":
+			var klineSnaps []*quoteSnapshot
 			for _, sn := range okSnaps {
-				if len(sn.Candles) >= 2 && len(media) < 4 {
-					title := fmt.Sprintf("%s (%s) %s K线", sn.Name, sn.Symbol, periodLabelCN(period))
-					png, err := t.renderer.RenderKlineWithSubtitle(title, strings.TrimSpace(fmt.Sprintf("现价 %s (%+.2f%%)  %s", formatNum(sn.Price), sn.ChangePct, sn.Timestamp)), sn.Candles)
-					addChart(png, err, "kline_"+sanitizeFilename(sn.Symbol)+".png", title)
+				if len(sn.Candles) >= 2 && len(klineSnaps) < 4 {
+					klineSnaps = append(klineSnaps, sn)
 				}
+			}
+			type renderedItem struct {
+				png         []byte
+				err         error
+				file, title string
+			}
+			rendered := make([]renderedItem, len(klineSnaps))
+			var kwg sync.WaitGroup
+			for i, sn := range klineSnaps {
+				kwg.Go(func() {
+					title := fmt.Sprintf("%s (%s) %s K线", sn.Name, sn.Symbol, periodLabelCN(period))
+					png, err := rend.RenderKlineWithSubtitle(title, strings.TrimSpace(fmt.Sprintf("现价 %s (%+.2f%%)  %s", formatNum(sn.Price), sn.ChangePct, sn.Timestamp)), sn.Candles)
+					rendered[i] = renderedItem{png: png, err: err, file: "kline_" + sanitizeFilename(sn.Symbol) + ".png", title: title}
+				})
+			}
+			kwg.Wait()
+			for _, r := range rendered {
+				addChart(r.png, r.err, r.file, r.title)
 			}
 		case "compare":
 			if labels, series := alignCompareSeries(okSnaps); len(series) >= 2 && len(labels) >= 2 {
@@ -269,7 +324,7 @@ func (t *QuoteTool) execQuotes(ctx context.Context, args QuoteArgs) (ToolResult,
 					names[i] = s.Name
 				}
 				title := fmt.Sprintf("相对收益对比（%s）", strings.Join(names, " vs "))
-				png, err := t.renderer.RenderCompare(title, labels, series)
+				png, err := rend.RenderCompare(title, labels, series)
 				addChart(png, err, "compare.png", title)
 			}
 		}
@@ -317,11 +372,19 @@ func (t *QuoteTool) FetchLivePrices(ctx context.Context, symbols []string) map[s
 			}
 		})
 	}
-	for _, sym := range otherSyms {
+	if len(otherSyms) > 0 {
 		wg.Go(func() {
-			if sn, err := t.fetchOne(ctx, sym, "day", 0, false); err == nil && sn != nil && sn.Price > 0 {
-				put(sym, sn)
+			var g errgroup.Group
+			g.SetLimit(4)
+			for _, sym := range otherSyms {
+				g.Go(func() error {
+					if sn, err := t.fetchOne(ctx, sym, "day", 0, false); err == nil && sn != nil && sn.Price > 0 {
+						put(sym, sn)
+					}
+					return nil
+				})
 			}
+			_ = g.Wait()
 		})
 	}
 	wg.Wait()
@@ -331,7 +394,7 @@ func (t *QuoteTool) FetchLivePrices(ctx context.Context, symbols []string) map[s
 // --- Normalization, Classification & Fuzzy Search ---
 
 func splitSymbols(s string) (out []string) {
-	for p := range strings.SplitSeq(strings.NewReplacer("，", ",", "、", ",", ";", ",", "；", ",").Replace(s), ",") {
+	for p := range strings.SplitSeq(symbolSplitReplacer.Replace(s), ",") {
 		if p = strings.TrimSpace(p); p != "" && !slices.Contains(out, p) {
 			out = append(out, p)
 		}
@@ -552,22 +615,37 @@ func (t *QuoteTool) fetchOne(ctx context.Context, raw, period string, days int, 
 			return nil, qErr
 		}
 		if withKlines && klineNeedsFallback(sn.Candles, days) {
-			if strings.HasPrefix(sym, "us") && strings.Contains(sn.Code, ".") && !strings.HasPrefix(sym, "us.") && "us"+sn.Code != sym {
-				if alt := t.fetchTencentKlines(ctx, "us"+sn.Code, period, days); len(alt) > len(sn.Candles) {
-					sn.Candles = alt
-				}
-			}
-			if klineNeedsFallback(sn.Candles, days) && secid != "" {
-				if alt := t.fetchEastmoneyKlines(ctx, secid, period, days); len(alt) > len(sn.Candles) {
-					sn.Candles = alt
-				} else if strings.HasPrefix(secid, "105.") {
-					if alt2 := t.fetchEastmoneyKlines(ctx, "106."+secid[4:], period, days); len(alt2) > len(sn.Candles) {
-						sn.Candles = alt2
-					}
-				}
-			}
+			t.fillKlineFallbacks(ctx, sym, secid, sn, period, days)
 		}
 		return sn, nil
+	}
+}
+
+func (t *QuoteTool) finishTencentSnapshot(ctx context.Context, _ string, sym string, pre *quoteSnapshot, period string, days int, withKlines bool) *quoteSnapshot {
+	sn := *pre
+	if withKlines && days > 0 {
+		sn.Candles = t.fetchTencentKlines(ctx, sym, period, days)
+		if klineNeedsFallback(sn.Candles, days) {
+			t.fillKlineFallbacks(ctx, sym, toEastmoneySecID(sym), &sn, period, days)
+		}
+	}
+	return &sn
+}
+
+func (t *QuoteTool) fillKlineFallbacks(ctx context.Context, sym, secid string, sn *quoteSnapshot, period string, days int) {
+	if strings.HasPrefix(sym, "us") && strings.Contains(sn.Code, ".") && !strings.HasPrefix(sym, "us.") && "us"+sn.Code != sym {
+		if alt := t.fetchTencentKlines(ctx, "us"+sn.Code, period, days); len(alt) > len(sn.Candles) {
+			sn.Candles = alt
+		}
+	}
+	if klineNeedsFallback(sn.Candles, days) && secid != "" {
+		if alt := t.fetchEastmoneyKlines(ctx, secid, period, days); len(alt) > len(sn.Candles) {
+			sn.Candles = alt
+		} else if strings.HasPrefix(secid, "105.") {
+			if alt2 := t.fetchEastmoneyKlines(ctx, "106."+secid[4:], period, days); len(alt2) > len(sn.Candles) {
+				sn.Candles = alt2
+			}
+		}
 	}
 }
 
@@ -829,14 +907,19 @@ func (t *QuoteTool) fetchMirror(ctx context.Context, timeout time.Duration, u st
 func (t *QuoteTool) fetchCryptoQuote(ctx context.Context, base string) (*quoteSnapshot, error) {
 	base = strings.ToUpper(strings.TrimSpace(base))
 	esc := url.QueryEscape(base)
+	n := len(cryptoMirrors)
+	start := int(t.cryptoPrefIdx.Load()) % n
 	var lastErr error
-	for _, m := range cryptoMirrors {
+	for step := range n {
+		mi := (start + step) % n
+		m := cryptoMirrors[mi]
 		raw, err := t.fetchMirror(ctx, m.timeout, fmt.Sprintf(m.tickerFmt, esc), 256<<10)
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		if sn := m.parseTicker(raw, base); sn != nil {
+			t.cryptoPrefIdx.Store(int32(mi))
 			if m.isOKX {
 				frRaw, _ := t.fetchMirror(ctx, 3*time.Second, "https://www.okx.com/api/v5/public/funding-rate?instId="+esc+"-USDT-SWAP", 64<<10)
 				if fr := gjson.GetBytes(frRaw, "data.0.fundingRate"); fr.Exists() {
@@ -851,9 +934,14 @@ func (t *QuoteTool) fetchCryptoQuote(ctx context.Context, base string) (*quoteSn
 
 func (t *QuoteTool) fetchCryptoKlines(ctx context.Context, base, period string, days int) []Candle {
 	esc, pi := url.QueryEscape(base), periodIndex[period]
-	for _, m := range cryptoMirrors {
+	n := len(cryptoMirrors)
+	start := int(t.cryptoPrefIdx.Load()) % n
+	for step := range n {
+		mi := (start + step) % n
+		m := cryptoMirrors[mi]
 		raw, _ := t.fetchMirror(ctx, m.timeout, fmt.Sprintf(m.klineFmt, esc, m.intervals[pi], pick(m.maxLimit > 0, min(days, m.maxLimit), days)), 1<<20)
 		if cds, err := parseColumnarKlines(raw, m.klineSpec); err == nil && len(cds) > 0 {
+			t.cryptoPrefIdx.Store(int32(mi))
 			return cds
 		}
 	}
@@ -1042,18 +1130,32 @@ func (t *QuoteTool) execMarketPulse(ctx context.Context) (string, error) {
 			}
 		},
 		func() {
-			var lines []string
-			for i, lbl := range [2]string{"领涨行业: ", "领跌行业: "} {
-				var out []string
-				em(fmt.Sprintf("clist/get?pn=1&pz=5&po=%d&np=1&fltt=2&invt=2&fid=f3&fs=m:90+t:2+f:!50&fields=f14,f3,f128", 1-i), "data.diff").ForEach(func(_, d gjson.Result) bool {
-					lead := strings.TrimSpace(d.Get("f128").String())
-					out = append(out, fmt.Sprintf("%s(%+.2f%%%s)", d.Get("f14").String(), gf(d, "f3"), pick(lead != "" && lead != "-", ", 领涨:"+lead, "")))
-					return true
-				})
-				if len(out) > 0 {
-					lines = append(lines, lbl+strings.Join(out, "、"))
-				}
-			}
+			var leadLines [2]string
+			util.RunParallel(
+				func() {
+					var out []string
+					em("clist/get?pn=1&pz=5&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:90+t:2+f:!50&fields=f14,f3,f128", "data.diff").ForEach(func(_, d gjson.Result) bool {
+						lead := strings.TrimSpace(d.Get("f128").String())
+						out = append(out, fmt.Sprintf("%s(%+.2f%%%s)", d.Get("f14").String(), gf(d, "f3"), pick(lead != "" && lead != "-", ", 领涨:"+lead, "")))
+						return true
+					})
+					if len(out) > 0 {
+						leadLines[0] = "领涨行业: " + strings.Join(out, "、")
+					}
+				},
+				func() {
+					var out []string
+					em("clist/get?pn=1&pz=5&po=0&np=1&fltt=2&invt=2&fid=f3&fs=m:90+t:2+f:!50&fields=f14,f3,f128", "data.diff").ForEach(func(_, d gjson.Result) bool {
+						lead := strings.TrimSpace(d.Get("f128").String())
+						out = append(out, fmt.Sprintf("%s(%+.2f%%%s)", d.Get("f14").String(), gf(d, "f3"), pick(lead != "" && lead != "-", ", 领涨:"+lead, "")))
+						return true
+					})
+					if len(out) > 0 {
+						leadLines[1] = "领跌行业: " + strings.Join(out, "、")
+					}
+				},
+			)
+			lines := slices.DeleteFunc(leadLines[:], func(s string) bool { return s == "" })
 			setSec(2, "【A股行业板块】", lines)
 		},
 		func() {
@@ -1117,15 +1219,22 @@ func (t *QuoteTool) execFundamentals(ctx context.Context, rawSym string) (string
 	if len(rawList) > 3 {
 		rawList = rawList[:3]
 	}
+	resSyms := make([]string, len(rawList))
+	resErrList := make([]error, len(rawList))
+	var rwg sync.WaitGroup
+	for i, r := range rawList {
+		rwg.Go(func() { resSyms[i], resErrList[i] = t.resolveSymbol(ctx, r) })
+	}
+	rwg.Wait()
 	resolved := make([]string, 0, len(rawList))
 	seen := make(map[string]struct{}, len(rawList))
 	var resolveErrs []string
-	for _, r := range rawList {
-		sym, err := t.resolveSymbol(ctx, r)
-		if err != nil {
-			resolveErrs = append(resolveErrs, fmt.Sprintf("%s: %v", r, err))
+	for i, r := range rawList {
+		if resErrList[i] != nil {
+			resolveErrs = append(resolveErrs, fmt.Sprintf("%s: %v", r, resErrList[i]))
 			continue
 		}
+		sym := resSyms[i]
 		if _, dup := seen[sym]; dup {
 			continue
 		}
@@ -1173,8 +1282,36 @@ func (t *QuoteTool) execFundamentals(ctx context.Context, rawSym string) (string
 }
 
 func (t *QuoteTool) execSingleFundamentals(ctx context.Context, sym string) (string, error) {
+	var sp [5]string // report, cols, sortCol, filter, unit
+	supportedF10 := true
+	switch {
+	case isCNSym(sym):
+		sp = [5]string{"RPT_LICO_FN_CPD", "REPORTDATE,TOTAL_OPERATE_INCOME,YSTZ,PARENT_NETPROFIT,SJLTZ,WEIGHTAVG_ROE,XSMLL", "REPORTDATE", sym[2:], "亿"}
+	case strings.HasPrefix(sym, "hk") && len(sym) == 7 && isAllDigits(sym[2:]):
+		sp = [5]string{"RPT_HKF10_FN_MAININDICATOR", "REPORT_DATE,OPERATE_INCOME,OPERATE_INCOME_YOY,HOLDER_PROFIT,HOLDER_PROFIT_YOY,ROE_AVG,GROSS_PROFIT_RATIO", "REPORT_DATE", sym[2:], "亿"}
+	case strings.HasPrefix(sym, "us") && len(sym) > 2 && !strings.HasPrefix(sym, "us."):
+		sp = [5]string{"RPT_USF10_FN_MAININDICATOR", "REPORT_DATE,OPERATE_INCOME,OPERATE_INCOME_YOY,PARENT_HOLDER_NETPROFIT,PARENT_HOLDER_NETPROFIT_YOY,ROE_AVG,GROSS_PROFIT_RATIO", "REPORT_DATE", strings.ToUpper(sym[2:]), "亿美元"}
+	default:
+		supportedF10 = false
+	}
+	var (
+		sn   *quoteSnapshot
+		qerr error
+		res  gjson.Result
+		err  error
+	)
+	if supportedF10 {
+		u := fmt.Sprintf("https://datacenter.eastmoney.com/securities/api/data/v1/get?reportName=%s&columns=SECURITY_CODE,SECURITY_NAME_ABBR,%s,BASIC_EPS&filter=(SECURITY_CODE%%3D%%22%s%%22)&pageSize=4&sortColumns=%s&sortTypes=-1",
+			sp[0], sp[1], url.QueryEscape(sp[3]), sp[2])
+		util.RunParallel(
+			func() { sn, qerr = t.fetchOne(ctx, sym, "day", 0, false) },
+			func() { res, err = t.fetchGJSON(ctx, u, "result.data", 1<<20, map[string]string{"Referer": "https://emweb.securities.eastmoney.com/"}) },
+		)
+	} else {
+		sn, qerr = t.fetchOne(ctx, sym, "day", 0, false)
+	}
 	var b strings.Builder
-	if sn, qerr := t.fetchOne(ctx, sym, "day", 0, false); qerr == nil && sn != nil {
+	if qerr == nil && sn != nil {
 		fmt.Fprintf(&b, "%s (%s) 实时估值: 现价=%s (%+.2f%%)", sn.Name, sn.Symbol, formatNum(sn.Price), sn.ChangePct)
 		if meta := formatValuationMeta(sn, false); meta != "" {
 			b.WriteString(" | " + meta)
@@ -1187,20 +1324,9 @@ func (t *QuoteTool) execSingleFundamentals(ctx context.Context, sym string) (str
 		}
 		return "", err
 	}
-	var sp [5]string // report, cols, sortCol, filter, unit
-	switch {
-	case isCNSym(sym):
-		sp = [5]string{"RPT_LICO_FN_CPD", "REPORTDATE,TOTAL_OPERATE_INCOME,YSTZ,PARENT_NETPROFIT,SJLTZ,WEIGHTAVG_ROE,XSMLL", "REPORTDATE", sym[2:], "亿"}
-	case strings.HasPrefix(sym, "hk") && len(sym) == 7 && isAllDigits(sym[2:]):
-		sp = [5]string{"RPT_HKF10_FN_MAININDICATOR", "REPORT_DATE,OPERATE_INCOME,OPERATE_INCOME_YOY,HOLDER_PROFIT,HOLDER_PROFIT_YOY,ROE_AVG,GROSS_PROFIT_RATIO", "REPORT_DATE", sym[2:], "亿"}
-	case strings.HasPrefix(sym, "us") && len(sym) > 2 && !strings.HasPrefix(sym, "us."):
-		sp = [5]string{"RPT_USF10_FN_MAININDICATOR", "REPORT_DATE,OPERATE_INCOME,OPERATE_INCOME_YOY,PARENT_HOLDER_NETPROFIT,PARENT_HOLDER_NETPROFIT_YOY,ROE_AVG,GROSS_PROFIT_RATIO", "REPORT_DATE", strings.ToUpper(sym[2:]), "亿美元"}
-	default:
+	if !supportedF10 {
 		return fallback("(该标的为指数/商品/加密资产，无公司财报F10数据)", fmt.Errorf("quote(mode=fundamentals): unsupported symbol %q for F10 fundamentals", sym))
 	}
-	u := fmt.Sprintf("https://datacenter.eastmoney.com/securities/api/data/v1/get?reportName=%s&columns=SECURITY_CODE,SECURITY_NAME_ABBR,%s,BASIC_EPS&filter=(SECURITY_CODE%%3D%%22%s%%22)&pageSize=4&sortColumns=%s&sortTypes=-1",
-		sp[0], sp[1], url.QueryEscape(sp[3]), sp[2])
-	res, err := t.fetchGJSON(ctx, u, "result.data", 1<<20, map[string]string{"Referer": "https://emweb.securities.eastmoney.com/"})
 	if err != nil {
 		return fallback("(财报明细暂不可用)", fmt.Errorf("fundamentals fetch failed: %w", err))
 	}
@@ -1221,34 +1347,67 @@ func (t *QuoteTool) execSingleFundamentals(ctx context.Context, sym string) (str
 	return strings.TrimSpace(b.String()), nil
 }
 
-func (t *QuoteTool) fetchFXQuote(ctx context.Context, pair string) (*quoteSnapshot, error) {
-	clean := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(pair), "/", ""))
-	if len(clean) != 6 || !isASCIIPred(clean, isASCIIAlpha) || clean[:3] == clean[3:] {
-		return nil, fmt.Errorf("fx: invalid currency pair %q", pair)
-	}
-	base, quote, now := clean[:3], clean[3:], time.Now()
+func (t *QuoteTool) fetchFXTable(ctx context.Context, base string) (fxCacheEntry, error) {
+	now := time.Now()
 	t.fxMu.Lock()
 	ent, ok := t.fxCache[base]
 	t.fxMu.Unlock()
-	if !ok || !now.Before(ent.expiresAt) || len(ent.rates) == 0 {
+	if ok && now.Before(ent.expiresAt) && len(ent.rates) > 0 {
+		return ent, nil
+	}
+	v, err, _ := t.fxSF.Do(base, func() (any, error) {
 		u := strings.TrimRight(cmp.Or(t.fxBaseURL, "https://open.er-api.com/v6/latest"), "/") + "/" + url.PathEscape(base)
 		parsed, err := netutil.FetchJSON[struct {
 			U string             `json:"time_last_update_utc"`
 			R map[string]float64 `json:"rates"`
 		}](ctx, t.httpClient(), u, 256<<10, map[string]string{"User-Agent": "fatfish-quote/1.0"})
 		if err != nil || len(parsed.R) == 0 {
-			return nil, fmt.Errorf("fx: fetch failed for %s: %v", base, err)
+			return fxCacheEntry{}, fmt.Errorf("fx: fetch failed for %s: %v", base, err)
 		}
 		upd := strings.TrimSpace(parsed.U)
-		ent = fxCacheEntry{parsed.R, upd[:min(len(upd), 25)], now.Add(15 * time.Minute)}
+		fresh := fxCacheEntry{parsed.R, upd[:min(len(upd), 25)], time.Now().Add(15 * time.Minute)}
 		t.fxMu.Lock()
 		if t.fxCache == nil {
 			t.fxCache = make(map[string]fxCacheEntry)
 		}
-		t.fxCache[base] = ent
+		t.fxCache[base] = fresh
 		t.fxMu.Unlock()
+		return fresh, nil
+	})
+	if err != nil {
+		return fxCacheEntry{}, err
 	}
-	rate := ent.rates[quote]
+	return v.(fxCacheEntry), nil
+}
+
+func (t *QuoteTool) fetchFXQuote(ctx context.Context, pair string) (*quoteSnapshot, error) {
+	clean := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(pair), "/", ""))
+	if len(clean) != 6 || !isASCIIPred(clean, isASCIIAlpha) || clean[:3] == clean[3:] {
+		return nil, fmt.Errorf("fx: invalid currency pair %q", pair)
+	}
+	base, quote, now := clean[:3], clean[3:], time.Now()
+	// Share a single USD base rate table across all currency pairs to avoid redundant per-base HTTP calls.
+	var rate float64
+	var updatedAt string
+	if usdEnt, err := t.fetchFXTable(ctx, "USD"); err == nil {
+		rb, rq := usdEnt.rates[base], usdEnt.rates[quote]
+		if base == "USD" {
+			rb = 1.0
+		}
+		if quote == "USD" {
+			rq = 1.0
+		}
+		if rb > 0 && rq > 0 {
+			rate, updatedAt = rq/rb, usdEnt.updatedAt
+		}
+	}
+	if rate <= 0 {
+		ent, err := t.fetchFXTable(ctx, base)
+		if err != nil {
+			return nil, err
+		}
+		rate, updatedAt = ent.rates[quote], ent.updatedAt
+	}
 	if rate <= 0 {
 		return nil, fmt.Errorf("fx: currency %s not available against %s", quote, base)
 	}
@@ -1256,7 +1415,7 @@ func (t *QuoteTool) fetchFXQuote(ctx context.Context, pair string) (*quoteSnapsh
 	return &quoteSnapshot{
 		Symbol: "fx:" + clean, Name: cmp.Or(fxCurrencyNamesZH[base], base) + "兑" + cmp.Or(fxCurrencyNamesZH[quote], quote),
 		Code: base + "/" + quote, Market: "fx", Price: rate, PrevClose: rate,
-		Timestamp: cmp.Or(ent.updatedAt, now.Format("2006-01-02 15:04")), Status: "参考汇率",
+		Timestamp: cmp.Or(updatedAt, now.Format("2006-01-02 15:04")), Status: "参考汇率",
 		ExtraNote: fmt.Sprintf("%.0f %s ≈ "+prec+" %s | 1 %s ≈ "+prec+" %s", mult, base, rate*mult, quote, quote, 1/rate, base),
 	}, nil
 }

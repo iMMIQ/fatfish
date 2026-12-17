@@ -318,12 +318,13 @@ type (
 	Validator func(*Config) error
 	// Manager provides lock-free atomic reads and safe hot-reloading via fsnotify.
 	Manager struct {
-		path      string
-		cur       atomic.Pointer[Config]
-		validator Validator
-		reloadMu  sync.Mutex // Serializes Reload / SaveAndReload / SavePersona
-		mu        sync.Mutex
-		listeners []func(*Config)
+		path        string
+		cur         atomic.Pointer[Config]
+		validator   Validator
+		reloadMu    sync.Mutex // Serializes Reload / SaveAndReload / SavePersona
+		lastRawHash string     // SHA-256 of (config YAML bytes, persona hash) to suppress self-triggered fsnotify double reloads
+		mu          sync.Mutex
+		listeners   []func(*Config)
 	}
 )
 
@@ -563,11 +564,28 @@ func (c *Config) Location() *time.Location {
 	return time.UTC
 }
 
+func configRawFingerprint(rawYAML []byte, personaHash string) string {
+	h := sha256.New()
+	_, _ = h.Write(rawYAML)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(personaHash))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // NewManager loads the initial config, validates it, and prepares hot-reloading.
 func NewManager(path string, validator Validator) (*Manager, error) {
 	m := &Manager{path: path, validator: validator}
-	cfg, err := Load(path)
-	if _, err = m.commitLocked(cfg, err, nil); err != nil {
+	raw, err := os.ReadFile(path)
+	var cfg *Config
+	if err == nil {
+		cfg, err = ParseBytes(raw, filepath.Dir(path))
+		if err == nil {
+			cfg.ConfigPath = absOrSelf(path)
+		}
+	} else {
+		err = fmt.Errorf("config: read %s: %w", path, err)
+	}
+	if _, err = m.commitLocked(cfg, err, raw, nil); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -581,11 +599,44 @@ func (m *Manager) OnReload(fn func(*Config)) {
 func (m *Manager) Reload() (*Config, error) {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
-	cfg, err := Load(m.path)
-	return m.commitLocked(cfg, err, nil)
+	raw, err := os.ReadFile(m.path)
+	if err != nil {
+		return nil, fmt.Errorf("config: read %s: %w", m.path, err)
+	}
+	cfg, err := ParseBytes(raw, filepath.Dir(m.path))
+	if err == nil {
+		cfg.ConfigPath = absOrSelf(m.path)
+	}
+	return m.commitLocked(cfg, err, raw, nil)
 }
 
-func (m *Manager) commitLocked(cfg *Config, loadErr error, writeFn func() error) (*Config, error) {
+func (m *Manager) reloadIfChanged() (*Config, error) {
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+	raw, err := os.ReadFile(m.path)
+	if err != nil {
+		return nil, fmt.Errorf("config: read %s: %w", m.path, err)
+	}
+	if cur := m.cur.Load(); cur != nil && m.lastRawHash != "" {
+		pHash := cur.PersonaHash
+		if cur.PersonaPath != "" {
+			if pb, perr := os.ReadFile(cur.PersonaPath); perr == nil {
+				sum := sha256.Sum256([]byte(strings.TrimSpace(string(pb))))
+				pHash = hex.EncodeToString(sum[:])
+			}
+		}
+		if configRawFingerprint(raw, pHash) == m.lastRawHash {
+			return cur, nil
+		}
+	}
+	cfg, err := ParseBytes(raw, filepath.Dir(m.path))
+	if err == nil {
+		cfg.ConfigPath = absOrSelf(m.path)
+	}
+	return m.commitLocked(cfg, err, raw, nil)
+}
+
+func (m *Manager) commitLocked(cfg *Config, loadErr error, rawYAML []byte, writeFn func() error) (*Config, error) {
 	if loadErr != nil {
 		return nil, loadErr
 	}
@@ -601,6 +652,9 @@ func (m *Manager) commitLocked(cfg *Config, loadErr error, writeFn func() error)
 		if err := writeFn(); err != nil {
 			return nil, err
 		}
+	}
+	if len(rawYAML) > 0 {
+		m.lastRawHash = configRawFingerprint(rawYAML, cfg.PersonaHash)
 	}
 	m.cur.Store(cfg)
 	m.mu.Lock()
@@ -620,7 +674,7 @@ func (m *Manager) SaveAndReload(raw []byte) (*Config, error) {
 	if err == nil {
 		cfg.ConfigPath = m.path
 	}
-	return m.commitLocked(cfg, err, func() error {
+	return m.commitLocked(cfg, err, raw, func() error {
 		if werr := util.WriteFileAtomic(m.path, raw, 0o600); werr != nil {
 			return fmt.Errorf("config: write config: %w", werr)
 		}
@@ -639,8 +693,15 @@ func (m *Manager) SavePersona(text string) (*Config, error) {
 	if err := util.WriteFileAtomic(cur.PersonaPath, []byte(text), 0o600); err != nil {
 		return nil, fmt.Errorf("config: write persona: %w", err)
 	}
-	cfg, err := Load(m.path)
-	return m.commitLocked(cfg, err, nil)
+	raw, err := os.ReadFile(m.path)
+	if err != nil {
+		return nil, fmt.Errorf("config: read %s: %w", m.path, err)
+	}
+	cfg, err := ParseBytes(raw, filepath.Dir(m.path))
+	if err == nil {
+		cfg.ConfigPath = absOrSelf(m.path)
+	}
+	return m.commitLocked(cfg, err, raw, nil)
 }
 
 // Watch monitors the config (and persona) directories via fsnotify and reloads on edits.
@@ -677,7 +738,7 @@ func (m *Manager) Watch(ctx context.Context, onErr func(error)) error {
 			case <-ctx.Done():
 				return
 			case <-debounce.C:
-				_, err := m.Reload()
+				_, err := m.reloadIfChanged()
 				report(err)
 			case ev, ok := <-watcher.Events:
 				if !ok {

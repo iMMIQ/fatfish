@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	starjson "go.starlark.net/lib/json"
@@ -222,7 +223,8 @@ func (t *ComputeTool) Execute(ctx context.Context, _ ToolContext, args ComputeAr
 	var outBuf strings.Builder
 	var charts []model.DirectMedia
 	var summaries []string
-	chartMod, err := t.chartModule(pl.makeChart, &charts, &summaries)
+	var inRender atomic.Bool
+	chartMod, err := t.chartModule(ctx, pl.makeChart, &charts, &summaries, &inRender)
 	if err != nil {
 		return ToolResult{}, err
 	}
@@ -232,9 +234,13 @@ func (t *ComputeTool) Execute(ctx context.Context, _ ToolContext, args ComputeAr
 		}
 	}}
 	thread.SetMaxExecutionSteps(t.maxSteps)
-	runCtx, cancel := context.WithTimeout(ctx, t.timeout)
-	defer cancel()
-	defer context.AfterFunc(runCtx, func() { thread.Cancel("execution timeout exceeded") })()
+	defer context.AfterFunc(ctx, func() { thread.Cancel("execution cancelled") })()
+	cpuTimer := time.AfterFunc(t.timeout, func() {
+		if !inRender.Load() {
+			thread.Cancel("execution timeout exceeded")
+		}
+	})
+	defer cpuTimer.Stop()
 
 	pre := starlark.StringDict{
 		"math": starmath.Module, "json": starjson.Module, "time": startime.Module,
@@ -319,7 +325,7 @@ type chartPayload struct {
 	Events                                   []TimelineEvent
 }
 
-func (t *ComputeTool) chartModule(makeChart starlark.Callable, charts *[]model.DirectMedia, summaries *[]string) (starlark.Value, error) {
+func (t *ComputeTool) chartModule(ctx context.Context, makeChart starlark.Callable, charts *[]model.DirectMedia, summaries *[]string, inRender *atomic.Bool) (starlark.Value, error) {
 	renderFn := starlark.NewBuiltin("_render_chart", func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		if len(*charts) >= maxChartsPerCompute {
 			return nil, fmt.Errorf("chart: maximum of %d charts per compute call exceeded", maxChartsPerCompute)
@@ -332,7 +338,11 @@ func (t *ComputeTool) chartModule(makeChart starlark.Callable, charts *[]model.D
 		if err := json.Unmarshal([]byte(rawJSON), &p); err != nil {
 			return nil, fmt.Errorf("chart.%s: invalid payload: %w", kind, err)
 		}
-		pngBytes, filename, receipt, err := t.dispatchRender(kind, &p)
+		if inRender != nil {
+			inRender.Store(true)
+			defer inRender.Store(false)
+		}
+		pngBytes, filename, receipt, err := t.dispatchRender(ctx, kind, &p)
 		if err != nil {
 			return nil, err
 		}
@@ -348,7 +358,8 @@ func (t *ComputeTool) chartModule(makeChart starlark.Callable, charts *[]model.D
 	return mod, nil
 }
 
-func (t *ComputeTool) dispatchRender(kind string, p *chartPayload) (pngBytes []byte, filename, receipt string, err error) {
+func (t *ComputeTool) dispatchRender(ctx context.Context, kind string, p *chartPayload) (pngBytes []byte, filename, receipt string, err error) {
+	rend := t.renderer.WithContext(ctx)
 	prefix, filePrefix, flowFile, tlWarn := "", "", "flow.png", "some events or text were truncated"
 	if kind == "mermaid" {
 		pm, perr := ParseMermaid(p.Code)
@@ -375,31 +386,31 @@ func (t *ComputeTool) dispatchRender(kind string, p *chartPayload) (pngBytes []b
 	switch kind {
 	case "line", "bar", "scatter", "compare":
 		if kind == "compare" {
-			pngBytes, err = t.renderer.RenderCompare(p.Title, p.Labels, p.Series)
+			pngBytes, err = rend.RenderCompare(p.Title, p.Labels, p.Series)
 		} else {
-			pngBytes, err = t.renderer.RenderLineOrBar(kind, p.Title, p.Labels, p.Series)
+			pngBytes, err = rend.RenderLineOrBar(kind, p.Title, p.Labels, p.Series)
 		}
 		filename, receipt = kind+".png", fmt.Sprintf("rendered %s chart (%d bytes, %d series)", kind, len(pngBytes), len(p.Series))
 	case "pie":
-		pngBytes, err = t.renderer.RenderPie(p.Title, p.Labels, p.Values)
+		pngBytes, err = rend.RenderPie(p.Title, p.Labels, p.Values)
 		filename, receipt = filePrefix+"pie.png", fmt.Sprintf("rendered %spie chart (%d bytes, %d slices)", prefix, len(pngBytes), len(p.Values))
 	case "kline":
-		pngBytes, err = t.renderer.RenderKlineWithSubtitle(p.Title, p.Subtitle, p.Candles)
+		pngBytes, err = rend.RenderKlineWithSubtitle(p.Title, p.Subtitle, p.Candles)
 		filename, receipt = "kline.png", fmt.Sprintf("rendered kline chart (%d bytes, %d candles)", len(pngBytes), len(p.Candles))
 	case "table":
-		pngBytes, rs, err = t.renderer.RenderTableWithStats(p.Title, p.Subtitle, p.Headers, p.Rows, p.HighlightCol)
+		pngBytes, rs, err = rend.RenderTableWithStats(p.Title, p.Subtitle, p.Headers, p.Rows, p.HighlightCol)
 		filename, receipt, trunc, warnMsg = "table.png", fmt.Sprintf("rendered comparison table (%d bytes, %d cols x %d rows)", len(pngBytes), rs.Cols, rs.Rows), rs.Truncated, "truncated to fit max table limits"
 	case "card":
-		pngBytes, rs, err = t.renderer.RenderCardWithStats(p.Title, p.Subtitle, p.Sections, p.Footer)
+		pngBytes, rs, err = rend.RenderCardWithStats(p.Title, p.Subtitle, p.Sections, p.Footer)
 		filename, receipt, trunc, warnMsg = "card.png", fmt.Sprintf("rendered guide card (%d bytes, %d sections, %d items)", len(pngBytes), rs.Sections, rs.Items), rs.Truncated, "some text or sections were truncated"
 	case "tree":
-		pngBytes, ds, err = t.renderer.RenderTreeWithStats(p.Title, p.Subtitle, p.Root)
+		pngBytes, ds, err = rend.RenderTreeWithStats(p.Title, p.Subtitle, p.Root)
 		filename, receipt, trunc, warnMsg = "tree.png", fmt.Sprintf("rendered org/tree diagram (%d bytes, %d nodes, depth %d)", len(pngBytes), ds.Nodes, ds.Depth), ds.Truncated, "some nodes or text were truncated"
 	case "flow":
-		pngBytes, ds, err = t.renderer.RenderFlowWithStats(p.Title, p.Subtitle, p.Direction, p.Nodes, p.Edges)
+		pngBytes, ds, err = rend.RenderFlowWithStats(p.Title, p.Subtitle, p.Direction, p.Nodes, p.Edges)
 		filename, receipt, trunc, warnMsg = flowFile, fmt.Sprintf("rendered %sflow diagram (%d bytes, %d nodes, %d edges)", prefix, len(pngBytes), ds.Nodes, ds.Edges), ds.Truncated, "some nodes or text were truncated"
 	case "timeline":
-		pngBytes, ds, err = t.renderer.RenderTimelineWithStats(p.Title, p.Subtitle, p.Events)
+		pngBytes, ds, err = rend.RenderTimelineWithStats(p.Title, p.Subtitle, p.Events)
 		filename, receipt, trunc, warnMsg = filePrefix+"timeline.png", fmt.Sprintf("rendered %stimeline (%d bytes, %d events)", prefix, len(pngBytes), ds.Events), ds.Truncated, tlWarn
 	default:
 		return nil, "", "", fmt.Errorf("chart: unknown render kind %q", kind)

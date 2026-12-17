@@ -48,6 +48,8 @@ type (
 	}
 	// DynamicReadOnlyTool may be implemented by tools whose read-only status depends on call arguments.
 	DynamicReadOnlyTool[Args any] interface{ ReadOnlyArgs(args Args) bool }
+	// TimeoutTool may be implemented by tools needing a custom execution timeout (e.g. deep_research, inspect_video).
+	TimeoutTool interface{ Timeout() time.Duration }
 	funcTool[Args any]            struct {
 		name, desc string
 		readOnly   bool
@@ -62,6 +64,7 @@ type (
 		Name, Description string
 		ReadOnly          bool
 		ReadOnlyCheck     func(rawArgs json.RawMessage) bool
+		Timeout           time.Duration
 		Parameters        json.RawMessage
 		Invoke            func(ctx context.Context, tc ToolContext, rawArgs json.RawMessage) (ToolResult, error)
 	}
@@ -126,8 +129,12 @@ func Register[Args any](r *Registry, t Tool[Args]) error {
 			return err == nil && dt.ReadOnlyArgs(args)
 		}
 	}
+	var customTO time.Duration
+	if tt, ok := any(t).(TimeoutTool); ok {
+		customTO = tt.Timeout()
+	}
 	return r.RegisterRaw(Entry{
-		Name: t.Name(), Description: t.Description(), ReadOnly: t.ReadOnly(), ReadOnlyCheck: roCheck, Parameters: schemaBytes,
+		Name: t.Name(), Description: t.Description(), ReadOnly: t.ReadOnly(), ReadOnlyCheck: roCheck, Timeout: customTO, Parameters: schemaBytes,
 		Invoke: func(ctx context.Context, tc ToolContext, rawArgs json.RawMessage) (ToolResult, error) {
 			args, err := unmarshalArgs[Args](rawArgs)
 			if err != nil {
@@ -231,6 +238,7 @@ func (r *Registry) Execute(ctx context.Context, tc ToolContext, name, rawArgs st
 	if !ok {
 		return ToolResult{}, fmt.Errorf("unknown tool %q", name)
 	}
+	timeout = cmp.Or(max(entry.Timeout, 0), timeout)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	start := time.Now()

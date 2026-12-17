@@ -3,7 +3,9 @@ package policy
 import (
 	"cmp"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/expr-lang/expr"
@@ -13,6 +15,10 @@ import (
 	"github.com/iMMIQ/fatfish/internal/model"
 	"github.com/iMMIQ/fatfish/internal/util"
 )
+
+var policyVMPool = sync.Pool{
+	New: func() any { return &vm.VM{} },
+}
 
 // PolicyEnv is the strongly-typed evaluation environment exposed to expr rules.
 type PolicyEnv struct {
@@ -79,8 +85,11 @@ func NewEngine(cfg config.PolicyConfig) (*Engine, error) {
 // ValidateConfig compiles all policy rules in cfg without mutating any live state.
 func ValidateConfig(cfg *config.Config) error { _, _, err := compileAll(cfg.Policy); return err }
 
-// Update recompiles rules from cfg and swaps them atomically.
+// Update recompiles rules from cfg and swaps them atomically, skipping work when cfg is unchanged.
 func (e *Engine) Update(cfg config.PolicyConfig) error {
+	if prev := e.snap.Load(); prev != nil && reflect.DeepEqual(prev.cfg, cfg) {
+		return nil
+	}
 	base, ov, err := compileAll(cfg)
 	if err != nil {
 		return err
@@ -139,7 +148,7 @@ func compileRuleSet(scope string, rules config.PolicyRulesConfig, fb *CompiledRu
 			return
 		}
 		exprSrc := cmp.Or(strings.TrimSpace(src), def)
-		if *dst, err = expr.Compile(exprSrc, expr.Env(PolicyEnv{}), expr.AsBool()); err != nil {
+		if *dst, err = expr.Compile(exprSrc, expr.Env(&PolicyEnv{}), expr.AsBool()); err != nil {
 			err = fmt.Errorf("policy: compile %s.%s (%q): %w", scope, name, exprSrc, err)
 		}
 	}
@@ -228,21 +237,26 @@ func (e *Engine) HitNickname(text string) bool {
 
 // EvalReplyGate evaluates the reply_gate rule for a channel.
 func (e *Engine) EvalReplyGate(ch model.ChannelID, env PolicyEnv) (bool, error) {
-	return runBool(e.rulesFor(ch).ReplyGate, env)
+	return runBool(e.rulesFor(ch).ReplyGate, &env)
 }
 
 // EvalDropStale evaluates the drop_stale rule for a channel.
 func (e *Engine) EvalDropStale(ch model.ChannelID, env PolicyEnv) (bool, error) {
-	return runBool(e.rulesFor(ch).DropStale, env)
+	return runBool(e.rulesFor(ch).DropStale, &env)
 }
 
 // EvalAutoCollectSticker evaluates the auto_collect_sticker rule for a channel.
 func (e *Engine) EvalAutoCollectSticker(ch model.ChannelID, env PolicyEnv) (bool, error) {
-	return runBool(e.rulesFor(ch).AutoCollectSticker, env)
+	return runBool(e.rulesFor(ch).AutoCollectSticker, &env)
 }
 
-func runBool(prog *vm.Program, env PolicyEnv) (bool, error) {
-	out, err := expr.Run(prog, env)
+func runBool(prog *vm.Program, env *PolicyEnv) (bool, error) {
+	if prog == nil {
+		return false, fmt.Errorf("policy: nil expr program")
+	}
+	v := policyVMPool.Get().(*vm.VM)
+	out, err := v.Run(prog, env)
+	policyVMPool.Put(v)
 	if err != nil {
 		return false, err
 	}

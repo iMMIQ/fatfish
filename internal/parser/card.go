@@ -8,11 +8,12 @@ import (
 	"fmt"
 	"image"
 	_ "image/gif"
-	_ "image/jpeg"
-	"image/png"
+	"image/jpeg"
+	_ "image/png"
 	"net/http"
 	"strings"
 
+	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
 	"github.com/iMMIQ/fatfish/internal/svgrender"
@@ -22,26 +23,43 @@ func prepareCover(raw []byte, contentW int) ([]byte, string, int) {
 	if len(raw) == 0 {
 		return nil, "", 0
 	}
-	mime := http.DetectContentType(raw)
-	if mime != "image/png" && mime != "image/jpeg" {
-		img, _, err := image.Decode(bytes.NewReader(raw))
-		var buf bytes.Buffer
-		if err != nil || png.Encode(&buf, img) != nil {
-			return nil, "", 0
-		}
-		raw, mime = buf.Bytes(), "image/png"
-	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || cfg.Width < 32 || cfg.Height < 32 {
+	if err != nil || cfg.Width < 32 || cfg.Height < 32 || int64(cfg.Width)*int64(cfg.Height) > 36_000_000 {
 		return nil, "", 0
 	}
-	ratio := float64(cfg.Height) / float64(cfg.Width)
+	w, h := cfg.Width, cfg.Height
+	mime := http.DetectContentType(raw)
+	maxW := max(contentW, 724)
+	// Downscale large covers or convert exotic formats (WebP/GIF) to compact JPEG so rsvg-convert stays fast and low-RAM.
+	if (mime != "image/png" && mime != "image/jpeg") || w > maxW || len(raw) > 256<<10 {
+		img, _, derr := image.Decode(bytes.NewReader(raw))
+		if derr != nil {
+			return nil, "", 0
+		}
+		b := img.Bounds()
+		if w > maxW {
+			nh := max(1, h*maxW/w)
+			dst := image.NewNRGBA(image.Rect(0, 0, maxW, nh))
+			xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, b, xdraw.Src, nil)
+			img, w, h = dst, maxW, nh
+		}
+		var buf bytes.Buffer
+		if jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}) != nil {
+			return nil, "", 0
+		}
+		raw, mime = buf.Bytes(), "image/jpeg"
+	}
+	ratio := float64(h) / float64(w)
 	return raw, mime, max(200, min(pick(ratio > 1.05, 440, 360), int(float64(contentW)*ratio)))
 }
 
-// RenderLinkCard renders a compact, CJK-wrapped PNG preview card for a parsed link result,
-// optionally embedding a rounded cover thumbnail via svgrender.
+// RenderLinkCard renders a compact, CJK-wrapped PNG preview card for a parsed link result.
 func RenderLinkCard(res *Result, coverBytes []byte, fontPath string) ([]byte, error) {
+	return RenderLinkCardWithContext(context.Background(), res, coverBytes, fontPath)
+}
+
+// RenderLinkCardWithContext renders a compact, CJK-wrapped PNG preview card respecting ctx cancellation.
+func RenderLinkCardWithContext(ctx context.Context, res *Result, coverBytes []byte, fontPath string) ([]byte, error) {
 	if res == nil || strings.TrimSpace(fontPath) == "" {
 		return nil, errors.New(pick(res == nil, "parser.card: nil result", "parser.card: font path is empty"))
 	}
@@ -129,5 +147,5 @@ func RenderLinkCard(res *Result, coverBytes []byte, fontPath string) ([]byte, er
 			b.Text(x+contentW, y+14, 12, "#94A3B8", "end", "", urlFooter)
 		}
 	}
-	return b.PNG(context.Background(), fontPath)
+	return b.PNG(cmp.Or(ctx, context.Background()), fontPath)
 }

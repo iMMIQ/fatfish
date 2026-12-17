@@ -9,25 +9,52 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/iMMIQ/fatfish/internal/svgrender"
 )
 
+var verifiedChartFonts sync.Map
+
 // ChartRenderer renders PNG charts, tables, cards, and structural diagrams via SVG + Graphviz DOT.
-type ChartRenderer struct{ fontPath string }
+type ChartRenderer struct {
+	fontPath string
+	ctx      context.Context
+}
 
 func NewChartRenderer(fontPath string) *ChartRenderer { return &ChartRenderer{fontPath: fontPath} }
 
-// VerifyFont validates that the configured .ttf font exists and is non-empty.
+// WithContext returns a shallow renderer view bound to ctx so svgrender subprocesses respect cancellation.
+func (c *ChartRenderer) WithContext(ctx context.Context) *ChartRenderer {
+	if c == nil || ctx == nil {
+		return c
+	}
+	cp := *c
+	cp.ctx = ctx
+	return &cp
+}
+
+func (c *ChartRenderer) ctxOrBg() context.Context {
+	if c != nil && c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
+}
+
+// VerifyFont validates that the configured .ttf font exists and is non-empty (cached after first success).
 func (c *ChartRenderer) VerifyFont() error {
 	if strings.TrimSpace(c.fontPath) == "" {
 		return errors.New("chart: empty font path")
+	}
+	if _, ok := verifiedChartFonts.Load(c.fontPath); ok {
+		return nil
 	}
 	if info, err := os.Stat(c.fontPath); err != nil {
 		return fmt.Errorf("chart: font %s: %w", c.fontPath, err)
 	} else if info.IsDir() || info.Size() == 0 {
 		return fmt.Errorf("chart: invalid font file %s", c.fontPath)
 	}
+	verifiedChartFonts.Store(c.fontPath, struct{}{})
 	return nil
 }
 
@@ -35,7 +62,7 @@ func (c *ChartRenderer) renderSVG(b *svgrender.Builder) ([]byte, error) {
 	if err := c.VerifyFont(); err != nil {
 		return nil, err
 	}
-	return b.PNG(context.Background(), c.fontPath)
+	return b.PNG(c.ctxOrBg(), c.fontPath)
 }
 func (c *ChartRenderer) headerSVG(w, h int, bg, title, subtitle string) (*svgrender.Builder, int) {
 	b := svgrender.New(w, h, bg)
@@ -248,8 +275,13 @@ func (c *ChartRenderer) renderXY(kind, title string, labels []string, series []S
 				lp := pts[len(pts)-1]
 				b.Circle(lp[0], lp[1], 3.8, col, "#FFFFFF", 1.2)
 				b.Text(f.x0+f.pw+8, lp[1]+4, 12, col, "", "700", fmt.Sprintf("%+.1f%%", s.Values[len(s.Values)-1]))
-			} else {
-				r := pick(kind != "scatter" && maxN > 40, 2.4, 4.0)
+			} else if kind == "scatter" {
+				step := max(1, (len(pts)+999)/1000)
+				for i := 0; i < len(pts); i += step {
+					b.Circle(pts[i][0], pts[i][1], 4.0, col, "#FFFFFF", 1.2)
+				}
+			} else if len(pts) <= 80 {
+				r := pick(maxN > 40, 2.4, 4.0)
 				for _, p := range pts {
 					b.Circle(p[0], p[1], r, col, "#FFFFFF", 1.2)
 				}

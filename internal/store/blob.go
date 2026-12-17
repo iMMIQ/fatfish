@@ -42,8 +42,9 @@ type CanonicalBlob struct {
 }
 
 const (
-	defaultDataURICacheMaxBytes  = 16 << 20 // 16 MiB bounded RAM cache for hot multimodal turns
-	defaultDataURICacheMaxSingle = 4 << 20  // Do not cache single entries >4 MiB
+	defaultDataURICacheMaxBytes  = 16 << 20   // 16 MiB bounded RAM cache for hot multimodal turns
+	defaultDataURICacheMaxSingle = 4 << 20    // Do not cache single entries >4 MiB
+	maxStaticImagePixels         = 36_000_000 // Guard against PNG/JPEG decompression bombs (~6000x6000)
 )
 
 var animatedCompanionTypes = []struct {
@@ -123,7 +124,12 @@ func (b *BlobStore) PutImage(raw []byte) (CanonicalBlob, error) {
 		}
 	}
 
-	img, _, err := image.Decode(bytes.NewReader(raw))
+	if cfg, _, cerr := image.DecodeConfig(bytes.NewReader(raw)); cerr == nil {
+		if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxStaticImagePixels {
+			return CanonicalBlob{}, fmt.Errorf("store: image dimensions %dx%d exceed safe pixel limit", cfg.Width, cfg.Height)
+		}
+	}
+	img, format, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return CanonicalBlob{}, fmt.Errorf("store: decode image: %w", err)
 	}
@@ -139,13 +145,13 @@ func (b *BlobStore) PutImage(raw []byte) (CanonicalBlob, error) {
 			nw, nh = max(1, int(float64(w)*float64(b.maxDim)/float64(h))), b.maxDim
 		}
 		dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
-		draw.BiLinear.Scale(dst, dst.Bounds(), img, bounds, draw.Over, nil)
+		draw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, bounds, draw.Src, nil)
 		img, w, h = dst, nw, nh
 	}
 
 	var out bytes.Buffer
 	mimeType, ext := "image/jpeg", ".jpg"
-	if imageHasAlpha(img) {
+	if format != "jpeg" && imageHasAlpha(img) {
 		if err := png.Encode(&out, img); err != nil {
 			return CanonicalBlob{}, fmt.Errorf("store: encode png: %w", err)
 		}
@@ -162,7 +168,12 @@ func (b *BlobStore) PutStoryboard(storyboardRaw []byte, companionExt string, com
 	if len(storyboardRaw) == 0 {
 		return CanonicalBlob{}, errors.New("store: empty storyboard")
 	}
-	img, _, err := image.Decode(bytes.NewReader(storyboardRaw))
+	if cfg, _, cerr := image.DecodeConfig(bytes.NewReader(storyboardRaw)); cerr == nil {
+		if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxStaticImagePixels {
+			return CanonicalBlob{}, fmt.Errorf("store: storyboard dimensions %dx%d exceed safe pixel limit", cfg.Width, cfg.Height)
+		}
+	}
+	img, format, err := image.Decode(bytes.NewReader(storyboardRaw))
 	if err != nil {
 		return CanonicalBlob{}, fmt.Errorf("store: decode storyboard: %w", err)
 	}
@@ -175,8 +186,12 @@ func (b *BlobStore) PutStoryboard(storyboardRaw []byte, companionExt string, com
 		scaled := fitImage(img, b.maxDim)
 		img, w, h = scaled, scaled.Bounds().Dx(), scaled.Bounds().Dy()
 	}
+	encSrc := img
+	if format != "jpeg" && imageHasAlpha(img) {
+		encSrc = flattenOnLight(img)
+	}
 	var out bytes.Buffer
-	if err := jpeg.Encode(&out, flattenOnLight(img), &jpeg.Options{Quality: 85}); err != nil {
+	if err := jpeg.Encode(&out, encSrc, &jpeg.Options{Quality: 85}); err != nil {
 		return CanonicalBlob{}, fmt.Errorf("store: encode storyboard jpeg: %w", err)
 	}
 	if frameCount <= 0 {
@@ -277,7 +292,11 @@ func (b *BlobStore) DataURI(sha256Hex, mimeType string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	uri := "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(raw)
+	prefix := "data:" + mimeType + ";base64,"
+	buf := make([]byte, len(prefix)+base64.StdEncoding.EncodedLen(len(raw)))
+	copy(buf, prefix)
+	base64.StdEncoding.Encode(buf[len(prefix):], raw)
+	uri := string(buf)
 	if sz := int64(len(uri)); sz > 0 && sz <= defaultDataURICacheMaxSingle {
 		b.cacheMu.Lock()
 		b.cache.Remove(sha256Hex)

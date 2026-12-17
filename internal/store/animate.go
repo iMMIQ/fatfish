@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	maxAnimCanvasPixels = 4_000_000 // Guard against decompression bombs (e.g. 2000x2000)
-	maxAnimScanFrames   = 360       // Hard cap on composited frames per animated image
-	maxAnimCandidates   = 18        // Max intermediate thumbnails kept for change-based selection
+	maxAnimCanvasPixels = 4_000_000  // Guard against decompression bombs (e.g. 2000x2000)
+	maxAnimTotalPixels  = 64_000_000 // Guard against high-frame-count gif.DecodeAll OOM (~64M paletted pixels)
+	maxAnimScanFrames   = 360        // Hard cap on composited frames per animated image
+	maxAnimCandidates   = 18         // Max intermediate thumbnails kept for change-based selection
 	defaultAnimMaxDim   = 1280
 	defaultAnimFrames   = 6
 )
@@ -81,15 +82,21 @@ func RenderAnimatedStoryboard(raw []byte, maxFrames, maxDim int) (jpegBytes []by
 	isAnim = dec.frameCount > 1
 	selected := selectKeyframes(dec.frames, maxFrames)
 	var outImg image.Image
+	alreadyOpaque := false
 	if len(selected) == 1 || maxFrames == 1 {
 		outImg = fitImage(selected[0].img, maxDim)
 		frameCount = 1
 	} else {
 		outImg = composeStoryboardGrid(selected, maxDim)
 		frameCount = len(selected)
+		alreadyOpaque = true
+	}
+	encSrc := outImg
+	if !alreadyOpaque {
+		encSrc = flattenOnLight(outImg)
 	}
 	var buf bytes.Buffer
-	if encErr := jpeg.Encode(&buf, flattenOnLight(outImg), &jpeg.Options{Quality: 85}); encErr != nil {
+	if encErr := jpeg.Encode(&buf, encSrc, &jpeg.Options{Quality: 85}); encErr != nil {
 		return nil, 0, 0, 0, 0, isAnim, encErr
 	}
 	b := outImg.Bounds()
@@ -98,12 +105,84 @@ func RenderAnimatedStoryboard(raw []byte, maxFrames, maxDim int) (jpegBytes []by
 
 // --- Format Detectors ---
 
-func isMultiFrameGIF(raw []byte) bool {
+// scanGIFMeta scans GIF block headers with zero allocations to count frames and validate dimensions
+// before calling gif.DecodeAll (preventing double-decode overhead and multi-hundred-frame OOM bombs).
+func scanGIFMeta(raw []byte, stopAt int) (w, h, frames int, ok bool) {
 	if len(raw) < 14 || (!bytes.HasPrefix(raw, []byte("GIF87a")) && !bytes.HasPrefix(raw, []byte("GIF89a"))) {
+		return 0, 0, 0, false
+	}
+	w = int(binary.LittleEndian.Uint16(raw[6:8]))
+	h = int(binary.LittleEndian.Uint16(raw[8:10]))
+	packed := raw[10]
+	off := 13
+	if packed&0x80 != 0 { // Global Color Table
+		gctSize := 3 * (1 << ((packed & 0x07) + 1))
+		off += gctSize
+	}
+	skipSubBlocks := func() bool {
+		for off < len(raw) {
+			sz := int(raw[off])
+			off++
+			if sz == 0 {
+				return true
+			}
+			off += sz
+			if off > len(raw) {
+				return false
+			}
+		}
 		return false
 	}
-	g, err := gif.DecodeAll(bytes.NewReader(raw))
-	return err == nil && len(g.Image) > 1
+	for off < len(raw) {
+		switch raw[off] {
+		case 0x3B: // Trailer
+			return w, h, frames, true
+		case 0x21: // Extension block
+			if off+2 > len(raw) {
+				return w, h, frames, frames > 0
+			}
+			off += 2 // skip 0x21 + label
+			if !skipSubBlocks() {
+				return w, h, frames, frames > 0
+			}
+		case 0x2C: // Image Descriptor
+			if off+10 > len(raw) {
+				return w, h, frames, frames > 0
+			}
+			fw := int(binary.LittleEndian.Uint16(raw[off+5 : off+7]))
+			fh := int(binary.LittleEndian.Uint16(raw[off+7 : off+9]))
+			if w <= 0 {
+				w = fw
+			}
+			if h <= 0 {
+				h = fh
+			}
+			lctPacked := raw[off+9]
+			off += 10
+			if lctPacked&0x80 != 0 { // Local Color Table
+				off += 3 * (1 << ((lctPacked & 0x07) + 1))
+			}
+			if off >= len(raw) {
+				return w, h, frames, frames > 0
+			}
+			off++ // LZW minimum code size
+			frames++
+			if stopAt > 0 && frames >= stopAt {
+				return w, h, frames, true
+			}
+			if !skipSubBlocks() {
+				return w, h, frames, frames > 0
+			}
+		default:
+			off++
+		}
+	}
+	return w, h, frames, frames > 0
+}
+
+func isMultiFrameGIF(raw []byte) bool {
+	_, _, frames, ok := scanGIFMeta(raw, 2)
+	return ok && frames > 1
 }
 
 func isAnimatedWebPBytes(raw []byte) bool {
@@ -140,12 +219,12 @@ func isAnimatedPNGBytes(raw []byte) bool {
 // --- GIF Compositor ---
 
 func decodeAnimatedGIF(raw []byte, maxFrames, maxDim int) (*animDecoded, error) {
-	cfg, err := gif.DecodeConfig(bytes.NewReader(raw))
-	if err != nil {
-		return nil, err
-	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxAnimCanvasPixels {
+	sw, sh, estFrames, ok := scanGIFMeta(raw, maxAnimScanFrames+1)
+	if !ok || sw <= 0 || sh <= 0 || int64(sw)*int64(sh) > maxAnimCanvasPixels {
 		return nil, errors.New("store: gif dimensions out of safe bounds")
+	}
+	if int64(sw)*int64(sh)*int64(max(estFrames, 1)) > maxAnimTotalPixels {
+		return nil, errors.New("store: gif total frame pixels exceed safe memory budget")
 	}
 	g, err := gif.DecodeAll(bytes.NewReader(raw))
 	if err != nil || len(g.Image) == 0 {
@@ -290,8 +369,9 @@ func decodeAnimatedWebP(raw []byte, maxFrames, maxDim int) (*animDecoded, error)
 	canvas := image.NewNRGBA(image.Rect(0, 0, canvasW, canvasH))
 	out := make([]animFrame, 0, len(sampleMask))
 	tileMax, curMs := tileTargetMax(maxDim, maxFrames), 0
+	var synth bytes.Buffer
 	for i, a := range anmfs {
-		frImg, derr := decodeWebPSubframe(a.payload, a.w, a.h)
+		frImg, derr := decodeWebPSubframe(&synth, a.payload, a.w, a.h)
 		if derr != nil {
 			if len(out) > 0 {
 				break
@@ -315,7 +395,7 @@ func decodeAnimatedWebP(raw []byte, maxFrames, maxDim int) (*animDecoded, error)
 	return &animDecoded{frames: out, totalMs: totalMs, frameCount: len(anmfs), kind: "webp"}, nil
 }
 
-func decodeWebPSubframe(payload []byte, w, h int) (image.Image, error) {
+func decodeWebPSubframe(synth *bytes.Buffer, payload []byte, w, h int) (image.Image, error) {
 	if len(payload) < 8 {
 		return nil, errors.New("store: short webp subframe")
 	}
@@ -324,7 +404,7 @@ func decodeWebPSubframe(payload []byte, w, h int) (image.Image, error) {
 	if needsVP8X {
 		bodyLen += 18 // "VP8X" (4) + len (4) + data (10)
 	}
-	var synth bytes.Buffer
+	synth.Reset()
 	synth.Grow(12 + bodyLen)
 	synth.WriteString("RIFF")
 	var u32 [4]byte
@@ -342,7 +422,7 @@ func decodeWebPSubframe(payload []byte, w, h int) (image.Image, error) {
 		synth.Write(vp8x[:])
 	}
 	synth.Write(payload)
-	return webp.Decode(&synth)
+	return webp.Decode(bytes.NewReader(synth.Bytes()))
 }
 
 // --- APNG Pure-Go Compositor ---
@@ -436,12 +516,14 @@ func decodeAnimatedPNG(raw []byte, maxFrames, maxDim int) (*animDecoded, error) 
 	canvas := image.NewNRGBA(image.Rect(0, 0, canvasW, canvasH))
 	out := make([]animFrame, 0, len(sampleMask))
 	tileMax, curMs := tileTargetMax(maxDim, maxFrames), 0
+	var subBuf bytes.Buffer
+	ihdrScratch := make([]byte, len(ihdrData))
 	for i, f := range frames {
 		if len(f.idatChunks) == 0 || f.w <= 0 || f.h <= 0 {
 			curMs += f.durMs
 			continue
 		}
-		frImg, derr := decodePNGSubframe(ihdrData, ancillary, f.w, f.h, f.idatChunks)
+		frImg, derr := decodePNGSubframe(&subBuf, ihdrScratch, ihdrData, ancillary, f.w, f.h, f.idatChunks)
 		if derr != nil {
 			if len(out) > 0 {
 				break
@@ -474,21 +556,21 @@ func decodeAnimatedPNG(raw []byte, maxFrames, maxDim int) (*animDecoded, error) 
 	return &animDecoded{frames: out, totalMs: totalMs, frameCount: len(frames), kind: "apng"}, nil
 }
 
-func decodePNGSubframe(baseIHDR []byte, ancillary [][]byte, w, h int, idats [][]byte) (image.Image, error) {
-	var buf bytes.Buffer
+func decodePNGSubframe(buf *bytes.Buffer, ihdr, baseIHDR []byte, ancillary [][]byte, w, h int, idats [][]byte) (image.Image, error) {
+	buf.Reset()
 	buf.WriteString("\x89PNG\r\n\x1a\n")
-	ihdr := append([]byte(nil), baseIHDR...)
+	copy(ihdr, baseIHDR)
 	binary.BigEndian.PutUint32(ihdr[0:4], uint32(w))
 	binary.BigEndian.PutUint32(ihdr[4:8], uint32(h))
-	writePNGChunk(&buf, "IHDR", ihdr)
+	writePNGChunk(buf, "IHDR", ihdr)
 	for _, anc := range ancillary {
 		buf.Write(anc)
 	}
 	for _, id := range idats {
-		writePNGChunk(&buf, "IDAT", id)
+		writePNGChunk(buf, "IDAT", id)
 	}
-	writePNGChunk(&buf, "IEND", nil)
-	return png.Decode(&buf)
+	writePNGChunk(buf, "IEND", nil)
+	return png.Decode(bytes.NewReader(buf.Bytes()))
 }
 
 func writePNGChunk(buf *bytes.Buffer, typ string, data []byte) {
@@ -497,10 +579,8 @@ func writePNGChunk(buf *bytes.Buffer, typ string, data []byte) {
 	buf.Write(lenBuf[:])
 	buf.WriteString(typ)
 	buf.Write(data)
-	h := crc32.NewIEEE()
-	_, _ = h.Write([]byte(typ))
-	_, _ = h.Write(data)
-	binary.BigEndian.PutUint32(lenBuf[:], h.Sum32())
+	sum := crc32.Update(crc32.ChecksumIEEE([]byte(typ)), crc32.IEEETable, data)
+	binary.BigEndian.PutUint32(lenBuf[:], sum)
 	buf.Write(lenBuf[:])
 }
 
@@ -605,7 +685,7 @@ func composeStoryboardGrid(frames []animFrame, maxDim int) *image.NRGBA {
 		y0 := pad + r*(tileH+pad)
 		tileRect := image.Rect(x0, y0, x0+tileW, y0+tileH)
 		clearRect(dst, tileRect, color.NRGBA{248, 249, 251, 255})
-		draw.BiLinear.Scale(dst, tileRect, fr.img, fr.img.Bounds(), draw.Over, nil)
+		draw.ApproxBiLinear.Scale(dst, tileRect, fr.img, fr.img.Bounds(), draw.Over, nil)
 		drawRectBorder(dst, tileRect, color.NRGBA{195, 200, 210, 255})
 		if tileW >= 80 && tileH >= 48 {
 			label := fmt.Sprintf("#%d %.1fs", idx+1, float64(fr.atMs)/1000.0)
@@ -642,7 +722,7 @@ func fitImage(src image.Image, maxDim int) *image.NRGBA {
 		}
 	}
 	dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
-	draw.BiLinear.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
+	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), src, b, draw.Src, nil)
 	return dst
 }
 

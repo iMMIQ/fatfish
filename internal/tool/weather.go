@@ -10,13 +10,33 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"github.com/tidwall/gjson"
 
 	"github.com/iMMIQ/fatfish/internal/netutil"
 	"github.com/iMMIQ/fatfish/internal/travel"
 )
+
+type cachedGeoPlace struct {
+	place     geoPlace
+	expiresAt time.Time
+}
+
+var weatherLocCache sync.Map // tz -> *time.Location
+
+func loadCachedLocation(tz string) (*time.Location, error) {
+	if v, ok := weatherLocCache.Load(tz); ok {
+		return v.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(tz)
+	if err == nil {
+		weatherLocCache.Store(tz, loc)
+	}
+	return loc, err
+}
 
 // WeatherArgs defines the flat, $ref-free schema for global destination weather & forecast lookup.
 type WeatherArgs struct {
@@ -28,14 +48,18 @@ type WeatherArgs struct {
 type WeatherTool struct {
 	client                                        *netutil.ClientBox
 	geoBaseURL, nominatimBaseURL, forecastBaseURL string
+	geoMu                                         sync.Mutex
+	geoCache                                      *simplelru.LRU[string, cachedGeoPlace]
 }
 
 func NewWeatherTool(allowHosts []string) *WeatherTool {
+	gc, _ := simplelru.NewLRU[string, cachedGeoPlace](256, nil)
 	return &WeatherTool{
 		client:           netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 12 * time.Second, AllowHosts: allowHosts}),
 		geoBaseURL:       "https://geocoding-api.open-meteo.com/v1/search",
 		nominatimBaseURL: "https://nominatim.openstreetmap.org/search",
 		forecastBaseURL:  "https://api.open-meteo.com/v1/forecast",
+		geoCache:         gc,
 	}
 }
 
@@ -167,31 +191,50 @@ func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace,
 	if p, ok := lookupBuiltinGeo(query); ok {
 		return p, nil
 	}
-	if p, ok := t.geocodeOpenMeteo(ctx, query); ok {
+	cacheKey := strings.ToLower(strings.TrimSpace(query))
+	if t.geoCache != nil && cacheKey != "" {
+		t.geoMu.Lock()
+		ent, ok := t.geoCache.Get(cacheKey)
+		t.geoMu.Unlock()
+		if ok && time.Now().Before(ent.expiresAt) {
+			return ent.place, nil
+		}
+	}
+	putCache := func(p geoPlace) (geoPlace, error) {
+		if t.geoCache != nil && cacheKey != "" {
+			t.geoMu.Lock()
+			t.geoCache.Add(cacheKey, cachedGeoPlace{place: p, expiresAt: time.Now().Add(24 * time.Hour)})
+			t.geoMu.Unlock()
+		}
 		return p, nil
 	}
+	if p, ok := t.geocodeOpenMeteo(ctx, query); ok {
+		return putCache(p)
+	}
 	if p, ok := t.geocodeNominatim(ctx, query); ok {
-		return p, nil
+		return putCache(p)
 	}
 	suffixes, prefixes := compoundSubQueries(query)
 	for _, sub := range suffixes {
 		if p, ok := t.geocodeOpenMeteo(ctx, sub); ok {
-			return p, nil
+			return putCache(p)
 		}
 	}
 	for _, pref := range prefixes {
 		if p, ok := lookupBuiltinGeoExact(pref); ok {
-			return p, nil
+			return putCache(p)
 		}
 		if p, ok := t.geocodeOpenMeteo(ctx, pref); ok {
-			return p, nil
+			return putCache(p)
 		}
 	}
 	return geoPlace{}, fmt.Errorf("weather: could not locate %q (try standard city name or English/Pinyin)", query)
 }
 
 func (t *WeatherTool) geocodeOpenMeteo(ctx context.Context, query string) (geoPlace, bool) {
-	root, err := t.fetchGJSON(ctx, t.geoBaseURL+"?name="+url.QueryEscape(query)+"&count=10&language=zh&format=json", "")
+	gctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	root, err := t.fetchGJSON(gctx, t.geoBaseURL+"?name="+url.QueryEscape(query)+"&count=10&language=zh&format=json", "")
 	results := root.Get("results").Array()
 	if err != nil || len(results) == 0 {
 		return geoPlace{}, false
@@ -214,7 +257,9 @@ func (t *WeatherTool) geocodeOpenMeteo(ctx context.Context, query string) (geoPl
 }
 
 func (t *WeatherTool) geocodeNominatim(ctx context.Context, query string) (geoPlace, bool) {
-	root, err := t.fetchGJSON(ctx, t.nominatimBaseURL+"?format=json&limit=3&accept-language=zh-CN,en&q="+url.QueryEscape(query),
+	gctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	root, err := t.fetchGJSON(gctx, t.nominatimBaseURL+"?format=json&limit=3&accept-language=zh-CN,en&q="+url.QueryEscape(query),
 		"fatfish-weather/1.0 (https://github.com/iMMIQ/fatfish)")
 	item := root.Get("0")
 	lat, err1 := strconv.ParseFloat(item.Get("lat").String(), 64)
@@ -256,7 +301,7 @@ func (t *WeatherTool) Execute(ctx context.Context, _ ToolContext, args WeatherAr
 	}
 	fmt.Fprintf(&b, "目的地: %s | 坐标: %.2f, %.2f", locLabel, place.Lat, place.Lon)
 	if tz != "" {
-		if loc, lerr := time.LoadLocation(tz); lerr == nil {
+		if loc, lerr := loadCachedLocation(tz); lerr == nil {
 			fmt.Fprintf(&b, " | 当地时间: %s (%s)", time.Now().In(loc).Format("2006-01-02 15:04"), tz)
 		} else {
 			fmt.Fprintf(&b, " | 时区: %s", tz)

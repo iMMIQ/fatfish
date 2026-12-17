@@ -83,6 +83,7 @@ func (s *Scheduler) CreatePriceAlert(ctx context.Context, ch model.ChannelID, cr
 	if err := s.store.CreatePriceAlert(ctx, alert, 20); err != nil {
 		return nil, err
 	}
+	s.withLock(func() { s.alertsKnownEmpty, s.alertsCheckedAt = false, time.Time{} })
 	return alert, nil
 }
 
@@ -92,10 +93,21 @@ func (s *Scheduler) CheckPriceAlerts(ctx context.Context, now time.Time) {
 	if pf == nil || s.store == nil {
 		return
 	}
-	alerts, err := s.store.AllEnabledPriceAlerts(ctx)
-	if err != nil || len(alerts) == 0 {
+	s.mu.RLock()
+	knownEmpty, checkedAt := s.alertsKnownEmpty, s.alertsCheckedAt
+	s.mu.RUnlock()
+	if knownEmpty && !checkedAt.IsZero() && now.Sub(checkedAt) < 5*time.Minute {
 		return
 	}
+	alerts, err := s.store.AllEnabledPriceAlerts(ctx)
+	if err != nil {
+		return
+	}
+	if len(alerts) == 0 {
+		s.withLock(func() { s.alertsKnownEmpty, s.alertsCheckedAt = true, now })
+		return
+	}
+	s.withLock(func() { s.alertsKnownEmpty, s.alertsCheckedAt = false, now })
 	var eligible []model.PriceAlert
 	var syms []string
 	for _, a := range alerts {

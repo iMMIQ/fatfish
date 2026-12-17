@@ -57,8 +57,17 @@ type (
 		dispatcher                                          Dispatcher
 		chanFilter                                          ChannelFilter
 		proactiveStagger                                    time.Duration // optional override for tests; 0 uses organic 4..10min stagger for multi-group broadcasts
+		enabled                                             atomic.Bool
 		cachedState                                         atomic.Pointer[model.TravelState] // lock-free clock state for Room PolicyEnv
 		cachedVisitedKeywords                               atomic.Pointer[[]string]          // lock-free recently visited non-home city names
+		cachedCityKeywords                                  atomic.Pointer[[]string]          // precomputed lock-free combined city keywords
+		weatherFailStreak                                   int
+		lastWeatherAttemptAt                                time.Time
+		stopCh                                              chan struct{}
+		stopOnce                                            sync.Once
+		bgWG                                                sync.WaitGroup
+		renderCacheMu                                       sync.Mutex
+		renderCache                                         map[string][]byte
 	}
 	statusView struct {
 		st                   *model.TravelState
@@ -80,7 +89,9 @@ func NewService(st *store.Store, hub *infer.Hub, cfg config.TravelConfig, groupL
 		store: st, hub: hub, log: cmp.Or(logger, slog.Default()), cfg: cfg,
 		httpCli:  netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 10 * time.Second, AllowHosts: allowHosts}),
 		groupLoc: cmp.Or(groupLoc, time.UTC), personaHint: compactPersonaHint(personaText), fontPath: fontPath,
+		stopCh: make(chan struct{}),
 	}
+	s.enabled.Store(cfg.Enabled)
 	if st != nil {
 		if existing, err := st.GetTravelState(context.Background()); err == nil {
 			s.setCachedState(existing)
@@ -88,6 +99,27 @@ func NewService(st *store.Store, hub *infer.Hub, cfg config.TravelConfig, groupL
 		s.refreshVisitedKeywords(context.Background())
 	}
 	return s
+}
+
+// Close stops background staggered proactive dispatchers and waits for them to finish.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.stopOnce.Do(func() {
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+	})
+	s.bgWG.Wait()
+}
+
+// UpdateHTTPConfig updates SSRF allow-hosts and optional overseas HTTP proxy on the travel HTTP client.
+func (s *Service) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
+	if s == nil || s.httpCli == nil {
+		return
+	}
+	s.httpCli.UpdateConfig(allowHosts, overseasProxyURL)
 }
 func (s *Service) SetHooks(disp Dispatcher, filter ChannelFilter) {
 	s.mu.Lock()
@@ -114,13 +146,10 @@ func (s *Service) UpdateConfig(cfg config.TravelConfig, groupLoc *time.Location,
 	s.mu.Lock()
 	s.cfg, s.personaHint, s.groupLoc, s.fontPath = cfg, compactPersonaHint(personaText), cmp.Or(groupLoc, s.groupLoc), cmp.Or(fontPath, s.fontPath)
 	s.mu.Unlock()
+	s.enabled.Store(cfg.Enabled)
 }
 func (s *Service) Enabled() bool {
-	if s == nil {
-		return false
-	}
-	cfg, _, _, _, _, _ := s.snapshotConfig()
-	return cfg.Enabled
+	return s != nil && s.enabled.Load()
 }
 func (s *Service) snapshotConfig() (config.TravelConfig, *time.Location, string, string, *http.Client, string) {
 	s.mu.RLock()
@@ -131,6 +160,7 @@ func (s *Service) setCachedState(st *model.TravelState) {
 	if st != nil {
 		cp := *st
 		s.cachedState.Store(&cp)
+		s.rebuildCityKeywords()
 	}
 }
 func (s *Service) saveState(ctx context.Context, st *model.TravelState) error {
@@ -159,7 +189,7 @@ func (s *Service) BotPresence(now time.Time) BotPresenceInfo {
 			lt := now.In(loc)
 			minOfDay := lt.Hour()*60 + lt.Minute()
 			sleepStart, sleepEnd := 60, 450 // default 01:00..07:30 local
-			jl := jetLagDeltaHours(st, city, now)
+			jl := jetLagDeltaHoursWithLoc(st, loc, now)
 			if absInt(jl) >= 5 && !st.ArrivedAt.IsZero() {
 				decay := max(0.0, 1.0-now.Sub(st.ArrivedAt).Hours()/48.0)
 				shift := int(math.Round(max(-120.0, min(120.0, float64(jl)*18.0*decay))))
@@ -191,9 +221,20 @@ func (s *Service) BotClock(now time.Time) (localHour int, sleeping, inTransit, o
 // CurrentCityKeywords returns lock-free lowercase keywords for the current (or destination) city and country,
 // plus recently visited non-home city names (within 21 days) so the bot naturally recalls recent stops.
 func (s *Service) CurrentCityKeywords() []string {
-	st := s.cachedState.Load()
-	if !s.Enabled() || st == nil {
+	if !s.Enabled() {
 		return nil
+	}
+	if ptr := s.cachedCityKeywords.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
+}
+
+func (s *Service) rebuildCityKeywords() {
+	st := s.cachedState.Load()
+	if st == nil {
+		s.cachedCityKeywords.Store(nil)
+		return
 	}
 	var out []string
 	seen := make(map[string]bool, 10)
@@ -229,7 +270,7 @@ func (s *Service) CurrentCityKeywords() []string {
 			add(kw)
 		}
 	}
-	return out
+	s.cachedCityKeywords.Store(&out)
 }
 
 func (s *Service) refreshVisitedKeywords(ctx context.Context) {
@@ -272,6 +313,7 @@ func (s *Service) refreshVisitedKeywords(ctx context.Context) {
 		}
 	}
 	s.cachedVisitedKeywords.Store(&kws)
+	s.rebuildCityKeywords()
 }
 
 // EnsureState loads or initializes the global travel state machine at HomeCity.
@@ -399,7 +441,7 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	}
 	cfg, _, _, _, _, _ := s.snapshotConfig()
 	var journalKind, extremeAlert string
-	var weatherShifted bool
+	var weatherShifted, dirty bool
 
 	if st.Status == "in_transit" && !st.TransitETA.IsZero() && !now.Before(st.TransitETA) {
 		nextCity, ok := CityByID(st.NextCityID)
@@ -415,7 +457,7 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 			}
 		}
 		s.applyArrival(ctx, st, curCity, nextCity, st.TransportMode, distKm, cfg, now)
-		curCity, journalKind = nextCity, "arrival"
+		curCity, journalKind, dirty = nextCity, "arrival", true
 		s.log.Info("travel arrived", "city", nextCity.NameZH, "country", nextCity.CountryZH, "leg", st.LegCount, "dist_km", distKm)
 	} else if st.Status == "staying" && !st.DepartAt.IsZero() && !now.Before(st.DepartAt) {
 		var nextCity model.TravelCity
@@ -430,25 +472,30 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 		if nextCity.ID != "" && nextCity.ID != curCity.ID {
 			mode, dur, _, layover, delayMin := PlanTransit(curCity, nextCity, true)
 			s.applyDeparture(ctx, st, curCity, nextCity, mode, dur, layover, delayMin, now)
-			journalKind = "departure"
+			journalKind, dirty = "departure", true
 			s.log.Info("travel departed", "from", curCity.NameZH, "to", nextCity.NameZH, "mode", mode, "layover", layover.NameZH, "delay_min", delayMin, "eta", st.TransitETA.Format(time.RFC3339))
 		}
 	}
 
-	if st.Status == "staying" && elapsedAtLeast(st.WeatherUpdatedAt, now, hoursDur(cfg.WeatherIntervalHours)) {
+	if st.Status == "staying" && elapsedAtLeast(st.WeatherUpdatedAt, now, hoursDur(cfg.WeatherIntervalHours)) && s.canAttemptWeather(now) {
 		if w, shifted, werr := s.refreshWeatherLocked(ctx, st, curCity, now); werr == nil && w != nil {
-			weatherShifted = shifted
+			weatherShifted, dirty = shifted, true
 			if w.Extreme && !st.PendingArrivalPost {
 				extremeAlert = w.ExtremeReason
 			}
 		}
 	}
 	if st.Status == "staying" {
+		prevStayJSON := st.StayJSON
 		s.ensureStayProfile(ctx, st, curCity, now)
+		if st.StayJSON != prevStayJSON {
+			dirty = true
+		}
 		// Pre-book the next destination 24..36h before departure so the bot never hallucinates its next stop.
 		if st.PlannedNextCityID == "" && !st.DepartAt.IsZero() && now.Sub(st.ArrivedAt) >= 24*time.Hour && st.DepartAt.Sub(now) <= 36*time.Hour {
 			if planned := s.pickNextCity(ctx, st, curCity, cfg, now); planned.ID != "" && planned.ID != curCity.ID {
 				st.PlannedNextCityID = planned.ID
+				dirty = true
 				s.log.Info("travel pre-booked next city", "from", curCity.NameZH, "planned_next", planned.NameZH, "depart_at", st.DepartAt.Format(time.RFC3339))
 			}
 		}
@@ -481,23 +528,43 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 		}
 	}
 	if journalKind != "" {
-		_, _ = s.writeJournal(ctx, st, curCity, journalKind, now)
+		if _, jerr := s.writeJournal(ctx, st, curCity, journalKind, now); jerr == nil {
+			dirty = true
+		}
 	}
 
 	// Dispatch pending arrival (including arrivals delayed across quiet hours), extreme weather alert, or due channel-scoped errand boomerang.
 	if st.Status == "staying" && st.PendingArrivalPost {
 		if now.Sub(st.ArrivedAt) > 18*time.Hour {
 			st.PendingArrivalPost = false
+			dirty = true
 		} else if dispatched, quietBlocked := s.maybeDispatchProactive(ctx, st, curCity, "arrival", "", now); dispatched || !quietBlocked {
 			st.PendingArrivalPost = false
+			dirty = true
 		}
 	} else if extremeAlert != "" {
-		_, _ = s.maybeDispatchProactive(ctx, st, curCity, "extreme_weather", extremeAlert, now)
+		if dispatched, _ := s.maybeDispatchProactive(ctx, st, curCity, "extreme_weather", extremeAlert, now); dispatched {
+			dirty = true
+		}
 	} else if st.Status == "staying" {
 		s.maybeDispatchDueErrands(ctx, st, curCity, now)
 	}
 
+	if !dirty {
+		return nil
+	}
 	return s.saveState(ctx, st)
+}
+
+func (s *Service) canAttemptWeather(now time.Time) bool {
+	s.mu.RLock()
+	streak, last := s.weatherFailStreak, s.lastWeatherAttemptAt
+	s.mu.RUnlock()
+	if streak <= 0 || last.IsZero() {
+		return true
+	}
+	backoff := min(5*time.Minute<<min(streak-1, 4), 60*time.Minute)
+	return now.Sub(last) >= backoff
 }
 
 // RefreshWeatherNow forces an immediate Open-Meteo refresh for the current city.
@@ -520,9 +587,17 @@ func (s *Service) refreshWeatherLocked(ctx context.Context, st *model.TravelStat
 	defer cancel()
 	w, err := FetchWeather(wCtx, cli, baseURL, city.Lat, city.Lon)
 	if err != nil {
+		s.mu.Lock()
+		s.weatherFailStreak++
+		s.lastWeatherAttemptAt = now
+		s.mu.Unlock()
 		s.log.Warn("travel weather refresh failed", "city", city.NameZH, "err", err)
 		return nil, false, err
 	}
+	s.mu.Lock()
+	s.weatherFailStreak = 0
+	s.lastWeatherAttemptAt = now
+	s.mu.Unlock()
 	if st.WeatherCode >= 0 {
 		st.PrevWeatherCode, st.PrevWeatherTempC = st.WeatherCode, st.WeatherTempC
 	}
@@ -1549,12 +1624,20 @@ func (s *Service) maybeDispatchProactive(ctx context.Context, st *model.TravelSt
 			baseDelay = 4 * time.Minute
 		}
 		rest := events[1:]
+		stopCh := s.stopCh
+		s.bgWG.Add(1)
 		go func() {
+			defer s.bgWG.Done()
 			for _, ev := range rest {
 				jitter := time.Duration(rand.IntN(int(max(baseDelay*3/2, time.Millisecond))))
 				t := time.NewTimer(baseDelay + jitter)
-				<-t.C
-				disp.DispatchSystem(ev)
+				select {
+				case <-t.C:
+					disp.DispatchSystem(ev)
+				case <-stopCh:
+					t.Stop()
+					return
+				}
 			}
 		}()
 	}
@@ -1640,7 +1723,14 @@ func jetLagDeltaHours(st *model.TravelState, city model.TravelCity, now time.Tim
 	if st == nil || st.Status != "staying" || st.LegCount <= 1 || st.ArrivedAt.IsZero() || now.Sub(st.ArrivedAt) >= 48*time.Hour {
 		return 0
 	}
-	curOff := tzOffset(now, loadCityLocation(city.Timezone))
+	return jetLagDeltaHoursWithLoc(st, loadCityLocation(city.Timezone), now)
+}
+
+func jetLagDeltaHoursWithLoc(st *model.TravelState, loc *time.Location, now time.Time) int {
+	if st == nil || st.Status != "staying" || st.LegCount <= 1 || st.ArrivedAt.IsZero() || now.Sub(st.ArrivedAt) >= 48*time.Hour {
+		return 0
+	}
+	curOff := tzOffset(now, loc)
 	return (curOff - st.PrevTZOffsetSec) / 3600
 }
 

@@ -111,7 +111,8 @@ func ExtractDocumentText(ctx context.Context, filename, mimeType string, raw []b
 	return util.ClipRunes(text, maxRunes), true
 }
 
-func extractXLSXPlainText(xlsxBytes []byte) (string, error) {
+// ExtractXLSXText streams up to maxRowsPerSheet rows per sheet from an .xlsx archive without materializing the full worksheet in RAM.
+func ExtractXLSXText(xlsxBytes []byte, maxRowsPerSheet, maxOutputBytes int) (string, error) {
 	f, err := excelize.OpenReader(bytes.NewReader(xlsxBytes), excelize.Options{
 		UnzipSizeLimit:    maxDocExtractUnzipBytes,
 		UnzipXMLSizeLimit: maxDocExtractXMLBytes,
@@ -120,22 +121,43 @@ func extractXLSXPlainText(xlsxBytes []byte) (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	if maxRowsPerSheet <= 0 {
+		maxRowsPerSheet = 80
+	}
+	if maxOutputBytes <= 0 {
+		maxOutputBytes = maxDocExtractOutputBytes
+	}
 	var b strings.Builder
 	for _, sheet := range f.GetSheetList() {
+		if b.Len() >= maxOutputBytes {
+			break
+		}
 		fmt.Fprintf(&b, "## Sheet: %s\n", sheet)
-		rows, err := f.GetRows(sheet)
-		if err != nil {
+		rows, rerr := f.Rows(sheet)
+		if rerr != nil {
 			continue
 		}
-		for i, row := range rows {
-			if i >= 80 || b.Len() >= maxDocExtractOutputBytes {
+		rowIdx := 0
+		for rows.Next() {
+			if rowIdx >= maxRowsPerSheet || b.Len() >= maxOutputBytes {
 				b.WriteString("...(truncated rows)\n")
 				break
 			}
-			b.WriteString(strings.Join(row, "\t") + "\n")
+			cols, cerr := rows.Columns()
+			if cerr != nil {
+				break
+			}
+			b.WriteString(strings.Join(cols, "\t"))
+			b.WriteByte('\n')
+			rowIdx++
 		}
+		_ = rows.Close()
 	}
 	return b.String(), nil
+}
+
+func extractXLSXPlainText(xlsxBytes []byte) (string, error) {
+	return ExtractXLSXText(xlsxBytes, 80, maxDocExtractOutputBytes)
 }
 
 func extractDOCXPlainText(docxBytes []byte) (string, error) {

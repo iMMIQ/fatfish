@@ -1,6 +1,7 @@
 package onebot
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -71,9 +73,13 @@ func (f *flexStr) UnmarshalJSON(b []byte) error {
 func (f flexStr) int64() int64 { n, _ := strconv.ParseInt(string(f), 10, 64); return n }
 
 func New(cfg config.OneBotConfig, logger *slog.Logger) *Client {
+	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 	c := &Client{
 		cfg: cfg, log: cmp.Or(logger, slog.Default()),
-		httpCli: &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{MaxIdleConns: 16, MaxIdleConnsPerHost: 8, IdleConnTimeout: 60 * time.Second}},
+		httpCli: &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+			DialContext: dialer.DialContext, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 10 * time.Second,
+			MaxIdleConns: 16, MaxIdleConnsPerHost: 8, IdleConnTimeout: 60 * time.Second,
+		}},
 		pending: make(map[string]chan apiResponse), stopCh: make(chan struct{}),
 	}
 	c.selfID.Store(cfg.SelfID)
@@ -201,6 +207,7 @@ func (c *Client) attachAndReadLoop(ctx context.Context, conn *websocket.Conn, on
 	c.conn = conn
 	c.connMu.Unlock()
 	defer c.detachConn(conn, nil)
+	conn.SetReadLimit(64 << 20)
 	_ = conn.SetReadDeadline(time.Now().Add(wsPongTimeout))
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(wsPongTimeout)) })
 	pingCtx, stopPing := context.WithCancel(ctx)
@@ -527,7 +534,21 @@ func (c *Client) callAPIWithTimeout(ctx context.Context, action string, params m
 		return apiResponse{}, context.DeadlineExceeded
 	}
 	c.writeMu.Lock()
-	_ = conn.SetWriteDeadline(time.Now().Add(min(max(timeout, 5*time.Second), 60*time.Second)))
+	if reqCtx.Err() != nil {
+		c.writeMu.Unlock()
+		return apiResponse{}, reqCtx.Err()
+	}
+	writeDL := time.Now().Add(min(max(timeout, 5*time.Second), 60*time.Second))
+	if dl, ok := reqCtx.Deadline(); ok {
+		if time.Until(dl) < 500*time.Millisecond {
+			c.writeMu.Unlock()
+			return apiResponse{}, context.DeadlineExceeded
+		}
+		if dl.Before(writeDL) {
+			writeDL = dl
+		}
+	}
+	_ = conn.SetWriteDeadline(writeDL)
 	err = conn.WriteMessage(websocket.TextMessage, reqPayload)
 	c.writeMu.Unlock()
 	if err != nil {
@@ -549,6 +570,175 @@ func (c *Client) callAPIWithTimeout(ctx context.Context, action string, params m
 	case <-reqCtx.Done():
 		return apiResponse{}, reqCtx.Err()
 	}
+}
+
+// callAPIStreaming writes a OneBot v11 action JSON frame directly into the WebSocket writer
+// so multi-megabyte media base64 payloads stream with O(1) ~32 KiB buffer RAM instead of 4-5x copies.
+func (c *Client) callAPIStreaming(ctx context.Context, action string, timeout time.Duration, writeParams func(w *bufio.Writer) error) (apiResponse, error) {
+	c.connMu.Lock()
+	conn := c.conn
+	c.connMu.Unlock()
+	if conn == nil {
+		return apiResponse{}, errors.New("onebot: not connected")
+	}
+	echo, ch := fmt.Sprintf("ff_%d_%d", time.Now().UnixNano(), c.echoSeq.Add(1)), make(chan apiResponse, 1)
+	c.pendingMu.Lock()
+	c.pending[echo] = ch
+	c.pendingMu.Unlock()
+	defer func() { c.pendingMu.Lock(); delete(c.pending, echo); c.pendingMu.Unlock() }()
+
+	timeout = cmp.Or(max(timeout, 0), time.Duration(max(c.cfg.APITimeoutSec, 10))*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if reqCtx.Err() != nil {
+		return apiResponse{}, reqCtx.Err()
+	}
+	if dl, ok := reqCtx.Deadline(); ok && time.Until(dl) < 500*time.Millisecond {
+		return apiResponse{}, context.DeadlineExceeded
+	}
+	actionJSON, _ := json.Marshal(action)
+	echoJSON, _ := json.Marshal(echo)
+
+	c.writeMu.Lock()
+	if reqCtx.Err() != nil {
+		c.writeMu.Unlock()
+		return apiResponse{}, reqCtx.Err()
+	}
+	writeDL := time.Now().Add(min(max(timeout, 5*time.Second), 60*time.Second))
+	if dl, ok := reqCtx.Deadline(); ok {
+		if time.Until(dl) < 500*time.Millisecond {
+			c.writeMu.Unlock()
+			return apiResponse{}, context.DeadlineExceeded
+		}
+		if dl.Before(writeDL) {
+			writeDL = dl
+		}
+	}
+	_ = conn.SetWriteDeadline(writeDL)
+	wc, err := conn.NextWriter(websocket.TextMessage)
+	if err == nil {
+		bw := bufio.NewWriterSize(wc, 32<<10)
+		_, err = bw.WriteString(`{"action":`)
+		if err == nil {
+			_, err = bw.Write(actionJSON)
+		}
+		if err == nil {
+			_, err = bw.WriteString(`,"echo":`)
+		}
+		if err == nil {
+			_, err = bw.Write(echoJSON)
+		}
+		if err == nil {
+			_, err = bw.WriteString(`,"params":{`)
+		}
+		if err == nil {
+			err = writeParams(bw)
+		}
+		if err == nil {
+			_, err = bw.WriteString(`}}`)
+		}
+		if err == nil {
+			err = bw.Flush()
+		}
+		if cerr := wc.Close(); err == nil {
+			err = cerr
+		}
+	}
+	c.writeMu.Unlock()
+	if err != nil {
+		c.detachConn(conn, err)
+		return apiResponse{}, err
+	}
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return apiResponse{}, errors.New("onebot: connection closed while awaiting response")
+		}
+		if resp.RetCode == 0 {
+			return resp, nil
+		}
+		if resp.RetCode == 1200 && !isForwardPackagingFailure(action, resp.Wording) {
+			return resp, fmt.Errorf("%w: %s", transport.ErrRiskMuted, resp.Wording)
+		}
+		return resp, fmt.Errorf("onebot api %s failed: retcode=%d msg=%s %s", action, resp.RetCode, resp.Message, resp.Wording)
+	case <-reqCtx.Done():
+		return apiResponse{}, reqCtx.Err()
+	}
+}
+
+func writeStreamTargetField(bw *bufio.Writer, kind model.ChannelKind, nativeID string) error {
+	key := `"user_id":`
+	if kind == model.ChannelGroup {
+		key = `"group_id":`
+	}
+	if _, err := bw.WriteString(key); err != nil {
+		return err
+	}
+	val, err := json.Marshal(parseIDOrString(nativeID))
+	if err != nil {
+		return err
+	}
+	_, err = bw.Write(val)
+	return err
+}
+
+func writeStreamBase64Seg(bw *bufio.Writer, segType string, raw []byte) error {
+	if _, err := bw.WriteString(`{"type":"` + segType + `","data":{"file":"base64://`); err != nil {
+		return err
+	}
+	enc := base64.NewEncoder(base64.StdEncoding, bw)
+	if _, err := enc.Write(raw); err != nil {
+		return err
+	}
+	if err := enc.Close(); err != nil {
+		return err
+	}
+	_, err := bw.WriteString(`"}}`)
+	return err
+}
+
+func (c *Client) sendMediaStreaming(ctx context.Context, ch model.ChannelID, replyTo, segType string, raw []byte, timeout time.Duration) (string, error) {
+	_, _, kind, nativeID, ok := model.ParseChannelID(ch)
+	if !ok {
+		return "", fmt.Errorf("onebot: invalid channel id %q", ch)
+	}
+	action := "send_private_msg"
+	if kind == model.ChannelGroup {
+		action = "send_group_msg"
+	}
+	resp, err := c.callAPIStreaming(ctx, action, timeout, func(bw *bufio.Writer) error {
+		if err := writeStreamTargetField(bw, kind, nativeID); err != nil {
+			return err
+		}
+		if _, err := bw.WriteString(`,"message":[`); err != nil {
+			return err
+		}
+		if replyTo != "" {
+			rid, _ := json.Marshal(replyTo)
+			if _, err := bw.WriteString(`{"type":"reply","data":{"id":`); err != nil {
+				return err
+			}
+			if _, err := bw.Write(rid); err != nil {
+				return err
+			}
+			if _, err := bw.WriteString(`}},`); err != nil {
+				return err
+			}
+		}
+		if err := writeStreamBase64Seg(bw, segType, raw); err != nil {
+			return err
+		}
+		_, err := bw.WriteString(`]`)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	var data struct {
+		MessageID flexStr `json:"message_id"`
+	}
+	_ = json.Unmarshal(resp.Data, &data)
+	return string(data.MessageID), nil
 }
 func isForwardPackagingFailure(action, wording string) bool {
 	low := strings.ToLower(strings.TrimSpace(wording))
@@ -619,41 +809,136 @@ func (c *Client) SendText(ctx context.Context, ch model.ChannelID, text string, 
 	return c.sendSegments(ctx, ch, opts.ReplyToMsgID, 0, segs...)
 }
 func (c *Client) SendImage(ctx context.Context, ch model.ChannelID, imgBytes []byte, _ string, opts transport.SendOptions) (string, error) {
-	return c.sendSegments(ctx, ch, opts.ReplyToMsgID, time.Duration(max(c.cfg.APITimeoutSec, 45))*time.Second, base64Seg("image", imgBytes))
+	return c.sendMediaStreaming(ctx, ch, opts.ReplyToMsgID, "image", imgBytes, time.Duration(max(c.cfg.APITimeoutSec, 45))*time.Second)
 }
 func (c *Client) SendVideo(ctx context.Context, ch model.ChannelID, videoBytes []byte, _ transport.SendOptions) (string, error) {
 	if len(videoBytes) == 0 {
 		return "", errors.New("onebot: empty video bytes")
 	}
-	return c.sendSegments(ctx, ch, "", time.Duration(max(c.cfg.APITimeoutSec, 90))*time.Second, base64Seg("video", videoBytes))
+	return c.sendMediaStreaming(ctx, ch, "", "video", videoBytes, time.Duration(max(c.cfg.APITimeoutSec, 90))*time.Second)
 }
 func (c *Client) SendForward(ctx context.Context, ch model.ChannelID, nodes []transport.ForwardNode, summary string) (string, error) {
-	selfID, msgNodes, hasImages := c.SelfID(), make([]map[string]any, 0, len(nodes)), false
+	_, _, kind, nativeID, ok := model.ParseChannelID(ch)
+	if !ok {
+		return "", fmt.Errorf("onebot: invalid channel id %q", ch)
+	}
+	selfID := c.SelfID()
+	type validNode struct {
+		uin, name, text string
+		images          [][]byte
+	}
+	valid := make([]validNode, 0, len(nodes))
+	hasImages := false
 	for _, n := range nodes {
-		content := make([]map[string]any, 0, 1+len(n.Images))
-		if txt := strings.TrimSpace(n.Text); txt != "" {
-			content = append(content, seg("text", map[string]any{"text": txt}))
-		}
+		txt := strings.TrimSpace(n.Text)
+		var imgs [][]byte
 		for _, img := range n.Images {
 			if len(img) > 0 {
-				hasImages, content = true, append(content, base64Seg("image", img))
+				hasImages = true
+				imgs = append(imgs, img)
 			}
 		}
-		if len(content) > 0 {
-			msgNodes = append(msgNodes, seg("node", map[string]any{"uin": cmp.Or(strings.TrimSpace(n.SenderID), selfID), "name": cmp.Or(strings.TrimSpace(n.SenderName), "fatfish"), "content": content}))
+		if txt == "" && len(imgs) == 0 {
+			continue
 		}
+		valid = append(valid, validNode{
+			uin:    cmp.Or(strings.TrimSpace(n.SenderID), selfID),
+			name:   cmp.Or(strings.TrimSpace(n.SenderName), "fatfish"),
+			text:   txt,
+			images: imgs,
+		})
 	}
-	if len(msgNodes) == 0 {
+	if len(valid) == 0 {
 		return "", errors.New("onebot: empty forward nodes")
 	}
-	params, timeout := map[string]any{"messages": msgNodes}, time.Duration(0)
-	if s := strings.TrimSpace(summary); s != "" {
-		params["summary"] = s
-	}
+	timeout := time.Duration(0)
 	if hasImages {
 		timeout = time.Duration(max(c.cfg.APITimeoutSec, 45)) * time.Second
 	}
-	return c.callChannelMsgID(ctx, ch, "send_group_forward_msg", "send_private_forward_msg", params, timeout)
+	action := "send_private_forward_msg"
+	if kind == model.ChannelGroup {
+		action = "send_group_forward_msg"
+	}
+	sumTrim := strings.TrimSpace(summary)
+	resp, err := c.callAPIStreaming(ctx, action, timeout, func(bw *bufio.Writer) error {
+		if err := writeStreamTargetField(bw, kind, nativeID); err != nil {
+			return err
+		}
+		if sumTrim != "" {
+			sb, _ := json.Marshal(sumTrim)
+			if _, err := bw.WriteString(`,"summary":`); err != nil {
+				return err
+			}
+			if _, err := bw.Write(sb); err != nil {
+				return err
+			}
+		}
+		if _, err := bw.WriteString(`,"messages":[`); err != nil {
+			return err
+		}
+		for i, n := range valid {
+			if i > 0 {
+				if err := bw.WriteByte(','); err != nil {
+					return err
+				}
+			}
+			uinB, _ := json.Marshal(n.uin)
+			nameB, _ := json.Marshal(n.name)
+			if _, err := bw.WriteString(`{"type":"node","data":{"uin":`); err != nil {
+				return err
+			}
+			if _, err := bw.Write(uinB); err != nil {
+				return err
+			}
+			if _, err := bw.WriteString(`,"name":`); err != nil {
+				return err
+			}
+			if _, err := bw.Write(nameB); err != nil {
+				return err
+			}
+			if _, err := bw.WriteString(`,"content":[`); err != nil {
+				return err
+			}
+			wroteSeg := false
+			if n.text != "" {
+				txtB, _ := json.Marshal(n.text)
+				if _, err := bw.WriteString(`{"type":"text","data":{"text":`); err != nil {
+					return err
+				}
+				if _, err := bw.Write(txtB); err != nil {
+					return err
+				}
+				if _, err := bw.WriteString(`}}`); err != nil {
+					return err
+				}
+				wroteSeg = true
+			}
+			for _, img := range n.images {
+				if wroteSeg {
+					if err := bw.WriteByte(','); err != nil {
+						return err
+					}
+				}
+				if err := writeStreamBase64Seg(bw, "image", img); err != nil {
+					return err
+				}
+				wroteSeg = true
+			}
+			if _, err := bw.WriteString(`]}}`); err != nil {
+				return err
+			}
+		}
+		_, err := bw.WriteString(`]`)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	var data struct {
+		MessageID flexStr `json:"message_id"`
+	}
+	_ = json.Unmarshal(resp.Data, &data)
+	return string(data.MessageID), nil
 }
 func (c *Client) SendPoke(ctx context.Context, ch model.ChannelID, targetUserID string) error {
 	_, err := c.callChannelAPI(ctx, ch, "group_poke", "friend_poke", map[string]any{"user_id": flexStr(targetUserID).int64()}, 0)
@@ -743,7 +1028,7 @@ func (c *Client) FetchVideo(ctx context.Context, rawURL, fileID string, maxBytes
 		return raw, cmp.Or(filepath.Base(fid), "video.mp4"), err
 	}
 	resp, err := c.callAPIWithTimeout(ctx, "get_file", map[string]any{"file_id": fid}, 25*time.Second)
-	if err != nil {
+	if err != nil && ctx.Err() == nil && strings.Contains(err.Error(), "retcode=") {
 		resp, err = c.callAPIWithTimeout(ctx, "get_file", map[string]any{"file": fid}, 25*time.Second)
 	}
 	if err != nil {

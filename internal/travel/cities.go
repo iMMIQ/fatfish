@@ -22,6 +22,9 @@ var builtinCitiesTSV string
 var (
 	builtinCities      []model.TravelCity
 	cityByID           = make(map[string]model.TravelCity, 120)
+	exactCityIndex     = make(map[string]model.TravelCity, 480)
+	cityLowerNames     []string
+	cityLowerCountries []string
 	countryDefaultCity = map[string]string{
 		"korea": "seoul", "大马": "kuala_lumpur", "印度尼西亚": "bali", "挪威": "tromso", "芬兰": "rovaniemi",
 		"瑞士": "interlaken", "switzerland": "interlaken", "西班牙": "barcelona", "spain": "barcelona",
@@ -128,7 +131,18 @@ func init() {
 		}
 		builtinCities = append(builtinCities, c)
 		cityByID[c.ID] = c
-		for _, k := range []string{c.CountryZH, strings.ToLower(c.Country)} {
+		nameLower := strings.ToLower(c.Name)
+		countryLower := strings.ToLower(c.Country)
+		cityLowerNames = append(cityLowerNames, nameLower)
+		cityLowerCountries = append(cityLowerCountries, countryLower)
+		for _, k := range []string{c.ID, strings.ToLower(c.AirportCode), nameLower, c.NameZH} {
+			if k != "" {
+				if _, exists := exactCityIndex[k]; !exists {
+					exactCityIndex[k] = c
+				}
+			}
+		}
+		for _, k := range []string{c.CountryZH, countryLower} {
 			if _, exists := countryDefaultCity[k]; !exists {
 				countryDefaultCity[k] = c.ID
 			}
@@ -152,22 +166,26 @@ func FindCity(raw string) (model.TravelCity, bool) {
 		return model.TravelCity{}, false
 	}
 	ql := strings.ToLower(q)
-	for _, c := range builtinCities {
-		if c.ID == ql || strings.EqualFold(c.AirportCode, ql) || strings.EqualFold(c.Name, ql) || c.NameZH == q {
+	if c, ok := exactCityIndex[ql]; ok {
+		return c, true
+	}
+	if ql != q {
+		if c, ok := exactCityIndex[q]; ok {
 			return c, true
 		}
 	}
 	if cid := cmp.Or(countryDefaultCity[q], countryDefaultCity[ql]); cid != "" {
 		return CityByID(cid)
 	}
-	for _, c := range builtinCities {
-		if nl := strings.ToLower(c.Name); strings.Contains(q, c.NameZH) || strings.Contains(c.NameZH, q) ||
+	for i, c := range builtinCities {
+		nl := cityLowerNames[i]
+		if strings.Contains(q, c.NameZH) || strings.Contains(c.NameZH, q) ||
 			strings.Contains(ql, nl) || strings.Contains(nl, ql) {
 			return c, true
 		}
 	}
-	for _, c := range builtinCities {
-		if strings.Contains(q, c.CountryZH) || strings.Contains(ql, strings.ToLower(c.Country)) {
+	for i, c := range builtinCities {
+		if strings.Contains(q, c.CountryZH) || strings.Contains(ql, cityLowerCountries[i]) {
 			return c, true
 		}
 	}

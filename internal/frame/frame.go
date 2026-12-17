@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"strings"
@@ -98,17 +99,20 @@ type Builder struct {
 	mu                         sync.RWMutex
 	cfg                        config.FrameConfig
 	calCache                   map[string]cachedCalBudget
+	calSampleCount             map[string]int
 	lastPersona, lastSysPrompt string
 	lastSysTokens              int
 }
 
 func NewBuilder(st *store.Store, cfg config.FrameConfig) *Builder {
-	return &Builder{store: st, cfg: cfg, calCache: make(map[string]cachedCalBudget)}
+	return &Builder{store: st, cfg: cfg, calCache: make(map[string]cachedCalBudget), calSampleCount: make(map[string]int)}
 }
 func (b *Builder) UpdateConfig(cfg config.FrameConfig) {
 	b.mu.Lock()
+	if b.cfg.ImageTokenReserve != cfg.ImageTokenReserve {
+		clear(b.calCache)
+	}
 	b.cfg = cfg
-	clear(b.calCache)
 	b.mu.Unlock()
 }
 func (b *Builder) getConfig() config.FrameConfig { b.mu.RLock(); defer b.mu.RUnlock(); return b.cfg }
@@ -339,10 +343,12 @@ func (b *Builder) AppendFrozenFramesWithTrim(ctx context.Context, seg *store.Seg
 }
 func hashCanonicalPrefixRaw(sysPrompt, pinnedSnapshot string, frames []store.FrameRecord) string {
 	h := sha256.New()
-	h.Write([]byte(sysPrompt + "\x00" + pinnedSnapshot))
+	_, _ = io.WriteString(h, sysPrompt)
+	_, _ = h.Write([]byte{0})
+	_, _ = io.WriteString(h, pinnedSnapshot)
 	for _, f := range frames {
-		h.Write([]byte{0})
-		h.Write([]byte(f.PayloadJSON))
+		_, _ = h.Write([]byte{0})
+		_, _ = io.WriteString(h, f.PayloadJSON)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -729,9 +735,6 @@ func (b *Builder) rehydratePayload(p StoredFramePayload, includeImages bool) (in
 	}
 	if loaded > 0 {
 		cm.Content = parts
-		if raw, err := json.Marshal(cm); err == nil {
-			cm.PreencodedJSON = raw
-		}
 	}
 	return cm, loaded
 }
@@ -766,7 +769,14 @@ func (b *Builder) RecordCalibratorSample(ctx context.Context, modelKey string, e
 	}
 	_ = b.store.AddCalibratorSample(ctx, store.CalibratorSample{ModelKey: modelKey, EstText: estText, ActualTok: actualTok, ImageCount: imageCount, CreatedAt: time.Now()})
 	b.mu.Lock()
-	delete(b.calCache, modelKey)
+	if b.calSampleCount == nil {
+		b.calSampleCount = make(map[string]int)
+	}
+	b.calSampleCount[modelKey]++
+	cnt := b.calSampleCount[modelKey]
+	if cnt < 10 || cnt%8 == 0 {
+		delete(b.calCache, modelKey)
+	}
 	b.mu.Unlock()
 }
 func (b *Builder) CalibratedBudget(ctx context.Context, modelKey string) (textMult float64, imgReserve int) {
@@ -826,7 +836,7 @@ func (b *Builder) CalibratedBudget(ctx context.Context, modelKey string) (textMu
 	return textMult, imgReserve
 }
 func stepTokenCount(r rune, cjk, other *int) int {
-	if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+	if r >= 0x2E80 && unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
 		*cjk++
 	} else {
 		*other++
@@ -834,11 +844,28 @@ func stepTokenCount(r rune, cjk, other *int) int {
 	return int(math.Ceil(float64(*cjk)/1.05 + float64(*other)/3.5))
 }
 func EstimateTextTokens(s string) int {
-	cjk, other, n := 0, 0, 0
-	for _, r := range s {
-		n = stepTokenCount(r, &cjk, &other)
+	if len(s) == 0 {
+		return 0
 	}
-	return n
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return int(math.Ceil(float64(len(s)) / 3.5))
+	}
+	cjk, other := 0, 0
+	for _, r := range s {
+		if r >= 0x2E80 && unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+			cjk++
+		} else {
+			other++
+		}
+	}
+	return int(math.Ceil(float64(cjk)/1.05 + float64(other)/3.5))
 }
 func truncateToTokens(s string, maxTokens int) string {
 	if maxTokens <= 0 || s == "" {

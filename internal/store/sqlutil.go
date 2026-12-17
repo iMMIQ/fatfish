@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/jmoiron/sqlx"
 )
@@ -133,22 +134,32 @@ func bindDest(fv reflect.Value) any {
 			}
 		})
 	case fv.Kind() == reflect.String:
-		return scanFunc(func(src any) { fv.SetString(string(rawBytes(src))) })
+		return scanFunc(func(src any) {
+			switch v := src.(type) {
+			case string:
+				fv.SetString(v)
+			case []byte:
+				fv.SetString(string(v))
+			}
+		})
 	case fv.Kind() == reflect.Slice && fv.Type() != bytesType:
 		return scanFunc(func(src any) {
-			if b := rawBytes(src); len(b) > 0 {
+			if b := rawBytesReadOnly(src); len(b) > 0 {
 				_ = json.Unmarshal(b, ptr)
 			}
 		})
 	}
 	return ptr
 }
-func rawBytes(src any) []byte {
+func rawBytesReadOnly(src any) []byte {
 	switch v := src.(type) {
 	case []byte:
 		return v
 	case string:
-		return []byte(v)
+		if len(v) == 0 {
+			return nil
+		}
+		return unsafe.Slice(unsafe.StringData(v), len(v))
 	}
 	return nil
 }
