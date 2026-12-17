@@ -615,7 +615,7 @@ func (s *Service) QuickRecallWithMeta(ctx context.Context, ch model.ChannelID, q
 	if maxItems <= 0 || maxItems > 5 {
 		maxItems = 3
 	}
-	qctx, cancel := context.WithTimeout(ctx, 180*time.Millisecond)
+	qctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 
 	var (
@@ -643,7 +643,7 @@ func (s *Service) QuickRecallWithMeta(ctx context.Context, ch model.ChannelID, q
 			if s.hub == nil || !hasVecs || s.hub.IsCircuitOpen("embed") {
 				return
 			}
-			ectx, ecancel := context.WithTimeout(qctx, 95*time.Millisecond)
+			ectx, ecancel := context.WithTimeout(qctx, 400*time.Millisecond)
 			defer ecancel()
 			embs, err := s.hub.Embed(ectx, []string{q})
 			if err != nil {

@@ -1943,30 +1943,39 @@ policy:
 		t.Fatalf("expected bystander mode tag, got %q", tag)
 	}
 
-	// 4. Presence EphemeralHint emits sleep/flight cues for casual turns, respects bot local timezone, and stays empty for advisory.
-	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", botSleeping: true, travelPresenceOK: true}, false); !strings.Contains(h, "深夜") {
-		t.Fatalf("expected sleeping ephemeral hint, got %q", h)
+	// 4. Presence keeps EphemeralHint empty (preserving cross-turn KV cache and avoiding repetitive sleep lines),
+	// commits rare inflight status via immutable buildTurnModeTag, and avoids artificial sleep lag during daytime.
+	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", botSleeping: true, travelPresenceOK: true}, false); h != "" {
+		t.Fatalf("expected empty presence ephemeral hint to protect KV cache, got %q", h)
 	}
-	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", isLateNight: true, botSleeping: false, travelPresenceOK: true}, false); h != "" {
-		t.Fatalf("expected NO group-timezone late-night hint when travel local clock is awake, got %q", h)
+	if tag := buildTurnModeTag(triggerState{kind: "mention", botInFlight: true}, AdvisoryDomainNone); !strings.Contains(tag, "航班") {
+		t.Fatalf("expected immutable inflight mode tag in user frame, got %q", tag)
 	}
-	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", isLateNight: true, botSleeping: false, travelPresenceOK: false}, false); !strings.Contains(h, "深夜") {
-		t.Fatalf("expected fallback group late-night hint when travel is inactive, got %q", h)
+	if tag := buildTurnModeTag(triggerState{kind: "mention", botInFlight: true}, AdvisoryDomainTravel); strings.Contains(tag, "航班") {
+		t.Fatalf("expected no inflight tag in advisory mode, got %q", tag)
 	}
-	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", botInFlight: true}, false); !strings.Contains(h, "航班") {
-		t.Fatalf("expected in-flight ephemeral hint, got %q", h)
+	if d := presenceExtraDelay(true, false, 0.8, true, false); d != 0 {
+		t.Fatalf("expected zero artificial sleep delay in group daytime, got %v", d)
 	}
-	if h := buildPresenceEphemeralHint(triggerState{kind: "mention", botSleeping: true}, true); h != "" {
-		t.Fatalf("expected empty presence hint in advisory mode, got %q", h)
+	if d := presenceExtraDelay(true, false, 0.8, false, true); d < 1200*time.Millisecond || d > 2400*time.Millisecond {
+		t.Fatalf("expected mild inflight group delay 1.2..2.4s, got %v", d)
 	}
-	if d := presenceExtraDelay(true, false, 0.8, true, false); d < 2500*time.Millisecond || d > 5000*time.Millisecond {
-		t.Fatalf("expected sleepy group delay 2.5..5.0s, got %v", d)
-	}
-	if d := presenceExtraDelay(true, true, 0.8, true, false); d != 0 {
+	if d := presenceExtraDelay(true, true, 0.8, false, true); d != 0 {
 		t.Fatalf("expected zero extra delay in advisory mode, got %v", d)
 	}
-	if d := presenceExtraDelay(false, false, 0.8, true, false); d != 0 {
+	if d := presenceExtraDelay(false, false, 0.8, false, true); d != 0 {
 		t.Fatalf("expected zero extra delay in private chat, got %v", d)
+	}
+	// Short follow-ups augment QuickRecall query with context/quote, and natural DM wrap-ups may skip gracefully.
+	qShort := buildQuickRecallQuery(
+		triggerState{msg: model.Message{PlatformMsgID: "m2", Parts: []model.Part{{Kind: model.PartText, Text: "真的吗"}}}},
+		[]model.Message{{PlatformMsgID: "m1", SenderID: "u1", Parts: []model.Part{{Kind: model.PartText, Text: "上次群里推荐的拉面店关门了"}}}},
+	)
+	if !strings.Contains(qShort, "拉面店") {
+		t.Fatalf("expected short follow-up recall query to borrow recent context, got %q", qShort)
+	}
+	if !allowGracefulSkipOnExplicit(model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "凉拌"}}}) {
+		t.Fatal("expected short natural wrap-up '凉拌' to allow graceful skip")
 	}
 
 	// 5. Priority member ordering & snapshot-included member extraction prevent truncated trigger senders from vanishing.

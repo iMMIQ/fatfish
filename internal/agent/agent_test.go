@@ -1098,3 +1098,96 @@ func TestZeroLatencyReactStealAndEnglishRefusalGuard(t *testing.T) {
 		t.Fatalf("expected Chinese in-character fallback refusal, got %q", got)
 	}
 }
+
+func TestPerTurnWebSearchBudgetAndGoogleSearchDedup(t *testing.T) {
+	reg := tool.NewRegistry(5 * time.Second)
+	var gsCalls, wsCalls atomic.Int32
+	_ = reg.RegisterRaw(tool.Entry{
+		Name:       "google_search",
+		ReadOnly:   true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, rawArgs json.RawMessage) (tool.ToolResult, error) {
+			gsCalls.Add(1)
+			return tool.ToolResult{TextForLLM: "gs result " + string(rawArgs)}, nil
+		},
+	})
+	_ = reg.RegisterRaw(tool.Entry{
+		Name:       "web_search",
+		ReadOnly:   true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"engine":{"type":"string"}}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, rawArgs json.RawMessage) (tool.ToolResult, error) {
+			wsCalls.Add(1)
+			return tool.ToolResult{TextForLLM: "ws result " + string(rawArgs)}, nil
+		},
+	})
+	reg.Freeze()
+
+	var iter atomic.Int32
+	var sawBudgetMsg, sawDedupMsg atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := iter.Add(1)
+		var req infer.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		for _, m := range req.Messages {
+			if s, ok := m.Content.(string); ok {
+				if strings.Contains(s, "per-turn web search budget reached") {
+					sawBudgetMsg.Store(true)
+				}
+				if strings.Contains(s, "skipped redundant web_search") {
+					sawDedupMsg.Store(true)
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{
+							{"id": "c1", "type": "function", "function": map[string]any{"name": "google_search", "arguments": `{"query":"q1"}`}},
+							{"id": "c2", "type": "function", "function": map[string]any{"name": "web_search", "arguments": `{"query":"q1","engine":"bing"}`}},
+							{"id": "c3", "type": "function", "function": map[string]any{"name": "google_search", "arguments": `{"query":"q2"}`}},
+							{"id": "c4", "type": "function", "function": map[string]any{"name": "google_search", "arguments": `{"query":"q3"}`}},
+							{"id": "c5", "type": "function", "function": map[string]any{"name": "google_search", "arguments": `{"query":"q4"}`}},
+						},
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 10},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "搞定了"},
+			}},
+			"usage": map[string]any{"prompt_tokens": 140, "completion_tokens": 6},
+		})
+	}))
+	defer srv.Close()
+
+	st, _ := store.Open(t.TempDir(), 512, 5)
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{Primary: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "test-model", TimeoutSec: 5}})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "95")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, "h", nil)
+
+	out, err := NewRunner(hub, st, fb, reg, nil).Run(context.Background(), TurnInput{
+		ChannelID: ch, Epoch: 1, Segment: seg, PersonaText: "p",
+		UserPayload: frame.StoredFramePayload{Role: "user", Text: "帮查一下"},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if out.Text != "搞定了" {
+		t.Fatalf("unexpected reply: %q", out.Text)
+	}
+	if wsCalls.Load() != 0 || !sawDedupMsg.Load() {
+		t.Fatalf("expected redundant web_search(bing) skipped alongside google_search, wsCalls=%d sawDedup=%v", wsCalls.Load(), sawDedupMsg.Load())
+	}
+	if gsCalls.Load() != 3 || !sawBudgetMsg.Load() {
+		t.Fatalf("expected casual web search cap at 3, gsCalls=%d sawBudget=%v", gsCalls.Load(), sawBudgetMsg.Load())
+	}
+}

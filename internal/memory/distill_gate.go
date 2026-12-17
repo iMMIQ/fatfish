@@ -165,7 +165,7 @@ func (s *Service) gateDistillExtraction(
 		keptJokes := ext.CandidateJokes[:0]
 		for i, cj := range ext.CandidateJokes {
 			if k, checked := jokeKey[i]; checked {
-				if p, _, ok := resp.Noul(k); ok && p < 0.60 {
+				if p, _, ok := resp.Noul(k); ok && p < 0.50 {
 					jokesDropped++
 					continue
 				}

@@ -84,20 +84,23 @@ func TestRunProactiveGateDecisionEmojiDedupAndAnnoyed(t *testing.T) {
 		switch mode.Load() {
 		case 0: // React with 182 highest, but 182 is in recentReactEmojis -> must pick 271
 			_, _ = w.Write([]byte(`{"answers":{
-				"action":{"type":"choice","choice":"react","probabilities":{"ignore":0.15,"react":0.75,"reply":0.10},"confidence":0.75},
+				"worth_reply":{"type":"noul","noul":0.25,"confidence":0.75},
+				"worth_react":{"type":"noul","noul":0.78,"confidence":0.78},
 				"emoji":{"type":"choice","choice":"182","probabilities":{"182":0.60,"271":0.35,"76":0.05},"confidence":0.60},
 				"talking_to_other":{"type":"noul","noul":0.10,"confidence":0.90},
 				"user_annoyed":{"type":"noul","noul":0.05,"confidence":0.95}
 			}}`))
 		case 1: // Annoyed user -> ignore + annoyed=true
 			_, _ = w.Write([]byte(`{"answers":{
-				"action":{"type":"choice","choice":"reply","probabilities":{"ignore":0.10,"react":0.10,"reply":0.80},"confidence":0.80},
+				"worth_reply":{"type":"noul","noul":0.80,"confidence":0.80},
+				"worth_react":{"type":"noul","noul":0.30,"confidence":0.70},
 				"talking_to_other":{"type":"noul","noul":0.10,"confidence":0.90},
 				"user_annoyed":{"type":"noul","noul":0.85,"confidence":0.85}
 			}}`))
-		case 2: // Night mode suppresses borderline reply (0.70 < 0.80)
+		case 2: // Night mode suppresses borderline reply (0.70 < 0.80), while daytime botSleeping allows 0.70 reply
 			_, _ = w.Write([]byte(`{"answers":{
-				"action":{"type":"choice","choice":"reply","probabilities":{"ignore":0.25,"react":0.05,"reply":0.70},"confidence":0.70},
+				"worth_reply":{"type":"noul","noul":0.70,"confidence":0.70},
+				"worth_react":{"type":"noul","noul":0.40,"confidence":0.60},
 				"talking_to_other":{"type":"noul","noul":0.10,"confidence":0.90},
 				"user_annoyed":{"type":"noul","noul":0.05,"confidence":0.95}
 			}}`))
@@ -152,6 +155,13 @@ func TestRunProactiveGateDecisionEmojiDedupAndAnnoyed(t *testing.T) {
 	if !ok || annoyed || dec != "ignore" {
 		t.Fatalf("expected night threshold to suppress 0.70 reply, got dec=%q", dec)
 	}
+	// Daytime group chat should NOT be locked out just because botSleeping=true in a distant travel timezone.
+	trig.isLateNight = false
+	trig.botSleeping = true
+	dec, annoyed, ok = r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: interesting")
+	if !ok || annoyed || dec != "reply" {
+		t.Fatalf("expected daytime botSleeping to still allow 0.70 reply, got dec=%q", dec)
+	}
 }
 
 func TestResolveTurnRouteHybridBehavior(t *testing.T) {
@@ -173,12 +183,29 @@ func TestResolveTurnRouteHybridBehavior(t *testing.T) {
 		t.Fatalf("expected tech advisory upgrade: dom=%q eff=%q recall=%v", dom, eff, recall)
 	}
 
-	// 3. Casual moderate factual question upgrades effort from none -> low and respects semantic recall.
+	// 3. Casual moderate factual question upgrades effort from none -> low even with moderate 3-way prob >= 0.55.
 	dom, eff, recall = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{
-		ok: true, domain: AdvisoryDomainNone, domainProb: 0.80, tier: "low", tierProb: 0.82, seriousness: 1.05, needRecall: 0.75,
+		ok: true, domain: AdvisoryDomainNone, domainProb: 0.80, tier: "low", tierProb: 0.60, seriousness: 0.95, needRecall: 0.75,
 	}, adv, "none")
 	if dom != AdvisoryDomainNone || eff != "low" || !recall {
 		t.Fatalf("expected casual low effort + recall: dom=%q eff=%q recall=%v", dom, eff, recall)
+	}
+
+	// 4. shouldSkipDecisionRouting fast-paths trivial short banter/pokes while keeping questions, images & recall cues routed.
+	if !shouldSkipDecisionRouting(triggerState{kind: "poke", msg: model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "戳了你一下"}}}}, AdvisoryDomainNone) {
+		t.Fatal("expected poke to skip remote decision routing")
+	}
+	if !shouldSkipDecisionRouting(triggerState{kind: "thread", msg: model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "哈哈真的假的"}}}}, AdvisoryDomainNone) {
+		t.Fatal("expected trivial short banter to skip remote decision routing")
+	}
+	if shouldSkipDecisionRouting(triggerState{kind: "mention", msg: model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "咋办"}}}}, AdvisoryDomainNone) {
+		t.Fatal("expected short help cue '咋办' not to skip decision routing")
+	}
+	if shouldSkipDecisionRouting(triggerState{kind: "mention", msg: model.Message{Parts: []model.Part{{Kind: model.PartImage, MediaID: "m_1"}}}}, AdvisoryDomainNone) {
+		t.Fatal("expected image turn not to skip decision routing")
+	}
+	if shouldSkipDecisionRouting(triggerState{kind: "mention", advisoryDomain: AdvisoryDomainTravel, msg: model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "换一家"}}}}, AdvisoryDomainNone) {
+		t.Fatal("expected active advisory follow-up not to skip decision routing")
 	}
 }
 
@@ -267,11 +294,17 @@ func TestDecisionSafetyAndStickerFailClosedWhenCircuitsOpen(t *testing.T) {
 	if !r.mgr.Hub.HasDecision() {
 		t.Fatalf("expected HasDecision to remain true when circuit is open")
 	}
-	// With circuit open, both +1 safety and sticker auto-collect must fail closed.
+	// With circuit open, both +1 safety and sticker auto-collect (including Room.autoCollectSticker) must fail closed.
 	if r.checkPlusOneSafe(ctx, "unscreened phrase") {
 		t.Fatalf("expected checkPlusOneSafe to fail closed when decision circuit is open")
 	}
 	if allow, _ := r.checkAutoCollectStickerDecision(ctx, cfg, []byte{1, 2, 3}, "image/jpeg"); allow {
 		t.Fatalf("expected checkAutoCollectStickerDecision to fail closed when decision circuit is open")
+	}
+	cfg.Sticker.PackDir = t.TempDir()
+	cfg.Sticker.DefaultPack = "test-pack"
+	r.autoCollectSticker(ctx, cfg, tinyPNGBytes(), ".png", "", "")
+	if rows, err := r.mgr.Store.ListStickers(ctx, "needs_review"); err != nil || len(rows) != 0 {
+		t.Fatalf("expected autoCollectSticker to fail closed with 0 saved stickers when circuits open, got len=%d err=%v", len(rows), err)
 	}
 }

@@ -849,12 +849,12 @@ func (r *Room) sendLinkPreviewContent(cfg *config.Config, cardItem *parsedLink, 
 			})
 		}
 		if pngBytes, rerr := parser.RenderLinkCard(res, cover, cfg.Tools.ChartFontPath); rerr == nil && len(pngBytes) > 0 {
-			if pid, err := r.sendImage(r.mgr.shutdownCtx, cfg, 8*time.Second, pngBytes, "image/png", opts); err == nil || errors.Is(err, transport.ErrRiskMuted) {
+			if pid, err := r.sendImage(r.mgr.shutdownCtx, cfg, 15*time.Second, pngBytes, "image/png", opts); err == nil || errors.Is(err, transport.ErrRiskMuted) {
 				return pid, err == nil, err
 			}
 		}
 	}
-	pid, err := r.sendText(r.mgr.shutdownCtx, cfg, 4*time.Second, previewBody, opts)
+	pid, err := r.sendText(r.mgr.shutdownCtx, cfg, 10*time.Second, previewBody, opts)
 	return pid, false, err
 }
 
@@ -968,7 +968,7 @@ func (r *Room) downloadAndSendLinkVideo(it parsedLink, expEpoch int64, cfg *conf
 		// Overlap visual storyboard (+ optional ASR) extraction with OneBot video upload so delivery isn't delayed.
 		if cfg.Frame.IsVideoEnabled() && r.mgr.Parser != nil && r.mgr.Parser.HasSidecar() && r.mgr.Store != nil &&
 			(!res.HasTranscript && strings.TrimSpace(res.AISummary) == "") && (res.DurationSec <= 0 || res.DurationSec <= posOr(cfg.Frame.MaxVideoDurationSec, 180)) {
-			anCtx, anCancel := context.WithTimeout(r.mgr.shutdownCtx, 25*time.Second)
+			anCtx, anCancel := context.WithTimeout(r.mgr.shutdownCtx, 40*time.Second)
 			wantASR := cfg.Frame.IsVideoASREnabled() && r.mgr.Hub != nil && !r.mgr.Hub.IsCircuitOpen("asr")
 			anDone, analyzedPart := make(chan struct{}), basePart
 			go func() {
@@ -1077,7 +1077,30 @@ func (r *Room) downloadAndSendLinkGallery(it parsedLink, expEpoch int64, cfg *co
 			for _, b := range imgs {
 				nodes = append(nodes, transport.ForwardNode{SenderID: selfID, SenderName: botName, Images: [][]byte{b}})
 			}
-			return r.mgr.Transport.SendForward(c, r.ch, nodes, cmp.Or(res.Title, fmt.Sprintf("图集 (%d张)", len(imgs))))
+			pid, err := r.mgr.Transport.SendForward(c, r.ch, nodes, cmp.Or(res.Title, fmt.Sprintf("图集 (%d张)", len(imgs))))
+			if err == nil || errors.Is(err, transport.ErrRiskMuted) || c.Err() != nil {
+				return pid, err
+			}
+			// Fallback: when NapCat merged-forward resource upload fails (e.g. 5/6), send up to 4 images individually.
+			r.mgr.Logger.Info("link gallery forward failed, falling back to individual images", "channel", r.ch, "platform", res.Platform, "count", len(imgs), "err", err)
+			var lastPID string
+			sentCnt := 0
+			for _, b := range imgs[:min(len(imgs), 4)] {
+				if c.Err() != nil {
+					break
+				}
+				p, ierr := r.mgr.Transport.SendImage(c, r.ch, b, "image/jpeg", transport.SendOptions{})
+				if errors.Is(ierr, transport.ErrRiskMuted) {
+					return lastPID, ierr
+				}
+				if ierr == nil {
+					lastPID, sentCnt = p, sentCnt+1
+				}
+			}
+			if sentCnt > 0 {
+				return lastPID, nil
+			}
+			return "", err
 		}
 		part := model.Part{Kind: model.PartText, Text: formatLinkMediaNote("图集", res.Title, fmt.Sprintf(" (%d张)", len(imgs)))}
 		return check, send, func(bool) model.Part { return part }, len(imgs)
@@ -1751,7 +1774,7 @@ func (r *Room) decodeAndAnnotateQR(p *model.Part, raw []byte, cfg *config.Config
 }
 
 func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTurn bool) ([]model.Part, bool, []parsedLink) {
-	percTimeout := pick(hasPartKind(msg.Parts, model.PartVideo), 35*time.Second, 20*time.Second)
+	percTimeout := pick(hasPartKind(msg.Parts, model.PartVideo), 45*time.Second, 20*time.Second)
 	ctx, cancel := context.WithTimeout(r.mgr.shutdownCtx, percTimeout)
 	defer cancel()
 	retention, linksOn := time.Duration(cfg.Frame.MediaRetentionHours)*time.Hour, r.linkParserEnabled(cfg)
@@ -1793,7 +1816,7 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTur
 					if linksOn {
 						r.decodeAndAnnotateQR(p, raw, cfg, recordQR)
 					}
-					if cfg.Sticker.AutoCollect && r.mgr.Policy != nil {
+					if cfg.Sticker.AutoCollect && r.mgr.Policy != nil && !r.isMentionOnly() {
 						hour := time.Now().In(cfg.Location()).Hour()
 						if ok, err := r.mgr.Policy.EvalAutoCollectSticker(r.ch, policy.PolicyEnv{
 							IsGroup: r.ch.IsGroup(), FromBot: msg.FromBot, IsAdmin: cfg.IsAdmin(msg.SenderID),
@@ -2105,15 +2128,20 @@ func channelInList(list []string, ch model.ChannelID) bool {
 }
 
 func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw []byte, fallbackExt, canonicalSHA, canonicalMime string) {
-	if r.decisionEnabled(cfg) {
+	var draftIntent string
+	if r.decisionConfigured(cfg) {
 		checkBytes, checkMime := raw, cmp.Or(canonicalMime, "image/jpeg")
 		if blobs := r.blobs(); blobs != nil && canonicalSHA != "" && canonicalMime != "" {
 			if canon, err := os.ReadFile(blobs.PathFor(canonicalSHA, canonicalMime)); err == nil && len(canon) > 0 {
 				checkBytes, checkMime = canon, canonicalMime
 			}
 		}
-		if allow, _ := r.checkAutoCollectStickerDecision(ctx, cfg, checkBytes, checkMime); !allow {
+		allow, mood := r.checkAutoCollectStickerDecision(ctx, cfg, checkBytes, checkMime)
+		if !allow {
 			return
+		}
+		if desc := strings.TrimSpace(stickerMoodChoiceCriteria[mood]); desc != "" {
+			draftIntent = desc
 		}
 	}
 	sum := sha256.Sum256(raw)
@@ -2137,7 +2165,7 @@ func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw [
 	if _, err := os.Stat(dst); os.IsNotExist(err) {
 		_ = os.WriteFile(dst, raw, 0o644)
 	}
-	_ = r.mgr.Store.UpsertSticker(ctx, model.Sticker{StickerID: "stk_" + hash[:12], PackID: pack, SHA256: hash, RelPath: filepath.Join(pack, name), Status: "needs_review", CreatedAt: time.Now()}, nil, nil)
+	_ = r.mgr.Store.UpsertSticker(ctx, model.Sticker{StickerID: "stk_" + hash[:12], PackID: pack, SHA256: hash, RelPath: filepath.Join(pack, name), Status: "needs_review", IntentText: draftIntent, CreatedAt: time.Now()}, nil, nil)
 }
 
 // --- +1 Repeater & System Triggers ---
@@ -2385,10 +2413,31 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		}
 	}
 
+	var regexDomain AdvisoryDomain
+	if cfg.Policy.Advisory.IsEnabled() {
+		regexDomain = DetectAdvisoryDomainWithPrev(trig.msg.TextOnly(), trig.kind, trig.advisoryDomain != AdvisoryDomainNone, trig.advisoryDomain)
+		for _, em := range trig.extraTriggers {
+			if regexDomain == AdvisoryDomainNone {
+				regexDomain = DetectAdvisoryDomainWithPrev(em.TextOnly(), trig.kind, false, AdvisoryDomainNone)
+			}
+		}
+	}
+	regexRecall := hasMemoryRecallCue(trig.msg.TextOnly())
+
 	var routeCh chan turnDecisionRoute
-	if r.decisionEnabled(cfg) && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread" || trig.kind == "nickname") {
+	if r.decisionEnabled(cfg) && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread" || trig.kind == "nickname") && !shouldSkipDecisionRouting(trig, regexDomain) {
 		routeCh = make(chan turnDecisionRoute, 1)
 		go func() { routeCh <- r.routeTurnWithDecision(ctx, trig, batch, cfg) }()
+	}
+
+	// Run bounded pre-turn recall concurrently with decision routing + segment setup so
+	// its latency (15..400ms) is hidden behind the routing call instead of serialized.
+	var recallCh chan memory.QuickRecallMeta
+	if r.mgr.Memory != nil && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread") && (routeCh != nil || regexDomain != AdvisoryDomainNone || regexRecall) {
+		if qText := buildQuickRecallQuery(trig, batch); qText != "" {
+			recallCh = make(chan memory.QuickRecallMeta, 1)
+			go func() { recallCh <- r.mgr.Memory.QuickRecallWithMeta(ctx, r.ch, qText, 3) }()
+		}
 	}
 
 	var toolsHash string
@@ -2461,15 +2510,6 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 	userPayload := frame.FormatUserTurnWithTriggers(batch, cfg.Location(), newMemberDelta, trigIDs, cfg.Frame.MaxBackgroundImages, cfg.Frame.MaxImagesPerRequest)
 
-	var regexDomain AdvisoryDomain
-	if cfg.Policy.Advisory.IsEnabled() {
-		regexDomain = DetectAdvisoryDomainWithPrev(trig.msg.TextOnly(), trig.kind, trig.advisoryDomain != AdvisoryDomainNone, trig.advisoryDomain)
-		for _, em := range trig.extraTriggers {
-			if regexDomain == AdvisoryDomainNone {
-				regexDomain = DetectAdvisoryDomainWithPrev(em.TextOnly(), trig.kind, false, AdvisoryDomainNone)
-			}
-		}
-	}
 	var decRoute turnDecisionRoute
 	if routeCh != nil {
 		select {
@@ -2477,7 +2517,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		case <-ctx.Done():
 		}
 	}
-	advisoryDomain, routedEffort, needQuickRecall := resolveTurnRoute(regexDomain, hasMemoryRecallCue(trig.msg.TextOnly()), decRoute, cfg.Policy.Advisory, cfg.Policy.CasualReasoningEffort)
+	advisoryDomain, routedEffort, needQuickRecall := resolveTurnRoute(regexDomain, regexRecall, decRoute, cfg.Policy.Advisory, cfg.Policy.CasualReasoningEffort)
 	if decRoute.ok {
 		r.mgr.Logger.Info("turn routed via decision",
 			"channel", r.ch, "trigger", trig.kind, "domain", cmp.Or(string(advisoryDomain), "none"),
@@ -2489,6 +2529,28 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	advisoryMode := advisoryDomain != AdvisoryDomainNone
 	outcome.advisoryDomain = advisoryDomain
 
+	// Commit compact pre-turn memory recall directly into the user FrozenFrame (capped) so
+	// Turn N and Turn N+1 remain 100% byte-identical and never bust the cross-turn KV prefix cache.
+	if needQuickRecall && recallCh != nil {
+		var qr memory.QuickRecallMeta
+		select {
+		case qr = <-recallCh:
+		case <-ctx.Done():
+		}
+		if qr.Text != "" {
+			block := "[相关群记忆参考]\n" + util.ClipRunes(strings.TrimSpace(qr.Text), 360)
+			if strings.TrimSpace(userPayload.Text) != "" {
+				userPayload.Text += "\n" + block
+			} else {
+				userPayload.Text = block
+			}
+		}
+		r.mgr.Logger.Info("quick recall completed", "channel", r.ch, "trigger", trig.kind,
+			"latency_ms", qr.LatencyMs, "embed_timeout", qr.EmbedTimedOut,
+			"profiles", qr.ProfileHits, "notes", qr.NoteHits, "lore", qr.LoreHits, "episodes", qr.EpisodeHits,
+			"injected", qr.Text != "")
+	}
+
 	if modeTag := buildTurnModeTag(trig, advisoryDomain); modeTag != "" {
 		if strings.TrimSpace(userPayload.Text) != "" {
 			userPayload.Text += "\n" + modeTag
@@ -2497,26 +2559,6 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		}
 	}
 	ephemeralHint := buildPresenceEphemeralHint(trig, advisoryMode)
-	// Pre-turn zero-extra-turn memory recall on explicit or thread-continuation advisory/history-cue turns.
-	// Attached to EphemeralHint (not persisted into FrozenFrames) so [msg 0..1] KV prefix is untouched
-	// and auto-recalled snippets never pollute future turns while staying cached across same-turn tool loops.
-	if r.mgr.Memory != nil && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread") && needQuickRecall {
-		if qText := strings.TrimSpace(trig.msg.TextOnly()); qText != "" {
-			qr := r.mgr.Memory.QuickRecallWithMeta(ctx, r.ch, qText, 3)
-			if qr.Text != "" {
-				block := "[相关群记忆参考]\n" + qr.Text
-				if ephemeralHint != "" {
-					ephemeralHint += "\n" + block
-				} else {
-					ephemeralHint = block
-				}
-			}
-			r.mgr.Logger.Info("quick recall completed", "channel", r.ch, "trigger", trig.kind,
-				"latency_ms", qr.LatencyMs, "embed_timeout", qr.EmbedTimedOut,
-				"profiles", qr.ProfileHits, "notes", qr.NoteHits, "lore", qr.LoreHits, "episodes", qr.EpisodeHits,
-				"injected", qr.Text != "")
-		}
-	}
 
 	turnIn := agent.TurnInput{
 		ChannelID: r.ch, Epoch: startEpoch, Segment: seg, PersonaText: cfg.PersonaText,
@@ -2900,33 +2942,50 @@ var directTriggerTags = map[string]string{
 	"bystander":      "[触发: 群友接茬]",
 }
 
-func presenceExtraDelay(isGroup, advisory bool, explicitDebounceSec float64, botSleeping, botInFlight bool) time.Duration {
-	// Skip artificial pacing in private chats, advisory/tool questions, or fast test configs.
+func presenceExtraDelay(isGroup, advisory bool, explicitDebounceSec float64, _, botInFlight bool) time.Duration {
+	// Skip artificial pacing in private chats, advisory/tool questions, fast test configs,
+	// and travel sleep hours (which overlap daytime group chat in distant timezones).
 	if !isGroup || advisory || explicitDebounceSec < 0.4 {
 		return 0
 	}
-	switch {
-	case botSleeping:
-		return time.Duration(2500+rand.Intn(2500)) * time.Millisecond // 2.5..5.0s sleepy wake-up lag
-	case botInFlight:
-		return time.Duration(2000+rand.Intn(2200)) * time.Millisecond // 2.0..4.2s spotty inflight Wi-Fi lag
-	default:
-		return 0
+	if botInFlight {
+		return time.Duration(1200+rand.Intn(1200)) * time.Millisecond // 1.2..2.4s mild inflight Wi-Fi lag
 	}
+	return 0
 }
 
-func buildPresenceEphemeralHint(trig triggerState, advisory bool) string {
-	if advisory || trig.kind == "cron" || trig.kind == "travel" {
-		return ""
+// buildPresenceEphemeralHint intentionally returns empty to preserve cross-turn KV prefix stability
+// and prevent repetitive sleep catchphrases; travel clock & transit status live once per segment in [Current Journey].
+func buildPresenceEphemeralHint(_ triggerState, _ bool) string {
+	return ""
+}
+
+// buildQuickRecallQuery uses the trigger text, augmenting very short follow-ups (<4 runes)
+// with the latest context message or quote so pre-turn recall still has enough signal.
+func buildQuickRecallQuery(trig triggerState, batch []model.Message) string {
+	q := strings.TrimSpace(trig.msg.TextOnly())
+	if len([]rune(q)) >= 4 {
+		return q
 	}
-	switch {
-	case trig.botInFlight:
-		return "[瞬时状态: 你正在航班上信号不太稳，回话尽量简短随口]"
-	case trig.botSleeping || (!trig.travelPresenceOK && trig.isLateNight):
-		return "[瞬时状态: 现在是你当地深夜/刚被吵醒，带一点犯困迷糊感，简短回一句就行]"
-	default:
-		return ""
+	// Check quoted reply text first, then the most recent non-bot context message in batch.
+	for _, p := range trig.msg.Parts {
+		if p.Kind == model.PartQuote && strings.TrimSpace(p.Text) != "" {
+			combined := strings.TrimSpace(util.ClipSingleLine(p.Text, 80) + " " + q)
+			if len([]rune(combined)) >= 4 {
+				return combined
+			}
+		}
 	}
+	for i := len(batch) - 1; i >= 0; i-- {
+		m := batch[i]
+		if m.FromBot || m.SilentNotice || (trig.msg.PlatformMsgID != "" && m.PlatformMsgID == trig.msg.PlatformMsgID) {
+			continue
+		}
+		if ctxTxt := strings.TrimSpace(m.TextOnly()); len([]rune(ctxTxt)) >= 4 {
+			return strings.TrimSpace(util.ClipSingleLine(ctxTxt, 80) + " " + q)
+		}
+	}
+	return q
 }
 
 // buildTurnModeTag returns a tiny, immutable mode/trigger marker committed inside the user frame
@@ -2953,6 +3012,9 @@ func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
 		tag = "[模式: 攻略咨询]"
 	case trig.kind == "thread" && !hasPartKind(trig.msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6:
 		tag = "[触发: 续聊短句]"
+	}
+	if trig.botInFlight && !advisoryMode && trig.kind != "cron" && trig.kind != "travel" {
+		tag = strings.TrimPrefix(tag+"\n[瞬时状态: 航班途中信号不太稳，回话简短随口]", "\n")
 	}
 	if len(trig.extraTriggers) > 0 {
 		return strings.TrimPrefix(tag+"\n[触发: 多人同时找你]", "\n")
@@ -3535,7 +3597,7 @@ var (
 	complaintNickKWs   = strings.Fields("好烦 太烦 真烦 烦死 闭嘴 屏蔽 禁言 踢了 踢掉 踢出去 不想理 拉黑 吵死 刷屏 乱入 拱火 别理 滚 爬 关掉 关了 别贴 老是贴 贴表情")
 	complaintEngageKWs = strings.Fields("好烦啊 太烦了 能不能禁言 给他踢了 把它踢了 给它踢了 都屏蔽了 已屏蔽 屏蔽了 随机乱入 草泥马 cnm 别插嘴 别插话 吵死了 别贴表情 老是给他发 发表情消息 送你飞 猪鼻吧 发错群了 谁问你了")
 	unsafePlusOneKWs   = strings.Fields("前面的尾巴 鸡巴 几把 操你 草泥马 艹你 肏 死妈 尼玛 傻逼 猪鼻 弱智 智障 强奸 围奸 黄片 约炮 卖淫 卖银 性爱 做爱 口交 自慰 射精 高潮 阳痿 奶子 屁股 裸照 色图 涩图 瑟图 裸奔 吃屎 去死 自杀 紫砂 重开")
-	explicitSkipOKKWs  = strings.Fields("晚安 睡吧 睡了 早点睡 拜拜 好的 嗯嗯 哈哈 哈哈哈")
+	explicitSkipOKKWs  = strings.Fields("晚安 睡吧 睡了 早点睡 拜拜 好的 嗯嗯 哈哈 哈哈哈 好吧 行吧 算了 凉拌 知道了 懂了 ok 嗯 哦")
 )
 
 func isRemovedFromGroupErr(err error) bool {

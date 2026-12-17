@@ -114,37 +114,23 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 		imgBytes, imgMime = r.loadMessageDecisionImage(trig.msg)
 	}
 
-	var actionCriteria map[string]string
+	var replyInst string
 	switch {
 	case isBystander:
-		actionCriteria = map[string]string{
-			"ignore": "对方是在另起新话题、跟其他群友对话，或只是普通路过发言，并非在接机器人的话茬。",
-			"react":  "对方顺嘴调侃了机器人或接了半句，但没必要打字延续，悄悄贴一个 QQ 表情回应最自然。",
-			"reply":  "对方明显在顺着机器人刚才的发言接茬、追问或调侃互动，适合简短自然地接一句。",
-		}
+		replyInst = fmt.Sprintf("你是 QQ 群友「%s」。你刚发完言，另一位群友紧接着发了最新消息：对方是否明显在顺着你刚才的话接茬、追问或调侃互动，值得简短自然地接一句？（另起话题或跟别人聊天选否）", botName)
 	case isLink:
-		actionCriteria = map[string]string{
-			"ignore": "默认首选！链接预览本身已足够清楚，普通资讯/日常分享/营销内容保持潜水不额外多嘴。",
-			"react":  "链接内容有趣、吃瓜反转、可爱或有共鸣但不必打字，悄悄贴一个 QQ 表情表态。",
-			"reply":  "仅当链接内容非常有梗、强烈反转、或明显戳中吐槽点，顺口接一句 2~12 字短评会非常自然。",
-		}
+		replyInst = fmt.Sprintf("你是 QQ 群友「%s」。群友刚分享了一条链接（系统已展开预览）：这条内容是否特别有梗、有反转或明显戳中吐槽点，值得你顺口补一句 2~12 字短评？（普通资讯、平淡分享或营销内容选否）", botName)
 	default:
-		actionCriteria = map[string]string{
-			"ignore": "普通灌水、常规闲聊、纯技术排错、行情播报、别人正在明确双人互聊或没明显笑点/接梗点，保持潜水。",
-			"react":  "消息有趣、爆笑、吃瓜反转、晒萌宠/美食/梗图或挺有共鸣，不必打字但悄悄贴一个贴切 QQ 表情很有群友感。",
-			"reply":  "有明显接梗/吐槽/反击点、聊到熟悉梗或旅居城市、发了极具吐槽/接梗价值的图，顺口接一句 2~12 字短评很自然。",
-		}
+		replyInst = fmt.Sprintf("你是 QQ 群友「%s」。最新消息（及附带图片，如有）是否有明显的接梗、吐槽、好玩共鸣点或聊到熟悉话题，让你顺口插一句 2~12 字短评很自然？（普通灌水、行情播报、纯技术排错或别人双人互聊选否）", botName)
 	}
 
 	qs := map[string]infer.DecisionQuestion{
-		"action": infer.ChoiceQ(
-			fmt.Sprintf("你是 QQ 群友「%s」，正在潜水看群聊（宁缺毋滥，不要刷屏抢话）。根据上面聊天记录与最新消息（及附带图片，如有），选择最自然的反应方式：", botName),
-			actionCriteria,
-		),
+		"worth_reply":      infer.NoulQ(replyInst),
 		"talking_to_other": infer.NoulQ("最新这条消息是否明显是发给其他某位群友（而非机器人）、或者属于两位群友之间机器人不应打断的私密/定向互聊？"),
 		"user_annoyed":     infer.NoulQ("聊天记录里是否有群友对机器人流露出烦躁、嫌刷屏、嫌多嘴、或隐晦/直接要求机器人闭嘴别插话的情绪？"),
 	}
 	if trig.reactAllowed {
+		qs["worth_react"] = infer.NoulQ("最新消息（或图片/链接）是否有趣、好笑、吃瓜反转、可爱或有共鸣，值得悄悄贴一个贴切的 QQ 表情表态？（刷屏灌水、纯指令或完全平淡无聊内容选否）")
 		qs["emoji"] = infer.ChoiceQ("如果对最新消息贴一个 QQ 表情表态，最贴合当下语境和画面情绪的表情是哪一个？", decisionEmojiCriteria)
 	}
 
@@ -161,9 +147,8 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 		return "", false, false
 	}
 
-	pReply := resp.ChoiceProb("action", "reply")
-	pReact := resp.ChoiceProb("action", "react")
-	pIgnore := resp.ChoiceProb("action", "ignore")
+	pReply, _, _ := resp.Noul("worth_reply")
+	pReact, _, _ := resp.Noul("worth_react")
 	pOther, _, _ := resp.Noul("talking_to_other")
 	pAnnoyed, _, _ := resp.Noul("user_annoyed")
 
@@ -192,14 +177,16 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 	} else if isBystander {
 		replyThresh = min(replyThresh, cmp.Or(max(cfg.Policy.Decision.BystanderReplyThresh, 0), 0.58))
 	}
-	if trig.isLateNight || trig.botSleeping || trig.botInFlight {
+	// Only raise proactive reply bar on group-local late night or while in flight;
+	// do not lock out daytime group chat when the bot is staying in a distant timezone.
+	if trig.isLateNight || trig.botInFlight {
 		replyThresh = max(replyThresh, cmp.Or(max(cfg.Policy.Decision.NightReplyThresh, 0), 0.80))
 	}
 
 	out := "ignore"
-	if pReply >= replyThresh && pReply >= pReact {
+	if pReply >= replyThresh && (!trig.reactAllowed || pReply >= pReact-0.12) {
 		out = "reply"
-	} else if trig.reactAllowed && (pReact >= reactThresh || (pReply+pReact >= 0.78 && pReact >= 0.35)) {
+	} else if trig.reactAllowed && pReact >= reactThresh {
 		if _, probs, _, hasEmoji := resp.Choice("emoji"); hasEmoji {
 			if eid := pickBestNonDuplicateEmoji(probs, trig.recentReactEmojis); eid != "" {
 				out = "react:" + eid
@@ -211,7 +198,7 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 		"channel", r.ch, "engine", "decision", "model", resp.ModelUsed, "fallback_used", resp.FallbackUsed,
 		"trigger", trig.kind, "decision", out,
 		"p_reply", fmt.Sprintf("%.2f", pReply), "p_react", fmt.Sprintf("%.2f", pReact),
-		"p_ignore", fmt.Sprintf("%.2f", pIgnore), "p_other", fmt.Sprintf("%.2f", pOther),
+		"p_other", fmt.Sprintf("%.2f", pOther), "p_annoyed", fmt.Sprintf("%.2f", pAnnoyed),
 		"has_img", len(imgBytes) > 0, "latency_ms", resp.LatencyMs)
 	return out, false, true
 }
@@ -356,6 +343,31 @@ func (r *Room) routeTurnWithDecision(ctx context.Context, trig triggerState, bat
 	}
 }
 
+var trivialRoutingSignals = []string{
+	"?", "？", "http://", "https://",
+	"咋办", "怎么", "推荐", "求助", "请问", "查", "多少", "哪个", "哪家",
+	"攻略", "行情", "股价", "天气", "报错", "对比", "预算", "行程", "值得", "靠谱",
+}
+
+// shouldSkipDecisionRouting avoids spending ~450ms on remote decision routing for
+// obviously trivial, short, text-only banter or pokes outside an active advisory thread.
+func shouldSkipDecisionRouting(trig triggerState, regexDomain AdvisoryDomain) bool {
+	if trig.advisoryDomain != AdvisoryDomainNone || regexDomain != AdvisoryDomainNone || len(trig.extraTriggers) > 0 {
+		return false
+	}
+	if trig.kind == "poke" {
+		return true
+	}
+	if hasPartKind(trig.msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) {
+		return false
+	}
+	txt := strings.TrimSpace(trig.msg.TextOnly())
+	if len([]rune(txt)) > 10 || hasMemoryRecallCue(txt) || util.ContainsAny(strings.ToLower(txt), trivialRoutingSignals...) {
+		return false
+	}
+	return true
+}
+
 // resolveTurnRoute merges semantic multimodal routing with deterministic regex fallback cleanly.
 func resolveTurnRoute(regexDomain AdvisoryDomain, regexRecall bool, route turnDecisionRoute, advCfg config.AdvisoryConfig, casualEffort string) (domain AdvisoryDomain, reasoningEffort string, needRecall bool) {
 	domain = regexDomain
@@ -386,7 +398,7 @@ func resolveTurnRoute(regexDomain AdvisoryDomain, regexRecall bool, route turnDe
 		}
 	} else {
 		reasoningEffort = strings.TrimSpace(casualEffort)
-		if route.ok && strings.EqualFold(reasoningEffort, "none") && route.tier == "low" && route.tierProb >= 0.72 && route.seriousness >= 0.90 {
+		if route.ok && strings.EqualFold(reasoningEffort, "none") && route.tier == "low" && route.tierProb >= 0.55 && route.seriousness >= 0.90 {
 			reasoningEffort = "low"
 		}
 	}

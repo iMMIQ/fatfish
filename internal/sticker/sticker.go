@@ -494,7 +494,7 @@ func (e *Engine) EnrichAndTag(ctx context.Context, tagUntagged bool) (int, int, 
 				}
 				return nil
 			})
-		} else if tagUntagged && st.Status == "needs_review" && strings.TrimSpace(st.ContentText+st.IntentText) == "" {
+		} else if tagUntagged && st.Status == "needs_review" && strings.TrimSpace(st.ContentText) == "" {
 			g.Go(func() error {
 				if raw, rerr := e.ReadStickerFile(st); rerr == nil && len(raw) > 0 {
 					imgBytes, imgMime, promptTxt := raw, MimeTypeFor(st), "Analyze this sticker:"

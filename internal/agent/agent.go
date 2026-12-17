@@ -181,11 +181,16 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	newFrames := []frame.StoredFramePayload{userFrame}
 	tc := tool.ToolContext{ChannelID: in.ChannelID, SenderID: in.SenderID, SenderName: in.SenderName, IsAdmin: in.IsAdmin, TriggerMsgID: in.TriggerMsgID, Epoch: in.Epoch, SegmentID: in.Segment.ID, PokedThisTurn: &atomic.Bool{}}
 	var (
-		directMedia                                             []model.DirectMedia
-		finalText                                               string
-		stats                                                   TurnStats
-		exhaustedTools, contentFilterRecovered, usedPrimeSearch bool
+		directMedia                                                               []model.DirectMedia
+		finalText                                                                 string
+		stats                                                                     TurnStats
+		exhaustedTools, contentFilterRecovered, usedPrimeSearch, usedGoogleSearch bool
+		webSearchCalls                                                            int
 	)
+	maxWebSearches := 3
+	if in.AdvisoryMode {
+		maxWebSearches = 5
+	}
 	seenReadOnly, maxIter := make(map[string]struct{}), cmp.Or(max(in.MaxToolIterations, 0), maxToolIterations)
 	toolErrs, hostToolErrs := make(map[string]int), make(map[string]int)
 	computeIterHash := func() string {
@@ -230,11 +235,16 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		newFrames = append(newFrames, frame.StoredFramePayload{Role: "assistant", Text: resp.Content, ReasoningContent: resp.ReasoningContent, ExtraContent: resp.ExtraContent, ToolCalls: resp.ToolCalls})
 
 		usedPrimeSearch = usedPrimeSearch || slices.ContainsFunc(resp.ToolCalls, func(c infer.ToolCall) bool { return isPrimeSearch(c.Function.Name) })
+		usedGoogleSearch = usedGoogleSearch || slices.ContainsFunc(resp.ToolCalls, func(c infer.ToolCall) bool { return isGoogleSearch(c.Function.Name) })
 		results := make([]tool.ToolResult, len(resp.ToolCalls))
 		execCalls, execIdx := make([]infer.ToolCall, 0, len(resp.ToolCalls)), make([]int, 0, len(resp.ToolCalls))
 		for i, call := range resp.ToolCalls {
-			if usedPrimeSearch && isGeneralWebSearchCall(call.Function.Name, call.Function.Arguments) {
-				results[i].TextForLLM = "[System: skipped redundant web_search(bing/baidu) because web_search_prime is already covering this search in the same turn; reuse web_search_prime results or specify engine=github/hf_mirror/arxiv for specialized search.]"
+			if (usedPrimeSearch || usedGoogleSearch) && isGeneralWebSearchCall(call.Function.Name, call.Function.Arguments) {
+				results[i].TextForLLM = "[System: skipped redundant web_search(bing/baidu) because web_search_prime/google_search is already covering this search in the same turn; reuse those results or specify engine=github/hf_mirror/arxiv for specialized search.]"
+				continue
+			}
+			if isAnyWebSearchCall(call.Function.Name, call.Function.Arguments) && webSearchCalls >= maxWebSearches {
+				results[i].TextForLLM = "[System: per-turn web search budget reached; stop issuing more searches and answer concisely with the information already retrieved above.]"
 				continue
 			}
 			if scope := toolErrorScope(call.Function.Name, call.Function.Arguments); scope != "" && hostToolErrs[call.Function.Name+"\x00"+scope] >= 2 {
@@ -252,6 +262,9 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 					continue
 				}
 				seenReadOnly[key] = struct{}{}
+			}
+			if isAnyWebSearchCall(call.Function.Name, call.Function.Arguments) {
+				webSearchCalls++
 			}
 			execCalls, execIdx = append(execCalls, call), append(execIdx, i)
 		}
@@ -713,8 +726,14 @@ func canonicalToolCallKey(name, rawArgs string) string {
 	}
 	return name + "\x00" + trimmed
 }
+func isGoogleSearch(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), "google_search")
+}
 func isGeneralWebSearchCall(name, rawArgs string) bool {
 	return name == "web_search" && slices.Contains([]string{"", "bing", "baidu"}, strings.ToLower(strArg(parseToolArgs(rawArgs), "engine")))
+}
+func isAnyWebSearchCall(name, rawArgs string) bool {
+	return isPrimeSearch(name) || isGoogleSearch(name) || isGeneralWebSearchCall(name, rawArgs)
 }
 func stripExternalAndMedia(msg infer.ChatMessage) (infer.ChatMessage, bool) {
 	out, changed := msg, false
