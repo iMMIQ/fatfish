@@ -421,48 +421,6 @@ func (t *ComputeTool) dispatchRender(ctx context.Context, kind string, p *chartP
 	return pngBytes, filename, receipt, err
 }
 
-// --- Shared Go numeric helpers referenced by internal/tool/finance.go ---
-func meanSlice(xs []float64) float64 {
-	var s float64
-	for _, x := range xs {
-		s += x
-	}
-	return s / float64(len(xs))
-}
-func sampleStdev(xs []float64) float64 {
-	if len(xs) < 2 {
-		return 0
-	}
-	m, sum := meanSlice(xs), 0.0
-	for _, x := range xs {
-		sum += (x - m) * (x - m)
-	}
-	return math.Sqrt(sum / float64(len(xs)-1))
-}
-func calcWilderRSI(prices []float64, period int) float64 {
-	if len(prices) <= period || period <= 0 {
-		return math.NaN()
-	}
-	var avgGain, avgLoss float64
-	p := float64(period)
-	for i := 1; i < len(prices); i++ {
-		d := prices[i] - prices[i-1]
-		g, l := max(d, 0.0), max(-d, 0.0)
-		if i <= period {
-			avgGain, avgLoss = avgGain+g, avgLoss+l
-			if i == period {
-				avgGain, avgLoss = avgGain/p, avgLoss/p
-			}
-		} else {
-			avgGain, avgLoss = (avgGain*(p-1)+g)/p, (avgLoss*(p-1)+l)/p
-		}
-	}
-	if avgLoss == 0 {
-		return 100.0
-	}
-	return 100.0 - 100.0/(1.0+avgGain/avgLoss)
-}
-
 // --- Preloaded frozen Starlark prelude (stats, finance, round, sum, chart normalizers) ---
 type compiledPrelude struct {
 	stats, finance *starlarkstruct.Module

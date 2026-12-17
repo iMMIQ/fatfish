@@ -158,6 +158,7 @@ func (b *Builder) BuildPinnedSnapshot(in SnapshotInput) string {
 		addLines("Active Members", strings.Join(in.MemberCards, "\n"), cfg.PinnedSnapshotBudgets.Profiles)
 	}
 	add("Current Journey", strings.TrimSpace(in.TravelStatus), cmp.Or(max(cfg.PinnedSnapshotBudgets.Travel, 0), 260))
+	add("Portfolio", strings.TrimSpace(in.TradingStatus), cmp.Or(max(cfg.PinnedSnapshotBudgets.Trading, 0), 240))
 	return "[Channel Memory Snapshot]\n" + cmp.Or(strings.Join(sections, "\n\n"), "(empty)")
 }
 func (b *Builder) EnsureActiveSegment(ctx context.Context, ch model.ChannelID, epoch int64, scopeHash string, snapshotFn func(ctx context.Context) (SnapshotInput, error)) (*store.SegmentRecord, *store.SegmentRecord, error) {

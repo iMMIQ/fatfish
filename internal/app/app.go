@@ -19,6 +19,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/frame"
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/kb"
+	"github.com/iMMIQ/fatfish/internal/market"
 	"github.com/iMMIQ/fatfish/internal/memory"
 	"github.com/iMMIQ/fatfish/internal/model"
 	"github.com/iMMIQ/fatfish/internal/parser"
@@ -27,6 +28,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/sticker"
 	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/tool"
+	"github.com/iMMIQ/fatfish/internal/trading"
 	"github.com/iMMIQ/fatfish/internal/transport"
 	"github.com/iMMIQ/fatfish/internal/transport/onebot"
 	"github.com/iMMIQ/fatfish/internal/travel"
@@ -43,6 +45,7 @@ type App struct {
 	Memory   *memory.Service
 	Stickers *sticker.Engine
 	Travel   *travel.Service
+	Trading  *trading.Service
 	KB       *kb.Service
 	Registry *tool.Registry
 	MCP      *tool.MCPBridge
@@ -126,8 +129,10 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	webSearchTool := tool.NewWebSearchTool(cfg.Tools.SSRFAllowHosts)
 	readSourceTool := tool.NewReadSourceToolWithParser(a.Hub, cfg.Tools.SSRFAllowHosts, linkParser)
 	inspectVideoTool := tool.NewInspectVideoTool(a.Store, a.Hub, linkParser, cfg.Frame.MaxInboundVideoMiB, cfg.Frame.VideoNativeURL)
-	quoteTool := tool.NewQuoteTool(cfg.Tools.SSRFAllowHosts, a.Compute.Renderer())
+	marketClient := market.NewClient(cfg.Tools.SSRFAllowHosts)
+	quoteTool := tool.NewQuoteToolWithClient(marketClient, a.Compute.Renderer())
 	a.Sched.SetPriceFetcher(quoteTool)
+	a.Trading = trading.NewService(a.Store, a.Hub, marketClient, cfg.Trading, cfg.Location(), cfg.PersonaText, cfg.Tools.ChartFontPath, a.Logger)
 	weatherTool := tool.NewWeatherTool(cfg.Tools.SSRFAllowHosts)
 	httpConfigUpdaters := []interface{ UpdateHTTPConfig([]string, string) }{webSearchTool, readSourceTool, quoteTool, weatherTool, a.Travel}
 	if cfg.Tools.OverseasProxyURL != "" {
@@ -171,6 +176,9 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	if cfg.Travel.Enabled {
 		regErrs = append(regErrs, tool.Register[tool.TravelArgs](a.Registry, tool.NewTravelTool(a.Travel)))
 	}
+	if cfg.Trading.Enabled {
+		regErrs = append(regErrs, tool.Register[tool.PortfolioArgs](a.Registry, tool.NewPortfolioTool(a.Trading)))
+	}
 	if cfg.KB.Enabled && a.KB != nil {
 		regErrs = append(regErrs, tool.Register[tool.KBSearchArgs](a.Registry, tool.NewKBSearchTool(a.KB, cfg.KB.MaxResults)))
 	}
@@ -200,19 +208,21 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	}
 	a.Rooms = room.NewManager(room.Dependencies{
 		Config: a.Config, Store: a.Store, Policy: a.Policy, Hub: a.Hub, Frames: a.Frames,
-		Runner: a.Runner, Memory: a.Memory, Stickers: a.Stickers, Travel: a.Travel,
+		Runner: a.Runner, Memory: a.Memory, Stickers: a.Stickers, Travel: a.Travel, Trading: a.Trading,
 		Registry: a.Registry, Parser: linkParser, Transport: a.Trans, Logger: a.Logger,
 	})
 	a.Sched.SetMemoryHooks(a.Memory, a.Policy)
 	a.Travel.SetHooks(a.Rooms, a.Policy)
 	a.Sched.SetTravelHooks(a.Travel)
+	a.Trading.SetHooks(a.Rooms, a.Policy)
+	a.Sched.SetTradingHooks(a.Trading)
 	a.Sched.SetSegmentHooks(a.Rooms)
 
 	if cfg.Console.Enabled {
 		if a.Console, err = console.NewServer(console.Dependencies{
 			Listen: cfg.Console.Listen, Token: tok, Config: a.Config, Store: a.Store,
 			Hub: a.Hub, Rooms: a.Rooms, Memory: a.Memory, Registry: a.Registry, Stickers: a.Stickers,
-			Travel: a.Travel, Logs: a.Logs,
+			Travel: a.Travel, Trading: a.Trading, Logs: a.Logs,
 		}); err != nil {
 			return nil, err
 		}
@@ -236,6 +246,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		a.Stickers.UpdateConfig(newCfg.Sticker)
 		a.Travel.UpdateConfig(newCfg.Travel, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath, newCfg.Tools.SSRFAllowHosts)
 		a.Travel.SetSearchModel(newCfg.Tools.GoogleSearchModel)
+		a.Trading.UpdateConfig(newCfg.Trading, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath)
 		if a.KB != nil {
 			a.KB.UpdatePath(newCfg.KB.Path)
 		}
@@ -388,6 +399,9 @@ func (a *App) Check(ctx context.Context) error {
 func (a *App) closeErr() error {
 	if a.Travel != nil {
 		a.Travel.Close()
+	}
+	if a.Trading != nil {
+		a.Trading.Close()
 	}
 	if a.MCP != nil {
 		a.MCP.Close()

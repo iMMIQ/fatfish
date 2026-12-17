@@ -27,6 +27,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/sticker"
 	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/tool"
+	"github.com/iMMIQ/fatfish/internal/trading"
 	"github.com/iMMIQ/fatfish/internal/transport"
 	"github.com/iMMIQ/fatfish/internal/travel"
 	"github.com/iMMIQ/fatfish/internal/util"
@@ -43,6 +44,7 @@ type Dependencies struct {
 	Memory    *memory.Service
 	Stickers  *sticker.Engine
 	Travel    *travel.Service
+	Trading   *trading.Service
 	Registry  *tool.Registry
 	Parser    *parser.Service
 	Transport transport.Transport

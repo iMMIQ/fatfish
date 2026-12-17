@@ -139,6 +139,9 @@ func (r *Room) buildSegmentSnapshot(sctx context.Context, activeMembers []string
 	if r.mgr.Travel != nil && r.mgr.Travel.Enabled() {
 		snap.TravelStatus = r.mgr.Travel.SnapshotForChannel(sctx, r.ch, now, cfg.Location())
 	}
+	if r.mgr.Trading != nil && r.mgr.Trading.Enabled() {
+		snap.TradingStatus = r.mgr.Trading.SnapshotForChannel(sctx, r.ch, now)
+	}
 	if selfID, botName := r.selfID(), r.botDisplayName(cfg); botName != "" {
 		snap.BotIdentity = "群内昵称: " + botName + pick(selfID != "", " | 你的 QQ 号(ID): "+selfID, "")
 	}
@@ -647,7 +650,7 @@ func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
 	case trig.kind == "thread" && !hasPartKind(trig.msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6:
 		tag = "[触发: 续聊短句] 对方回复极短，若已自然收尾可直接 [[skip]] 或单发 [[sticker: 情绪]]。"
 	}
-	if trig.botInFlight && !advisoryMode && trig.kind != "cron" && trig.kind != "travel" {
+	if trig.botInFlight && !advisoryMode && trig.kind != "cron" && trig.kind != "travel" && trig.kind != "trading" {
 		tag = strings.TrimPrefix(tag+"\n[瞬时状态: 航班途中信号不太稳，回话简短随口]", "\n")
 	}
 	if len(trig.extraTriggers) > 0 {

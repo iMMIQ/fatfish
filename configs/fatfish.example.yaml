@@ -111,6 +111,7 @@ frame:
     profiles: 220
     highlights: 220
     travel: 260
+    trading: 240
   max_images_per_request: 6
   max_background_images: 2
   image_token_reserve: 1600
@@ -190,7 +191,7 @@ policy:
     annoyed_threshold: 0.70
     routing_timeout_ms: 1800
   rules:
-    reply_gate: "mentioned || replied_to_bot || poked || in_thread || (cooldown_ok && !mentioned_other && !replied_to_other && (hit_nickname ? rand < 0.70 : bystander_followup ? rand < 0.60 : (hit_lore || hit_travel_city) ? rand < 0.30 : (!is_night && (burst_users >= 3 ? rand < 0.12 : (has_image ? rand < 0.10 : rand < 0.05)))))"
+    reply_gate: "mentioned || replied_to_bot || poked || in_thread || (cooldown_ok && !mentioned_other && !replied_to_other && (hit_nickname ? rand < 0.70 : bystander_followup ? rand < 0.60 : (hit_lore || hit_travel_city || hit_holding_stock) ? rand < 0.30 : (!is_night && (burst_users >= 3 ? rand < 0.12 : (has_image ? rand < 0.10 : rand < 0.05)))))"
     drop_stale: "proactive && (new_msgs >= 4 || wait_sec >= 20)"
     auto_collect_sticker: "is_group && !from_bot && image_kb > 0 && image_kb < 2048"
   overrides:
@@ -254,6 +255,35 @@ travel:
   proactive_quiet_start_hour: 23
   proactive_quiet_end_hour: 9
   proactive_min_gap_hours: 36
+
+trading:
+  enabled: false
+  dry_run: false
+  initial_tokens: 100000000      # 100M Token initial paper capital
+  tokens_per_cny: 100            # 1 CNY = 100 Token (100M Token = 1M CNY purchasing power)
+  style: "adaptive"              # adaptive | balanced | momentum | value
+  decision_model: "primary"      # primary | primary_fallback | fast | distill
+  allowed_markets: ["cn", "hk", "us", "crypto", "commodity", "fund"]
+  max_positions: 6
+  max_single_pos_pct: 0.25
+  max_order_pct: 0.20
+  min_cash_pct: 0.15
+  max_crypto_pct: 0.25
+  max_daily_trades: 3
+  min_hold_hours: 24
+  default_stop_loss_pct: 0.08
+  default_take_profit_pct: 0.18
+  trailing_stop_activate_pct: 0.12
+  trailing_stop_drawdown_pct: 0.06
+  max_drawdown_circuit_pct: 0.10
+  weekly_loss_circuit_pct: 0.06
+  decision_cooldown_hours: 4.0
+  allow_pitches: true
+  proactive_enabled: false
+  proactive_channels: []         # explicit whitelist group IDs for trade alerts & pitch boomerangs
+  proactive_quiet_start_hour: 23
+  proactive_quiet_end_hour: 9
+  proactive_min_gap_hours: 24
 
 tools:
   default_timeout_sec: 30

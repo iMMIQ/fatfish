@@ -595,6 +595,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	hasImage := hasPartKind(msg.Parts, model.PartImage)
 	hitLore := isGroup && !mentionOnly && !dismissedBot && !memberQuiet && r.matchChannelLore(ctx, textOnly, now)
 	hitTravelCity := isGroup && !mentionOnly && !dismissedBot && !memberQuiet && r.mgr.Travel != nil && matchAnyKeyword(textOnly, r.mgr.Travel.CurrentCityKeywords())
+	hitHoldingStock := isGroup && !mentionOnly && !dismissedBot && !memberQuiet && r.mgr.Trading != nil && matchAnyKeyword(textOnly, r.mgr.Trading.HoldingKeywords())
 	recentBotSec := 99999.0
 	if !r.lastBotReplyAt.IsZero() {
 		recentBotSec = now.Sub(r.lastBotReplyAt).Seconds()
@@ -609,7 +610,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		Mentioned: msg.MentionedBot, MentionedOther: mentionedOther, RepliedToBot: msg.RepliedToBot, RepliedToOther: repliedToOther,
 		Poked: pokedForPolicy, HitNickname: hitNickname && !dismissedBot, InThread: inThread, ThreadTurns: r.threadTurns,
 		CooldownOK: cooldownOK, IsNight: isNight, Hour: hour, BotLocalHour: botLocalHour, BotSleeping: botSleeping, BotInTransit: botInTransit, BotInFlight: botInFlight,
-		BurstUsers: len(burstSeen), HasLink: hasLinkCandidate, HasImage: hasImage, HasFile: hasPartKind(msg.Parts, model.PartFile), HasQuestion: hasQuestion, HitLore: hitLore, HitTravelCity: hitTravelCity,
+		BurstUsers: len(burstSeen), HasLink: hasLinkCandidate, HasImage: hasImage, HasFile: hasPartKind(msg.Parts, model.PartFile), HasQuestion: hasQuestion, HitLore: hitLore, HitTravelCity: hitTravelCity, HitHoldingStock: hitHoldingStock,
 		RecentBotReplySec: recentBotSec, BystanderFollowup: bystanderFollowup, TextLen: len([]rune(plain)), Rand: rand.Float64(),
 	}
 
@@ -754,14 +755,23 @@ func (r *Room) onSystemTrigger(ev model.SystemTriggerEvent) bool {
 		r.mgr.Logger.Info("skipping scheduled trigger while muted", "channel", r.ch, "schedule_id", ev.ScheduleID)
 		return false
 	}
-	if ev.Kind == "travel" && r.isMentionOnly() {
-		r.mgr.Logger.Info("skipping proactive travel trigger in mention-only channel", "channel", r.ch)
+	if (ev.Kind == "travel" || ev.Kind == "trading") && r.isMentionOnly() {
+		r.mgr.Logger.Info("skipping proactive system trigger in mention-only channel", "channel", r.ch, "kind", ev.Kind)
 		return false
 	}
-	prefix := pick(ev.Kind == "price_alert", "[Price Alert Trigger] ", pick(ev.Kind == "travel", "[Travel Event] ", "[Scheduled Trigger] "))
+	prefix := "[Scheduled Trigger] "
+	trigKind := "cron"
+	switch ev.Kind {
+	case "price_alert":
+		prefix = "[Price Alert Trigger] "
+	case "travel":
+		prefix, trigKind = "[Travel Event] ", "travel"
+	case "trading":
+		prefix, trigKind = "[Trading Event] ", "trading"
+	}
 	trigMsg := model.Message{ChannelID: r.ch, SenderID: "system", SenderName: "System", Parts: []model.Part{{Kind: model.PartText, Text: prefix + ev.Prompt}}, CreatedAt: ev.CreatedAt}
 	r.pushPending(trigMsg)
-	r.armTrigger(trigMsg, pick(ev.Kind == "travel", "travel", "cron"), false, time.Now())
+	r.armTrigger(trigMsg, trigKind, false, time.Now())
 	return true
 }
 

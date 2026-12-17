@@ -391,4 +391,147 @@ CREATE TABLE IF NOT EXISTS travel_suggestions (
 );
 CREATE INDEX IF NOT EXISTS idx_travel_suggestions_status ON travel_suggestions(status, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_travel_suggestions_chan_city ON travel_suggestions(channel_id, city_id, status);
+
+CREATE TABLE IF NOT EXISTS trading_account (
+    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+    initial_tokens     REAL NOT NULL DEFAULT 100000000,
+    cash_tokens        REAL NOT NULL DEFAULT 100000000,
+    tokens_per_cny     REAL NOT NULL DEFAULT 100,
+    realized_pnl       REAL NOT NULL DEFAULT 0,
+    total_fees         REAL NOT NULL DEFAULT 0,
+    peak_nav_tokens    REAL NOT NULL DEFAULT 100000000,
+    last_nav_tokens    REAL NOT NULL DEFAULT 100000000,
+    max_drawdown_pct   REAL NOT NULL DEFAULT 0,
+    win_trades         INTEGER NOT NULL DEFAULT 0,
+    loss_trades        INTEGER NOT NULL DEFAULT 0,
+    win_streak         INTEGER NOT NULL DEFAULT 0,
+    paused             INTEGER NOT NULL DEFAULT 0,
+    circuit_until      INTEGER NOT NULL DEFAULT 0,
+    circuit_reason     TEXT NOT NULL DEFAULT '',
+    mood_text          TEXT NOT NULL DEFAULT '',
+    lessons_json       TEXT NOT NULL DEFAULT '[]',
+    last_decision_slot TEXT NOT NULL DEFAULT '',
+    last_decision_at   INTEGER NOT NULL DEFAULT 0,
+    last_review_week   TEXT NOT NULL DEFAULT '',
+    last_nav_day       TEXT NOT NULL DEFAULT '',
+    last_proactive_at  INTEGER NOT NULL DEFAULT 0,
+    started_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trading_positions (
+    symbol            TEXT PRIMARY KEY,
+    name              TEXT NOT NULL,
+    market            TEXT NOT NULL,
+    currency          TEXT NOT NULL DEFAULT 'CNY',
+    qty               REAL NOT NULL,
+    sellable_qty      REAL NOT NULL,
+    bought_today_qty  REAL NOT NULL DEFAULT 0,
+    bought_day_key    TEXT NOT NULL DEFAULT '',
+    avg_cost_local    REAL NOT NULL,
+    avg_fx_to_cny     REAL NOT NULL DEFAULT 1,
+    avg_cost_tokens   REAL NOT NULL,
+    last_price        REAL NOT NULL DEFAULT 0,
+    last_fx_to_cny    REAL NOT NULL DEFAULT 1,
+    last_change_pct   REAL NOT NULL DEFAULT 0,
+    high_water_price  REAL NOT NULL DEFAULT 0,
+    stop_loss_price   REAL NOT NULL DEFAULT 0,
+    take_profit_price REAL NOT NULL DEFAULT 0,
+    trailing_stop_pct REAL NOT NULL DEFAULT 0,
+    trailing_active   INTEGER NOT NULL DEFAULT 0,
+    thesis            TEXT NOT NULL DEFAULT '',
+    invalidation      TEXT NOT NULL DEFAULT '',
+    pitch_id          INTEGER NOT NULL DEFAULT 0,
+    opened_at         INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trading_orders (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol            TEXT NOT NULL,
+    name              TEXT NOT NULL,
+    market            TEXT NOT NULL,
+    currency          TEXT NOT NULL DEFAULT 'CNY',
+    side              TEXT NOT NULL,
+    order_type        TEXT NOT NULL DEFAULT 'market',
+    qty               REAL NOT NULL,
+    limit_price       REAL NOT NULL DEFAULT 0,
+    fill_price        REAL NOT NULL DEFAULT 0,
+    fx_to_cny         REAL NOT NULL DEFAULT 1,
+    notional_tokens   REAL NOT NULL DEFAULT 0,
+    fee_tokens        REAL NOT NULL DEFAULT 0,
+    slippage_bps      REAL NOT NULL DEFAULT 0,
+    realized_pnl      REAL NOT NULL DEFAULT 0,
+    realized_pnl_pct  REAL NOT NULL DEFAULT 0,
+    stop_loss_price   REAL NOT NULL DEFAULT 0,
+    take_profit_price REAL NOT NULL DEFAULT 0,
+    trailing_stop_pct REAL NOT NULL DEFAULT 0,
+    status            TEXT NOT NULL DEFAULT 'pending',
+    trigger_source    TEXT NOT NULL DEFAULT 'llm',
+    thesis            TEXT NOT NULL DEFAULT '',
+    invalidation      TEXT NOT NULL DEFAULT '',
+    reason            TEXT NOT NULL DEFAULT '',
+    pitch_id          INTEGER NOT NULL DEFAULT 0,
+    expires_at        INTEGER NOT NULL DEFAULT 0,
+    created_at        INTEGER NOT NULL,
+    filled_at         INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_trading_orders_status ON trading_orders(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trading_orders_filled ON trading_orders(filled_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS trading_nav_history (
+    day_key        TEXT PRIMARY KEY,
+    nav_tokens     REAL NOT NULL,
+    cash_tokens    REAL NOT NULL,
+    equity_tokens  REAL NOT NULL,
+    return_pct     REAL NOT NULL DEFAULT 0,
+    drawdown_pct   REAL NOT NULL DEFAULT 0,
+    bench_cn       REAL NOT NULL DEFAULT 0,
+    bench_us       REAL NOT NULL DEFAULT 0,
+    bench_btc      REAL NOT NULL DEFAULT 0,
+    holdings_count INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trading_journal (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind          TEXT NOT NULL DEFAULT 'decision',
+    symbol        TEXT NOT NULL DEFAULT '',
+    market_view   TEXT NOT NULL DEFAULT '',
+    diary         TEXT NOT NULL,
+    decision_json TEXT NOT NULL DEFAULT '',
+    risk_notes    TEXT NOT NULL DEFAULT '',
+    nav_tokens    REAL NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trading_journal_ts ON trading_journal(created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS trading_pitches (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id       TEXT NOT NULL,
+    member_id        TEXT NOT NULL,
+    member_name      TEXT NOT NULL,
+    symbol           TEXT NOT NULL,
+    name             TEXT NOT NULL,
+    market           TEXT NOT NULL,
+    note             TEXT NOT NULL DEFAULT '',
+    pitch_price      REAL NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL DEFAULT 'pending',
+    decision_note    TEXT NOT NULL DEFAULT '',
+    outcome_notified INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    evaluated_at     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_trading_pitches_status ON trading_pitches(status, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_trading_pitches_chan ON trading_pitches(channel_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS trading_watchlist (
+    symbol     TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    market     TEXT NOT NULL,
+    note       TEXT NOT NULL DEFAULT '',
+    source     TEXT NOT NULL DEFAULT 'llm',
+    added_at   INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 `

@@ -50,6 +50,7 @@ type PolicyEnv struct {
 	HasQuestion       bool    `expr:"has_question"`
 	HitLore           bool    `expr:"hit_lore"`
 	HitTravelCity     bool    `expr:"hit_travel_city"`
+	HitHoldingStock   bool    `expr:"hit_holding_stock"`
 	RecentBotReplySec float64 `expr:"recent_bot_reply_sec"`
 	BystanderFollowup bool    `expr:"bystander_followup"`
 	TextLen           int     `expr:"text_len"`

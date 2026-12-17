@@ -56,6 +56,7 @@
     <a href="/memory" class="{{if eq .Page "memory"}}active{{end}}">Memory</a>
     <a href="/stickers" class="{{if eq .Page "stickers"}}active{{end}}">Stickers</a>
     <a href="/travel" class="{{if eq .Page "travel"}}active{{end}}">Travel</a>
+    <a href="/trading" class="{{if eq .Page "trading"}}active{{end}}">Trading</a>
     <a href="/logs" class="{{if eq .Page "logs"}}active{{end}}">Live Logs</a>
   </nav>
   {{end}}
@@ -355,6 +356,79 @@
   </div>
   {{else}}
   <div class="card"><p class="muted">Travel service not initialized.</p></div>
+  {{end}}
+
+{{else if eq .Page "trading"}}
+  {{if .Error}}<div class="card"><span class="badge err">{{.Error}}</span></div>{{end}}
+  {{if .Overview}}
+  {{$ov := .Overview}}
+  <div class="grid">
+    <div class="card"><div class="muted">Total NAV (Token)</div><div class="kpi">{{fmtTokens $ov.Valuation.NavTokens}}</div><div class="muted">Init {{fmtTokens $ov.Account.InitialTokens}} · {{if $ov.Enabled}}<span class="badge ok">enabled</span>{{else}}<span class="badge warn">disabled</span>{{end}}{{if $ov.DryRun}} <span class="badge warn">dry-run</span>{{end}}{{if $ov.Account.Paused}} <span class="badge err">paused</span>{{end}}{{if $ov.CircuitActive}} <span class="badge warn">circuit-breaker</span>{{end}}</div></div>
+    <div class="card"><div class="muted">Total Return</div><div class="kpi kpi-sm">{{printf "%+.2f%%" $ov.Valuation.ReturnPct}}</div><div class="muted">{{fmtSignedTok $ov.Valuation.ReturnTokens}} · Realized {{fmtSignedTok $ov.Account.RealizedPnL}}</div></div>
+    <div class="card"><div class="muted">Cash &amp; Exposure</div><div class="kpi kpi-sm">{{fmtTokens $ov.Valuation.CashTokens}}</div><div class="muted">Cash {{printf "%.1f%%" $ov.Valuation.CashPct}} · Holdings {{len $ov.Positions}} · Crypto {{printf "%.1f%%" $ov.Valuation.CryptoPct}}</div></div>
+    <div class="card"><div class="muted">Win Rate &amp; Max DD</div><div class="kpi kpi-sm">{{$ov.Account.WinTrades}}W / {{$ov.Account.LossTrades}}L</div><div class="muted">Max DD {{printf "%.2f%%" $ov.Account.MaxDrawdownPct}} · Style {{$ov.Style}}</div></div>
+  </div>
+  <div class="card">
+    <h2>Autonomous Controls</h2>
+    <div class="bar">
+      <button type="button" class="secondary" hx-post="/api/trading/refresh" hx-target="#trading-action-status">Refresh Quotes &amp; NAV</button>
+      <form hx-post="/api/trading/decide" hx-target="#trading-action-status" class="inline">
+        <label class="chk"><input type="checkbox" name="dry_run" value="1" /> Dry-Run</label>
+        <button type="submit">Run Autonomous Decision Now</button>
+      </form>
+      {{if $ov.Account.Paused}}
+        <button type="button" class="secondary" hx-post="/api/trading/pause" hx-vals='{"paused":"0"}' hx-target="#trading-action-status">Resume Trading</button>
+      {{else}}
+        <button type="button" class="secondary" hx-post="/api/trading/pause" hx-vals='{"paused":"1"}' hx-target="#trading-action-status">Pause Trading</button>
+      {{end}}
+      <button type="button" class="danger" hx-post="/api/trading/reset" hx-confirm="Reset all positions, orders, and NAV history back to initial Token capital?" hx-target="#trading-action-status">Reset Ledger</button>
+      <div id="trading-action-status"></div>
+    </div>
+  </div>
+  <div class="grid grid-lg">
+    <div class="card"><h3>Portfolio Overview Card</h3><img src="/api/trading/card.png?t={{.CacheBust}}" alt="Portfolio Card" class="img-card" /></div>
+    <div class="card"><h3>Equity Curve vs Benchmarks</h3><img src="/api/trading/curve.png?t={{.CacheBust}}" alt="Equity Curve" class="img-card" /></div>
+  </div>
+  <div class="grid grid-lg">
+    <div class="card"><h3>Latest Execution Receipt</h3><img src="/api/trading/receipt.png?t={{.CacheBust}}" alt="Latest Trade Receipt" class="img-card" /></div>
+    <div class="card">
+      <h3>Self-Reflection Lessons &amp; Snapshot ([msg 1])</h3>
+      {{if $ov.Lessons}}<ul>{{range $ov.Lessons}}<li>{{.}}</li>{{end}}</ul>{{else}}<p class="muted">No weekly lessons distilled yet.</p>{{end}}
+      <pre class="prebox">{{if $ov.SnapshotPreview}}{{$ov.SnapshotPreview}}{{else}}(disabled or empty){{end}}</pre>
+    </div>
+  </div>
+  <div class="card">
+    <h3>Open Positions ({{len $ov.Positions}})</h3>
+    <table>
+      <thead><tr><th>Symbol</th><th>Market</th><th>Qty</th><th>Cost → Last</th><th>Value (Token)</th><th>PnL %</th><th>SL / TP</th><th>Thesis</th></tr></thead>
+      <tbody>{{range $ov.Positions}}<tr><td><strong>{{.Name}}</strong> <span class="muted">{{.Symbol}}</span></td><td>{{mktLabel .Market}}</td><td>{{printf "%.4g" .Qty}}</td><td class="muted">{{printf "%.4g" .AvgCostLocal}} → {{printf "%.4g" .LastPrice}} {{.Currency}}</td><td>{{fmtTokens (posValTokens . $ov.Account.TokensPerCNY)}}</td><td>{{printf "%+.2f%%" (posPnLPct . $ov.Account.TokensPerCNY)}}</td><td class="muted">{{printf "%.4g" .StopLossPrice}} / {{printf "%.4g" .TakeProfitPrice}}</td><td class="muted">{{.Thesis}}</td></tr>{{end}}</tbody>
+    </table>
+  </div>
+  <div class="grid grid-lg">
+    <div class="card">
+      <h3>Filled Orders</h3>
+      <table>
+        <thead><tr><th>Time</th><th>Side</th><th>Symbol</th><th>Fill</th><th>Notional</th><th>Realized PnL</th><th>Source</th></tr></thead>
+        <tbody>{{range $ov.FilledOrders}}<tr><td class="muted">{{.FilledAt.Format "01-02 15:04"}}</td><td><span class="badge {{if eq .Side "buy"}}ok{{else}}warn{{end}}">{{.Side}}</span></td><td>{{.Name}} <span class="muted">{{.Symbol}}</span></td><td>{{printf "%.4g" .FillPrice}} {{.Currency}}</td><td>{{fmtTokens .NotionalTokens}}</td><td>{{if eq .Side "sell"}}{{fmtSignedTok .RealizedPnL}} ({{printf "%+.1f%%" .RealizedPnLPct}}){{else}}-{{end}}</td><td class="muted">{{trigSource .TriggerSource}}</td></tr>{{end}}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h3>Member Pitches (Channel-Scoped)</h3>
+      <table>
+        <thead><tr><th>Symbol</th><th>Member</th><th>Note</th><th>Status</th><th>Decision</th></tr></thead>
+        <tbody>{{range $ov.Pitches}}<tr><td>{{.Name}} <span class="muted">{{.Symbol}}</span></td><td class="muted">{{.MemberName}}</td><td class="muted">{{.Note}}</td><td><span class="badge {{if eq .Status "adopted"}}ok{{else if eq .Status "pending"}}warn{{else}}err{{end}}">{{.Status}}</span></td><td class="muted">{{.DecisionNote}}</td></tr>{{end}}</tbody>
+      </table>
+    </div>
+  </div>
+  <div class="card">
+    <h3>Autonomous Decision Audit Journal</h3>
+    <table>
+      <thead><tr><th>Time</th><th>Kind</th><th>Market View</th><th>Diary</th><th>Risk Notes</th></tr></thead>
+      <tbody>{{range $ov.Journal}}<tr><td class="muted">{{.CreatedAt.Format "01-02 15:04"}}</td><td><span class="badge ok">{{.Kind}}</span></td><td class="muted">{{.MarketView}}</td><td>{{.Diary}}</td><td class="muted">{{.RiskNotes}}</td></tr>{{end}}</tbody>
+    </table>
+  </div>
+  {{else}}
+  <div class="card"><p class="muted">Trading service not initialized.</p></div>
   {{end}}
 
 {{else if eq .Page "logs"}}

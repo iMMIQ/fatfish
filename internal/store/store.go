@@ -31,7 +31,7 @@ type Store struct {
 	calSampleCnt    atomic.Int64
 }
 
-const currentSchemaVersion = 3
+const currentSchemaVersion = 4
 
 // Open initializes SQLite WAL databases, runs schema migrations, and initializes BlobStore.
 func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {

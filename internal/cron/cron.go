@@ -32,6 +32,9 @@ type (
 	TravelHooks   interface {
 		Tick(ctx context.Context, now time.Time) error
 	}
+	TradingHooks interface {
+		Tick(ctx context.Context, now time.Time) error
+	}
 	SegmentHooks interface {
 		PrecloseIdleSegments(ctx context.Context, now time.Time) int
 	}
@@ -45,6 +48,7 @@ type (
 		dispatcher                                                         Dispatcher
 		memHooks                                                           MemoryHooks
 		travelHooks                                                        TravelHooks
+		tradingHooks                                                       TradingHooks
 		segHooks                                                           SegmentHooks
 		chanFilter                                                         ChannelFilter
 		loc                                                                *time.Location
@@ -58,7 +62,7 @@ type (
 		nextSchedWake, nextSchedChecked, alertsCheckedAt                   time.Time
 		alertsKnownEmpty                                                   bool
 		bgGPUSem                                                           chan struct{}
-		distillBusy, digestBusy, maintBusy, alertBusy, travelBusy, segBusy atomic.Bool
+		distillBusy, digestBusy, maintBusy, alertBusy, travelBusy, tradingBusy, segBusy atomic.Bool
 	}
 )
 
@@ -74,6 +78,7 @@ func (s *Scheduler) circuitOpen(role string) bool                  { return s.hu
 func (s *Scheduler) location() *time.Location                      { return cmp.Or(rlockGet(&s.mu, &s.loc), time.UTC) }
 func (s *Scheduler) SetMemoryHooks(h MemoryHooks, f ChannelFilter) { s.memHooks, s.chanFilter = h, f }
 func (s *Scheduler) SetTravelHooks(h TravelHooks)                  { s.withLock(func() { s.travelHooks = h }) }
+func (s *Scheduler) SetTradingHooks(h TradingHooks)                { s.withLock(func() { s.tradingHooks = h }) }
 func (s *Scheduler) SetSegmentHooks(h SegmentHooks)                { s.withLock(func() { s.segHooks = h }) }
 func (s *Scheduler) RunIncrementalDistill(ctx context.Context)     { _ = s.runIncrementalDistill(ctx) }
 func (s *Scheduler) SetMediaQuotas(roomMiB, totalMiB int) {
@@ -192,7 +197,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	maintBoot := time.NewTimer(3*time.Hour + 25*time.Minute)
 	var maintTicker *time.Ticker
 	var maintCh <-chan time.Time
-	travelBoot, distillRetryTimer := time.NewTimer(15*time.Second), time.NewTimer(time.Hour)
+	travelBoot, tradingBoot, distillRetryTimer := time.NewTimer(15*time.Second), time.NewTimer(25*time.Second), time.NewTimer(time.Hour)
 	distillRetryTimer.Stop()
 	defer func() {
 		for _, tk := range []*time.Ticker{ticker, alertTicker, travelTicker, distillTicker} {
@@ -203,6 +208,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 		}
 		maintBoot.Stop()
 		travelBoot.Stop()
+		tradingBoot.Stop()
 		distillRetryTimer.Stop()
 	}()
 	var wg sync.WaitGroup
@@ -217,6 +223,15 @@ func (s *Scheduler) Start(ctx context.Context) {
 			spawn(&s.travelBusy, func() {
 				if err := th.Tick(ctx, ts); err != nil && ctx.Err() == nil {
 					s.log.Warn("travel tick failed", "err", err)
+				}
+			})
+		}
+	}
+	runTrading := func(ts time.Time) {
+		if th := rlockGet(&s.mu, &s.tradingHooks); th != nil {
+			spawn(&s.tradingBusy, func() {
+				if err := th.Tick(ctx, ts); err != nil && ctx.Err() == nil {
+					s.log.Warn("trading tick failed", "err", err)
 				}
 			})
 		}
@@ -240,6 +255,8 @@ func (s *Scheduler) Start(ctx context.Context) {
 			return
 		case now := <-travelBoot.C:
 			runTravel(now)
+		case now := <-tradingBoot.C:
+			runTrading(now)
 		case now := <-travelTicker.C:
 			runTravel(now)
 			if sh := rlockGet(&s.mu, &s.segHooks); sh != nil {
@@ -266,6 +283,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 			}
 		case now := <-alertTicker.C:
 			spawn(&s.alertBusy, func() { s.CheckPriceAlerts(ctx, now) })
+			runTrading(now)
 		case <-distillTicker.C:
 			distillRetriesInHour, distillRetryCh = 0, nil
 			distillRetryTimer.Stop()

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/iMMIQ/fatfish/internal/market"
 	"github.com/iMMIQ/fatfish/internal/svgrender"
 )
 
@@ -121,10 +122,7 @@ type (
 		Name   string
 		Values []float64
 	}
-	Candle struct {
-		Label                          string
-		Open, High, Low, Close, Volume float64
-	}
+	Candle = market.Candle
 	xyFrame struct {
 		b                          *svgrender.Builder
 		x0, y0, pw, ph, minY, maxY float64

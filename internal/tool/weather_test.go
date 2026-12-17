@@ -136,7 +136,7 @@ func TestTravelFXQuoteAliasesAndConversion(t *testing.T) {
 	defer fxSrv.Close()
 
 	qt := NewQuoteTool([]string{"127.0.0.1"}, nil)
-	qt.fxBaseURL = fxSrv.URL
+	qt.client.SetFXBaseURL(fxSrv.URL)
 
 	res, err := qt.Execute(context.Background(), ToolContext{}, QuoteArgs{Symbol: "日元"})
 	if err != nil {

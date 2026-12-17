@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iMMIQ/fatfish/internal/market"
 	"github.com/iMMIQ/fatfish/internal/model"
 )
 
@@ -147,60 +148,12 @@ func (s *Scheduler) CheckPriceAlerts(ctx context.Context, now time.Time) {
 	}
 }
 
-// --- Trading Calendar & Market Hours (CN / HK / US / Crypto / FX) ---
+// --- Trading Calendar & Market Hours (delegated to internal/market) ---
 
-type marketSpec struct {
-	loc      *time.Location
-	holidays string   // space-separated YYYY-MM-DD known holidays (2025-2027)
-	sessions [][2]int // inclusive [startMin, endMin] in loc; nil means continuous when trading
-	fxRule   bool     // international FX: closed Saturday and Sunday before 22:00 UTC
-}
-
-var (
-	shanghaiLoc = mustLoadLoc("Asia/Shanghai", 8*3600)
-	newYorkLoc  = mustLoadLoc("America/New_York", -5*3600)
-	cnSpec      = marketSpec{shanghaiLoc, "2025-01-01 2025-01-28 2025-01-29 2025-01-30 2025-01-31 2025-02-03 2025-02-04 2025-04-04 2025-05-01 2025-05-02 2025-05-05 2025-06-02 2025-10-01 2025-10-02 2025-10-03 2025-10-06 2025-10-07 2025-10-08 2026-01-01 2026-01-02 2026-02-16 2026-02-17 2026-02-18 2026-02-19 2026-02-20 2026-02-23 2026-04-06 2026-05-01 2026-05-04 2026-05-05 2026-06-19 2026-09-25 2026-10-01 2026-10-02 2026-10-05 2026-10-06 2026-10-07 2027-01-01 2027-02-05 2027-02-08 2027-02-09 2027-02-10 2027-02-11 2027-04-05 2027-05-03 2027-06-09 2027-10-01 2027-10-04 2027-10-05 2027-10-06 2027-10-07", [][2]int{{9*60 + 15, 11*60 + 35}, {12*60 + 55, 15*60 + 5}}, false}
-	marketSpecs = map[string]marketSpec{
-		"cn": cnSpec, "fund": cnSpec,
-		"hk":     {shanghaiLoc, "2025-01-01 2025-01-29 2025-01-30 2025-01-31 2025-04-04 2025-04-18 2025-04-21 2025-05-01 2025-05-05 2025-07-01 2025-10-01 2025-10-07 2025-10-29 2025-12-25 2025-12-26 2026-01-01 2026-02-17 2026-02-18 2026-02-19 2026-04-03 2026-04-06 2026-04-07 2026-05-01 2026-05-25 2026-06-19 2026-07-01 2026-09-26 2026-10-01 2026-10-19 2026-12-25 2027-01-01 2027-02-08 2027-02-09 2027-03-26 2027-03-29 2027-04-05 2027-05-01 2027-07-01 2027-10-01 2027-12-27", [][2]int{{9*60 + 20, 12*60 + 5}, {12*60 + 55, 16*60 + 10}}, false},
-		"us":     {newYorkLoc, "2025-01-01 2025-01-20 2025-02-17 2025-04-18 2025-05-26 2025-06-19 2025-07-04 2025-09-01 2025-11-27 2025-12-25 2026-01-01 2026-01-19 2026-02-16 2026-04-03 2026-05-25 2026-06-19 2026-07-03 2026-09-07 2026-11-26 2026-12-25 2027-01-01 2027-01-18 2027-02-15 2027-03-26 2027-05-31 2027-06-18 2027-07-05 2027-09-06 2027-11-25 2027-12-24", [][2]int{{9 * 60, 16*60 + 30}}, false},
-		"fx":     {fxRule: true},
-		"crypto": {},
-	}
-)
-
-func mustLoadLoc(name string, offset int) *time.Location {
-	if loc, err := time.LoadLocation(name); err == nil {
-		return loc
-	}
-	return time.FixedZone(name, offset)
-}
-
-func (m marketSpec) isTradingDay(now time.Time) bool {
-	if m.fxRule {
-		u := now.UTC()
-		return u.Weekday() != time.Saturday && !(u.Weekday() == time.Sunday && u.Hour() < 22)
-	}
-	if m.loc == nil {
-		return true
-	}
-	t := now.In(m.loc)
-	return t.Weekday() != time.Saturday && t.Weekday() != time.Sunday && !strings.Contains(m.holidays, t.Format("2006-01-02"))
-}
+var shanghaiLoc = market.ShanghaiLocation()
 
 // IsTradingDay checks whether the local market date is a weekday and not a known holiday.
-func IsTradingDay(market string, now time.Time) bool {
-	spec, ok := marketSpecs[strings.ToLower(strings.TrimSpace(market))]
-	return !ok || spec.isTradingDay(now)
-}
+func IsTradingDay(mkt string, now time.Time) bool { return market.IsTradingDay(mkt, now) }
 
 // IsMarketOpen checks whether the target market is currently in trading hours (with small auction/pre-market buffer).
-func IsMarketOpen(market string, now time.Time) bool {
-	spec, ok := marketSpecs[strings.ToLower(strings.TrimSpace(market))]
-	if !ok || !spec.isTradingDay(now) {
-		return !ok
-	}
-	t := now.In(cmp.Or(spec.loc, time.UTC))
-	mins := t.Hour()*60 + t.Minute()
-	return len(spec.sessions) == 0 || slices.ContainsFunc(spec.sessions, func(s [2]int) bool { return mins >= s[0] && mins <= s[1] })
-}
+func IsMarketOpen(mkt string, now time.Time) bool { return market.IsMarketOpen(mkt, now) }

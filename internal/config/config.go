@@ -39,6 +39,7 @@ type (
 		LinkParser                                        LinkParserConfig `yaml:"link_parser"`
 		Sticker                                           StickerConfig    `yaml:"sticker"`
 		Travel                                            TravelConfig     `yaml:"travel"`
+		Trading                                           TradingConfig    `yaml:"trading"`
 		KB                                                KBConfig         `yaml:"kb"`
 		Tools                                             ToolsConfig      `yaml:"tools"`
 		MCP                                               MCPConfig        `yaml:"mcp"`
@@ -128,6 +129,7 @@ type (
 		Profiles   int `yaml:"profiles" default:"220"`
 		Highlights int `yaml:"highlights" default:"220"`
 		Travel     int `yaml:"travel" default:"260" pos:"1"`
+		Trading    int `yaml:"trading" default:"240" pos:"1"`
 	}
 	PolicyConfig struct {
 		EnabledChannels         []string                       `yaml:"enabled_channels"`
@@ -274,6 +276,35 @@ type (
 		ProactiveQuietStartHour int      `yaml:"proactive_quiet_start_hour" default:"23"`
 		ProactiveQuietEndHour   int      `yaml:"proactive_quiet_end_hour" default:"9"`
 		ProactiveMinGapHours    float64  `yaml:"proactive_min_gap_hours" default:"36" pos:"1"`
+	}
+	TradingConfig struct {
+		Enabled                 bool     `yaml:"enabled"`
+		DryRun                  bool     `yaml:"dry_run"`
+		InitialTokens           float64  `yaml:"initial_tokens" default:"100000000" pos:"1"`
+		TokensPerCNY            float64  `yaml:"tokens_per_cny" default:"100" pos:"1"`
+		Style                   string   `yaml:"style" default:"adaptive" pos:"1"`          // "adaptive" | "balanced" | "momentum" | "value"
+		DecisionModel           string   `yaml:"decision_model" default:"primary" pos:"1"`  // "primary" | "primary_fallback" | "fast" | "distill"
+		AllowedMarkets          []string `yaml:"allowed_markets"`                           // defaults to all: cn, hk, us, crypto, commodity, fund
+		MaxPositions            int      `yaml:"max_positions" default:"6" pos:"1" clamp:"1,20"`
+		MaxSinglePosPct         float64  `yaml:"max_single_pos_pct" default:"0.25" pos:"1"`
+		MaxOrderPct             float64  `yaml:"max_order_pct" default:"0.20" pos:"1"`
+		MinCashPct              float64  `yaml:"min_cash_pct" default:"0.15" nonneg:"1"`
+		MaxCryptoPct            float64  `yaml:"max_crypto_pct" default:"0.25" nonneg:"1"`
+		MaxDailyTrades          int      `yaml:"max_daily_trades" default:"3" pos:"1" clamp:"1,20"`
+		MinHoldHours            float64  `yaml:"min_hold_hours" default:"24" nonneg:"1"`
+		DefaultStopLossPct      float64  `yaml:"default_stop_loss_pct" default:"0.08" pos:"1"`
+		DefaultTakeProfitPct    float64  `yaml:"default_take_profit_pct" default:"0.18" pos:"1"`
+		TrailingStopActivatePct float64  `yaml:"trailing_stop_activate_pct" default:"0.12" pos:"1"`
+		TrailingStopDrawdownPct float64  `yaml:"trailing_stop_drawdown_pct" default:"0.06" pos:"1"`
+		MaxDrawdownCircuitPct   float64  `yaml:"max_drawdown_circuit_pct" default:"0.10" pos:"1"`
+		WeeklyLossCircuitPct    float64  `yaml:"weekly_loss_circuit_pct" default:"0.06" pos:"1"`
+		DecisionCooldownHours   float64  `yaml:"decision_cooldown_hours" default:"4.0" pos:"1"`
+		AllowPitches            bool     `yaml:"allow_pitches" default:"true"`
+		ProactiveEnabled        bool     `yaml:"proactive_enabled"`
+		ProactiveChannels       []string `yaml:"proactive_channels"`
+		ProactiveQuietStartHour int      `yaml:"proactive_quiet_start_hour" default:"23"`
+		ProactiveQuietEndHour   int      `yaml:"proactive_quiet_end_hour" default:"9"`
+		ProactiveMinGapHours    float64  `yaml:"proactive_min_gap_hours" default:"24" pos:"1"`
 	}
 	KBConfig struct {
 		Enabled    bool   `yaml:"enabled"`
@@ -461,6 +492,11 @@ func applyCustomDefaults(cfg *Config) {
 	inRange(&m.Rerank.MaxBatch, 1, 128, 64)
 	inRange(&cfg.Travel.ProactiveQuietStartHour, 0, 23, 23)
 	inRange(&cfg.Travel.ProactiveQuietEndHour, 0, 23, 9)
+	inRange(&cfg.Trading.ProactiveQuietStartHour, 0, 23, 23)
+	inRange(&cfg.Trading.ProactiveQuietEndHour, 0, 23, 9)
+	if len(cfg.Trading.AllowedMarkets) == 0 {
+		cfg.Trading.AllowedMarkets = []string{"cn", "hk", "us", "crypto", "commodity", "fund"}
+	}
 	if rm := strings.ToLower(strings.TrimSpace(cfg.LinkParser.RenderMode)); rm == "card" || rm == "auto" {
 		cfg.LinkParser.RenderMode = rm
 	} else {
@@ -520,6 +556,10 @@ func validateBasic(cfg *Config) error {
 		return fmt.Errorf("config: invalid travel.route_style %q (use realistic|wander)", cfg.Travel.RouteStyle)
 	case !validOpt(cfg.Travel.JournalModel, "primary", "fast", "distill"):
 		return fmt.Errorf("config: invalid travel.journal_model %q (use primary|fast|distill)", cfg.Travel.JournalModel)
+	case !validOpt(cfg.Trading.Style, "adaptive", "balanced", "momentum", "value"):
+		return fmt.Errorf("config: invalid trading.style %q (use adaptive|balanced|momentum|value)", cfg.Trading.Style)
+	case !validOpt(cfg.Trading.DecisionModel, "primary", "primary_fallback", "fast", "distill"):
+		return fmt.Errorf("config: invalid trading.decision_model %q (use primary|primary_fallback|fast|distill)", cfg.Trading.DecisionModel)
 	}
 	return nil
 }

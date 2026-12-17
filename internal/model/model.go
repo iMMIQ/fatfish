@@ -523,6 +523,7 @@ type SnapshotInput struct {
 	SessionTime      string // Local date/weekday/period anchor frozen at segment start
 	BotIdentity      string // Immutable bot display name + self platform ID frozen at segment start
 	TravelStatus     string // Optional global bot travel state + local clock + weather + recent micro-diary
+	TradingStatus    string // Optional global bot autonomous paper-trading portfolio snapshot
 	Lore             []LoreEntry
 	PinnedNotes      []Note
 	PreviousSummary  string
@@ -648,4 +649,150 @@ type TravelSuggestion struct {
 	Status     string    `json:"status"` // "pending" | "selected" | "visited" | "expired"
 	CreatedAt  time.Time `json:"created_at"`
 	VisitedAt  time.Time `json:"visited_at,omitempty"`
+}
+
+// --- Autonomous Paper-Trading Portfolio (Token-Denominated) ---
+
+// TradingAccount persists the bot's global, single-ledger autonomous trading state in Token units.
+type TradingAccount struct {
+	InitialTokens    float64   `json:"initial_tokens"`
+	CashTokens       float64   `json:"cash_tokens"`
+	TokensPerCNY     float64   `json:"tokens_per_cny"`
+	RealizedPnL      float64   `json:"realized_pnl"`
+	TotalFees        float64   `json:"total_fees"`
+	PeakNavTokens    float64   `json:"peak_nav_tokens"`
+	LastNavTokens    float64   `json:"last_nav_tokens"`
+	MaxDrawdownPct   float64   `json:"max_drawdown_pct"`
+	WinTrades        int       `json:"win_trades"`
+	LossTrades       int       `json:"loss_trades"`
+	WinStreak        int       `json:"win_streak"` // positive = consecutive wins, negative = consecutive losses
+	Paused           bool      `json:"paused"`
+	CircuitUntil     time.Time `json:"circuit_until,omitempty"`
+	CircuitReason    string    `json:"circuit_reason,omitempty"`
+	MoodText         string    `json:"mood_text,omitempty"`
+	LessonsJSON      string    `json:"lessons_json,omitempty"`
+	LastDecisionSlot string    `json:"last_decision_slot,omitempty"`
+	LastDecisionAt   time.Time `json:"last_decision_at,omitempty"`
+	LastReviewWeek   string    `json:"last_review_week,omitempty"`
+	LastNavDay       string    `json:"last_nav_day,omitempty"`
+	LastProactiveAt  time.Time `json:"last_proactive_at,omitempty"`
+	StartedAt        time.Time `json:"started_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// TradingPosition tracks one open holding with dual native-currency and Token-denominated basis.
+type TradingPosition struct {
+	Symbol           string    `json:"symbol"`
+	Name             string    `json:"name"`
+	Market           string    `json:"market"`   // "cn" | "hk" | "us" | "crypto" | "commodity" | "fund"
+	Currency         string    `json:"currency"` // "CNY" | "HKD" | "USD"
+	Qty              float64   `json:"qty"`
+	SellableQty      float64   `json:"sellable_qty"`
+	BoughtTodayQty   float64   `json:"bought_today_qty"`
+	BoughtDayKey     string    `json:"bought_day_key,omitempty"`
+	AvgCostLocal     float64   `json:"avg_cost_local"`
+	AvgFXToCNY       float64   `json:"avg_fx_to_cny"`
+	AvgCostTokens    float64   `json:"avg_cost_tokens"` // cost per 1 unit in Token
+	LastPrice        float64   `json:"last_price"`
+	LastFXToCNY      float64   `json:"last_fx_to_cny"`
+	LastChangePct    float64   `json:"last_change_pct"`
+	HighWaterPrice   float64   `json:"high_water_price"`
+	StopLossPrice    float64   `json:"stop_loss_price"`
+	TakeProfitPrice  float64   `json:"take_profit_price"`
+	TrailingStopPct  float64   `json:"trailing_stop_pct"`
+	TrailingActive   bool      `json:"trailing_active"`
+	Thesis           string    `json:"thesis,omitempty"`
+	Invalidation     string    `json:"invalidation,omitempty"`
+	PitchID          int64     `json:"pitch_id,omitempty"`
+	OpenedAt         time.Time `json:"opened_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// TradingOrder records pending limit orders and filled/cancelled/rejected executions.
+type TradingOrder struct {
+	ID              int64     `json:"id"`
+	Symbol          string    `json:"symbol"`
+	Name            string    `json:"name"`
+	Market          string    `json:"market"`
+	Currency        string    `json:"currency"`
+	Side            string    `json:"side"`       // "buy" | "sell"
+	OrderType       string    `json:"order_type"` // "market" | "limit"
+	Qty             float64   `json:"qty"`
+	LimitPrice      float64   `json:"limit_price"`
+	FillPrice       float64   `json:"fill_price"`
+	FXToCNY         float64   `json:"fx_to_cny"`
+	NotionalTokens  float64   `json:"notional_tokens"`
+	FeeTokens       float64   `json:"fee_tokens"`
+	SlippageBps     float64   `json:"slippage_bps"`
+	RealizedPnL     float64   `json:"realized_pnl"`
+	RealizedPnLPct  float64   `json:"realized_pnl_pct"`
+	StopLossPrice   float64   `json:"stop_loss_price"`
+	TakeProfitPrice float64   `json:"take_profit_price"`
+	TrailingStopPct float64   `json:"trailing_stop_pct"`
+	Status          string    `json:"status"`         // "pending" | "filled" | "cancelled" | "expired" | "rejected"
+	TriggerSource   string    `json:"trigger_source"` // "llm" | "stop_loss" | "take_profit" | "trailing_stop" | "limit_match" | "admin"
+	Thesis          string    `json:"thesis,omitempty"`
+	Invalidation    string    `json:"invalidation,omitempty"`
+	Reason          string    `json:"reason,omitempty"`
+	PitchID         int64     `json:"pitch_id,omitempty"`
+	ExpiresAt       time.Time `json:"expires_at,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	FilledAt        time.Time `json:"filled_at,omitempty"`
+}
+
+// TradingNavPoint stores a daily mark-to-market equity snapshot plus reference market benchmarks.
+type TradingNavPoint struct {
+	DayKey        string    `json:"day_key"`
+	NavTokens     float64   `json:"nav_tokens"`
+	CashTokens    float64   `json:"cash_tokens"`
+	EquityTokens  float64   `json:"equity_tokens"`
+	ReturnPct     float64   `json:"return_pct"`
+	DrawdownPct   float64   `json:"drawdown_pct"`
+	BenchCN       float64   `json:"bench_cn"`  // CSI300 (sh000300) close
+	BenchUS       float64   `json:"bench_us"`  // S&P500 (us.INX) close
+	BenchBTC      float64   `json:"bench_btc"` // BTC/USDT price
+	HoldingsCount int       `json:"holdings_count"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// TradingJournalEntry logs autonomous decision audits, trade notes, and weekly reflections.
+type TradingJournalEntry struct {
+	ID           int64     `json:"id"`
+	Kind         string    `json:"kind"` // "decision" | "trade" | "stop_loss" | "take_profit" | "trailing_stop" | "weekly_review" | "emergency" | "circuit"
+	Symbol       string    `json:"symbol,omitempty"`
+	MarketView   string    `json:"market_view,omitempty"`
+	Diary        string    `json:"diary"`
+	DecisionJSON string    `json:"decision_json,omitempty"`
+	RiskNotes    string    `json:"risk_notes,omitempty"`
+	NavTokens    float64   `json:"nav_tokens"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// TradingPitch records a strictly channel-scoped member stock pitch for autonomous evaluation & boomerangs.
+type TradingPitch struct {
+	ID              int64     `json:"id"`
+	ChannelID       ChannelID `json:"channel_id"`
+	MemberID        string    `json:"member_id"`
+	MemberName      string    `json:"member_name"`
+	Symbol          string    `json:"symbol"`
+	Name            string    `json:"name"`
+	Market          string    `json:"market"`
+	Note            string    `json:"note,omitempty"`
+	PitchPrice      float64   `json:"pitch_price"`
+	Status          string    `json:"status"` // "pending" | "adopted" | "rejected" | "closed"
+	DecisionNote    string    `json:"decision_note,omitempty"`
+	OutcomeNotified bool      `json:"outcome_notified"`
+	CreatedAt       time.Time `json:"created_at"`
+	EvaluatedAt     time.Time `json:"evaluated_at,omitempty"`
+}
+
+// TradingWatchItem tracks one symbol in the bot's active observation pool.
+type TradingWatchItem struct {
+	Symbol    string    `json:"symbol"`
+	Name      string    `json:"name"`
+	Market    string    `json:"market"`
+	Note      string    `json:"note,omitempty"`
+	Source    string    `json:"source"` // "llm" | "chat" | "pitch" | "seed"
+	AddedAt   time.Time `json:"added_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }

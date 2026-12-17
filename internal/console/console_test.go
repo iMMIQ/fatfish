@@ -21,6 +21,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/policy"
 	"github.com/iMMIQ/fatfish/internal/room"
 	"github.com/iMMIQ/fatfish/internal/store"
+	"github.com/iMMIQ/fatfish/internal/trading"
 )
 
 func TestConsoleTokenAuthAndConfigRejection(t *testing.T) {
@@ -219,5 +220,54 @@ sticker:
 		if !strings.Contains(body, want) {
 			t.Fatalf("dashboard missing %q", want)
 		}
+	}
+}
+
+func TestConsoleTradingPageAndControls(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, 1024, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	fontPath := filepath.Join("..", "..", "assets", "fonts", "NotoSansSC-Regular.ttf")
+	trSvc := trading.NewService(st, nil, nil, config.TradingConfig{
+		Enabled: true, InitialTokens: 100_000_000, TokensPerCNY: 100, Style: "adaptive",
+		AllowedMarkets: []string{"cn", "hk", "us", "crypto", "commodity", "fund"},
+	}, time.UTC, "", fontPath, nil)
+	defer trSvc.Close()
+
+	const testTok = "unit-trading-secret"
+	srv, err := NewServer(Dependencies{Listen: "127.0.0.1:0", Token: testTok, Store: st, Trading: trSvc})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/trading", nil)
+	req.Header.Set("Authorization", "Bearer "+testTok)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "1.00亿 Token") || !strings.Contains(rec.Body.String(), "Autonomous Controls") {
+		t.Fatalf("unexpected /trading response: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	for _, ep := range []string{"/api/trading/card.png", "/api/trading/curve.png", "/api/trading/receipt.png"} {
+		pReq := httptest.NewRequest(http.MethodGet, ep, nil)
+		pReq.Header.Set("Authorization", "Bearer "+testTok)
+		pRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(pRec, pReq)
+		if pRec.Code != http.StatusOK || pRec.Header().Get("Content-Type") != "image/png" || pRec.Body.Len() < 1000 {
+			t.Fatalf("%s failed: code=%d ct=%q len=%d", ep, pRec.Code, pRec.Header().Get("Content-Type"), pRec.Body.Len())
+		}
+	}
+
+	pauseForm := url.Values{"paused": {"1"}}
+	pReq := httptest.NewRequest(http.MethodPost, "/api/trading/pause", strings.NewReader(pauseForm.Encode()))
+	pReq.Header.Set("Authorization", "Bearer "+testTok)
+	pReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	pRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusOK || !strings.Contains(pRec.Body.String(), "paused") {
+		t.Fatalf("pause endpoint failed: code=%d body=%s", pRec.Code, pRec.Body.String())
 	}
 }

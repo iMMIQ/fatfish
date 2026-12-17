@@ -30,6 +30,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/sticker"
 	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/tool"
+	"github.com/iMMIQ/fatfish/internal/trading"
 	"github.com/iMMIQ/fatfish/internal/travel"
 	"github.com/iMMIQ/fatfish/web"
 )
@@ -47,6 +48,7 @@ type (
 		Registry      *tool.Registry
 		Stickers      *sticker.Engine
 		Travel        *travel.Service
+		Trading       *trading.Service
 		Logs          *LogBroadcaster
 	}
 	loginFailEntry struct {
@@ -73,7 +75,18 @@ func pct(a, b int) float64 {
 	return float64(a) * 100.0 / float64(b)
 }
 func NewServer(deps Dependencies) (*Server, error) {
-	t, err := template.New("layout.html").Funcs(template.FuncMap{"pct": pct}).ParseFS(web.Assets, "templates/layout.html")
+	t, err := template.New("layout.html").Funcs(template.FuncMap{
+		"pct":           pct,
+		"fmtTokens":     trading.FormatTokens,
+		"fmtSignedTok":  trading.FormatSignedTokens,
+		"mktLabel":      trading.MarketLabelZH,
+		"trigSource":    trading.TriggerSourceZH,
+		"posValTokens":  trading.PositionValueTokens,
+		"posPnLPct": func(p model.TradingPosition, tpCNY float64) float64 {
+			_, pp := trading.PositionPnL(p, tpCNY)
+			return pp
+		},
+	}).ParseFS(web.Assets, "templates/layout.html")
 	if err != nil {
 		return nil, fmt.Errorf("console: parse templates: %w", err)
 	}
@@ -140,6 +153,17 @@ func (s *Server) serveTravelPNG(fn func(*travel.Service, context.Context) ([]byt
 		if s.deps.Travel == nil {
 			http.NotFound(w, r)
 		} else if raw, err := fn(s.deps.Travel, r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		} else {
+			writeAsset(w, "image/png", "no-store", raw)
+		}
+	}
+}
+func (s *Server) serveTradingPNG(fn func(*trading.Service, context.Context) ([]byte, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.deps.Trading == nil {
+			http.NotFound(w, r)
+		} else if raw, err := fn(s.deps.Trading, r.Context()); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		} else {
 			writeAsset(w, "image/png", "no-store", raw)
@@ -311,6 +335,63 @@ func (s *Server) routes() http.Handler {
 		} else {
 			return "Weather updated: " + info.Summary, nil
 		}
+	}))
+	p.HandleFunc("GET /trading", func(w http.ResponseWriter, r *http.Request) {
+		data := map[string]any{"TradingReady": d.Trading != nil, "CacheBust": time.Now().Unix()}
+		if d.Trading != nil {
+			if ov, err := d.Trading.Overview(r.Context()); err == nil {
+				data["Overview"] = ov
+			} else {
+				data["Error"] = err.Error()
+			}
+		}
+		s.render(w, "trading", data)
+	})
+	p.HandleFunc("GET /api/trading/card.png", s.serveTradingPNG((*trading.Service).RenderPortfolioCardPNG))
+	p.HandleFunc("GET /api/trading/curve.png", s.serveTradingPNG((*trading.Service).RenderEquityCurvePNG))
+	p.HandleFunc("GET /api/trading/receipt.png", func(w http.ResponseWriter, r *http.Request) {
+		if d.Trading == nil {
+			http.NotFound(w, r)
+			return
+		}
+		id, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("id")), 10, 64)
+		if raw, err := d.Trading.RenderTradeReceiptPNG(r.Context(), id); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		} else {
+			writeAsset(w, "image/png", "no-store", raw)
+		}
+	})
+	p.HandleFunc("POST /api/trading/refresh", badgeAction(d.Trading != nil, "trading", http.StatusBadGateway, "", func(r *http.Request) (string, error) {
+		val, err := d.Trading.RefreshValuationNow(r.Context())
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("NAV refreshed: %s (%+.2f%%) — reload page to view", trading.FormatTokens(val.NavTokens), val.ReturnPct), nil
+	}))
+	p.HandleFunc("POST /api/trading/decide", badgeAction(d.Trading != nil, "trading", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+		dryRun := r.FormValue("dry_run") == "1"
+		res, err := d.Trading.TriggerDecisionNow(r.Context(), dryRun)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Done (dry=%v, exec=%d, blocked=%d): %s", res.DryRun, len(res.Executed), len(res.RiskBlocked), res.Diary), nil
+	}))
+	p.HandleFunc("POST /api/trading/pause", badgeAction(d.Trading != nil, "trading", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+		paused := r.FormValue("paused") == "1"
+		if err := d.Trading.SetPaused(r.Context(), paused); err != nil {
+			return "", err
+		}
+		if paused {
+			return "Autonomous trading paused", nil
+		}
+		return "Autonomous trading resumed (circuit cleared)", nil
+	}))
+	p.HandleFunc("POST /api/trading/reset", badgeAction(d.Trading != nil, "trading", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+		acct, err := d.Trading.ResetAccount(r.Context())
+		if err != nil {
+			return "", err
+		}
+		return "Account reset to " + trading.FormatTokens(acct.InitialTokens) + " — reload page to view", nil
 	}))
 	p.HandleFunc("GET /logs", func(w http.ResponseWriter, _ *http.Request) {
 		var recent []string
