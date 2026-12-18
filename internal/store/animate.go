@@ -432,18 +432,18 @@ func decodeAnimatedPNG(raw []byte, maxFrames, maxDim int) (*animDecoded, error) 
 		return nil, errors.New("store: invalid png")
 	}
 	type apngFrame struct {
-		w, h, x, y        int
-		durMs             int
-		disposeOp, blend  byte
-		idatChunks        [][]byte
+		w, h, x, y       int
+		durMs            int
+		disposeOp, blend byte
+		idatChunks       [][]byte
 	}
 	var (
-		ihdrData          []byte
-		canvasW, canvasH  int
-		ancillary         [][]byte
-		frames            []apngFrame
-		cur               *apngFrame
-		seenACTL          bool
+		ihdrData         []byte
+		canvasW, canvasH int
+		ancillary        [][]byte
+		frames           []apngFrame
+		cur              *apngFrame
+		seenACTL         bool
 	)
 	for off := 8; off+12 <= len(raw); {
 		clen := int(binary.BigEndian.Uint32(raw[off : off+4]))
@@ -486,10 +486,10 @@ func decodeAnimatedPNG(raw []byte, maxFrames, maxDim int) (*animDecoded, error) 
 				durMs = 100
 			}
 			frames = append(frames, apngFrame{
-				w: int(binary.BigEndian.Uint32(cdata[4:8])),
-				h: int(binary.BigEndian.Uint32(cdata[8:12])),
-				x: int(binary.BigEndian.Uint32(cdata[12:16])),
-				y: int(binary.BigEndian.Uint32(cdata[16:20])),
+				w:     int(binary.BigEndian.Uint32(cdata[4:8])),
+				h:     int(binary.BigEndian.Uint32(cdata[8:12])),
+				x:     int(binary.BigEndian.Uint32(cdata[12:16])),
+				y:     int(binary.BigEndian.Uint32(cdata[16:20])),
 				durMs: durMs, disposeOp: cdata[24], blend: cdata[25],
 			})
 			cur = &frames[len(frames)-1]

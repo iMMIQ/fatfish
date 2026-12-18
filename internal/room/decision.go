@@ -359,13 +359,16 @@ func (r *Room) routeTurnWithDecision(ctx context.Context, trig triggerState, bat
 
 	imgBytes, imgMime := r.loadMessageDecisionImage(trig.msg)
 	timeout := time.Duration(cmp.Or(max(cfg.Policy.Decision.RoutingTimeoutMs, 0), 2500)) * time.Millisecond
+	totalBudget := max(timeout+1500*time.Millisecond, 3500*time.Millisecond)
+	routeCtx, routeCancel := context.WithTimeout(ctx, totalBudget)
+	defer routeCancel()
 	inputText, inputParts := buildDecisionInput(strings.Join(lines, "\n"), imgBytes, imgMime)
 
-	resp, err := r.mgr.Hub.Decide(ctx, infer.DecisionRequest{
+	resp, err := r.mgr.Hub.Decide(routeCtx, infer.DecisionRequest{
 		InputText:       inputText,
 		InputParts:      inputParts,
 		Timeout:         timeout,
-		FallbackTimeout: 5 * time.Second,
+		FallbackTimeout: 2500 * time.Millisecond,
 		Questions: map[string]infer.DecisionQuestion{
 			"advisory_domain": infer.ChoiceQ("判断最新触发消息（结合上下文和附带图片，如有）是否需要进入结构化攻略/专业建议模式，以及所属领域：", map[string]string{
 				"none":    "纯闲聊、玩梗、吐槽、打招呼、情绪发泄、简单接话或看图乐一乐，不需要写攻略或深度专业分析。",
@@ -423,12 +426,17 @@ func (r *Room) routeTurnWithDecision(ctx context.Context, trig triggerState, bat
 	}
 }
 
-var trivialRoutingSignals = []string{
-	"?", "？", "http://", "https://",
-	"咋办", "怎么", "推荐", "求助", "请问", "查", "多少", "哪个", "哪家",
-	"攻略", "行情", "股价", "天气", "报错", "对比", "预算", "行程", "值得", "靠谱",
-	"吗", "呢", "啥", "什么", "为什么", "是不是", "有没有", "帮我", "分析", "解释",
-}
+var (
+	strongRoutingSignals = []string{
+		"http://", "https://",
+		"咋办", "怎么", "推荐", "求助", "请问", "查", "多少", "哪个", "哪家",
+		"攻略", "行情", "股价", "天气", "报错", "对比", "预算", "行程", "值得", "靠谱",
+		"为什么", "是不是", "有没有", "帮我", "分析", "解释",
+	}
+	softRoutingSignals = []string{
+		"?", "？", "吗", "呢", "啥", "什么",
+	}
+)
 
 // shouldSkipDecisionRouting avoids spending ~450ms on remote decision routing for
 // obviously trivial, short, text-only banter or pokes outside an active advisory thread.
@@ -443,7 +451,13 @@ func shouldSkipDecisionRouting(trig triggerState, regexDomain AdvisoryDomain) bo
 		return false
 	}
 	txt := strings.TrimSpace(trig.msg.TextOnly())
-	if utf8.RuneCountInString(txt) > 16 || hasMemoryRecallCue(txt) || util.ContainsAny(strings.ToLower(txt), trivialRoutingSignals...) {
+	runes := utf8.RuneCountInString(txt)
+	low := strings.ToLower(txt)
+	if runes > 16 || hasMemoryRecallCue(txt) || util.ContainsAny(low, strongRoutingSignals...) {
+		return false
+	}
+	// Short <=8-rune casual utterances ("在吗", "干嘛呢", "啥玩意?") don't need ~450ms semantic routing.
+	if runes > 8 && util.ContainsAny(low, softRoutingSignals...) {
 		return false
 	}
 	return true
@@ -479,7 +493,9 @@ func resolveTurnRoute(regexDomain AdvisoryDomain, regexRecall bool, route turnDe
 		}
 	} else {
 		reasoningEffort = strings.TrimSpace(casualEffort)
-		if route.ok && (strings.EqualFold(reasoningEffort, "none") || strings.EqualFold(reasoningEffort, "minimal")) && route.tier == "low" && route.tierProb >= 0.55 && route.seriousness >= 0.90 {
+		// Only promote "none" (legacy models) to "low" for casual factual questions; keep "minimal"
+		// pinned across casual turns so Gemini 4 / Helium implicit KV prefix cache stays warm.
+		if route.ok && strings.EqualFold(reasoningEffort, "none") && route.tier == "low" && route.tierProb >= 0.55 && route.seriousness >= 0.90 {
 			reasoningEffort = "low"
 		}
 	}

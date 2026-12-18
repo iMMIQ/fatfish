@@ -136,8 +136,20 @@ func TestConsoleTrustedProxyHeaderAuth(t *testing.T) {
 		t.Fatalf("expected 401 without user header, got %d", recNoUser.Code)
 	}
 
-	// Valid user + admin role (case-insensitive) -> 200 dashboard without token.
+	// Valid user + admin role from a PUBLIC IP -> denied (prevents header spoofing outside trusted local/private proxy).
+	reqPub := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqPub.RemoteAddr = "8.8.8.8:12345"
+	reqPub.Header.Set("X-Auth-User", "alice")
+	reqPub.Header.Set("X-Auth-Role", "ADMIN")
+	recPub := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPub, reqPub)
+	if recPub.Code != http.StatusSeeOther {
+		t.Fatalf("expected public-IP spoofed proxy headers denied, got %d", recPub.Code)
+	}
+
+	// Valid user + admin role (case-insensitive) from trusted private/loopback proxy -> 200 dashboard without token.
 	reqAdmin := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqAdmin.RemoteAddr = "127.0.0.1:45678"
 	reqAdmin.Header.Set("X-Auth-User", "alice")
 	reqAdmin.Header.Set("X-Auth-Role", "admin")
 	recAdmin := httptest.NewRecorder()
@@ -146,8 +158,22 @@ func TestConsoleTrustedProxyHeaderAuth(t *testing.T) {
 		t.Fatalf("expected 200 dashboard for trusted admin proxy headers, got %d", recAdmin.Code)
 	}
 
+	// Cross-site POST with trusted proxy headers must be blocked by Go stdlib CSRF protection (403).
+	reqCSRF := httptest.NewRequest(http.MethodPost, "/api/config/save", strings.NewReader("yaml=bad"))
+	reqCSRF.RemoteAddr = "127.0.0.1:45678"
+	reqCSRF.Header.Set("X-Auth-User", "alice")
+	reqCSRF.Header.Set("X-Auth-Role", "ADMIN")
+	reqCSRF.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqCSRF.Header.Set("Origin", "https://evil.example")
+	recCSRF := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recCSRF, reqCSRF)
+	if recCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 CSRF rejection for cross-site POST, got %d", recCSRF.Code)
+	}
+
 	// Visiting /login while trusted proxy headers are present redirects straight to /.
 	reqLogin := httptest.NewRequest(http.MethodGet, "/login", nil)
+	reqLogin.RemoteAddr = "172.18.0.1:45678"
 	reqLogin.Header.Set("X-Auth-User", "alice")
 	reqLogin.Header.Set("X-Auth-Role", "ADMIN")
 	recLogin := httptest.NewRecorder()

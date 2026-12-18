@@ -10,9 +10,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 )
 
 const (
@@ -93,14 +96,35 @@ func runCmd(ctx context.Context, label, fontPath, stdin, bin string, args ...str
 	case <-runCtx.Done():
 		return nil, fmt.Errorf("svgrender(%s): %w", label, runCtx.Err())
 	}
-	var errBuf bytes.Buffer
+	var outBuf, errBuf limitedBuffer
+	outBuf.limit, errBuf.limit = 16<<20, 64<<10
 	cmd := exec.CommandContext(runCtx, bin, args...)
-	cmd.Env, cmd.Stdin, cmd.Stderr = env, strings.NewReader(stdin), &errBuf
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("svgrender(%s): %w: %s", label, err, strings.TrimSpace(errBuf.String()))
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = env, strings.NewReader(stdin), &outBuf, &errBuf
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("svgrender(%s): %w: %s", label, err, strings.TrimSpace(errBuf.b.String()))
 	}
-	return out, nil
+	if outBuf.overflow {
+		return nil, fmt.Errorf("svgrender(%s): output exceeds 16 MiB cap", label)
+	}
+	return outBuf.b.Bytes(), nil
+}
+
+type limitedBuffer struct {
+	b        bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.b.Len()+len(p) > l.limit {
+		l.overflow = true
+		if rem := l.limit - l.b.Len(); rem > 0 {
+			_, _ = l.b.Write(p[:rem])
+		}
+		return len(p), nil
+	}
+	return l.b.Write(p)
 }
 
 func runDOT(ctx context.Context, dotSrc, fontPath string) ([]byte, error) {
@@ -218,9 +242,10 @@ func (s *Builder) String() string {
 	return out.String()
 }
 func (s *Builder) PNG(ctx context.Context, fp string) ([]byte, error) {
-	// Avoid duplicating a multi-MiB builder buffer when closing the SVG tag.
-	s.b.WriteString("</svg>")
 	svg := s.b.String()
+	if !strings.HasSuffix(svg, "</svg>") {
+		svg += "</svg>"
+	}
 	return RenderSVG(ctx, svg, fp)
 }
 
@@ -251,9 +276,20 @@ func (s *Builder) Circle(cx, cy, r float64, fill, stroke string, sw float64) {
 func (s *Builder) Path(d, fill, stroke string, sw float64) {
 	s.el(fill, stroke, sw, ` stroke-linecap="round" stroke-linejoin="round"`, `path d="%s"`, d)
 }
+func sanitizeXMLText(s string) string {
+	// Strip XML 1.0 illegal control characters (0x00-0x08, 0x0B, 0x0C, 0x0E-0x1F) so scraped text never crashes rsvg-convert.
+	clean := strings.Map(func(r rune) rune {
+		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+			return -1
+		}
+		return r
+	}, s)
+	return html.EscapeString(clean)
+}
+
 func (s *Builder) Text(x, y float64, size int, fill, anchor, weight, text string) {
 	fmt.Fprintf(&s.b, `<text x="%.1f" y="%.1f" font-family="Noto Sans SC" font-size="%d" fill="%s"%s%s>%s</text>`,
-		x, y, size, fill, optAttr("text-anchor", anchor), optAttr("font-weight", weight), html.EscapeString(text))
+		x, y, size, fill, optAttr("text-anchor", anchor), optAttr("font-weight", weight), sanitizeXMLText(text))
 }
 func (s *Builder) TextLines(x, y float64, size, lh int, fill, weight string, lines []string) {
 	for i, ln := range lines {
@@ -342,4 +378,52 @@ func WrapText(s string, maxPx float64, fontSize, maxLines int) (out []string, _ 
 		}
 	}
 	return out, false
+}
+
+type renderCacheEntry struct {
+	data      []byte
+	expiresAt time.Time
+}
+
+// RenderCache is a goroutine-free bounded TTL LRU cache for rendered PNG bytes shared by travel/trading/gazette.
+type RenderCache struct {
+	mu  sync.Mutex
+	ttl time.Duration
+	lru *simplelru.LRU[string, renderCacheEntry]
+}
+
+// NewRenderCache creates a RenderCache holding up to maxEntries PNGs for ttl.
+func NewRenderCache(maxEntries int, ttl time.Duration) *RenderCache {
+	l, _ := simplelru.NewLRU[string, renderCacheEntry](max(maxEntries, 1), nil)
+	return &RenderCache{ttl: ttl, lru: l}
+}
+
+func (c *RenderCache) Get(key string) ([]byte, bool) {
+	if c == nil || c.lru == nil || key == "" {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.lru.Get(key)
+	if !ok {
+		return nil, false
+	}
+	if !ent.expiresAt.IsZero() && time.Now().After(ent.expiresAt) {
+		c.lru.Remove(key)
+		return nil, false
+	}
+	return slices.Clone(ent.data), true
+}
+
+func (c *RenderCache) Put(key string, data []byte) {
+	if c == nil || c.lru == nil || key == "" || len(data) == 0 {
+		return
+	}
+	var exp time.Time
+	if c.ttl > 0 {
+		exp = time.Now().Add(c.ttl)
+	}
+	c.mu.Lock()
+	c.lru.Add(key, renderCacheEntry{data: slices.Clone(data), expiresAt: exp})
+	c.mu.Unlock()
 }

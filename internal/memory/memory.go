@@ -304,7 +304,13 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 	util.RunParallel(
 		func() { rawLore, _ = s.store.ListLore(ctx, ch, 50) },
 		func() { notes, _ = s.store.ListNotes(ctx, ch, true) },
-		func() { names, _ = s.store.GetMemberNames(ctx, ch) },
+		func() {
+			if len(activeFiltered) > 0 {
+				names, _ = s.store.GetMemberNamesByIDs(ctx, ch, activeFiltered)
+			} else {
+				names, _ = s.store.GetMemberNames(ctx, ch)
+			}
+		},
 		func() {
 			if len(activeFiltered) > 0 {
 				profiles, _ = s.store.GetProfilesByIDs(ctx, ch, activeFiltered)
@@ -363,7 +369,7 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 		func() { botCounts, _ = s.store.MemberBotInteractionCounts(ctx, ch, profIDs, since30d) },
 	)
 	cards := fmtLines(profiles, func(p model.MemberProfile) string {
-		return FormatMemberCardWithFamiliarity(p, names[p.MemberID], familiarityLabelWithBot(actCounts[p.MemberID], botCounts[p.MemberID]))
+		return FormatMemberCardWithOptions(p, names[p.MemberID], familiarityLabelWithBot(actCounts[p.MemberID], botCounts[p.MemberID]), now.Location())
 	})
 	// Deduplicate RecentHighlights against the immediately preceding closed segment summary
 	// so [Previous Segment Summary] and [Recent Channel Highlights] do not repeat the same conversation.
@@ -406,6 +412,12 @@ func FormatMemberCard(p model.MemberProfile, displayName string) string {
 // FormatMemberCardWithFamiliarity formats slot-diverse corroborated facts, synthesized bio summary,
 // active boundaries, recent events, stable style/relation notes, recurring jokes, familiarity, and behavior tags.
 func FormatMemberCardWithFamiliarity(p model.MemberProfile, displayName, familiarity string) string {
+	return FormatMemberCardWithOptions(p, displayName, familiarity, time.Local)
+}
+
+// FormatMemberCardWithOptions formats a member card using loc for recent event date badges.
+func FormatMemberCardWithOptions(p model.MemberProfile, displayName, familiarity string, loc *time.Location) string {
+	loc = cmp.Or(loc, time.Local)
 	nowMs := time.Now().UnixMilli()
 	valid := slices.DeleteFunc(slices.Clone(p.Facts), func(f model.ProfileFact) bool {
 		return f.Tentative || f.Confidence < 0.5 || !isValidProfileFact(f.Text) || isStaleTemporalFact(f.Text, f.UpdatedAt, nowMs)
@@ -434,8 +446,14 @@ func FormatMemberCardWithFamiliarity(p model.MemberProfile, displayName, familia
 			return false
 		}
 		txt := strings.TrimSpace(f.Text)
-		if sum != "" && strings.Contains(strings.ToLower(sum), strings.ToLower(txt)) {
+		lowTxt := strings.ToLower(txt)
+		if sum != "" && (strings.Contains(strings.ToLower(sum), lowTxt) || factBigramDice(sum, txt) >= 0.55) {
 			return false
+		}
+		for _, prev := range facts {
+			if strings.EqualFold(prev, txt) || factBigramDice(prev, txt) >= 0.55 {
+				return false
+			}
 		}
 		slotCounts[slot]++
 		facts = append(facts, txt)
@@ -463,7 +481,7 @@ func FormatMemberCardWithFamiliarity(p model.MemberProfile, displayName, familia
 		if t := strings.TrimSpace(ev.Text); t != "" && !isLowQualityProfileNoise(t) && !isSensitiveOrMedicalNoise(t) && (ev.ExpiresAt <= 0 || ev.ExpiresAt > nowMs) {
 			prefix := ""
 			if ev.CreatedAt > 0 {
-				prefix = "[" + time.UnixMilli(ev.CreatedAt).Format("01-02") + "] "
+				prefix = "[" + time.UnixMilli(ev.CreatedAt).In(loc).Format("01-02") + "] "
 			}
 			recentEvs = append(recentEvs, prefix+t)
 		}
@@ -978,9 +996,9 @@ func (s *Service) recallHybridMemory(ctx context.Context, opts RecallOptions) (R
 		},
 		func() {
 			if len(senderIDs) > 0 {
-				names, _ := s.store.GetMemberNames(ctx, opts.ChannelID)
+				names, _ := s.store.GetMemberNamesByIDs(ctx, opts.ChannelID, senderIDs)
 				profs, _ := s.store.GetProfilesByIDs(ctx, opts.ChannelID, senderIDs)
-				profileLines = fmtLines(profs, func(p model.MemberProfile) string { return FormatMemberCard(p, names[p.MemberID]) })
+				profileLines = fmtLines(profs, func(p model.MemberProfile) string { return FormatMemberCardWithOptions(p, names[p.MemberID], "", loc) })
 				for _, id := range senderIDs[:min(len(senderIDs), 3)] {
 					if eps, err := s.store.ListEpisodesForMember(ctx, opts.ChannelID, id, 8); err == nil {
 						memberEps = append(memberEps, eps...)
@@ -1308,6 +1326,7 @@ type DistillOptions struct {
 	ChannelID                           model.ChannelID
 	MaxEpisodes, Concurrency, SinceDays int
 	Role                                string
+	SealAge                             time.Duration // When >0, defer trailing window whose last message is newer than SealAge.
 }
 
 func isDistillAbort(err error) bool {
@@ -1335,6 +1354,7 @@ func (s *Service) TryDistillIncrementalWithRole(ctx context.Context, ch model.Ch
 		Concurrency: 1,
 		Role:        cmp.Or(role, "distill"),
 		SinceDays:   30,
+		SealAge:     30 * time.Minute,
 	})
 }
 
@@ -1378,6 +1398,12 @@ func (s *Service) distillChannelLocked(ctx context.Context, ch model.ChannelID, 
 		}
 		windows = PartitionWindowsUncovered(msgs, covered, 30*time.Minute, 100, 8)
 	}
+	if opts.SealAge > 0 && len(windows) > 0 {
+		lastWin := windows[len(windows)-1]
+		if last := lastWin[len(lastWin)-1]; !last.CreatedAt.IsZero() && time.Since(last.CreatedAt) < opts.SealAge {
+			windows = windows[:len(windows)-1]
+		}
+	}
 	if len(windows) == 0 {
 		// Advance checkpoint past sealed non-distillable (e.g. image-only or already-covered) messages
 		// older than 2*maxGap so quiet/media-only channels do not re-scan the same backlog forever.
@@ -1399,11 +1425,15 @@ func (s *Service) distillChannelLocked(ctx context.Context, ch model.ChannelID, 
 	created, doneWins, contiguousIdx, contiguousSeq, winDone := 0, 0, 0, afterSeq, make([]bool, len(windows))
 	saveCP := func() {
 		if contiguousSeq > afterSeq {
-			_ = s.store.SetDistillCheckpoint(ctx, ch, contiguousSeq)
+			cpCtx, cpCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			_ = s.store.SetDistillCheckpoint(cpCtx, ch, contiguousSeq)
+			cpCancel()
 		}
 	}
 	for idx, win := range windows {
 		winNo := idx + 1
+		startS, endS := win[0].Seq, win[len(win)-1].Seq
+		failKey := fmt.Sprintf("distill_fail:%s:%d-%d", ch, startS, endS)
 		g.Go(func() error {
 			nCreated, err := s.distillWindowAdaptive(gctx, ch, win, role, 0)
 			if err != nil {
@@ -1412,7 +1442,24 @@ func (s *Service) distillChannelLocked(ctx context.Context, ch model.ChannelID, 
 					return err
 				}
 				if gctx.Err() == nil {
-					s.log.Warn("distill window failed", "channel", ch, "window", winNo, "err", err)
+					fails := 1
+					if prev, _ := s.store.GetMeta(gctx, failKey); prev != "" {
+						if v, perr := strconv.Atoi(prev); perr == nil {
+							fails = v + 1
+						}
+					}
+					_ = s.store.SetMeta(gctx, failKey, strconv.Itoa(fails))
+					if fails >= 3 {
+						s.log.Warn("distill poison window skipped after 3 failures to unblock checkpoint", "channel", ch, "window", winNo, "start_seq", startS, "end_seq", endS, "err", err)
+						mu.Lock()
+						doneWins, winDone[idx] = doneWins+1, true
+						for ; contiguousIdx < len(windows) && winDone[contiguousIdx]; contiguousIdx++ {
+							contiguousSeq = max(contiguousSeq, windows[contiguousIdx][len(windows[contiguousIdx])-1].Seq)
+						}
+						mu.Unlock()
+					} else {
+						s.log.Warn("distill window failed", "channel", ch, "window", winNo, "fails", fails, "err", err)
+					}
 				}
 				return nil
 			}
@@ -1534,7 +1581,7 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 			uniqueNameToID[low] = id
 		}
 	}
-	transcript := util.ClipRunes(formatMessagesForDistill(distillMsgs, botIDs), maxDistillTranscriptRunes+2000)
+	transcript := util.ClipRunes(formatMessagesForDistillLoc(distillMsgs, botIDs, s.location()), maxDistillTranscriptRunes+2000)
 	ext, err := infer.ChatJSON[EpisodeExtraction](ctx, s.hub, role, infer.ChatRequest{
 		Messages:           []infer.ChatMessage{{Role: "system", Content: distillSysPrompt}, {Role: "user", Content: transcript}},
 		MaxTokens:          2048,
@@ -1553,13 +1600,67 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 		ChannelID: ch, StartSeq: startSeq, EndSeq: endSeq, StartTS: win[0].CreatedAt, EndTS: win[len(win)-1].CreatedAt,
 		Topic: cmp.Or(ext.Topic, "Conversation"), Summary: ext.Summary, Participants: ext.Participants, Notable: ext.NotableQuotes, CreatedAt: time.Now(),
 	}
+	speechOf := func(id string) string {
+		if sb := memberSpeechBuf[id]; sb != nil {
+			return sb.String()
+		}
+		return ""
+	}
+	resolveM := func(rawID, txt string) (string, bool) {
+		if strings.TrimSpace(txt) == "" {
+			return "", false
+		}
+		id := normalizeDistillMemberID(rawID, validHumanSenders, uniqueNameToID)
+		if id == "" || botIDs[id] {
+			return "", false
+		}
+		return id, true
+	}
+	// Run zero-LLM deterministic candidate filters BEFORE calling gateDistillExtraction so
+	// invalid/nickname-echo/vague items never waste a local decision call.
+	if len(ext.CandidateFacts) > 0 {
+		kept := ext.CandidateFacts[:0]
+		for _, cf := range ext.CandidateFacts {
+			id, ok := resolveM(cf.MemberID, cf.Fact)
+			if !ok || isNicknameEchoWithoutSpeech(cf.Fact, validHumanSenders[id], speechOf(id)) || isSensitiveOrMedicalNoise(cf.Fact) {
+				continue
+			}
+			if !isValidProfileFact(cf.Fact) && !(isEphemeralFact(cf.Fact) && util.ContainsAny(cf.Fact, "计划", "打算", "准备", "正在面试", "正在选购", "找实习", "考公", "考研")) {
+				continue
+			}
+			kept = append(kept, cf)
+		}
+		ext.CandidateFacts = kept
+	}
+	if len(ext.CandidateJokes) > 0 {
+		kept := ext.CandidateJokes[:0]
+		for _, cj := range ext.CandidateJokes {
+			if _, ok := resolveM(cj.MemberID, cj.Joke); ok && !isBadJokeOrStyle(cj.Joke) && !isSensitiveOrMedicalNoise(cj.Joke) {
+				kept = append(kept, cj)
+			}
+		}
+		ext.CandidateJokes = kept
+	}
+	if len(ext.CandidateLore) > 0 {
+		kept := ext.CandidateLore[:0]
+		for _, cl := range ext.CandidateLore {
+			term, meaning := strings.TrimSpace(cl.Term), strings.TrimSpace(cl.Meaning)
+			lowTerm := strings.ToLower(term)
+			if isValidLoreTerm(term) && meaning != "" && !isVagueLoreMeaning(meaning) && !botNames[lowTerm] && !botIDs[term] {
+				kept = append(kept, cl)
+			}
+		}
+		ext.CandidateLore = kept
+	}
 	participantSearch := buildEpisodeParticipantNames(ep, validHumanSenders)
 	embedInput := buildEpisodeEmbedText(ep, validHumanSenders)
 	var embedBlob []byte
 	var rawVec []float32
 	util.RunParallel(
 		func() {
-			s.gateDistillExtraction(ctx, ch, transcript, &ext, validHumanSenders, uniqueNameToID, botIDs)
+			if len(ext.CandidateFacts) > 0 || len(ext.CandidateJokes) > 0 || len(ext.CandidateLore) > 0 {
+				s.gateDistillExtraction(ctx, ch, transcript, &ext, validHumanSenders, uniqueNameToID, botIDs)
+			}
 		},
 		func() {
 			if s.hub != nil {
@@ -1581,21 +1682,23 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 		s.upsertEpisodeVecLocked(ep, rawVec)
 		s.mu.Unlock()
 	}
-	speechOf := func(id string) string {
-		if sb := memberSpeechBuf[id]; sb != nil {
-			return sb.String()
-		}
-		return ""
+	// Batch all profile mutations per member_id so each touched member incurs at most 1 read + 1 write tx.
+	type memberBatch struct {
+		ops []func(*model.MemberProfile, int64)
 	}
-	resolveM := func(rawID, txt string) (string, bool) {
-		if strings.TrimSpace(txt) == "" {
-			return "", false
+	batches := make(map[string]*memberBatch)
+	var memberOrder []string
+	queueOp := func(id string, op func(*model.MemberProfile, int64)) {
+		if !isPlausibleMemberID(id) || botIDs[id] {
+			return
 		}
-		id := normalizeDistillMemberID(rawID, validHumanSenders, uniqueNameToID)
-		if id == "" || botIDs[id] {
-			return "", false
+		b, ok := batches[id]
+		if !ok {
+			b = &memberBatch{}
+			batches[id] = b
+			memberOrder = append(memberOrder, id)
 		}
-		return id, true
+		b.ops = append(b.ops, op)
 	}
 	for _, cf := range ext.CandidateFacts {
 		if id, ok := resolveM(cf.MemberID, cf.Fact); ok {
@@ -1604,15 +1707,20 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 			}
 			// Route short-term plans/statuses that slipped into candidate_facts cleanly to RecentEvents.
 			if isEphemeralFact(cf.Fact) && !isSensitiveOrMedicalNoise(cf.Fact) && util.ContainsAny(cf.Fact, "计划", "打算", "准备", "正在面试", "正在选购", "找实习", "考公", "考研") {
-				_ = s.AddProfileEvent(ctx, ch, id, cf.Fact, ep.ID, 12)
+				factTxt := cf.Fact
+				queueOp(id, func(p *model.MemberProfile, nowMs int64) { applyProfileEvent(p, factTxt, ep.ID, 12, nowMs) })
 				continue
 			}
-			_ = s.MergeCandidateFactWithSlot(ctx, ch, id, cf.Slot, cf.Fact, ep.ID, cf.Serious)
+			slot, factTxt, serious := cf.Slot, cf.Fact, cf.Serious
+			queueOp(id, func(p *model.MemberProfile, nowMs int64) {
+				applyCandidateFactToProfile(p, slot, factTxt, ep.ID, serious, nowMs)
+			})
 		}
 	}
 	for _, cj := range ext.CandidateJokes {
 		if id, ok := resolveM(cj.MemberID, cj.Joke); ok {
-			_ = s.AddProfileJoke(ctx, ch, id, cj.Joke, ep.ID)
+			jokeTxt := cj.Joke
+			queueOp(id, func(p *model.MemberProfile, nowMs int64) { applyProfileJoke(p, jokeTxt, ep.ID, nowMs) })
 		}
 	}
 	for _, re := range ext.RecentEvents {
@@ -1620,18 +1728,30 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 			if isNicknameEchoWithoutSpeech(re.Event, validHumanSenders[id], speechOf(id)) {
 				continue
 			}
-			_ = s.AddProfileEvent(ctx, ch, id, re.Event, ep.ID, re.Days)
+			evTxt, evDays := re.Event, re.Days
+			queueOp(id, func(p *model.MemberProfile, nowMs int64) { applyProfileEvent(p, evTxt, ep.ID, evDays, nowMs) })
 		}
 	}
 	for _, ms := range ext.MemberStyles {
 		if id, ok := resolveM(ms.MemberID, ms.Style); ok {
-			_ = s.UpdateProfileStyle(ctx, ch, id, ms.Style)
+			styleTxt := ms.Style
+			queueOp(id, func(p *model.MemberProfile, _ int64) { applyProfileStyle(p, styleTxt) })
 		}
 	}
 	for _, mr := range ext.MemberRelations {
 		if id, ok := resolveM(mr.MemberID, mr.Relation); ok {
-			_ = s.UpdateProfileRelation(ctx, ch, id, mr.Relation)
+			relTxt := mr.Relation
+			queueOp(id, func(p *model.MemberProfile, _ int64) { applyProfileRelation(p, relTxt) })
 		}
+	}
+	for _, id := range memberOrder {
+		ops := batches[id].ops
+		_ = s.mutateProfile(ctx, ch, id, func(p *model.MemberProfile) {
+			nowMs := time.Now().UnixMilli()
+			for _, op := range ops {
+				op(p, nowMs)
+			}
+		})
 	}
 	for _, cl := range ext.CandidateLore {
 		term, meaning := strings.TrimSpace(cl.Term), strings.TrimSpace(cl.Meaning)
@@ -1648,11 +1768,10 @@ func (s *Service) MergeCandidateFact(ctx context.Context, ch model.ChannelID, me
 	return s.MergeCandidateFactWithSlot(ctx, ch, memberID, "", factText, episodeID, serious)
 }
 
-// MergeCandidateFactWithSlot enforces typed-slot, entity-conflict-safe corroboration without fragile embedding over-merging.
-func (s *Service) MergeCandidateFactWithSlot(ctx context.Context, ch model.ChannelID, memberID, slot, factText string, episodeID int64, serious bool) error {
+func applyCandidateFactToProfile(p *model.MemberProfile, slot, factText string, episodeID int64, serious bool, now int64) bool {
 	trimmed := strings.TrimSpace(factText)
-	if !isValidProfileFact(trimmed) || !isPlausibleMemberID(memberID) || s.ignoredBotsSet()[memberID] {
-		return nil
+	if !isValidProfileFact(trimmed) {
+		return false
 	}
 	resolvedSlot := InferFactSlot(slot, trimmed)
 	cityCore := ""
@@ -1661,17 +1780,9 @@ func (s *Service) MergeCandidateFactWithSlot(ctx context.Context, ch model.Chann
 			trimmed = "常驻" + cityCore
 		}
 	}
-	lk := s.profileLock(ch, memberID)
-	lk.Lock()
-	defer lk.Unlock()
-	p, err := s.store.GetProfile(ctx, ch, memberID)
-	if err != nil {
-		return err
-	}
 	matchIdx := slices.IndexFunc(p.Facts, func(f model.ProfileFact) bool {
 		return factsMatchSafely(f, resolvedSlot, trimmed)
 	})
-	now := time.Now().UnixMilli()
 	if matchIdx >= 0 {
 		f := &p.Facts[matchIdx]
 		if f.Slot == "" {
@@ -1724,7 +1835,18 @@ func (s *Service) MergeCandidateFactWithSlot(ctx context.Context, ch model.Chann
 	}
 	p.PendingObs++
 	p.Facts = CompactProfileFacts(p.Facts, now)
-	return s.store.SaveProfile(ctx, p)
+	return true
+}
+
+// MergeCandidateFactWithSlot enforces typed-slot, entity-conflict-safe corroboration without fragile embedding over-merging.
+func (s *Service) MergeCandidateFactWithSlot(ctx context.Context, ch model.ChannelID, memberID, slot, factText string, episodeID int64, serious bool) error {
+	trimmed := strings.TrimSpace(factText)
+	if !isValidProfileFact(trimmed) || !isPlausibleMemberID(memberID) || s.ignoredBotsSet()[memberID] {
+		return nil
+	}
+	return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
+		applyCandidateFactToProfile(p, slot, trimmed, episodeID, serious, time.Now().UnixMilli())
+	})
 }
 
 const maxConfirmedProfileFacts, maxTentativeProfileFacts, tentativeExpireDays, factDecayHalfLifeDays = 20, 20, 60.0, 90.0
@@ -1771,7 +1893,14 @@ func (s *Service) DistillIncremental(ctx context.Context, ch model.ChannelID) (i
 	return s.DistillIncrementalWithRole(ctx, ch, "distill", 5)
 }
 func (s *Service) DistillIncrementalWithRole(ctx context.Context, ch model.ChannelID, role string, maxEpisodes int) (int, error) {
-	return s.DistillChannel(ctx, DistillOptions{ChannelID: ch, MaxEpisodes: cmp.Or(max(maxEpisodes, 0), 5), Concurrency: 1, Role: cmp.Or(role, "distill"), SinceDays: 30})
+	return s.DistillChannel(ctx, DistillOptions{
+		ChannelID:   ch,
+		MaxEpisodes: cmp.Or(max(maxEpisodes, 0), 5),
+		Concurrency: 1,
+		Role:        cmp.Or(role, "distill"),
+		SinceDays:   30,
+		SealAge:     30 * time.Minute,
+	})
 }
 
 // RepairChannelGaps discovers historical uncovered seq spans behind the channel's distill_seq
@@ -1822,11 +1951,41 @@ func (s *Service) ReloadIndex(ctx context.Context) (int, error) {
 	dgCnt, dgMaxTS, dgErr := s.store.DailyDigestEmbedStats(ctx)
 	if epErr == nil && dgErr == nil {
 		s.mu.RLock()
-		same := epCnt == s.epLoadedCnt && epMaxID == s.epLoadedMaxID && dgCnt == s.dgLoadedCnt && dgMaxTS == s.dgLoadedMaxTS
-		curCnt := s.epLoadedCnt
+		curCnt, curMaxID := s.epLoadedCnt, s.epLoadedMaxID
+		same := epCnt == curCnt && epMaxID == curMaxID && dgCnt == s.dgLoadedCnt && dgMaxTS == s.dgLoadedMaxTS
+		canIncremental := curCnt > 0 && epCnt > curCnt && epMaxID > curMaxID &&
+			dgCnt == s.dgLoadedCnt && dgMaxTS == s.dgLoadedMaxTS &&
+			(epCnt-curCnt) < max(20, curCnt/10)
 		s.mu.RUnlock()
 		if same {
 			return curCnt, nil
+		}
+		if canIncremental {
+			var rows []store.EpisodeIndexRow
+			if _, err := s.store.StreamEpisodeIndexRowsAfterID(ctx, curMaxID, func(r store.EpisodeIndexRow) {
+				if len(r.EmbedF16) == s.dim*2 {
+					rows = append(rows, r)
+				}
+			}); err == nil && len(rows) > 0 && curCnt+len(rows) == epCnt {
+				s.mu.Lock()
+				for _, r := range rows {
+					rawVec := vec.DecodeFloat16(r.EmbedF16)
+					if len(rawVec) != s.dim {
+						continue
+					}
+					ep := &model.Episode{
+						ID:           r.ID,
+						ChannelID:    r.ChannelID,
+						StartTS:      r.StartTS,
+						EndTS:        r.EndTS,
+						Participants: r.Participants,
+					}
+					s.upsertEpisodeVecLocked(ep, rawVec)
+				}
+				loaded := s.epLoadedCnt
+				s.mu.Unlock()
+				return loaded, nil
+			}
 		}
 	}
 	return s.LoadIndex(ctx)
@@ -1906,22 +2065,28 @@ func (s *Service) mutateProfile(ctx context.Context, ch model.ChannelID, memberI
 	fn(p)
 	return s.store.SaveProfile(ctx, p)
 }
+func applyProfileJoke(p *model.MemberProfile, jokeText string, episodeID, nowMs int64) {
+	trimmed := strings.TrimSpace(jokeText)
+	if isBadJokeOrStyle(trimmed) || isSensitiveOrMedicalNoise(trimmed) {
+		return
+	}
+	for i := range p.Jokes {
+		if strings.EqualFold(p.Jokes[i].Text, trimmed) || factBigramDice(p.Jokes[i].Text, trimmed) >= 0.55 {
+			p.Jokes[i].Hits = max(p.Jokes[i].Hits, 1) + 1
+			p.Jokes[i].EpisodeID = episodeID
+			p.Jokes[i].UpdatedAt = nowMs
+			p.PendingObs++
+			return
+		}
+	}
+	p.Jokes = append(p.Jokes, model.ProfileJoke{Text: trimmed, EpisodeID: episodeID, Hits: 1, UpdatedAt: nowMs})
+	p.Jokes = p.Jokes[max(0, len(p.Jokes)-12):]
+	p.PendingObs++
+}
 func (s *Service) AddProfileJoke(ctx context.Context, ch model.ChannelID, memberID, jokeText string, episodeID int64) error {
 	if trimmed := strings.TrimSpace(jokeText); !isBadJokeOrStyle(trimmed) && !isSensitiveOrMedicalNoise(trimmed) && isPlausibleMemberID(memberID) && !s.ignoredBotsSet()[memberID] {
 		return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
-			nowMs := time.Now().UnixMilli()
-			for i := range p.Jokes {
-				if strings.EqualFold(p.Jokes[i].Text, trimmed) || factBigramDice(p.Jokes[i].Text, trimmed) >= 0.55 {
-					p.Jokes[i].Hits = max(p.Jokes[i].Hits, 1) + 1
-					p.Jokes[i].EpisodeID = episodeID
-					p.Jokes[i].UpdatedAt = nowMs
-					p.PendingObs++
-					return
-				}
-			}
-			p.Jokes = append(p.Jokes, model.ProfileJoke{Text: trimmed, EpisodeID: episodeID, Hits: 1, UpdatedAt: nowMs})
-			p.Jokes = p.Jokes[max(0, len(p.Jokes)-12):]
-			p.PendingObs++
+			applyProfileJoke(p, trimmed, episodeID, time.Now().UnixMilli())
 		})
 	}
 	return nil
@@ -1940,29 +2105,43 @@ func appendNoteHistory(hist []string, val string) ([]string, bool) {
 	}
 	return hist, corroborated
 }
+func applyProfileStyle(p *model.MemberProfile, style string) {
+	trimmed := util.ClipRunes(strings.TrimSpace(style), 24)
+	if isBadJokeOrStyle(trimmed) || isSensitiveOrMedicalNoise(trimmed) {
+		return
+	}
+	var corr bool
+	p.StyleHistory, corr = appendNoteHistory(p.StyleHistory, trimmed)
+	// Only update live StyleNote on cold start or corroboration; consolidation stabilizes full history.
+	if p.StyleNote == "" || corr {
+		p.StyleNote = trimmed
+	}
+	p.PendingObs++
+}
 func (s *Service) UpdateProfileStyle(ctx context.Context, ch model.ChannelID, memberID, style string) error {
 	if trimmed := util.ClipRunes(strings.TrimSpace(style), 24); !isBadJokeOrStyle(trimmed) && !isSensitiveOrMedicalNoise(trimmed) && isPlausibleMemberID(memberID) && !s.ignoredBotsSet()[memberID] {
 		return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
-			var corr bool
-			p.StyleHistory, corr = appendNoteHistory(p.StyleHistory, trimmed)
-			// Only update live StyleNote on cold start or corroboration; consolidation stabilizes full history.
-			if p.StyleNote == "" || corr {
-				p.StyleNote = trimmed
-			}
-			p.PendingObs++
+			applyProfileStyle(p, trimmed)
 		})
 	}
 	return nil
 }
+func applyProfileRelation(p *model.MemberProfile, relation string) {
+	trimmed := util.ClipRunes(strings.TrimSpace(relation), 20)
+	if isBadJokeOrStyle(trimmed) || isSensitiveOrMedicalNoise(trimmed) {
+		return
+	}
+	var corr bool
+	p.RelationHistory, corr = appendNoteHistory(p.RelationHistory, trimmed)
+	if p.RelationNote == "" || corr {
+		p.RelationNote = trimmed
+	}
+	p.PendingObs++
+}
 func (s *Service) UpdateProfileRelation(ctx context.Context, ch model.ChannelID, memberID, relation string) error {
 	if trimmed := util.ClipRunes(strings.TrimSpace(relation), 20); !isBadJokeOrStyle(trimmed) && !isSensitiveOrMedicalNoise(trimmed) && isPlausibleMemberID(memberID) && !s.ignoredBotsSet()[memberID] {
 		return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
-			var corr bool
-			p.RelationHistory, corr = appendNoteHistory(p.RelationHistory, trimmed)
-			if p.RelationNote == "" || corr {
-				p.RelationNote = trimmed
-			}
-			p.PendingObs++
+			applyProfileRelation(p, trimmed)
 		})
 	}
 	return nil
@@ -1988,34 +2167,40 @@ func (s *Service) RecordMemberDismissal(ctx context.Context, ch model.ChannelID,
 		}
 	})
 }
+func applyProfileEvent(p *model.MemberProfile, eventText string, episodeID int64, ttlDays int, nowMs int64) {
+	trimmed := strings.TrimSpace(eventText)
+	if n := len([]rune(trimmed)); n < 2 || n > 28 || isBadJokeOrStyle(trimmed) || isSensitiveOrMedicalNoise(trimmed) {
+		return
+	}
+	days := min(max(cmp.Or(ttlDays, 14), 3), 21)
+	expMs := nowMs + int64(days)*24*3600*1000
+	kept := make([]model.ProfileEvent, 0, len(p.RecentEvents)+1)
+	updated := false
+	for _, ev := range p.RecentEvents {
+		if ev.ExpiresAt > 0 && ev.ExpiresAt <= nowMs {
+			continue
+		}
+		if strings.EqualFold(ev.Text, trimmed) || factBigramDice(ev.Text, trimmed) >= 0.55 {
+			ev.Text, ev.EpisodeID, ev.CreatedAt, ev.ExpiresAt = trimmed, episodeID, nowMs, expMs
+			updated = true
+		}
+		kept = append(kept, ev)
+	}
+	if !updated {
+		kept = append(kept, model.ProfileEvent{Text: trimmed, EpisodeID: episodeID, CreatedAt: nowMs, ExpiresAt: expMs})
+	}
+	if len(kept) > 5 {
+		kept = kept[len(kept)-5:]
+	}
+	p.RecentEvents = kept
+}
 func (s *Service) AddProfileEvent(ctx context.Context, ch model.ChannelID, memberID, eventText string, episodeID int64, ttlDays int) error {
 	trimmed := strings.TrimSpace(eventText)
 	if n := len([]rune(trimmed)); n < 2 || n > 28 || isBadJokeOrStyle(trimmed) || isSensitiveOrMedicalNoise(trimmed) || !isPlausibleMemberID(memberID) || s.ignoredBotsSet()[memberID] {
 		return nil
 	}
-	days := min(max(cmp.Or(ttlDays, 14), 3), 21)
-	nowMs := time.Now().UnixMilli()
-	expMs := nowMs + int64(days)*24*3600*1000
 	return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
-		kept := make([]model.ProfileEvent, 0, len(p.RecentEvents)+1)
-		updated := false
-		for _, ev := range p.RecentEvents {
-			if ev.ExpiresAt > 0 && ev.ExpiresAt <= nowMs {
-				continue
-			}
-			if strings.EqualFold(ev.Text, trimmed) || factBigramDice(ev.Text, trimmed) >= 0.55 {
-				ev.Text, ev.EpisodeID, ev.CreatedAt, ev.ExpiresAt = trimmed, episodeID, nowMs, expMs
-				updated = true
-			}
-			kept = append(kept, ev)
-		}
-		if !updated {
-			kept = append(kept, model.ProfileEvent{Text: trimmed, EpisodeID: episodeID, CreatedAt: nowMs, ExpiresAt: expMs})
-		}
-		if len(kept) > 5 {
-			kept = kept[len(kept)-5:]
-		}
-		p.RecentEvents = kept
+		applyProfileEvent(p, trimmed, episodeID, ttlDays, time.Now().UnixMilli())
 	})
 }
 func (s *Service) ReindexEmbeddings(ctx context.Context) (int, error) {
@@ -2048,52 +2233,59 @@ func (s *Service) BackfillMissingEmbeddings(ctx context.Context, limit int) (int
 	}
 	if len(missing) > 0 {
 		namesByCh := make(map[model.ChannelID]map[string]string)
-		texts := make([]string, len(missing))
-		for i, ep := range missing {
-			nm, ok := namesByCh[ep.ChannelID]
-			if !ok {
-				nm, _ = s.store.GetMemberNames(ctx, ep.ChannelID)
-				namesByCh[ep.ChannelID] = nm
+		for chunk := range slices.Chunk(missing, 16) {
+			if ctx.Err() != nil || s.hub.HasRecentForegroundActivity(10*time.Second) {
+				break
 			}
-			texts[i] = buildEpisodeEmbedText(&ep, nm)
-		}
-		embs, eerr := s.hub.Embed(ctx, texts)
-		if eerr != nil {
-			return 0, eerr
-		}
-		type readyEp struct {
-			ep  model.Episode
-			vec []float32
-		}
-		dbUpdates := make(map[int64][]byte, len(missing))
-		ready := make([]readyEp, 0, len(missing))
-		for i, ep := range missing {
-			if i < len(embs) && len(embs[i]) == s.dim {
-				vec.NormalizeInPlace(embs[i])
-				dbUpdates[ep.ID] = vec.EncodeFloat16(embs[i])
-				ready = append(ready, readyEp{ep: ep, vec: embs[i]})
-			}
-		}
-		if len(dbUpdates) > 0 {
-			// Persist all episode vectors in one write transaction OUTSIDE s.mu.Lock() to prevent read stalls.
-			if uerr := s.store.BatchUpdateEpisodeEmbeds(ctx, dbUpdates); uerr == nil {
-				s.mu.Lock()
-				for i := range ready {
-					s.upsertEpisodeVecLocked(&ready[i].ep, ready[i].vec)
-					filled++
+			texts := make([]string, len(chunk))
+			for i, ep := range chunk {
+				nm, ok := namesByCh[ep.ChannelID]
+				if !ok {
+					nm, _ = s.store.GetMemberNames(ctx, ep.ChannelID)
+					namesByCh[ep.ChannelID] = nm
 				}
-				s.mu.Unlock()
+				texts[i] = buildEpisodeEmbedText(&ep, nm)
+			}
+			embs, eerr := s.hub.Embed(ctx, texts)
+			if eerr != nil {
+				return filled, eerr
+			}
+			type readyEp struct {
+				ep  model.Episode
+				vec []float32
+			}
+			dbUpdates := make(map[int64][]byte, len(chunk))
+			ready := make([]readyEp, 0, len(chunk))
+			for i, ep := range chunk {
+				if i < len(embs) && len(embs[i]) == s.dim {
+					vec.NormalizeInPlace(embs[i])
+					dbUpdates[ep.ID] = vec.EncodeFloat16(embs[i])
+					ready = append(ready, readyEp{ep: ep, vec: embs[i]})
+				}
+			}
+			if len(dbUpdates) > 0 {
+				// Persist episode vectors in one write transaction OUTSIDE s.mu.Lock() to prevent read stalls.
+				if uerr := s.store.BatchUpdateEpisodeEmbeds(ctx, dbUpdates); uerr == nil {
+					s.mu.Lock()
+					for i := range ready {
+						s.upsertEpisodeVecLocked(&ready[i].ep, ready[i].vec)
+						filled++
+					}
+					s.mu.Unlock()
+				}
 			}
 		}
 	}
-	if digests, derr := s.store.DailyDigestsMissingEmbed(ctx, s.dim*2, lim); derr == nil && len(digests) > 0 {
-		if dembs, eerr := s.hub.Embed(ctx, fmtLines(digests, func(d model.DailyDigest) string { return d.DayKey + " " + d.Report })); eerr == nil {
-			for i, d := range digests {
-				if i < len(dembs) && len(dembs[i]) == s.dim {
-					vec.NormalizeInPlace(dembs[i])
-					if s.store.UpdateDailyDigestEmbed(ctx, d.ChannelID, d.DayKey, vec.EncodeFloat16(dembs[i])) == nil {
-						s.UpsertDailyDigestVecWithTS(d.ChannelID, d.DayKey, dembs[i], d.CreatedAt.UnixMilli())
-						filled++
+	if ctx.Err() == nil && !s.hub.HasRecentForegroundActivity(10*time.Second) {
+		if digests, derr := s.store.DailyDigestsMissingEmbed(ctx, s.dim*2, min(lim, 16)); derr == nil && len(digests) > 0 {
+			if dembs, eerr := s.hub.Embed(ctx, fmtLines(digests, func(d model.DailyDigest) string { return d.DayKey + " " + d.Report })); eerr == nil {
+				for i, d := range digests {
+					if i < len(dembs) && len(dembs[i]) == s.dim {
+						vec.NormalizeInPlace(dembs[i])
+						if s.store.UpdateDailyDigestEmbed(ctx, d.ChannelID, d.DayKey, vec.EncodeFloat16(dembs[i])) == nil {
+							s.UpsertDailyDigestVecWithTS(d.ChannelID, d.DayKey, dembs[i], d.CreatedAt.UnixMilli())
+							filled++
+						}
 					}
 				}
 			}
@@ -2160,6 +2352,11 @@ func formatMessagesWithLoc(msgs []model.Message, loc *time.Location) string {
 // formatMessagesForDistill separates untrusted display nicknames into a compact header and uses u_<id>
 // on message lines so joking/dated QQ group cards never trigger nickname self-corroboration loops.
 func formatMessagesForDistill(msgs []model.Message, botIDs map[string]bool) string {
+	return formatMessagesForDistillLoc(msgs, botIDs, time.Local)
+}
+
+func formatMessagesForDistillLoc(msgs []model.Message, botIDs map[string]bool, loc *time.Location) string {
+	loc = cmp.Or(loc, time.Local)
 	var header []string
 	seen := make(map[string]bool)
 	for _, m := range msgs {
@@ -2184,7 +2381,7 @@ func formatMessagesForDistill(msgs []model.Message, botIDs map[string]bool) stri
 			if m.FromBot || botIDs[m.SenderID] {
 				tag = "[BOT]"
 			}
-			return fmt.Sprintf("[%s] u_%s%s: %s", m.CreatedAt.Format("2006-01-02 15:04"), m.SenderID, tag, util.ClipRunes(txt, maxDistillMsgRunes))
+			return fmt.Sprintf("[%s] u_%s%s: %s", m.CreatedAt.In(loc).Format("2006-01-02 15:04"), m.SenderID, tag, util.ClipRunes(txt, maxDistillMsgRunes))
 		}
 		return ""
 	})

@@ -160,58 +160,42 @@ func ComputeTechSummary(candles []Candle) string {
 	if n < 2 {
 		return ""
 	}
-	closes, peak, maxDD := make([]float64, n), candles[0].Close, 0.0
-	for i, cd := range candles {
-		closes[i] = cd.Close
-		if peak = max(peak, cd.Close); peak > 0 {
-			maxDD = max(maxDD, (peak-cd.Close)/peak)
-		}
-	}
-	last := closes[n-1]
+	tm := ComputeTechMetrics(candles)
 	var parts, mas []string
-	var ma20 float64
-	for _, w := range [3]int{5, 20, 60} {
-		if n > w && closes[n-1-w] > 0 {
-			parts = append(parts, fmt.Sprintf("%d期:%+.2f%%", w, (last/closes[n-1-w]-1)*100))
-		}
-		if n >= w {
-			m := MeanSlice(closes[n-w:])
-			mas = append(mas, fmt.Sprintf("MA%d=%s", w, FormatNum(m)))
-			if w == 20 {
-				ma20 = m
-			}
-		}
+	if n > 5 && candles[n-6].Close > 0 {
+		parts = append(parts, fmt.Sprintf("5期:%+.2f%%", tm.Ret5))
 	}
-	if n > 2 && closes[0] > 0 {
-		parts = append(parts, fmt.Sprintf("区间(%d期):%+.2f%%", n, (last/closes[0]-1)*100))
+	if n >= 5 && tm.MA5 > 0 {
+		mas = append(mas, fmt.Sprintf("MA5=%s", FormatNum(tm.MA5)))
+	}
+	if n > 20 && candles[n-21].Close > 0 {
+		parts = append(parts, fmt.Sprintf("20期:%+.2f%%", tm.Ret20))
+	}
+	if n >= 20 && tm.MA20 > 0 {
+		mas = append(mas, fmt.Sprintf("MA20=%s", FormatNum(tm.MA20)))
+	}
+	if n > 60 && candles[n-61].Close > 0 {
+		parts = append(parts, fmt.Sprintf("60期:%+.2f%%", tm.Ret60))
+	}
+	if n >= 60 && tm.MA60 > 0 {
+		mas = append(mas, fmt.Sprintf("MA60=%s", FormatNum(tm.MA60)))
+	}
+	if n > 2 && candles[0].Close > 0 {
+		parts = append(parts, fmt.Sprintf("区间(%d期):%+.2f%%", n, tm.RetPeriod))
 	}
 	parts = append(parts, mas...)
-	if ma20 > 0 {
-		parts = append(parts, fmt.Sprintf("偏离MA20:%+.1f%%", (last/ma20-1)*100))
+	if tm.MA20 > 0 {
+		parts = append(parts, fmt.Sprintf("偏离MA20:%+.1f%%", tm.DistMA20Pct))
 	}
-	if rsi := CalcWilderRSI(closes, 14); !math.IsNaN(rsi) {
-		parts = append(parts, fmt.Sprintf("RSI14=%.1f%s", rsi, pick(rsi >= 70, "(超买)", pick(rsi <= 30, "(超卖)", ""))))
+	if !math.IsNaN(tm.RSI14) {
+		parts = append(parts, fmt.Sprintf("RSI14=%.1f%s", tm.RSI14, pick(tm.RSI14 >= 70, "(超买)", pick(tm.RSI14 <= 30, "(超卖)", ""))))
 	}
-	parts = append(parts, fmt.Sprintf("区间最大回撤:%.1f%%", maxDD*100))
-	if n >= 21 {
-		var lr []float64
-		for i := n - 20; i < n; i++ {
-			if closes[i-1] > 0 && closes[i] > 0 {
-				lr = append(lr, math.Log(closes[i]/closes[i-1]))
-			}
-		}
-		if len(lr) >= 5 {
-			parts = append(parts, fmt.Sprintf("20日年化波动:%.1f%%", SampleStdev(lr)*math.Sqrt(252)*100))
-		}
+	parts = append(parts, fmt.Sprintf("区间最大回撤:%.1f%%", tm.MaxDDPct))
+	if tm.AnnVol20Pct > 0 {
+		parts = append(parts, fmt.Sprintf("20日年化波动:%.1f%%", tm.AnnVol20Pct))
 	}
-	if n >= 6 && candles[n-1].Volume > 0 {
-		var sum float64
-		for _, cd := range candles[n-6 : n-1] {
-			sum += cd.Volume
-		}
-		if sum > 0 {
-			parts = append(parts, fmt.Sprintf("量比(5日):%.2fx", candles[n-1].Volume/(sum/5)))
-		}
+	if tm.VolRatio5 > 0 {
+		parts = append(parts, fmt.Sprintf("量比(5日):%.2fx", tm.VolRatio5))
 	}
 	return strings.Join(parts, " | ")
 }

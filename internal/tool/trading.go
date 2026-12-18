@@ -14,12 +14,12 @@ import (
 // PortfolioArgs defines the flat, $ref-free schema for the bot's autonomous paper-trading portfolio tool.
 // Direct buy/sell execution is intentionally NOT exposed to chat; all trades are decided autonomously by the background engine.
 type PortfolioArgs struct {
-	Action   string `json:"action" jsonschema:"required,enum=status,enum=history,enum=card,enum=curve,enum=receipt,enum=strategies,enum=backtest,enum=leaderboard,enum=pitch,enum=watch,description=status|history|card(holdings PNG)|curve(NAV vs benchmark PNG)|receipt(trade slip PNG)|strategies(quant strategy matrix PNG)|backtest(strategy backtest tear-sheet PNG)|leaderboard(channel member pitch red/black leaderboard PNG)|pitch(record member stock pitch)|watch(add to watchlist)"`
-	Symbol   string `json:"symbol,omitempty" jsonschema:"description=Ticker or stock name for pitch/watch (e.g. usNVDA, sh600519, hk00700, BTC, 黄金)"`
-	Strategy string `json:"strategy,omitempty" jsonschema:"description=Optional strategy slug for action=backtest (e.g. dual_momentum, turtle_atr, all_weather_rp; defaults to top active)"`
-	Note     string `json:"note,omitempty" jsonschema:"description=Short reason/note for pitch or watch"`
-	OrderID  int64  `json:"order_id,omitempty" jsonschema:"description=Optional filled order ID for action=receipt (defaults to latest)"`
-	Limit    int    `json:"limit,omitempty" jsonschema:"description=Max filled orders for history (default 12, max 30)"`
+	Action   string `json:"action" jsonschema:"required,enum=status,enum=history,enum=card,enum=curve,enum=receipt,enum=strategies,enum=backtest,enum=leaderboard,enum=pitch,enum=watch" jsonschema_description:"card/curve/receipt/strategies/backtest/leaderboard send PNG; pitch records member stock call"`
+	Symbol   string `json:"symbol,omitempty" jsonschema_description:"Ticker/name for pitch/watch (e.g. usNVDA, sh600519, hk00700, BTC, 黄金)"`
+	Strategy string `json:"strategy,omitempty" jsonschema_description:"Strategy slug for backtest (e.g. dual_momentum, turtle_atr, all_weather_rp)"`
+	Note     string `json:"note,omitempty" jsonschema_description:"Reason/note for pitch or watch"`
+	OrderID  int64  `json:"order_id,omitempty" jsonschema_description:"Filled order ID for receipt (default latest)"`
+	Limit    int    `json:"limit,omitempty" jsonschema_description:"Max orders for history (default 12, max 30)"`
 }
 
 // PortfolioTool exposes the bot's Token-denominated autonomous paper-trading status, charts, and channel-scoped member pitches.
@@ -29,7 +29,7 @@ func NewPortfolioTool(svc *trading.Service) *PortfolioTool { return &PortfolioTo
 func (t *PortfolioTool) Name() string                      { return "portfolio" }
 func (t *PortfolioTool) ReadOnly() bool                    { return false }
 func (t *PortfolioTool) Description() string {
-	return "Query the bot's autonomous Token-denominated simulated stock/crypto/commodity portfolio, send holdings card / equity curve / trade receipt PNGs, or record a member's stock pitch (never executes trades directly from chat)."
+	return "Query bot's autonomous paper-trading portfolio, send holdings/curve/receipt/strategy/backtest/leaderboard PNGs, or record member stock pitches (no direct trade execution)."
 }
 func (t *PortfolioTool) ReadOnlyArgs(args PortfolioArgs) bool {
 	a := strings.ToLower(strings.TrimSpace(args.Action))
@@ -75,11 +75,12 @@ func (t *PortfolioTool) Execute(ctx context.Context, tc ToolContext, args Portfo
 			SideEffect: fmt.Sprintf("portfolio.watch(%s)", w.Symbol),
 		}, nil
 	case "strategies":
-		txt, err := t.svc.QuantStrategiesSummary(ctx)
+		ov, err := t.svc.QuantOverview(ctx)
 		if err != nil {
 			return ToolResult{TextForLLM: err.Error()}, nil
 		}
-		png, perr := t.svc.RenderQuantStrategiesPNG(ctx)
+		txt := trading.FormatQuantStrategiesSummary(ov)
+		png, perr := t.svc.RenderQuantStrategiesFromOverview(ctx, ov)
 		if perr != nil || len(png) == 0 {
 			return ToolResult{TextForLLM: txt}, nil
 		}
@@ -96,11 +97,7 @@ func (t *PortfolioTool) Execute(ctx context.Context, tc ToolContext, args Portfo
 		if err != nil {
 			return ToolResult{TextForLLM: err.Error()}, nil
 		}
-		targetSlug := slug
-		if info != nil && info.ID != "" {
-			targetSlug = info.ID
-		}
-		png, perr := t.svc.RenderBacktestTearSheetPNG(ctx, targetSlug)
+		png, perr := t.svc.RenderBacktestTearSheetFromInfo(ctx, info)
 		if perr != nil || len(png) == 0 {
 			return ToolResult{TextForLLM: txt}, nil
 		}

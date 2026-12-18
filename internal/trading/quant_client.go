@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/iMMIQ/fatfish/internal/market"
@@ -21,9 +22,12 @@ import (
 // QuantClient talks over authenticated HTTP JSON to an optional external sandboxed quantitative
 // signal, backtest, and coding-agent research service. Always degrades gracefully when unset or offline.
 type QuantClient struct {
-	baseURL string
-	token   string
-	http    *http.Client
+	baseURL    string
+	token      string
+	http       *http.Client
+	cbMu       sync.Mutex
+	failStreak int
+	openUntil  time.Time
 }
 
 type (
@@ -155,7 +159,8 @@ func newQuantClient(baseURL, token string) *QuantClient {
 	return &QuantClient{
 		baseURL: u,
 		token:   strings.TrimSpace(token),
-		http:    &http.Client{Timeout: 45 * time.Second},
+		// Rely on per-call context deadlines (e.g. 120s for TriggerQuantSync) instead of a hardcoded 45s client cap.
+		http: &http.Client{},
 	}
 }
 
@@ -163,6 +168,13 @@ func (q *QuantClient) doJSON(ctx context.Context, method, path string, reqBody, 
 	if q == nil || q.baseURL == "" {
 		return errors.New("quant engine not configured")
 	}
+	q.cbMu.Lock()
+	if !q.openUntil.IsZero() && time.Now().Before(q.openUntil) {
+		rem := time.Until(q.openUntil).Round(time.Second)
+		q.cbMu.Unlock()
+		return fmt.Errorf("quant engine circuit open (%s remaining)", rem)
+	}
+	q.cbMu.Unlock()
 	var bodyReader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -183,6 +195,14 @@ func (q *QuantClient) doJSON(ctx context.Context, method, path string, reqBody, 
 	}
 	resp, err := q.http.Do(req)
 	if err != nil {
+		if ctx.Err() == nil {
+			q.cbMu.Lock()
+			q.failStreak++
+			if q.failStreak >= 3 {
+				q.openUntil = time.Now().Add(45 * time.Second)
+			}
+			q.cbMu.Unlock()
+		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -191,8 +211,20 @@ func (q *QuantClient) doJSON(ctx context.Context, method, path string, reqBody, 
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode >= 500 {
+			q.cbMu.Lock()
+			q.failStreak++
+			if q.failStreak >= 3 {
+				q.openUntil = time.Now().Add(45 * time.Second)
+			}
+			q.cbMu.Unlock()
+		}
 		return fmt.Errorf("quant engine HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
 	}
+	q.cbMu.Lock()
+	q.failStreak = 0
+	q.openUntil = time.Time{}
+	q.cbMu.Unlock()
 	if dst != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, dst); err != nil {
 			return fmt.Errorf("quant decode %s: %w", path, err)
@@ -282,6 +314,14 @@ func (s *Service) QuantStrategiesSummary(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return FormatQuantStrategiesSummary(ov), nil
+}
+
+// FormatQuantStrategiesSummary formats an already-fetched QuantOverviewResp without duplicate HTTP calls.
+func FormatQuantStrategiesSummary(ov *QuantOverviewResp) string {
+	if ov == nil {
+		return ""
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "多策略量化引擎总览（后台隔离自主研发模型：%s | 研发状态：%s）\n",
 		cmp.Or(ov.Model, "coding-agent"), pickStr(ov.JobRunning, "研发任务运行中", "空闲待命"))
@@ -316,7 +356,7 @@ func (s *Service) QuantStrategiesSummary(ctx context.Context) (string, error) {
 				r.sym, MarketLabelZH(r.sp.Market), r.sp.Weight*100, r.sp.SLPct*100, strings.Join(r.sp.Strategies, "+"))
 		}
 	}
-	return strings.TrimSpace(b.String()), nil
+	return strings.TrimSpace(b.String())
 }
 
 func (s *Service) QuantBacktestSummary(ctx context.Context, slug string) (string, *QuantStrategyInfo, error) {
@@ -387,11 +427,14 @@ func (s *Service) TriggerQuantAgentJob(ctx context.Context, ownerGoal string) (s
 	if qc == nil {
 		return "", errors.New("quant engine not configured")
 	}
-	acct, _ := s.EnsureAccount(ctx, time.Now())
+	acct, err := s.EnsureAccount(ctx, time.Now())
+	if err != nil || acct == nil {
+		return "", cmp.Or(err, errors.New("trading account unavailable"))
+	}
 	positions, _ := s.store.ListTradingPositions(ctx)
 	val := ComputeValuation(acct, positions)
 	daysLive := 1.0
-	if acct != nil && !acct.StartedAt.IsZero() {
+	if !acct.StartedAt.IsZero() {
 		daysLive = max(1.0, time.Since(acct.StartedAt).Hours()/24.0)
 	}
 	telemetry := map[string]float64{

@@ -64,7 +64,9 @@ func MarketLocation(market string) *time.Location {
 func (m marketSpec) isTradingDay(now time.Time) bool {
 	if m.fxRule {
 		u := now.UTC()
-		return u.Weekday() != time.Saturday && !(u.Weekday() == time.Sunday && u.Hour() < 22)
+		return u.Weekday() != time.Saturday &&
+			!(u.Weekday() == time.Friday && u.Hour() >= 22) &&
+			!(u.Weekday() == time.Sunday && u.Hour() < 22)
 	}
 	if m.loc == nil {
 		return true
@@ -195,7 +197,7 @@ func CNPriceLimitPct(sym string) float64 {
 	case strings.HasPrefix(sym, "bj"):
 		return 29.5
 	case strings.HasPrefix(sym, "sh688"), strings.HasPrefix(sym, "sz300"), strings.HasPrefix(sym, "sz301"),
-		strings.HasPrefix(sym, "sh588"), strings.HasPrefix(sym, "sz159"):
+		strings.HasPrefix(sym, "sh588"), sym == "sz159915", sym == "sz159949", sym == "sz159977":
 		return 19.6
 	default:
 		return 9.8

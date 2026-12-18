@@ -598,9 +598,11 @@ func (s *Service) PruneDirtyProfiles(ctx context.Context, ch model.ChannelID) (P
 			p.RelationNote, changed = "", true
 		}
 		if changed {
+			origUpd := p.UpdatedAt
 			lk := s.profileLock(ch, p.MemberID)
 			lk.Lock()
-			if cur, gerr := s.store.GetProfile(ctx, ch, p.MemberID); gerr == nil && cur != nil {
+			// Skip write if the profile was modified concurrently while scanning to avoid clobbering user corrections.
+			if cur, gerr := s.store.GetProfile(ctx, ch, p.MemberID); gerr == nil && cur != nil && cur.UpdatedAt.Equal(origUpd) {
 				cur.Facts, cur.Jokes, cur.RecentEvents = compacted, cleanedJokes, cleanedEvs
 				cur.StyleNote, cur.RelationNote, cur.BoundaryNote, cur.DismissCount = p.StyleNote, p.RelationNote, p.BoundaryNote, p.DismissCount
 				_ = s.store.SaveProfile(ctx, cur)
@@ -784,9 +786,10 @@ func (s *Service) ConsolidateProfile(ctx context.Context, ch model.ChannelID, me
 		fmt.Fprintf(&sb, "Bot Relation Observations: %s\n", strings.Join(hist, " | "))
 	}
 	if len(eps) > 0 {
+		loc := s.location()
 		sb.WriteString("Recent Episodes Context (newest first):\n")
 		for _, ep := range eps {
-			fmt.Fprintf(&sb, "- [%s] %s: %s\n", ep.EndTS.Format("2006-01-02"), util.ClipRunes(ep.Topic, 28), util.ClipRunes(ep.Summary, 100))
+			fmt.Fprintf(&sb, "- [%s] %s: %s\n", ep.EndTS.In(loc).Format("2006-01-02"), util.ClipRunes(ep.Topic, 28), util.ClipRunes(ep.Summary, 100))
 		}
 	}
 
@@ -957,8 +960,13 @@ func (s *Service) ConsolidateProfile(ctx context.Context, ch model.ChannelID, me
 	lk := s.profileLock(ch, memberID)
 	lk.Lock()
 	defer lk.Unlock()
-	// Re-read boundary/behavior fields under lock so concurrent dismissals or behavioral updates are never lost.
+	// Re-read under lock so concurrent dismissals, behavioral updates, or user corrections are never lost.
 	if cur, gerr := s.store.GetProfile(ctx, ch, memberID); gerr == nil && cur != nil {
+		if !cur.UpdatedAt.Equal(p.UpdatedAt) {
+			// Profile changed concurrently during LLM consolidation (e.g. user CorrectProfileFact/ForgetProfileItem):
+			// abort overwriting Facts/Jokes/Events and retain PendingObs for the next maintenance cycle.
+			return cur, nil
+		}
 		out.BoundaryNote = cur.BoundaryNote
 		out.DismissCount = cur.DismissCount
 		out.LastDismissedAt = cur.LastDismissedAt

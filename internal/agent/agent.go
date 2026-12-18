@@ -221,16 +221,19 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		return hex.EncodeToString(h.Sum(nil))
 	}
 
+	activeRole := "primary"
 	for iter := 1; iter <= maxIter; iter++ {
 		iterPrefixHash := assembled.PrefixHash
 		if iter > 1 {
 			iterPrefixHash = computeIterHash()
 			if !preencodedForLoop {
-				// Lazily cache wire JSON for multimodal history frames only when entering a multi-iter tool loop.
+				// Lazily cache wire JSON for multimodal history frames only when entering a multi-iter tool loop,
+				// then nil out Content so we don't hold duplicate base64 buffers during tool synthesis.
 				for i := range msgs {
 					if _, isParts := msgs[i].Content.([]infer.ContentPart); isParts && len(msgs[i].PreencodedJSON) == 0 {
 						if raw, merr := json.Marshal(msgs[i]); merr == nil {
 							msgs[i].PreencodedJSON = raw
+							msgs[i].Content = nil
 						}
 					}
 				}
@@ -238,14 +241,21 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			}
 		}
 		req := in.chatReq(msgs, defs, preencodedTools, toolsHash)
-		// If casual turn started with reasoning_effort=none/minimal and actually invoked tools,
-		// upgrade tool-synthesis iterations to low for sharper multi-step grounding.
-		if iter > 1 && (strings.EqualFold(req.ReasoningEffort, "none") || strings.EqualFold(req.ReasoningEffort, "minimal")) {
+		// Upgrade reasoning_effort=none to low on multi-step tool synthesis, but keep "minimal" pinned
+		// across iterations so Gemini 4 / Helium implicit prefix cache is never busted mid-turn.
+		if iter > 1 && strings.EqualFold(req.ReasoningEffort, "none") {
 			req.ReasoningEffort = "low"
 		}
 		if iter == 1 && in.OnEarlyBubble != nil && earlyBubbleSent == "" {
 			var streamBuf strings.Builder
 			earlyTried := false
+			req.OnStreamReset = func() {
+				streamBuf.Reset()
+				earlyTried = false
+			}
+			req.CanFallback = func() bool {
+				return earlyBubbleSent == ""
+			}
 			req.OnTextDelta = func(delta string) {
 				if earlyTried || delta == "" {
 					return
@@ -263,12 +273,15 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 				}
 			}
 		}
-		resp, err := r.hub.Chat(ctx, "primary", req)
+		resp, err := r.hub.Chat(ctx, activeRole, req)
 		if err != nil && iter == 1 && infer.IsContentFiltered(err) && len(msgs) >= 2 {
 			resp, msgs, contentFilterRecovered, err = r.recoverContentFilter(ctx, in, msgs, defs, preencodedTools, toolsHash, err)
 		}
 		if err != nil {
 			return nil, err
+		}
+		if resp.FallbackUsed {
+			activeRole = "primary_fallback"
 		}
 		stats.add(resp)
 		r.recordTelemetry(in, assembled, modelKey, iter, iterPrefixHash, resp, &stats)
@@ -368,12 +381,19 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 
 	if exhaustedTools && finalText == "" && ctx.Err() == nil {
 		synthReq := in.chatReq(msgs, defs, preencodedTools, toolsHash)
+		if strings.EqualFold(synthReq.ReasoningEffort, "none") {
+			synthReq.ReasoningEffort = "low"
+		}
 		if len(defs) > 0 {
 			synthReq.ToolChoice = "none"
 		}
-		resp, err := r.hub.Chat(ctx, "primary", synthReq)
+		resp, err := r.hub.Chat(ctx, activeRole, synthReq)
 		if err != nil && len(defs) > 0 {
-			resp, err = r.hub.Chat(ctx, "primary", in.chatReq(msgs, nil, nil, ""))
+			fallbackReq := in.chatReq(msgs, nil, nil, "")
+			if strings.EqualFold(fallbackReq.ReasoningEffort, "none") {
+				fallbackReq.ReasoningEffort = "low"
+			}
+			resp, err = r.hub.Chat(ctx, activeRole, fallbackReq)
 		}
 		if err == nil {
 			stats.add(resp)

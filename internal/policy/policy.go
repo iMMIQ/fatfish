@@ -22,24 +22,24 @@ var policyVMPool = sync.Pool{
 
 // PolicyEnv is the strongly-typed evaluation environment exposed to expr rules.
 type PolicyEnv struct {
-	IsGroup        bool    `expr:"is_group"`
-	FromBot        bool    `expr:"from_bot"`
-	IsAdmin        bool    `expr:"is_admin"`
-	Mentioned      bool    `expr:"mentioned"`
-	MentionedOther bool    `expr:"mentioned_other"`
-	RepliedToBot   bool    `expr:"replied_to_bot"`
-	RepliedToOther bool    `expr:"replied_to_other"`
-	Poked          bool    `expr:"poked"`
-	HitNickname    bool    `expr:"hit_nickname"`
-	InThread       bool    `expr:"in_thread"`
-	ThreadTurns    int     `expr:"thread_turns"`
-	CooldownOK     bool    `expr:"cooldown_ok"`
-	IsNight        bool    `expr:"is_night"`
-	Hour           int     `expr:"hour"`
-	BotLocalHour   int     `expr:"bot_local_hour"`
-	BotSleeping    bool    `expr:"bot_sleeping"`
-	BotInTransit   bool    `expr:"bot_in_transit"`
-	BotInFlight    bool    `expr:"bot_in_flight"`
+	IsGroup           bool    `expr:"is_group"`
+	FromBot           bool    `expr:"from_bot"`
+	IsAdmin           bool    `expr:"is_admin"`
+	Mentioned         bool    `expr:"mentioned"`
+	MentionedOther    bool    `expr:"mentioned_other"`
+	RepliedToBot      bool    `expr:"replied_to_bot"`
+	RepliedToOther    bool    `expr:"replied_to_other"`
+	Poked             bool    `expr:"poked"`
+	HitNickname       bool    `expr:"hit_nickname"`
+	InThread          bool    `expr:"in_thread"`
+	ThreadTurns       int     `expr:"thread_turns"`
+	CooldownOK        bool    `expr:"cooldown_ok"`
+	IsNight           bool    `expr:"is_night"`
+	Hour              int     `expr:"hour"`
+	BotLocalHour      int     `expr:"bot_local_hour"`
+	BotSleeping       bool    `expr:"bot_sleeping"`
+	BotInTransit      bool    `expr:"bot_in_transit"`
+	BotInFlight       bool    `expr:"bot_in_flight"`
 	BurstUsers        int     `expr:"burst_users"`
 	NewMsgs           int     `expr:"new_msgs"`
 	WaitSec           float64 `expr:"wait_sec"`
@@ -160,10 +160,16 @@ func compileRuleSet(scope string, rules config.PolicyRulesConfig, fb *CompiledRu
 }
 
 func lookupChannel[V any](m map[string]V, ch model.ChannelID) (v V, ok bool) {
-	if v, ok = m[string(ch)]; !ok {
-		if sk := ch.ShortKey(); sk != "" {
-			v, ok = m[sk]
+	if v, ok = m[string(ch)]; ok {
+		return v, true
+	}
+	if sk := ch.ShortKey(); sk != "" {
+		if v, ok = m[sk]; ok {
+			return v, true
 		}
+	}
+	if nid := ch.NativeID(); nid != "" {
+		v, ok = m[nid]
 	}
 	return v, ok
 }

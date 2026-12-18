@@ -100,6 +100,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	a.Memory.SetLocation(cfg.Location())
 	a.Stickers = sticker.NewEngine(a.Store, a.Hub, cfg.Sticker, cfg.Models.Embed.Dim, a.Logger)
 	a.Travel = travel.NewService(a.Store, a.Hub, cfg.Travel, cfg.Location(), cfg.PersonaText, cfg.Tools.ChartFontPath, cfg.Tools.SSRFAllowHosts, a.Logger)
+	a.Travel.SetSearchModel(cfg.Tools.GoogleSearchModel)
 	if cfg.KB.Enabled && cfg.KB.Path != "" {
 		a.KB = kb.NewService(cfg.KB.Path, a.Hub, a.Logger)
 		if !a.KB.Enabled() {
@@ -108,7 +109,6 @@ func New(configPath string, enableTransport bool) (*App, error) {
 			a.Logger.Info("mounted read-only reference kb", "path", cfg.KB.Path, "books", meta["total_books"], "chunks", meta["total_chunks"])
 		}
 		a.Travel.SetGuideLookup(kbGuideAdapter{svc: a.KB})
-		a.Travel.SetSearchModel(cfg.Tools.GoogleSearchModel)
 	}
 	if enableTransport && (cfg.Transport.OneBot.WSListen != "" || cfg.Transport.OneBot.WSURL != "") {
 		a.Trans = onebot.New(cfg.Transport.OneBot, a.Logger)
@@ -140,6 +140,12 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	a.Gazette.SetBotBillProviders(a.Travel.GazetteTravelBill, a.Trading.GazetteTradingBill)
 	weatherTool := tool.NewWeatherTool(cfg.Tools.SSRFAllowHosts)
 	httpConfigUpdaters := []interface{ UpdateHTTPConfig([]string, string) }{webSearchTool, readSourceTool, quoteTool, weatherTool, a.Travel}
+	if u, ok := a.Trans.(interface{ UpdateHTTPConfig([]string, string) }); ok {
+		httpConfigUpdaters = append(httpConfigUpdaters, u)
+		if len(cfg.Tools.SSRFAllowHosts) > 0 && cfg.Tools.OverseasProxyURL == "" {
+			u.UpdateHTTPConfig(cfg.Tools.SSRFAllowHosts, "")
+		}
+	}
 	if cfg.Tools.OverseasProxyURL != "" {
 		for _, u := range httpConfigUpdaters {
 			u.UpdateHTTPConfig(cfg.Tools.SSRFAllowHosts, cfg.Tools.OverseasProxyURL)
@@ -162,7 +168,6 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		tool.Register[tool.WeatherArgs](a.Registry, weatherTool),
 		tool.Register[tool.ScheduleArgs](a.Registry, tool.NewScheduleTool(a.Sched, a.Store)),
 		tool.Register[tool.SendStickerArgs](a.Registry, tool.NewSendStickerTool(a.Stickers, a.Store)),
-		tool.Register[tool.SendMediaArgs](a.Registry, tool.NewSendMediaTool(a.Store)),
 		tool.Register[tool.InteractArgs](a.Registry, interactTool),
 		tool.Register[tool.FlagArgs](a.Registry, tool.NewFlagTool(a.Store)),
 	}
@@ -199,9 +204,14 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	a.MCP = tool.NewMCPBridge(a.Store, a.Logger)
 	a.MCP.SetHub(a.Hub)
 	if enableTransport && len(cfg.MCP.Servers) > 0 {
+		mcpStart := time.Now()
 		initCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		a.MCP.InitAndRegister(initCtx, cfg.MCP.Servers, a.Registry)
 		cancel()
+		a.Logger.Info("mcp tools initialized", "elapsed_ms", time.Since(mcpStart).Milliseconds())
+	}
+	if a.MCP.HasWebReader() {
+		readSourceTool.SetWebReaderFallback(a.MCP.InvokeWebReader)
 	}
 	// Narrow built-in web_search to github/hf_mirror/arxiv when web_search_prime MCP is registered.
 	if a.Registry.HasToolContaining("web_search_prime") {
@@ -235,7 +245,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 			TrustAuthHeader: cfg.Console.TrustAuthHeader,
 			TrustRoleHeader: cfg.Console.TrustRoleHeader,
 			TrustRoleValue:  cfg.Console.TrustRoleValue,
-			Config: a.Config, Store: a.Store,
+			Config:          a.Config, Store: a.Store,
 			Hub: a.Hub, Rooms: a.Rooms, Memory: a.Memory, Registry: a.Registry, Stickers: a.Stickers,
 			Travel: a.Travel, Trading: a.Trading, Logs: a.Logs,
 		}); err != nil {
@@ -271,6 +281,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		a.Sched.SetStickerPackDir(newCfg.Sticker.PackDir)
 		a.Sched.UpdateConfig(newCfg.Location(), newCfg.Tools.MaxSchedulesPerChannel, newCfg.Tools.MinCronIntervalMinutes)
 		a.Registry.UpdateDefaultTimeout(time.Duration(newCfg.Tools.DefaultTimeoutSec) * time.Second)
+		a.Compute.UpdateConfig(newCfg.Tools.ChartFontPath, newCfg.Tools.StarlarkMaxSteps, newCfg.Tools.StarlarkTimeoutSec)
 		a.Rooms.UpdateHTTPConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL)
 		linkParser.UpdateOptions(parser.OptionsFromConfig(newCfg, a.Logger))
 		for _, u := range httpConfigUpdaters {
@@ -296,17 +307,19 @@ func (a *App) Serve(ctx context.Context) error {
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	bootStart := time.Now()
 	var epCount, stkCount int
 	var epErr, stkErr error
+	var epDur, stkDur time.Duration
 	util.RunParallel(
-		func() { epCount, epErr = a.Memory.LoadIndex(ctx) },
-		func() { stkCount, stkErr = a.Stickers.LoadIndex(ctx) },
+		func() { t0 := time.Now(); epCount, epErr = a.Memory.LoadIndex(ctx); epDur = time.Since(t0) },
+		func() { t0 := time.Now(); stkCount, stkErr = a.Stickers.LoadIndex(ctx); stkDur = time.Since(t0) },
 	)
 	if epErr == nil {
-		a.Logger.Info("loaded episode vectors", "count", epCount)
+		a.Logger.Info("loaded episode vectors", "count", epCount, "elapsed_ms", epDur.Milliseconds())
 	}
 	if stkErr == nil {
-		a.Logger.Info("loaded sticker vectors", "count", stkCount)
+		a.Logger.Info("loaded sticker vectors", "count", stkCount, "elapsed_ms", stkDur.Milliseconds())
 	}
 	if err := a.Config.Watch(ctx, func(err error) { a.Logger.Warn("config hot-reload rejected", "err", err) }); err != nil {
 		a.Logger.Warn("config fsnotify watch disabled", "err", err)
@@ -329,32 +342,40 @@ func (a *App) Serve(ctx context.Context) error {
 		}
 	}
 
-	a.Logger.Info("fatfish started", "tools", len(a.Registry.Definitions()))
+	a.Logger.Info("fatfish started", "tools", len(a.Registry.Definitions()), "boot_ms", time.Since(bootStart).Milliseconds())
 	<-ctx.Done()
 	a.Logger.Info("shutdown signal received, draining up to 15s...")
 
-	// Graceful Shutdown (SPEC 11.3): stop inbound, drain rooms/runner/stickers, wait for scheduler, close stores.
+	// Graceful Shutdown (SPEC 11.3): fit all drain steps strictly inside the 15s budget,
+	// leaving >=3s for Store.Close() WAL checkpoint under Docker --stop-timeout 20.
 	if a.Trans != nil {
 		_ = a.Trans.StopInbound()
 	}
 	drainDeadline := time.Now().Add(15 * time.Second)
-	a.Rooms.Drain(12 * time.Second)
+	budget := func(capD time.Duration) time.Duration {
+		rem := time.Until(drainDeadline)
+		if rem <= 0 {
+			return 250 * time.Millisecond
+		}
+		return min(rem, capD)
+	}
+	a.Rooms.Drain(budget(10 * time.Second))
 	if a.Runner != nil {
-		a.Runner.Drain(2 * time.Second)
+		a.Runner.Drain(budget(2 * time.Second))
 	}
 	if a.Stickers != nil {
-		a.Stickers.Drain(max(time.Until(drainDeadline), 2*time.Second))
+		a.Stickers.Drain(budget(2 * time.Second))
 	}
 	select {
 	case <-schedDone:
-	case <-time.After(3 * time.Second):
+	case <-time.After(budget(2 * time.Second)):
 		a.Logger.Warn("scheduler shutdown wait timed out")
 	}
 	if a.Trans != nil {
 		_ = a.Trans.Stop()
 	}
 	if a.Console != nil {
-		sdCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		sdCtx, cancel := context.WithTimeout(context.Background(), budget(2*time.Second))
 		_ = a.Console.Shutdown(sdCtx)
 		cancel()
 	}
@@ -419,6 +440,9 @@ func (a *App) closeErr() error {
 	if a.Trading != nil {
 		a.Trading.Close()
 	}
+	if a.Gazette != nil {
+		a.Gazette.Close()
+	}
 	if a.MCP != nil {
 		a.MCP.Close()
 	}
@@ -453,16 +477,25 @@ func (k kbGuideAdapter) LookupCityGuides(ctx context.Context, city model.TravelC
 			out = append(out, c.Breadcrumb+": "+c.Content)
 		}
 	}
-	queries := [][2]string{
+	queries := [3][2]string{
 		{"neighborhood", "住宿 片区 街区"},
 		{"food", "美食 小吃 咖啡"},
 		{"transport", "地铁 交通 步行"},
 	}
-	for _, q := range queries {
-		chunks, err := k.svc.Search(ctx, kb.SearchOptions{
-			Query: q[1], Entity: city.NameZH, Category: q[0], Limit: 1, SkipRerank: true,
-		})
-		if err == nil && len(chunks) > 0 {
+	var catHits [3][]kb.Chunk
+	util.RunParallel(
+		func() {
+			catHits[0], _ = k.svc.Search(ctx, kb.SearchOptions{Query: queries[0][1], Entity: city.NameZH, Category: queries[0][0], Limit: 1, SkipRerank: true})
+		},
+		func() {
+			catHits[1], _ = k.svc.Search(ctx, kb.SearchOptions{Query: queries[1][1], Entity: city.NameZH, Category: queries[1][0], Limit: 1, SkipRerank: true})
+		},
+		func() {
+			catHits[2], _ = k.svc.Search(ctx, kb.SearchOptions{Query: queries[2][1], Entity: city.NameZH, Category: queries[2][0], Limit: 1, SkipRerank: true})
+		},
+	)
+	for _, chunks := range catHits {
+		if len(chunks) > 0 {
 			addChunk(chunks[0])
 		}
 	}

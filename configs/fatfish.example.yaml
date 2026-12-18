@@ -328,6 +328,8 @@ mcp:
   #   headers:
   #     Authorization: "Bearer ${MCP_API_KEY}"
   #   timeout_sec: 30
+  #   read_only: true
+  #   internal_only: false # Set true to keep MCP server invocable internally (e.g. web_reader fallback in read_source) without exposing extra tool schemas to LLM prompts
 
 console:
   enabled: true

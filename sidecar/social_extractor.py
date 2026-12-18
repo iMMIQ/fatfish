@@ -2,7 +2,7 @@
 """Lightweight HTTP sidecar for social media extraction and bounded media fetch."""
 from __future__ import annotations
 
-import base64, concurrent.futures as cf, gzip, hashlib, html, http.server, io, json, os, re, shutil, signal, ssl, subprocess, sys, tempfile, threading, time, zlib
+import base64, concurrent.futures as cf, hashlib, html, http.server, io, ipaddress, json, os, re, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time, zlib
 import urllib.error, urllib.parse as up, urllib.request as ur
 from datetime import datetime
 from html.parser import HTMLParser
@@ -19,15 +19,20 @@ except ImportError:
     yt_dlp = None
 
 try:
-    from PIL import Image, ImageDraw, ImageFont, ImageSequence  # type: ignore
+    from PIL import Image, ImageDraw, ImageFont  # type: ignore
+    Image.MAX_IMAGE_PIXELS = 20_000_000
 except ImportError:
-    Image = ImageDraw = ImageFont = ImageSequence = None  # type: ignore
+    Image = ImageDraw = ImageFont = None  # type: ignore
 
 FFMPEG_BIN = shutil.which("ffmpeg") or ""
 FFPROBE_BIN = shutil.which("ffprobe") or ""
 MAX_UPLOAD_BYTES = 50 << 20
+MAX_ANIMATED_BYTES = 16 << 20
+ALLOW_PRIVATE_NET = os.environ.get("SIDECAR_ALLOW_PRIVATE", "") == "1"
 _MEDIA_SEM = threading.Semaphore(2)
+_REQ_SEM = threading.Semaphore(24)
 _WORKERS = cf.ThreadPoolExecutor(max_workers=12)
+_SESSION_WORKERS = cf.ThreadPoolExecutor(max_workers=4)
 _SSL_CTX = ssl.create_default_context()
 _POOL_LOCK = threading.Lock()
 _HTTP_POOLS: dict[str, Any] = {}
@@ -182,55 +187,166 @@ def _opener(url: str, proxy: str, follow: bool = True) -> ur.OpenerDirector:
         op = ur.build_opener(*handlers)
         _OPENERS[key] = op
         return op
-def http_fetch(url: str, headers: dict[str, str] | None = None, timeout: float = 12.0, max_bytes: int = 4 << 20, proxy_url: str = "", binary: bool = False) -> tuple[bytes, dict[str, str], int]:
+def _is_blocked_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+        or ip.is_reserved or ip.is_unspecified
+        or (isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"))
+        or (isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("198.18.0.0/15"))
+        or (isinstance(ip, ipaddress.IPv6Address) and (ip in ipaddress.ip_network("64:ff9b::/96") or ip in ipaddress.ip_network("2002::/16")))
+    )
+
+_OVERSEAS_SUFFIXES = (
+    "youtube.com", "youtu.be", "ytimg.com", "googlevideo.com",
+    "twitter.com", "x.com", "twimg.com", "t.co", "fxtwitter.com", "vxtwitter.com",
+    "tiktok.com", "tiktokcdn.com", "tiktokv.com",
+    "reddit.com", "redd.it", "redditmedia.com",
+    "instagram.com", "cdninstagram.com", "fbcdn.net", "threads.net",
+    "vimeo.com", "vimeocdn.com", "telegram.org", "t.me",
+    "github.com", "githubusercontent.com",
+)
+
+def _is_overseas_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    return any(h == s or h.endswith("." + s) for s in _OVERSEAS_SUFFIXES)
+
+def validate_public_url(raw_url: str, via_proxy: bool = False) -> None:
+    u = up.urlparse((raw_url or "").strip())
+    if u.scheme.lower() not in {"http", "https"} or not u.hostname:
+        raise UnsupportedError("invalid url scheme or host")
+    if ALLOW_PRIVATE_NET:
+        return
+    host = u.hostname.strip().lower()
+    if host in LOOPBACK or host.endswith(".local") or host.endswith(".lzcapp") or host.endswith(".internal"):
+        raise UnsupportedError(f"blocked private host: {host}")
+    try:
+        ipaddress.ip_address(host)
+        if _is_blocked_ip(host):
+            raise UnsupportedError(f"blocked private IP: {host}")
+        return
+    except ValueError:
+        pass
+    if via_proxy and _is_overseas_host(host):
+        return
+    try:
+        infos = socket.getaddrinfo(host, u.port or (443 if u.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise UpstreamError(f"dns resolve failed for {host}: {exc}") from exc
+    if not infos:
+        raise UnsupportedError(f"unresolved host: {host}")
+    for _, _, _, _, sockaddr in infos:
+        if _is_blocked_ip(sockaddr[0]):
+            raise UnsupportedError(f"blocked private destination IP for {host}")
+
+def _bounded_decompress(data: bytes, enc: str, max_bytes: int) -> bytes:
+    wbits = (16 + zlib.MAX_WBITS) if enc == "gzip" else zlib.MAX_WBITS
+    dec = zlib.decompressobj(wbits)
+    out = dec.decompress(data, max_bytes + 1)
+    if len(out) > max_bytes or dec.unconsumed_tail:
+        raise MediaTooLargeError("decompressed payload exceeds max_bytes")
+    out += dec.flush()
+    if len(out) > max_bytes:
+        raise MediaTooLargeError("decompressed payload exceeds max_bytes")
+    return out
+
+def http_fetch(url: str, headers: dict[str, str] | None = None, timeout: float = 12.0, max_bytes: int = 4 << 20, proxy_url: str = "", binary: bool = False, out_path: str = "") -> tuple[bytes, dict[str, str], int]:
     hdrs = {"User-Agent": BROWSER_UA, "Accept-Language": "zh-CN,zh;q=0.9"} | ({} if binary else {"Accept-Encoding": "gzip, deflate"})
     for k, v in (headers or {}).items():
         if v is not None:
             for ek in [ek for ek in hdrs if ek.lower() == k.lower()]: hdrs.pop(ek)
             hdrs[k] = v
-    pool = _get_pool(url, proxy_url)
-    if pool is not None:
-        resp = None
-        try:
-            resp = pool.request("GET", url, headers=hdrs, preload_content=False, decode_content=False, timeout=urllib3.Timeout(connect=min(timeout, 8.0), read=timeout), retries=False, redirect=True)
-            if resp.status >= 400:
-                raise UpstreamError(f"HTTP {resp.status} for {url}")
-            rh = {k.lower(): v for k, v in resp.headers.items()}
-            if (cl := rh.get("content-length", "").strip()).isdigit() and int(cl) > max_bytes:
-                raise MediaTooLargeError("media exceeds max_bytes")
-            buf = bytearray()
-            for chunk in resp.stream(65536, decode_content=False):
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
+    cur_url = url
+    for _hop in range(6):
+        validate_public_url(cur_url, via_proxy=bool(proxy_url))
+        pool = _get_pool(cur_url, proxy_url)
+        if pool is not None:
+            resp = None
+            try:
+                resp = pool.request("GET", cur_url, headers=hdrs, preload_content=False, decode_content=False, timeout=urllib3.Timeout(connect=min(timeout, 8.0), read=timeout), retries=False, redirect=False)
+                if resp.status in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("Location") or resp.headers.get("location")
+                    if not loc:
+                        raise UpstreamError(f"HTTP {resp.status} missing Location")
+                    cur_url = up.urljoin(cur_url, loc)
+                    continue
+                if resp.status >= 400:
+                    raise UpstreamError(f"HTTP {resp.status} for {cur_url}")
+                rh = {k.lower(): v for k, v in resp.headers.items()}
+                if (cl := rh.get("content-length", "").strip()).isdigit() and int(cl) > max_bytes:
                     raise MediaTooLargeError("media exceeds max_bytes")
-            data, enc = bytes(buf), rh.get("content-encoding", "").lower()
-            if data and not binary and enc in {"gzip", "deflate"}:
-                data = (gzip.decompress if enc == "gzip" else zlib.decompress)(data)[: max_bytes + 1]
-            if len(data) > max_bytes:
-                raise MediaTooLargeError("media exceeds max_bytes")
-            return data, rh, resp.status
-        except (MediaTooLargeError, UpstreamError):
-            raise
-        except Exception as exc:
-            raise UpstreamError(str(exc)) from exc
-        finally:
-            if resp is not None:
-                try: resp.release_conn()
-                except Exception: pass
-    try:
-        with _opener(url, proxy_url).open(ur.Request(url, headers=hdrs, method="GET"), timeout=timeout) as resp:
-            rh, buf = {k.lower(): v for k, v in resp.headers.items()}, bytearray()
-            if (cl := rh.get("content-length", "").strip()).isdigit() and int(cl) > max_bytes: raise MediaTooLargeError("media exceeds max_bytes")
-            while chunk := resp.read(min(65536, max_bytes + 1 - len(buf))):
-                buf.extend(chunk)
-                if len(buf) > max_bytes: raise MediaTooLargeError("media exceeds max_bytes")
-            data, enc = bytes(buf), rh.get("content-encoding", "").lower()
-            if data and not binary and enc in {"gzip", "deflate"}: data = (gzip.decompress if enc == "gzip" else zlib.decompress)(data)[: max_bytes + 1]
-            if len(data) > max_bytes: raise MediaTooLargeError("media exceeds max_bytes")
-            return data, rh, getattr(resp, "status", 200)
-    except MediaTooLargeError: raise
-    except urllib.error.HTTPError as exc: code = exc.code; exc.close(); raise UpstreamError(f"HTTP {code} for {url}") from exc
-    except Exception as exc: raise UpstreamError(str(exc)) from exc
+                if out_path:
+                    written = 0
+                    with open(out_path, "wb") as wf:
+                        for chunk in resp.stream(65536, decode_content=False):
+                            written += len(chunk)
+                            if written > max_bytes:
+                                raise MediaTooLargeError("media exceeds max_bytes")
+                            wf.write(chunk)
+                    return b"", rh, resp.status
+                buf = bytearray()
+                for chunk in resp.stream(65536, decode_content=False):
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise MediaTooLargeError("media exceeds max_bytes")
+                data, enc = bytes(buf), rh.get("content-encoding", "").lower()
+                if data and not binary and enc in {"gzip", "deflate"}:
+                    data = _bounded_decompress(data, enc, max_bytes)
+                if len(data) > max_bytes:
+                    raise MediaTooLargeError("media exceeds max_bytes")
+                return data, rh, resp.status
+            except (MediaTooLargeError, UpstreamError, UnsupportedError):
+                raise
+            except Exception as exc:
+                raise UpstreamError(str(exc)) from exc
+            finally:
+                if resp is not None:
+                    try: resp.release_conn()
+                    except Exception: pass
+        try:
+            with _opener(cur_url, proxy_url, follow=False).open(ur.Request(cur_url, headers=hdrs, method="GET"), timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                rh = {k.lower(): v for k, v in resp.headers.items()}
+                if status in (301, 302, 303, 307, 308):
+                    loc = rh.get("location")
+                    if not loc:
+                        raise UpstreamError(f"HTTP {status} missing Location")
+                    cur_url = up.urljoin(cur_url, loc)
+                    continue
+                if (cl := rh.get("content-length", "").strip()).isdigit() and int(cl) > max_bytes: raise MediaTooLargeError("media exceeds max_bytes")
+                if out_path:
+                    written = 0
+                    with open(out_path, "wb") as wf:
+                        while chunk := resp.read(min(65536, max_bytes + 1 - written)):
+                            written += len(chunk)
+                            if written > max_bytes: raise MediaTooLargeError("media exceeds max_bytes")
+                            wf.write(chunk)
+                    return b"", rh, status
+                buf = bytearray()
+                while chunk := resp.read(min(65536, max_bytes + 1 - len(buf))):
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes: raise MediaTooLargeError("media exceeds max_bytes")
+                data, enc = bytes(buf), rh.get("content-encoding", "").lower()
+                if data and not binary and enc in {"gzip", "deflate"}:
+                    data = _bounded_decompress(data, enc, max_bytes)
+                if len(data) > max_bytes: raise MediaTooLargeError("media exceeds max_bytes")
+                return data, rh, status
+        except (MediaTooLargeError, UnsupportedError): raise
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            loc = exc.headers.get("Location") if exc.headers else None
+            exc.close()
+            if code in (301, 302, 303, 307, 308) and loc:
+                cur_url = up.urljoin(cur_url, loc)
+                continue
+            raise UpstreamError(f"HTTP {code} for {cur_url}") from exc
+        except Exception as exc: raise UpstreamError(str(exc)) from exc
+    raise UpstreamError("too many redirects")
 def expand_short_url(raw_url: str, timeout: float = 6.0, proxy: str = "") -> str:
     cur = raw_url
     for _ in range(5):
@@ -310,7 +426,8 @@ class Extractor:
                     ev = threading.Event()
                     self._session_inflight = ev
                     break
-            ev.wait(timeout=min(c.rem(4.0), 4.0))
+            if not ev.wait(timeout=min(max(0.2, c.deadline - time.monotonic()), 4.0)):
+                return self._cache["wbi"][0], self._cache["buvid"][0]
         try:
             def _fetch(k: str) -> str:
                 if k == "wbi":
@@ -320,7 +437,8 @@ class Extractor:
                 d = c.json(f"{self.bili_api}/x/frontend/finger/spi", hdrs, 3.0, 256 << 10)
                 b3, b4 = (dig(d, "data", "b_3") or "").strip(), (dig(d, "data", "b_4") or "").strip()
                 return (f"buvid3={b3}; buvid4={b4}" if b4 else f"buvid3={b3}") if d.get("code") == 0 and b3 else ""
-            futs, now2 = {k: _WORKERS.submit(_fetch, k) for k in need}, time.time()
+            # Use dedicated _SESSION_WORKERS pool so nested calls from _WORKERS never self-deadlock.
+            futs, now2 = {k: _SESSION_WORKERS.submit(_fetch, k) for k in need}, time.time()
             for k, fut in futs.items():
                 try: val = fut.result()
                 except Exception: val = ""
@@ -678,7 +796,11 @@ class Extractor:
     # --- yt-dlp Fallback & Bounded Media ---
     @staticmethod
     def _ytdlp_info(target: str, proxy: str, ck: str, timeout: float, fmt: str = "") -> dict[str, Any]:
-        opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True, "socket_timeout": timeout} | ({"format": fmt} if fmt else {}) | ({"proxy": proxy} if proxy else {}) | ({"http_headers": {"Cookie": ck}} if ck else {})
+        validate_public_url(target, via_proxy=bool(proxy))
+        opts = {
+            "quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True,
+            "socket_timeout": timeout, "allowed_protocols": ["http", "https"],
+        } | ({"format": fmt} if fmt else {}) | ({"proxy": proxy} if proxy else {}) | ({"http_headers": {"Cookie": ck}} if ck else {})
         with yt_dlp.YoutubeDL(opts) as ydl: info = ydl.extract_info(target, download=False)
         if not isinstance(info, dict): raise UnsupportedError("yt_dlp returned no info")
         return info
@@ -740,9 +862,9 @@ class Extractor:
         if yt_dlp is not None: return self._fetch_ytdlp_media(kind, f"https://www.bilibili.com/video/{bvid}", max_b, c, c.ck("bilibili"))
         raise last
     def _fetch_ytdlp_media(self, kind: str, url: str, max_b: int, c: _Ctx, ck: str) -> tuple[bytes, str, str]:
-        info = self._ytdlp_info(url, c.proxy, ck, 15.0, "worstaudio[ext=m4a]/worstaudio/bestaudio" if kind == "audio" else "best[ext=mp4]/best")
+        info = self._ytdlp_info(url, c.proxy, ck, c.rem(15.0), "worstaudio[ext=m4a]/worstaudio/bestaudio" if kind == "audio" else "best[ext=mp4]/best")
         if not info.get("url"): raise UpstreamError("yt_dlp resolved no media url")
-        return http_fetch(info["url"], dict(info.get("http_headers") or {}), 45.0, max_b, c.proxy, binary=True)[0], ("audio/mp4" if kind == "audio" else "video/mp4"), f"media.{'m4a' if kind == 'audio' else 'mp4'}"
+        return http_fetch(info["url"], dict(info.get("http_headers") or {}), c.rem(45.0), max_b, c.proxy, binary=True)[0], ("audio/mp4" if kind == "audio" else "video/mp4"), f"media.{'m4a' if kind == 'audio' else 'mp4'}"
 
     # --- Video & Animated Image Storyboard + Audio Extraction ---
     @staticmethod
@@ -856,73 +978,82 @@ class Extractor:
             return "", ""
 
         audio_fut = _WORKERS.submit(_extract_audio)
+        try:
+            extracted: list[tuple[bytes, float]] = []
+            if not audio_only:
+                n_frames = max_frames
+                if raw_mf is None:
+                    n_frames = 4 if span <= 8 else (6 if span <= 90 else 9)
+                if span <= 0.3:
+                    timestamps = [t0]
+                elif n_frames == 1:
+                    timestamps = [round(t0 + span * 0.5, 2)]
+                else:
+                    timestamps = [round(t0 + span * (0.06 + 0.88 * i / (n_frames - 1)), 2) for i in range(n_frames)]
 
-        extracted: list[tuple[bytes, float]] = []
-        if not audio_only:
-            n_frames = max_frames
-            if raw_mf is None:
-                n_frames = 4 if span <= 8 else (6 if span <= 90 else 9)
-            if span <= 0.3:
-                timestamps = [t0]
-            elif n_frames == 1:
-                timestamps = [round(t0 + span * 0.5, 2)]
-            else:
-                timestamps = [round(t0 + span * (0.06 + 0.88 * i / (n_frames - 1)), 2) for i in range(n_frames)]
+                tile_cap = max(320, min(960 if ret_indiv else max_dim // (2 if len(timestamps) <= 4 else 3) + 64, max_dim))
+                scale_vf = f"scale='min({tile_cap},iw)':'min({tile_cap},ih)':force_original_aspect_ratio=decrease"
+                # Chunk into groups of <=4 inputs with -threads 1 per input decoder to cap peak RAM on 4K H.265/AV1.
+                out_paths: list[tuple[str, float]] = []
+                for chunk_start in range(0, len(timestamps), 4):
+                    if deadline - time.monotonic() <= 1.0:
+                        break
+                    chunk_ts = timestamps[chunk_start : chunk_start + 4]
+                    batch_cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y"]
+                    for ts in chunk_ts:
+                        batch_cmd += ["-threads", "1"]
+                        if ts > 0: batch_cmd += ["-ss", f"{ts:.2f}"]
+                        batch_cmd += ["-i", in_path]
+                    for local_idx, ts in enumerate(chunk_ts):
+                        out_jpg = os.path.join(td, f"f_{chunk_start + local_idx}.jpg")
+                        out_paths.append((out_jpg, ts))
+                        batch_cmd += ["-map", f"{local_idx}:v:0", "-frames:v", "1", "-vf", scale_vf, "-q:v", "4", out_jpg]
+                    try:
+                        subprocess.run(batch_cmd, capture_output=True, timeout=rem(15.0), check=False)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+                for out_jpg, ts in out_paths:
+                    if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+                        with open(out_jpg, "rb") as ff: extracted.append((ff.read(), ts))
+                if not extracted and deadline - time.monotonic() > 1.5:
+                    out_jpg = os.path.join(td, "f_fallback.jpg")
+                    try:
+                        proc = subprocess.run([FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-threads", "1", "-y", "-i", in_path, "-frames:v", "1", "-vf", scale_vf, "-q:v", "4", out_jpg], capture_output=True, timeout=rem(12.0), check=False)
+                    except (subprocess.TimeoutExpired, OSError):
+                        proc = None
+                    if proc is not None and proc.returncode == 0 and os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+                        with open(out_jpg, "rb") as ff: extracted.append((ff.read(), t0))
+                if not extracted:
+                    raise UnsupportedError("failed to extract any video frames")
 
-            tile_cap = max(320, min(960 if ret_indiv else max_dim // (2 if len(timestamps) <= 4 else 3) + 64, max_dim))
-            scale_vf = f"scale='min({tile_cap},iw)':'min({tile_cap},ih)':force_original_aspect_ratio=decrease"
-            # Fast single-process multi-seek ffmpeg invocation (avoids N fork+exec+moov-parse overheads).
-            batch_cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-threads", "2", "-y"]
-            for ts in timestamps:
-                if ts > 0: batch_cmd += ["-ss", f"{ts:.2f}"]
-                batch_cmd += ["-i", in_path]
-            out_paths: list[tuple[str, float]] = []
-            for idx, ts in enumerate(timestamps):
-                out_jpg = os.path.join(td, f"f_{idx}.jpg")
-                out_paths.append((out_jpg, ts))
-                batch_cmd += ["-map", f"{idx}:v:0", "-frames:v", "1", "-vf", scale_vf, "-q:v", "4", out_jpg]
+            sb_bytes, sb_w, sb_h = b"", w, h
+            if extracted and not skip_storyboard:
+                sb_bytes = extracted[0][0]
+                if Image is not None:
+                    pil_frames = []
+                    for idx, (fb, ts) in enumerate(extracted):
+                        with Image.open(io.BytesIO(fb)) as im:
+                            im.load()
+                            if w == 0: w, h = im.size
+                            pil_frames.append((im.copy(), f"#{idx + 1} {fmt_dur(int(round(ts)))}"))
+                    sb_bytes, sb_w, sb_h = self._compose_storyboard_pil(pil_frames, max_dim)
+
+            audio_b64, audio_fname = audio_fut.result()
+            res: dict[str, Any] = {
+                "width": sb_w, "height": sb_h, "video_width": w, "video_height": h,
+                "duration_ms": int(round(dur * 1000)), "has_audio": has_audio,
+                "frame_count": len(extracted), "frame_timestamps_sec": [ts for _, ts in extracted],
+                "storyboard_b64": base64.b64encode(sb_bytes).decode("ascii") if sb_bytes else "",
+                "audio_b64": audio_b64, "audio_filename": audio_fname,
+            }
+            if ret_indiv:
+                res["frames_b64"] = [base64.b64encode(fb).decode("ascii") for fb, _ in extracted]
+            return res
+        finally:
             try:
-                subprocess.run(batch_cmd, capture_output=True, timeout=rem(15.0), check=False)
-            except (subprocess.TimeoutExpired, OSError):
+                audio_fut.result(timeout=20.0)
+            except Exception:
                 pass
-            for out_jpg, ts in out_paths:
-                if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
-                    with open(out_jpg, "rb") as ff: extracted.append((ff.read(), ts))
-            if not extracted and deadline - time.monotonic() > 1.5:
-                out_jpg = os.path.join(td, "f_fallback.jpg")
-                try:
-                    proc = subprocess.run([FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-threads", "2", "-y", "-i", in_path, "-frames:v", "1", "-vf", scale_vf, "-q:v", "4", out_jpg], capture_output=True, timeout=rem(12.0), check=False)
-                except (subprocess.TimeoutExpired, OSError):
-                    proc = None
-                if proc is not None and proc.returncode == 0 and os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
-                    with open(out_jpg, "rb") as ff: extracted.append((ff.read(), t0))
-            if not extracted:
-                audio_fut.result()
-                raise UnsupportedError("failed to extract any video frames")
-
-        sb_bytes, sb_w, sb_h = b"", w, h
-        if extracted and not skip_storyboard:
-            sb_bytes = extracted[0][0]
-            if Image is not None:
-                pil_frames = []
-                for idx, (fb, ts) in enumerate(extracted):
-                    im = Image.open(io.BytesIO(fb))
-                    im.load()
-                    if w == 0: w, h = im.size
-                    pil_frames.append((im, f"#{idx + 1} {fmt_dur(int(round(ts)))}"))
-                sb_bytes, sb_w, sb_h = self._compose_storyboard_pil(pil_frames, max_dim)
-
-        audio_b64, audio_fname = audio_fut.result()
-        res: dict[str, Any] = {
-            "width": sb_w, "height": sb_h, "video_width": w, "video_height": h,
-            "duration_ms": int(round(dur * 1000)), "has_audio": has_audio,
-            "frame_count": len(extracted), "frame_timestamps_sec": [ts for _, ts in extracted],
-            "storyboard_b64": base64.b64encode(sb_bytes).decode("ascii") if sb_bytes else "",
-            "audio_b64": audio_b64, "audio_filename": audio_fname,
-        }
-        if ret_indiv:
-            res["frames_b64"] = [base64.b64encode(fb).decode("ascii") for fb, _ in extracted]
-        return res
 
     def analyze_video_bytes(self, raw: bytes, opts: dict[str, Any]) -> dict[str, Any]:
         if not FFMPEG_BIN: raise UnsupportedError("ffmpeg not installed in sidecar")
@@ -939,7 +1070,7 @@ class Extractor:
         if cl <= 0: raise UnsupportedError("empty video payload")
         if cl > MAX_UPLOAD_BYTES: raise MediaTooLargeError("video exceeds max_bytes")
         deadline = time.monotonic() + max(3.0, min(float(opts.get("timeout_sec") or 45.0), 90.0))
-        with _MEDIA_SEM, tempfile.TemporaryDirectory(prefix="ffvid_") as td:
+        with tempfile.TemporaryDirectory(prefix="ffvid_") as td:
             in_path = os.path.join(td, "in.mp4")
             rem_bytes = cl
             with open(in_path, "wb") as f:
@@ -951,11 +1082,32 @@ class Extractor:
                     rem_bytes -= len(chunk)
             if rem_bytes > 0:
                 raise UnsupportedError("truncated video upload")
-            return self._analyze_video_file(in_path, td, opts, deadline)
+            with _MEDIA_SEM:
+                return self._analyze_video_file(in_path, td, opts, deadline)
 
     def analyze_video_req(self, req: dict[str, Any]) -> dict[str, Any]:
+        if not FFMPEG_BIN: raise UnsupportedError("ffmpeg not installed in sidecar")
         req_to = max(3.0, min(float(req.get("timeout_sec") or 45.0), 90.0))
         deadline = time.monotonic() + req_to
+        max_b = mb if (mb := int(req.get("max_bytes") or DEFAULT_MAX_MEDIA_BYTES)) > 0 else DEFAULT_MAX_MEDIA_BYTES
+        bvid = (req.get("bvid") or "").strip()
+        url = (req.get("url") or "").strip()
+        # Stream direct URL downloads straight to /tmp file to avoid 100-150 MiB RAM peaks.
+        if not bvid and url:
+            c = _Ctx(req_to, (req.get("proxy_url") or "").strip(), req.get("cookies") if isinstance(req.get("cookies"), dict) else {})
+            with tempfile.TemporaryDirectory(prefix="ffvid_") as td:
+                in_path = os.path.join(td, "in.mp4")
+                try:
+                    http_fetch(url, dict(req.get("headers") or {}), c.rem(45.0), max_b, c.proxy, binary=True, out_path=in_path)
+                except MediaTooLargeError:
+                    raise
+                except Exception:
+                    if yt_dlp is None or c.rem() <= 3.0:
+                        raise
+                    raw, _, _ = self._fetch_ytdlp_media("video", url, max_b, c, c.ck(detect_platform(url)))
+                    with open(in_path, "wb") as f: f.write(raw)
+                with _MEDIA_SEM:
+                    return self._analyze_video_file(in_path, td, req, deadline)
         raw, _, _ = self.fetch_media(req | {"kind": "video", "timeout_sec": req_to})
         rem_to = max(3.0, deadline - time.monotonic())
         return self.analyze_video_bytes(raw, req | {"timeout_sec": rem_to})
@@ -963,11 +1115,10 @@ class Extractor:
     def analyze_animated_bytes(self, raw: bytes, opts: dict[str, Any]) -> dict[str, Any]:
         if Image is None: raise UnsupportedError("pillow not installed in sidecar")
         if not raw: raise UnsupportedError("empty image payload")
-        if len(raw) > (16 << 20): raise MediaTooLargeError("image exceeds 16 MiB")
+        if len(raw) > MAX_ANIMATED_BYTES: raise MediaTooLargeError("image exceeds 16 MiB")
         max_frames = max(1, min(int(opts.get("max_frames") or 6), 9))
         max_dim = max(256, min(int(opts.get("max_dim") or 1280), 1920))
-        with _MEDIA_SEM:
-            im = Image.open(io.BytesIO(raw))
+        with _MEDIA_SEM, Image.open(io.BytesIO(raw)) as im:
             total_frames = getattr(im, "n_frames", 1)
             if total_frames <= 1:
                 rgb = im.convert("RGB")
@@ -1006,6 +1157,7 @@ class SidecarHTTPServer(http.server.ThreadingHTTPServer):
 
 class SidecarHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 75.0
     def log_message(self, fmt: str, *args: Any) -> None:
         if getattr(self.server, "quiet_logs", False): return
         if getattr(self, "path", "").split("?", 1)[0] == "/healthz" and len(args) >= 2 and str(args[1]) == "200":
@@ -1049,11 +1201,15 @@ class SidecarHandler(http.server.BaseHTTPRequestHandler):
         try: cl = int(self.headers.get("Content-Length") or "0")
         except ValueError: cl = 0
         ext: Extractor = self.server.extractor  # type: ignore[attr-defined]
+        if not _REQ_SEM.acquire(timeout=5.0):
+            self.close_connection = True
+            return self._json(503, {"error": "sidecar busy"})
         try:
             if path in {"/analyze-video", "/analyze-animated"} and ct != "application/json":
-                if cl <= 0 or cl > MAX_UPLOAD_BYTES:
+                max_up = MAX_ANIMATED_BYTES if path == "/analyze-animated" else MAX_UPLOAD_BYTES
+                if cl <= 0 or cl > max_up:
                     self.close_connection = True
-                    return self._json(413 if cl > MAX_UPLOAD_BYTES else 400, {"error": "invalid payload size"})
+                    return self._json(413 if cl > max_up else 400, {"error": "invalid payload size"})
                 opts = self._parse_query_opts(parsed.query)
                 if path == "/analyze-video":
                     res = ext.analyze_video_stream(self.rfile, cl, opts)
@@ -1077,6 +1233,8 @@ class SidecarHandler(http.server.BaseHTTPRequestHandler):
             if not getattr(self.server, "quiet_logs", False):
                 sys.stderr.write(f"[sidecar] 502 {path}: {type(exc).__name__}: {exc}\n")
             self._json(502, {"error": str(exc)})
+        finally:
+            _REQ_SEM.release()
 
 def main() -> None:
     srv = SidecarHTTPServer((os.environ.get("HOST", "0.0.0.0"), int(os.environ.get("PORT", "6186"))))

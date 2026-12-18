@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,26 +47,26 @@ type (
 		ReloadIndex(ctx context.Context) (int, error)
 	}
 	Scheduler struct {
-		store                                                              *store.Store
-		hub                                                                *infer.Hub
-		dispatcher                                                         Dispatcher
-		memHooks                                                           MemoryHooks
-		travelHooks                                                                               TravelHooks
-		tradingHooks                                                                              TradingHooks
-		gazetteHooks                                                                              GazetteHooks
-		segHooks                                                                                  SegmentHooks
-		chanFilter                                                         ChannelFilter
-		loc                                                                *time.Location
-		maxPerChannel, minIntervalMin, embedDim                            int
-		log                                                                *slog.Logger
-		mu                                                                 sync.RWMutex
-		roomMediaMiB, totalMediaMiB, ftsRetentionDays                      int
-		stickerPackDir                                                     string
-		priceFetcher                                                       PriceFetcher
-		lastDigestDayKey                                                   string
-		nextSchedWake, nextSchedChecked, alertsCheckedAt                   time.Time
-		alertsKnownEmpty                                                   bool
-		bgGPUSem                                                           chan struct{}
+		store                                                                                                  *store.Store
+		hub                                                                                                    *infer.Hub
+		dispatcher                                                                                             Dispatcher
+		memHooks                                                                                               MemoryHooks
+		travelHooks                                                                                            TravelHooks
+		tradingHooks                                                                                           TradingHooks
+		gazetteHooks                                                                                           GazetteHooks
+		segHooks                                                                                               SegmentHooks
+		chanFilter                                                                                             ChannelFilter
+		loc                                                                                                    *time.Location
+		maxPerChannel, minIntervalMin, embedDim                                                                int
+		log                                                                                                    *slog.Logger
+		mu                                                                                                     sync.RWMutex
+		roomMediaMiB, totalMediaMiB, ftsRetentionDays                                                          int
+		stickerPackDir                                                                                         string
+		priceFetcher                                                                                           PriceFetcher
+		lastDigestDayKey                                                                                       string
+		nextSchedWake, nextSchedChecked, alertsCheckedAt, lastFlagExpireAt                                     time.Time
+		alertsKnownEmpty                                                                                       bool
+		bgGPUSem                                                                                               chan struct{}
 		distillBusy, digestBusy, maintBusy, alertBusy, flagBusy, travelBusy, tradingBusy, gazetteBusy, segBusy atomic.Bool
 	}
 )
@@ -198,8 +199,24 @@ func (s *Scheduler) CreateScheduleWithMarket(ctx context.Context, ch model.Chann
 func (s *Scheduler) Start(ctx context.Context) {
 	ticker, alertTicker, travelTicker := time.NewTicker(10*time.Second), time.NewTicker(time.Minute), time.NewTicker(5*time.Minute)
 	distillTicker := time.NewTicker(time.Hour)
-	// Offset maintenance by 3h25m so 6h maintenance never collides with hourly distill on the local GPU.
-	maintBoot := time.NewTimer(3*time.Hour + 25*time.Minute)
+	// Schedule first maintenance based on persisted last_maintenance_at so frequent deploys
+	// never starve DB pruning/vacuum while keeping a 15-minute quiet boot window.
+	maintDelay := 3*time.Hour + 25*time.Minute
+	if s.store != nil {
+		if raw, err := s.store.GetMeta(ctx, "last_maintenance_at"); err == nil && raw != "" {
+			if ms, perr := strconv.ParseInt(raw, 10, 64); perr == nil && ms > 0 {
+				elapsed := time.Since(time.UnixMilli(ms))
+				if elapsed >= 6*time.Hour {
+					maintDelay = 15 * time.Minute
+				} else if rem := 6*time.Hour - elapsed; rem < maintDelay {
+					maintDelay = max(rem, 15*time.Minute)
+				}
+			}
+		} else {
+			maintDelay = 15 * time.Minute
+		}
+	}
+	maintBoot := time.NewTimer(maintDelay)
 	var maintTicker *time.Ticker
 	var maintCh <-chan time.Time
 	travelBoot, tradingBoot, distillRetryTimer := time.NewTimer(15*time.Second), time.NewTimer(25*time.Second), time.NewTimer(time.Hour)
@@ -448,19 +465,33 @@ func (s *Scheduler) maybeRunDailyDigests(ctx context.Context, now time.Time) {
 		s.withLock(func() { s.lastDigestDayKey = dayKey })
 		return
 	}
+	release, ok := s.acquireBGGPU(ctx)
+	if !ok {
+		return
+	}
+	defer release()
 	var generated atomic.Int64
+	var anyFallback atomic.Bool
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(3)
 	for _, chID := range s.allowedChannels(ctx) {
 		g.Go(func() error {
-			if d, err := s.GenerateDailyDigest(gctx, chID, yesterday); err == nil && d != nil {
+			d, llmOK, err := s.generateDailyDigestInternal(gctx, chID, yesterday)
+			if err != nil {
+				anyFallback.Store(true)
+				return nil
+			}
+			if d != nil {
 				generated.Add(1)
+				if !llmOK {
+					anyFallback.Store(true)
+				}
 			}
 			return nil
 		})
 	}
 	_ = g.Wait()
-	if ctx.Err() == nil {
+	if ctx.Err() == nil && !anyFallback.Load() {
 		_ = s.store.SetMeta(ctx, metaKey, "1")
 		s.withLock(func() { s.lastDigestDayKey = dayKey })
 	}
@@ -535,17 +566,21 @@ func (s *Scheduler) runMaintenance(ctx context.Context, now time.Time) {
 		s.log.Info("pruned stale lore entries", "count", n)
 	}
 	if release, ok := s.acquireBGGPU(ctx); ok {
-		defer release()
 		s.maintainLore(ctx)
 		s.maintainProfiles(ctx, now)
+		release()
 	}
 	ftsDays := rlockGet(&s.mu, &s.ftsRetentionDays)
 	if n, err := s.store.PruneHistoricalDataWithRetention(ctx, now, ftsDays); err == nil && n > 0 {
 		s.log.Info("pruned historical telemetry/frames", "rows", n)
 	}
+	if err := s.store.IncrementalVacuum(ctx, 512); err != nil {
+		s.log.Warn("incremental vacuum failed", "err", err)
+	}
 	if err := s.store.Checkpoint(ctx, "PASSIVE"); err != nil {
 		s.log.Warn("wal checkpoint failed", "err", err)
 	}
+	_ = s.store.SetMeta(ctx, "last_maintenance_at", strconv.FormatInt(now.UnixMilli(), 10))
 }
 
 func (s *Scheduler) maintainLore(ctx context.Context) {
@@ -622,13 +657,18 @@ func (s *Scheduler) maintainProfiles(ctx context.Context, now time.Time) {
 
 // GenerateDailyDigest builds a channel daily digest report for dayKey (YYYY-MM-DD in scheduler tz).
 func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID, day time.Time) (*model.DailyDigest, error) {
+	d, _, err := s.generateDailyDigestInternal(ctx, ch, day)
+	return d, err
+}
+
+func (s *Scheduler) generateDailyDigestInternal(ctx context.Context, ch model.ChannelID, day time.Time) (*model.DailyDigest, bool, error) {
 	loc := s.location()
 	d := day.In(loc)
 	start := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, loc)
 	dayKey := start.Format("2006-01-02")
 	msgs, err := s.store.MessagesPlainInRange(ctx, ch, start, start.Add(24*time.Hour-time.Nanosecond), 20000)
 	if err != nil || len(msgs) == 0 {
-		return nil, err
+		return nil, true, err
 	}
 	botChk, _ := s.chanFilter.(interface{ IsIgnoredBot(string) bool })
 	counts, names, totalMsgs := make(map[string]int), make(map[string]string), 0
@@ -646,7 +686,7 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 		}
 	}
 	if totalMsgs < 10 || len(allLines) < 8 {
-		return nil, nil
+		return nil, true, nil
 	}
 	sampleLines := allLines
 	if len(allLines) > 200 {
@@ -667,29 +707,40 @@ func (s *Scheduler) GenerateDailyDigest(ctx context.Context, ch model.ChannelID,
 	slices.SortFunc(ranks, func(a, b rankItem) int { return cmp.Compare(b.Count, a.Count) })
 	statsBytes, _ := json.Marshal(map[string]any{"total_messages": totalMsgs, "unique_senders": len(counts), "top_speakers": ranks[:min(len(ranks), 5)]})
 	report := fmt.Sprintf("Daily Summary (%s): %d messages from %d participants.", dayKey, totalMsgs, len(counts))
+	llmOK := s.hub == nil
 	var embedBlob []byte
+	var embedVec []float32
 	if s.hub != nil {
 		if resp, err := s.hub.Chat(ctx, "fast", infer.ChatRequest{Messages: []infer.ChatMessage{
 			{Role: "system", Content: "请严格使用简体中文纯文本，分条简洁总结今天本群的核心讨论话题、精彩瞬间与重要结论。严禁使用 #、**、``` 等 Markdown 符号或开场白，第一行直接写当天最核心的话题要点。"},
 			{Role: "user", Content: strings.Join(sampleLines, "\n")},
 		}}); err == nil && strings.TrimSpace(resp.Content) != "" {
 			report = sanitizeDigestReport(resp.Content)
+			llmOK = true
 		}
 		if embs, err := s.hub.Embed(ctx, []string{dayKey + " " + report}); err == nil && len(embs) == 1 && len(embs[0]) == s.embedDim {
 			vec.NormalizeInPlace(embs[0])
 			embedBlob = vec.EncodeFloat16(embs[0])
-			if up, ok := s.memHooks.(interface {
-				UpsertDailyDigestVec(model.ChannelID, string, []float32)
-			}); ok {
-				up.UpsertDailyDigestVec(ch, dayKey, embs[0])
-			}
+			embedVec = embs[0]
 		}
 	}
 	digest := model.DailyDigest{ChannelID: ch, DayKey: dayKey, Report: report, StatsJSON: string(statsBytes), CreatedAt: time.Now()}
 	if err := s.store.SaveDailyDigest(ctx, digest, embedBlob); err != nil {
-		return nil, err
+		return nil, llmOK, err
 	}
-	return &digest, nil
+	// Update in-memory digest index AFTER SaveDailyDigest with the exact persisted timestamp so dgLoadedMaxTS matches SQLite.
+	if len(embedVec) == s.embedDim {
+		if up, ok := s.memHooks.(interface {
+			UpsertDailyDigestVecWithTS(model.ChannelID, string, []float32, int64)
+		}); ok {
+			up.UpsertDailyDigestVecWithTS(ch, dayKey, embedVec, digest.CreatedAt.UnixMilli())
+		} else if up, ok := s.memHooks.(interface {
+			UpsertDailyDigestVec(model.ChannelID, string, []float32)
+		}); ok {
+			up.UpsertDailyDigestVec(ch, dayKey, embedVec)
+		}
+	}
+	return &digest, llmOK, nil
 }
 
 func sanitizeDigestReport(raw string) string {
@@ -727,10 +778,13 @@ func (s *Scheduler) checkDueFlags(ctx context.Context, now time.Time) {
 	if s.store == nil || s.dispatcher == nil {
 		return
 	}
-	_, _ = s.store.ExpireStaleFlags(ctx, now)
 	hr := now.In(s.location()).Hour()
 	if hr < 10 || hr >= 22 {
 		return
+	}
+	if lastExp := rlockGet(&s.mu, &s.lastFlagExpireAt); lastExp.IsZero() || now.Sub(lastExp) >= time.Hour {
+		_, _ = s.store.ExpireStaleFlags(ctx, now)
+		s.withLock(func() { s.lastFlagExpireAt = now })
 	}
 	due, err := s.store.ListDueFlags(ctx, now, 4)
 	if err != nil || len(due) == 0 {

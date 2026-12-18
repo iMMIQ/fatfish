@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/model"
 	"github.com/iMMIQ/fatfish/internal/store"
+	"github.com/iMMIQ/fatfish/internal/svgrender"
 	"github.com/iMMIQ/fatfish/internal/util"
 )
 
@@ -70,16 +72,28 @@ type (
 		chanFilter  ChannelFilter
 		travelBill  func(context.Context) string
 		tradingBill func(context.Context) string
+		renderCache *svgrender.RenderCache
+		bgCtx       context.Context
+		bgCancel    context.CancelFunc
 	}
 )
 
 func NewService(st *store.Store, hub *infer.Hub, cfg config.GazetteConfig, loc *time.Location, fontPath string, ignoredBots []string, logger *slog.Logger) *Service {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Service{
 		store: st, hub: hub, cfg: cfg, loc: cmp.Or(loc, time.UTC), fontPath: fontPath,
-		log: cmp.Or(logger, slog.Default()),
+		log:         cmp.Or(logger, slog.Default()),
+		renderCache: svgrender.NewRenderCache(16, 5*time.Minute),
+		bgCtx:       bgCtx, bgCancel: bgCancel,
 	}
 	s.setIgnoredBotsLocked(ignoredBots)
 	return s
+}
+
+func (s *Service) Close() {
+	if s != nil && s.bgCancel != nil {
+		s.bgCancel()
+	}
 }
 
 func (s *Service) setIgnoredBotsLocked(ids []string) {
@@ -142,9 +156,10 @@ func (s *Service) BuildReport(ctx context.Context, ch model.ChannelID, days int,
 	owlCnt := make(map[string]int)
 	recallCnt := make(map[string]int)
 	type echoAgg struct {
-		raw   string
-		users map[string]struct{}
-		count int
+		raw       string
+		firstUser string
+		users     map[string]struct{} // lazy-allocated only when a second distinct human echoes
+		count     int
 	}
 	echoMap := make(map[string]*echoAgg)
 
@@ -173,10 +188,16 @@ func (s *Service) BuildReport(ctx context.Context, ch model.ChannelID, days int,
 				key := strings.ToLower(clean)
 				ag := echoMap[key]
 				if ag == nil {
-					ag = &echoAgg{raw: clean, users: make(map[string]struct{})}
-					echoMap[key] = ag
+					echoMap[key] = &echoAgg{raw: clean, firstUser: m.SenderID, count: 1}
+					continue
 				}
-				ag.users[m.SenderID] = struct{}{}
+				if ag.users == nil {
+					if m.SenderID != ag.firstUser {
+						ag.users = map[string]struct{}{ag.firstUser: {}, m.SenderID: {}}
+					}
+				} else {
+					ag.users[m.SenderID] = struct{}{}
+				}
 				ag.count++
 			}
 		}
@@ -327,11 +348,25 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 		return nil
 	}
 	_ = s.store.SetMeta(ctx, "gazette_last_week", weekKey)
-	for _, ch := range targets {
-		prompt := "周末例行彩蛋时间到了！请调用 gazette(days=7) 生成并发送《本群本周抽象周刊》PNG，配 1~2 条轻松俏皮的群友口吻点评（点名夸或温和调侃榜上的修仙冠军/复读词条，绝不写汇报腔、绝不泄露别群信息）；若本群本周太安静没啥内容就 [[skip]]。"
-		disp.DispatchSystem(model.SystemTriggerEvent{
-			ChannelID: ch, Kind: "gazette", CreatorID: "gazette", CreatedAt: now, Prompt: prompt,
-		})
+	prompt := "周末例行彩蛋时间到了！请调用 gazette(days=7) 生成并发送《本群本周抽象周刊》PNG，配 1~2 条轻松俏皮的群友口吻点评（点名夸或温和调侃榜上的修仙冠军/复读词条，绝不写汇报腔、绝不泄露别群信息）；若本群本周太安静没啥内容就 [[skip]]。"
+	disp.DispatchSystem(model.SystemTriggerEvent{
+		ChannelID: targets[0], Kind: "gazette", CreatorID: "gazette", CreatedAt: now, Prompt: prompt,
+	})
+	if len(targets) > 1 {
+		rest := slices.Clone(targets[1:])
+		go func() {
+			for _, ch := range rest {
+				delay := time.Duration(30+rand.IntN(61)) * time.Second
+				select {
+				case <-s.bgCtx.Done():
+					return
+				case <-time.After(delay):
+				}
+				disp.DispatchSystem(model.SystemTriggerEvent{
+					ChannelID: ch, Kind: "gazette", CreatorID: "gazette", CreatedAt: time.Now(), Prompt: prompt,
+				})
+			}
+		}()
 	}
 	s.log.Info("dispatched weekly gazette triggers", "week", weekKey, "channels", len(targets))
 	return nil
@@ -355,6 +390,15 @@ func (s *Service) resolveChannels(ctx context.Context, configured []string, filt
 		if !c.ChannelID.IsGroup() || (!allow["*"] && !explicit) || (!c.MuteUntil.IsZero() && c.MuteUntil.After(now)) ||
 			(filter != nil && !filter.ChannelAllowed(c.ChannelID)) || (mo != nil && mo.IsMentionOnly(c.ChannelID)) {
 			continue
+		}
+		if allow["*"] && !explicit {
+			lastActive := c.UpdatedAt
+			if lastHuman, ok, lerr := s.store.LatestHumanMessageTime(ctx, c.ChannelID); lerr == nil && ok {
+				lastActive = lastHuman
+			}
+			if !lastActive.IsZero() && now.Sub(lastActive) > 48*time.Hour {
+				continue
+			}
 		}
 		out = append(out, c.ChannelID)
 	}

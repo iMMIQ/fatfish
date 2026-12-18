@@ -78,7 +78,7 @@ func downscalePostcardPhoto(raw []byte, mime string) ([]byte, string) {
 			return raw, mime
 		}
 		if int64(cfg.Width)*int64(cfg.Height) > 36_000_000 {
-			return raw, mime
+			return nil, ""
 		}
 	}
 	src, _, err := image.Decode(bytes.NewReader(raw))

@@ -240,12 +240,8 @@ func decodeVideoAnalysisWire(body []byte) (*VideoAnalysis, error) {
 	if len(w.FramesB64) > 0 {
 		res.FramesB64 = make([]string, 0, len(w.FramesB64))
 		for _, fb := range w.FramesB64 {
-			if fb == "" {
-				continue
-			}
-			res.FramesB64 = append(res.FramesB64, fb)
-			if b, err := base64.StdEncoding.DecodeString(fb); err == nil && len(b) > 0 {
-				res.FramesJPEG = append(res.FramesJPEG, b)
+			if fb != "" {
+				res.FramesB64 = append(res.FramesB64, fb)
 			}
 		}
 	}

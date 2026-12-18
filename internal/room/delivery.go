@@ -53,6 +53,7 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 		return true
 	}
 
+	var bubblesOK atomic.Bool
 	if r.mgr.Transport != nil {
 		botName, selfID, maxPerMin := r.botDisplayName(cfg), r.mgr.Transport.SelfID(), cfg.Policy.MaxMsgsPerMin
 		firstOpts := transport.SendOptions{ReplyToMsgID: plan.ReplyToMsgID, MentionUserID: plan.MentionUserID}
@@ -64,7 +65,6 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 		// Overlap sticker embedding/rerank/file-read with bubble delivery for non-sticker-only turns.
 		stickerOnly := len(plan.Bubbles) == 0 && len(plan.DirectMedia) == 0 && len(plan.ForwardNodes) < 2 && plan.StealMediaID == ""
 		var bubblesDoneCh chan struct{}
-		var bubblesOK atomic.Bool
 		if !stickerOnly && plan.StickerIntent != "" && r.mgr.Stickers != nil &&
 			(!r.ch.IsGroup() || r.outboundRemaining(time.Now(), maxPerMin) >= 2) {
 			bubblesDoneCh = make(chan struct{})
@@ -155,7 +155,7 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 				if !waitReady(pick(i > 0, bubbleDelay(b, cfg.Policy.BubbleTypingDelayMax), 0)) {
 					break
 				}
-				pid, err := r.sendText(ctx, cfg, 0, b, pick(i == 0, firstOpts, transport.SendOptions{}))
+				pid, err := r.sendText(ctx, cfg, 0, b, pick(i == 0 && earlySent == nil, firstOpts, transport.SendOptions{}))
 				if err != nil {
 					fail(err)
 					break
@@ -265,18 +265,20 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 		}
 	}
 
-	_ = r.mgr.Store.UpdateDelivery(ctx, delID, status, sent)
+	commitCtx, commitCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer commitCancel()
+	_ = r.mgr.Store.UpdateDelivery(commitCtx, delID, status, sent)
 	if status == model.DeliverySent && r.consecRiskHits.Load() > 0 && r.lastRiskAtNano.Load() > 0 && time.Since(time.Unix(0, r.lastRiskAtNano.Load())) > 5*time.Minute {
 		r.consecRiskHits.Store(0)
 	}
 	r.logTurnDelivered(seg.ID, trig.kind, plan, status, stats, len(sent), deliveryErr)
 
 	// Invariant (SPEC §3): ONLY delivered turns enter the FrozenFrame timeline and commit deferred trims.
-	if len(sent) == 0 && !stickerDispatched && r.mgr.Transport != nil {
+	if len(sent) == 0 && !(stickerDispatched && bubblesOK.Load()) && r.mgr.Transport != nil {
 		return false
 	}
 	if contentFilterRecovered {
-		r.closeActiveSegment(ctx, seg.ID)
+		r.closeActiveSegment(commitCtx, seg.ID)
 		r.mgr.Logger.Warn("rotated poisoned segment after content-filter recovery", "channel", r.ch, "segment", seg.ID)
 		return true
 	}
@@ -289,7 +291,7 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 		}
 		newFrames[len(newFrames)-1].Text = strings.Join(parts, "\n")
 	}
-	_ = r.mgr.Frames.AppendFrozenFramesWithTrim(ctx, seg, trimUpToIdx, newFrames...)
+	_ = r.mgr.Frames.AppendFrozenFramesWithTrim(commitCtx, seg, trimUpToIdx, newFrames...)
 	return true
 }
 
@@ -320,6 +322,21 @@ func FormatBubbles(text string, pol config.PolicyConfig) []string {
 	return FormatBubblesWithMode(text, pol, false)
 }
 
+func formatBubbleLine(s string, pol config.PolicyConfig, casualProse bool, periodLimit int) string {
+	if pol.SoftenCasualPunctuation && casualProse && util.ContainsAny(s, "——", "；") && !util.ContainsAny(s, "http://", "https://") {
+		s = strings.TrimSpace(casualPunctReplacer.Replace(s))
+		for strings.Contains(s, "  ") {
+			s = strings.ReplaceAll(s, "  ", " ")
+		}
+	}
+	if pol.StripTrailingPeriod {
+		if rn := []rune(s); len(rn) > 1 && len(rn) <= periodLimit && rn[len(rn)-1] == '。' && rn[len(rn)-2] != '。' {
+			return string(rn[:len(rn)-1])
+		}
+	}
+	return s
+}
+
 // FormatBubblesWithMode formats reply bubbles with awareness of casual vs advisory mode.
 func FormatBubblesWithMode(text string, pol config.PolicyConfig, advisory bool) []string {
 	if text = SanitizeReplyMarkdown(text); text == "" {
@@ -328,20 +345,7 @@ func FormatBubblesWithMode(text string, pol config.PolicyConfig, advisory bool) 
 	isCodeOrTable, isStructured := strings.Contains(text, "```") || containsMarkdownTable(text), IsStructuredReply(text)
 	casualProse := !advisory && !isCodeOrTable && !isStructured
 	periodLimit := pick(casualProse, 60, 25)
-	formatLine := func(s string) string {
-		if pol.SoftenCasualPunctuation && casualProse && util.ContainsAny(s, "——", "；") && !util.ContainsAny(s, "http://", "https://") {
-			s = strings.TrimSpace(casualPunctReplacer.Replace(s))
-			for strings.Contains(s, "  ") {
-				s = strings.ReplaceAll(s, "  ", " ")
-			}
-		}
-		if pol.StripTrailingPeriod {
-			if rn := []rune(s); len(rn) > 1 && len(rn) <= periodLimit && rn[len(rn)-1] == '。' && rn[len(rn)-2] != '。' {
-				return string(rn[:len(rn)-1])
-			}
-		}
-		return s
-	}
+	formatLine := func(s string) string { return formatBubbleLine(s, pol, casualProse, periodLimit) }
 	if !pol.SplitNewlineBubbles || isCodeOrTable {
 		return []string{formatLine(text)}
 	}

@@ -18,13 +18,13 @@ import (
 
 // WeatherInfo holds real-time weather & daylight fetched from Open-Meteo (zero API key required).
 type WeatherInfo struct {
-	Summary, ExtremeReason                string
-	Sunrise, Sunset                       string // local "HH:MM"
-	TempC, ApparentC, WindKmh             float64
-	TempMaxC, TempMinC, PrecipitationMM   float64
-	Humidity                              int
-	Code                                  int
-	Extreme                               bool
+	Summary, ExtremeReason              string
+	Sunrise, Sunset                     string // local "HH:MM"
+	TempC, ApparentC, WindKmh           float64
+	TempMaxC, TempMinC, PrecipitationMM float64
+	Humidity                            int
+	Code                                int
+	Extreme                             bool
 }
 
 var (

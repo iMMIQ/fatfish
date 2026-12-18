@@ -95,31 +95,21 @@ func withTO(ctx context.Context, d time.Duration, fn func(context.Context)) {
 func (e *Engine) LoadIndex(ctx context.Context) (int, error) {
 	cfg := e.getConfig()
 	cnt, _ := e.store.CountStickers(ctx, "ready")
-	alpha, maxBytes, skipped := float32(cfg.DocCenteringAlpha), int64(max(cfg.MaxSendMiB, 0))<<20, 0
+	alpha := float32(cfg.DocCenteringAlpha)
 	var idxs [2]*vec.FlatF16Index
 	for i := range 2 {
 		idxs[i] = vec.NewFlatF16Index(e.dim, alpha)
 		idxs[i].Reserve(cnt)
 	}
 	stMap := make(map[string]model.Sticker, cnt)
-	sizeMap := make(map[string]int64, cnt)
+	// Defer per-file os.Stat to PickOne's lazy stickerFileSize cache so startup avoids thousands of serial stats.
+	sizeMap := make(map[string]int64)
 	if _, err := e.store.StreamStickers(ctx, "ready", func(r store.StickerRow) {
-		sz := e.statStickerFileSize(r.Sticker)
-		if maxBytes > 0 && sz > maxBytes {
-			skipped++
-			return
-		}
 		stMap[r.Sticker.StickerID] = r.Sticker
-		if sz > 0 {
-			sizeMap[r.Sticker.StickerID] = sz
-		}
 		idxs[0].UpsertPreencoded(r.Sticker.StickerID, r.IntentF16)
 		idxs[1].UpsertPreencoded(r.Sticker.StickerID, r.ContentF16)
 	}); err != nil {
 		return 0, err
-	}
-	if skipped > 0 {
-		e.log.Info("skipped oversized stickers from vector index", "count", skipped, "max_send_mib", cfg.MaxSendMiB)
 	}
 	for i, key := range meanMetaKeys {
 		idxs[i].SetMean(e.loadMeanMeta(ctx, key), alpha)

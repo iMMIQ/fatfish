@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -77,11 +78,14 @@ type Manager struct {
 	rooms                                                map[model.ChannelID]*Room
 	draining                                             atomic.Bool
 	wg                                                   sync.WaitGroup
+	bgWG                                                 sync.WaitGroup
 	percSem, videoSem, videoPercSem, sumSem, autoCollSem chan struct{}
 	decThumbMu                                           sync.Mutex
 	decThumbCache                                        *simplelru.LRU[string, decisionThumbEntry]
 	shutdownCtx                                          context.Context
 	shutdownCancel                                       context.CancelFunc
+	bgCtx                                                context.Context
+	bgCancel                                             context.CancelFunc
 
 	statQuickRecallCalls         atomic.Int64
 	statQuickRecallEmbedTimeouts atomic.Int64
@@ -123,6 +127,7 @@ func NewManager(deps Dependencies) *Manager {
 		}
 	}
 	sdCtx, sdCancel := context.WithCancel(context.Background())
+	bgCtx, bgCancel := context.WithCancel(sdCtx)
 	decThumbs, _ := simplelru.NewLRU[string, decisionThumbEntry](64, nil)
 	return &Manager{
 		Dependencies: deps, frames: deps.Frames,
@@ -135,6 +140,7 @@ func NewManager(deps Dependencies) *Manager {
 		autoCollSem:   make(chan struct{}, 2),
 		decThumbCache: decThumbs,
 		shutdownCtx:   sdCtx, shutdownCancel: sdCancel,
+		bgCtx: bgCtx, bgCancel: bgCancel,
 	}
 }
 
@@ -226,22 +232,30 @@ func (m *Manager) PrecloseIdleSegmentsDetailed(ctx context.Context, now time.Tim
 		}
 		seg.SummaryText = summary
 		closedChs = append(closedChs, seg.ChannelID)
-		m.wg.Go(func() {
-			select {
-			case m.sumSem <- struct{}{}:
-				defer func() { <-m.sumSem }()
-			case <-m.shutdownCtx.Done():
-				return
-			}
-			m.summarizeClosedSegment(seg)
-		})
+		m.enqueueClosedSegment(seg)
 	}
 	return closedChs
 }
 
-// Drain stops accepting new events and waits up to timeout for in-flight turns and workers to finish.
+func (m *Manager) enqueueClosedSegment(seg *store.SegmentRecord) {
+	if seg == nil || m.draining.Load() {
+		return
+	}
+	m.bgWG.Go(func() {
+		select {
+		case m.sumSem <- struct{}{}:
+			defer func() { <-m.sumSem }()
+		case <-m.bgCtx.Done():
+			return
+		}
+		m.summarizeClosedSegment(seg)
+	})
+}
+
+// Drain stops accepting new events, cancels background summarization immediately, and waits up to timeout for in-flight turns to finish.
 func (m *Manager) Drain(timeout time.Duration) {
 	m.draining.Store(true)
+	m.bgCancel()
 	for _, r := range rlock(&m.mu, func() []*Room { return slices.Collect(maps.Values(m.rooms)) }) {
 		r.stop()
 	}
@@ -251,6 +265,7 @@ func (m *Manager) Drain(timeout time.Duration) {
 		m.Logger.Warn("room drain timed out, cancelling remaining workers", "timeout", timeout)
 		util.WaitGroupTimeout(&m.wg, 500*time.Millisecond)
 	}
+	util.WaitGroupTimeout(&m.bgWG, 500*time.Millisecond)
 }
 
 func (m *Manager) getOrCreate(ch model.ChannelID) *Room {
@@ -427,14 +442,22 @@ func stripRuntimeHintLines(s string) string {
 }
 
 func (m *Manager) summarizeClosedSegment(seg *store.SegmentRecord) {
+	bgCtx := m.bgCtx
+	if bgCtx == nil {
+		bgCtx = m.shutdownCtx
+	}
 	if strings.TrimSpace(seg.SummaryText) == "" {
-		sCtx, cancel := context.WithTimeout(m.shutdownCtx, 45*time.Second)
+		sCtx, cancel := context.WithTimeout(bgCtx, 45*time.Second)
 		if summary := m.generateSegmentSummary(sCtx, seg); summary != "" {
 			_ = m.Store.CloseSegment(sCtx, seg.ID, summary)
 		}
 		cancel()
 	}
-	if m.Memory == nil || m.shutdownCtx.Err() != nil {
+	if m.Memory == nil || bgCtx.Err() != nil {
+		return
+	}
+	// Defer online distillation when live chat traffic is active (hourly cron picks it up cleanly off the hot path).
+	if m.Hub != nil && m.Hub.HasRecentForegroundActivity(30*time.Second) {
 		return
 	}
 	// Run ordered, checkpoint-advancing incremental distillation (non-blocking if hourly distill
@@ -446,7 +469,7 @@ func (m *Manager) summarizeClosedSegment(seg *store.SegmentRecord) {
 	}
 	runDistill := func(r string, timeout time.Duration) (int, error) {
 		var n int
-		err := withTimeout(m.shutdownCtx, timeout, func(c context.Context) error {
+		err := withTimeout(bgCtx, timeout, func(c context.Context) error {
 			var derr error
 			n, derr = m.Memory.TryDistillIncrementalWithRole(c, seg.ChannelID, r, 2)
 			return derr
@@ -454,7 +477,8 @@ func (m *Manager) summarizeClosedSegment(seg *store.SegmentRecord) {
 		return n, err
 	}
 	if _, derr := runDistill(role, distillTimeout); derr != nil {
-		if role == "distill" && m.shutdownCtx.Err() == nil {
+		// Do not burn paid cloud fast tokens on transient local GPU contention/capacity timeouts; hourly cron retries locally.
+		if role == "distill" && bgCtx.Err() == nil && !infer.IsCapacityUnavailable(derr) && !errors.Is(derr, context.DeadlineExceeded) && (m.Hub == nil || m.Hub.IsCircuitOpen("distill")) {
 			if _, fbErr := runDistill("fast", 60*time.Second); fbErr == nil {
 				m.Logger.Info("online segment distill fell back to fast", "channel", seg.ChannelID, "segment", seg.ID, "distill_err", derr)
 				return

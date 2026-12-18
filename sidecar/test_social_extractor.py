@@ -58,6 +58,8 @@ def _send_html(h: http.server.BaseHTTPRequestHandler, text: str, status: int = 2
 
 class SidecarTestCase(unittest.TestCase):
     def setUp(self) -> None:
+        self._orig_allow_private = se.ALLOW_PRIVATE_NET
+        se.ALLOW_PRIVATE_NET = True
         self.extractor = se.Extractor()
         self.sidecar = se.SidecarHTTPServer(("127.0.0.1", 0), extractor=self.extractor, quiet=True)
         self.sidecar_thread = threading.Thread(target=self.sidecar.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -67,6 +69,7 @@ class SidecarTestCase(unittest.TestCase):
         self._mocks: list[_MockServer] = []
 
     def tearDown(self) -> None:
+        se.ALLOW_PRIVATE_NET = self._orig_allow_private
         for m in self._mocks:
             m.close()
         self.sidecar.shutdown()
@@ -816,6 +819,31 @@ class SidecarTestCase(unittest.TestCase):
             handler.path = "/extract"
             handler.log_message('"%s" %s %s', "POST /extract HTTP/1.1", "200", "-")
             self.assertEqual(len(logged), 1)
+
+    def test_ssrf_guard_and_gzip_bomb_rejection(self) -> None:
+        import gzip
+
+        # When ALLOW_PRIVATE_NET is False, loopback / private IPs / file schemes must be blocked.
+        se.ALLOW_PRIVATE_NET = False
+        try:
+            for bad in (
+                "http://127.0.0.1:6185/healthz",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://[::ffff:127.0.0.1]/secret",
+                "file:///etc/passwd",
+            ):
+                with self.assertRaises(se.UnsupportedError, msg=f"expected UnsupportedError for {bad}"):
+                    se.validate_public_url(bad)
+            # Known overseas domain routed via proxy bypasses local fake-IP/poisoned DNS.
+            se.validate_public_url("https://x.com/user/status/123", via_proxy=True)
+        finally:
+            se.ALLOW_PRIVATE_NET = True
+
+        # Gzip bomb (> max_bytes decompressed) must be rejected without expanding unbounded memory.
+        bomb = gzip.compress(b"A" * (64 * 1024))
+        self.assertEqual(se._bounded_decompress(bomb, "gzip", 64 * 1024), b"A" * (64 * 1024))
+        with self.assertRaises(se.MediaTooLargeError):
+            se._bounded_decompress(bomb, "gzip", 8 * 1024)
 
 
 if __name__ == "__main__":

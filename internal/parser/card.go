@@ -24,7 +24,7 @@ func prepareCover(raw []byte, contentW int) ([]byte, string, int) {
 		return nil, "", 0
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || cfg.Width < 32 || cfg.Height < 32 || int64(cfg.Width)*int64(cfg.Height) > 36_000_000 {
+	if err != nil || cfg.Width < 32 || cfg.Height < 32 || int64(cfg.Width)*int64(cfg.Height) > 16_000_000 {
 		return nil, "", 0
 	}
 	w, h := cfg.Width, cfg.Height

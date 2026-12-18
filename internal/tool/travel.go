@@ -13,10 +13,10 @@ import (
 
 // TravelArgs defines the flat, $ref-free schema for the continuous world-travel tool.
 type TravelArgs struct {
-	Action string `json:"action" jsonschema:"required,enum=status,enum=history,enum=suggest_next,enum=errand,enum=complete_errand,enum=photo,enum=map,enum=ticket,enum=passport,description=status|history|suggest_next|errand|complete_errand|photo(candid snap)|map|ticket|passport"`
-	City   string `json:"city,omitempty" jsonschema:"description=City/country for suggest_next"`
-	Note   string `json:"note,omitempty" jsonschema:"description=Note for suggest_next/errand, or scene cue for photo"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max cities for history (default 15, max 30)"`
+	Action string `json:"action" jsonschema:"required,enum=status,enum=history,enum=suggest_next,enum=errand,enum=complete_errand,enum=photo,enum=map,enum=ticket,enum=passport" jsonschema_description:"photo/map/ticket/passport send PNG"`
+	City   string `json:"city,omitempty" jsonschema_description:"City/country for suggest_next"`
+	Note   string `json:"note,omitempty" jsonschema_description:"Note for suggest_next/errand, or scene cue for photo"`
+	Limit  int    `json:"limit,omitempty" jsonschema_description:"Max cities for history (default 15, max 30)"`
 }
 
 // TravelTool exposes the bot's continuous world-travel state, history, suggestions, errands, candid snapshots, and visual artifacts.

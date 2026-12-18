@@ -45,7 +45,7 @@ type Room struct {
 	epoch, muteUntilNano, lastRiskAtNano atomic.Int64
 	consecRiskHits, turnPhase            atomic.Int32
 	msgCount                             atomic.Uint64
-	turnBusy                             atomic.Bool
+	turnBusy, earlyBubbleActive          atomic.Bool
 
 	outMu   sync.Mutex
 	outSent []time.Time // rolling 60s outbound timestamps
@@ -378,7 +378,9 @@ func (r *Room) launchPendingTurn() {
 	for k, ip := range r.inflightPerc {
 		if !now.Before(ip.deadline) {
 			ip.blockingTurn = false
-			if !ip.linkProactiveCandidate {
+			// Keep inflight entry alive briefly (up to 60s past deadline) so late perception patches
+			// (e.g. remoteRepliedToBot / ASR) aren't silently dropped; onPerceptionPatch deletes when done.
+			if !ip.linkProactiveCandidate && now.Sub(ip.deadline) > 60*time.Second {
 				delete(r.inflightPerc, k)
 			}
 		} else if ip.blockingTurn && (earliest == 0 || ip.deadline.Sub(now) < earliest) {
@@ -921,7 +923,7 @@ func (r *Room) isRecentBotPhrase(phrase string, now time.Time) bool {
 }
 
 func (r *Room) maybeSupersedeInFlightTurn(senderID, newTrigKind string, now time.Time) {
-	if !r.turnActive || r.turnCancel == nil || senderID == "" || r.turnTriggerSender != senderID || (newTrigKind != "mention" && newTrigKind != "reply") {
+	if !r.turnActive || r.turnCancel == nil || r.earlyBubbleActive.Load() || senderID == "" || r.turnTriggerSender != senderID || (newTrigKind != "mention" && newTrigKind != "reply") {
 		return
 	}
 	supersedeImplicit := r.turnTriggerKind == "thread" || r.turnTriggerKind == "proactive"
@@ -937,7 +939,7 @@ func (r *Room) maybeSupersedeInFlightTurn(senderID, newTrigKind string, now time
 // tryMergeSameSenderBurst cancels an early in-flight explicit turn when the same user rapidly sends
 // a follow-up message or image without re-@mentioning, so both messages are answered together.
 func (r *Room) tryMergeSameSenderBurst(msg *model.Message, pol config.PolicyConfig, botSleeping, botInFlight, isLateNight, travelPresenceOK bool, now time.Time) (time.Duration, bool) {
-	if !r.turnActive || r.turnCancel == nil || msg.SenderID == "" || r.turnTriggerSender != msg.SenderID ||
+	if !r.turnActive || r.turnCancel == nil || r.earlyBubbleActive.Load() || msg.SenderID == "" || r.turnTriggerSender != msg.SenderID ||
 		!isExplicitTriggerKind(r.turnTriggerKind) || !sinceRecent(r.turnEnqueuedAt, now, 3500*time.Millisecond) || r.turnSuperseded >= 1 {
 		return 0, false
 	}

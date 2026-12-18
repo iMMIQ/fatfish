@@ -453,8 +453,8 @@ func TestRunnerUpgradesMinimalEffortOnToolSynthesis(t *testing.T) {
 	if err != nil || out.Text != "done" {
 		t.Fatalf("unexpected result: out=%+v err=%v", out, err)
 	}
-	if len(efforts) != 2 || efforts[0] != "minimal" || efforts[1] != "low" {
-		t.Fatalf("expected effort escalation [minimal low], got %v", efforts)
+	if len(efforts) != 2 || efforts[0] != "minimal" || efforts[1] != "minimal" {
+		t.Fatalf("expected pinned minimal effort [minimal minimal] to preserve Gemini implicit KV cache, got %v", efforts)
 	}
 }
 

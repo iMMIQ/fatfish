@@ -62,7 +62,8 @@ func (s *Service) riskCheckBuy(ctx context.Context, acct *model.TradingAccount, 
 	}
 
 	if req.TriggerSource != "admin" && req.TriggerSource != "limit_match" {
-		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		shNow := now.In(market.ShanghaiLocation())
+		dayStart := time.Date(shNow.Year(), shNow.Month(), shNow.Day(), 0, 0, 0, 0, market.ShanghaiLocation())
 		if cnt, err := s.store.CountFilledTradesSince(ctx, dayStart); err == nil && cnt >= cfg.MaxDailyTrades {
 			return 0, fmt.Errorf("risk: daily trade cap reached (%d/%d)", cnt, cfg.MaxDailyTrades)
 		}
@@ -73,15 +74,42 @@ func (s *Service) riskCheckBuy(ctx context.Context, acct *model.TradingAccount, 
 		return 0, errors.New("risk: portfolio NAV is zero")
 	}
 
-	var existing *model.TradingPosition
-	for i := range positions {
-		if positions[i].Symbol == sym {
-			existing = &positions[i]
-			break
+	// Reserve pending limit_buy orders' cash, position slots, and crypto exposure so multiple
+	// limit orders in one cycle cannot exceed MaxPositions, MaxCryptoPct, or MinCashPct.
+	var pendingReservedCash, pendingCryptoTok, pendingSymTok float64
+	pendingNewSymbols := make(map[string]struct{})
+	if s.store != nil {
+		if pendOrders, perr := s.store.ListTradingOrders(ctx, "pending", 20); perr == nil {
+			for _, po := range pendOrders {
+				if po.Side != "buy" {
+					continue
+				}
+				if req.SupersedeOrder != nil && po.ID == req.SupersedeOrder.ID {
+					continue
+				}
+				pendingReservedCash += po.NotionalTokens
+				if po.Market == "crypto" {
+					pendingCryptoTok += po.NotionalTokens
+				}
+				if po.Symbol == sym {
+					pendingSymTok += po.NotionalTokens
+				}
+				if po.Symbol != sym {
+					pendingNewSymbols[po.Symbol] = struct{}{}
+				}
+			}
 		}
 	}
-	if existing == nil && len(positions) >= cfg.MaxPositions {
-		return 0, fmt.Errorf("risk: max open positions reached (%d/%d); sell or trim before opening %s", len(positions), cfg.MaxPositions, sym)
+
+	var existing *model.TradingPosition
+	for i := range positions {
+		delete(pendingNewSymbols, positions[i].Symbol)
+		if positions[i].Symbol == sym {
+			existing = &positions[i]
+		}
+	}
+	if existing == nil && len(positions)+len(pendingNewSymbols) >= cfg.MaxPositions {
+		return 0, fmt.Errorf("risk: max open positions reached (%d/%d incl. pending); sell or trim before opening %s", len(positions)+len(pendingNewSymbols), cfg.MaxPositions, sym)
 	}
 
 	// Clamp spend to MaxOrderPct, MaxSinglePosPct, MaxCryptoPct, and MinCashPct floor.
@@ -93,9 +121,9 @@ func (s *Service) riskCheckBuy(ctx context.Context, acct *model.TradingAccount, 
 	if target > maxOrder {
 		target = maxOrder
 	}
-	existingVal := 0.0
+	existingVal := pendingSymTok
 	if existing != nil {
-		existingVal = PositionValueTokens(*existing, acct.TokensPerCNY)
+		existingVal += PositionValueTokens(*existing, acct.TokensPerCNY)
 	}
 	singleHeadroom := val.NavTokens*cfg.MaxSinglePosPct - existingVal
 	if singleHeadroom <= 0 {
@@ -104,15 +132,15 @@ func (s *Service) riskCheckBuy(ctx context.Context, acct *model.TradingAccount, 
 	target = min(target, singleHeadroom)
 
 	if mkt == "crypto" {
-		cryptoHeadroom := val.NavTokens*cfg.MaxCryptoPct - val.CryptoTokens
+		cryptoHeadroom := val.NavTokens*cfg.MaxCryptoPct - (val.CryptoTokens + pendingCryptoTok)
 		if cryptoHeadroom <= 0 {
-			return 0, fmt.Errorf("risk: crypto exposure already at cap (%.1f%%/%.0f%%)", val.CryptoPct, cfg.MaxCryptoPct*100)
+			return 0, fmt.Errorf("risk: crypto exposure already at cap (%.1f%%/%.0f%%)", (val.CryptoTokens+pendingCryptoTok)/val.NavTokens*100, cfg.MaxCryptoPct*100)
 		}
 		target = min(target, cryptoHeadroom)
 	}
 
 	cashFloor := val.NavTokens * cfg.MinCashPct
-	spendableCash := acct.CashTokens - cashFloor
+	spendableCash := acct.CashTokens - pendingReservedCash - cashFloor
 	if spendableCash <= 0 {
 		return 0, fmt.Errorf("risk: cash reserve floor reached (cash %.1f%% <= floor %.0f%%)", val.CashPct, cfg.MinCashPct*100)
 	}
@@ -141,7 +169,8 @@ func (s *Service) riskCheckSell(ctx context.Context, pos *model.TradingPosition,
 		}
 	}
 	if !isProtective {
-		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		shNow := now.In(market.ShanghaiLocation())
+		dayStart := time.Date(shNow.Year(), shNow.Month(), shNow.Day(), 0, 0, 0, 0, market.ShanghaiLocation())
 		if cnt, err := s.store.CountFilledTradesSince(ctx, dayStart); err == nil && cnt >= cfg.MaxDailyTrades {
 			return fmt.Errorf("risk: daily trade cap reached (%d/%d)", cnt, cfg.MaxDailyTrades)
 		}

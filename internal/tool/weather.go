@@ -18,30 +18,23 @@ import (
 
 	"github.com/iMMIQ/fatfish/internal/netutil"
 	"github.com/iMMIQ/fatfish/internal/travel"
+	"github.com/iMMIQ/fatfish/internal/util"
 )
 
 type cachedGeoPlace struct {
 	place     geoPlace
+	notFound  bool
 	expiresAt time.Time
 }
 
-var weatherLocCache sync.Map // tz -> *time.Location
-
 func loadCachedLocation(tz string) (*time.Location, error) {
-	if v, ok := weatherLocCache.Load(tz); ok {
-		return v.(*time.Location), nil
-	}
-	loc, err := time.LoadLocation(tz)
-	if err == nil {
-		weatherLocCache.Store(tz, loc)
-	}
-	return loc, err
+	return util.LoadLocationCached(tz)
 }
 
 // WeatherArgs defines the flat, $ref-free schema for global destination weather & forecast lookup.
 type WeatherArgs struct {
-	City string `json:"city" jsonschema:"required,description=City or scenic spot name (ZH or EN)"`
-	Days int    `json:"days,omitempty" jsonschema:"description=Forecast days including today (default 5, max 10)"`
+	City string `json:"city" jsonschema:"required" jsonschema_description:"City or scenic spot (ZH or EN)"`
+	Days int    `json:"days,omitempty" jsonschema_description:"Forecast days including today (default 5, max 10)"`
 }
 
 // WeatherTool queries real-time weather and 1-10 day forecasts via Open-Meteo (SSRF-safe, read-only).
@@ -197,6 +190,9 @@ func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace,
 		ent, ok := t.geoCache.Get(cacheKey)
 		t.geoMu.Unlock()
 		if ok && time.Now().Before(ent.expiresAt) {
+			if ent.notFound {
+				return geoPlace{}, fmt.Errorf("weather: could not locate %q (try standard city name or English/Pinyin)", query)
+			}
 			return ent.place, nil
 		}
 	}
@@ -227,6 +223,11 @@ func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace,
 		if p, ok := t.geocodeOpenMeteo(ctx, pref); ok {
 			return putCache(p)
 		}
+	}
+	if t.geoCache != nil && cacheKey != "" && ctx.Err() == nil {
+		t.geoMu.Lock()
+		t.geoCache.Add(cacheKey, cachedGeoPlace{notFound: true, expiresAt: time.Now().Add(10 * time.Minute)})
+		t.geoMu.Unlock()
 	}
 	return geoPlace{}, fmt.Errorf("weather: could not locate %q (try standard city name or English/Pinyin)", query)
 }

@@ -20,59 +20,59 @@ import (
 
 type (
 	RecallArgs struct {
-		Mode   string `json:"mode" jsonschema:"required,enum=recent,enum=raw,enum=memory,description=recent|raw(FTS5)|memory(episodes/profiles/lore/notes/digests)"`
-		Query  string `json:"query,omitempty" jsonschema:"description=Keywords or question"`
-		Sender string `json:"sender,omitempty" jsonschema:"description=Member name, alias, or ID"`
-		Since  string `json:"since,omitempty" jsonschema:"description=Start date/time (YYYY-MM-DD[ HH:MM] or RFC3339)"`
-		Until  string `json:"until,omitempty" jsonschema:"description=End date/time (YYYY-MM-DD[ HH:MM] or RFC3339)"`
-		Limit  int    `json:"limit,omitempty" jsonschema:"description=Max items (default 15, max 50)"`
+		Mode   string `json:"mode" jsonschema:"required,enum=recent,enum=raw,enum=memory" jsonschema_description:"recent|raw(FTS5)|memory(episodes/profiles/lore/notes/digests)"`
+		Query  string `json:"query,omitempty" jsonschema_description:"Keywords or question"`
+		Sender string `json:"sender,omitempty" jsonschema_description:"Member name, alias, or ID"`
+		Since  string `json:"since,omitempty" jsonschema_description:"Start time (YYYY-MM-DD[ HH:MM] or RFC3339)"`
+		Until  string `json:"until,omitempty" jsonschema_description:"End time (YYYY-MM-DD[ HH:MM] or RFC3339)"`
+		Limit  int    `json:"limit,omitempty" jsonschema_description:"Max items (default 15, max 50)"`
 	}
 	RecallTool struct {
 		funcTool[RecallArgs]
 		loc atomic.Pointer[time.Location]
 	}
 	NoteArgs struct {
-		Action  string `json:"action" jsonschema:"required,enum=save,enum=list,enum=delete,description=Operation"`
-		Key     string `json:"key,omitempty" jsonschema:"description=Unique key (save/delete)"`
-		Content string `json:"content,omitempty" jsonschema:"description=Note content (save)"`
-		Pinned  *bool  `json:"pinned,omitempty" jsonschema:"description=Pin in memory snapshot (default true)"`
+		Action  string `json:"action" jsonschema:"required,enum=save,enum=list,enum=delete"`
+		Key     string `json:"key,omitempty" jsonschema_description:"Note key (save/delete)"`
+		Content string `json:"content,omitempty" jsonschema_description:"Note content (save)"`
+		Pinned  *bool  `json:"pinned,omitempty" jsonschema_description:"Pin in snapshot (default true)"`
 	}
 	NoteTool    struct{ dynFuncTool[NoteArgs] }
 	ProfileArgs struct {
-		Action  string `json:"action" jsonschema:"required,enum=view,enum=remember,enum=forget,enum=clear_boundary,description=view|remember|forget|clear_boundary"`
-		Member  string `json:"member,omitempty" jsonschema:"description=Member name or ID (default self; non-admins edit self only)"`
-		Slot    string `json:"slot,omitempty" jsonschema:"enum=base,enum=occupation,enum=expertise,enum=interest,enum=gear,enum=preference,enum=event,description=Trait slot for remember (event=short-term 1-2w)"`
-		Content string `json:"content,omitempty" jsonschema:"description=Trait text (<=20 chars) or forget keyword"`
+		Action  string `json:"action" jsonschema:"required,enum=view,enum=remember,enum=forget,enum=clear_boundary"`
+		Member  string `json:"member,omitempty" jsonschema_description:"Member name/ID (default self; non-admins edit self only)"`
+		Slot    string `json:"slot,omitempty" jsonschema:"enum=base,enum=occupation,enum=expertise,enum=interest,enum=gear,enum=preference,enum=event" jsonschema_description:"Slot for remember (event=1-2w)"`
+		Content string `json:"content,omitempty" jsonschema_description:"Trait text (<=20 chars) or forget keyword"`
 	}
 	ProfileTool  struct{ dynFuncTool[ProfileArgs] }
 	ScheduleArgs struct {
-		Action         string  `json:"action" jsonschema:"required,enum=create,enum=list,enum=cancel,description=Operation"`
-		Kind           string  `json:"kind,omitempty" jsonschema:"enum=once,enum=cron,enum=price_alert,description=once|cron|price_alert"`
-		RunAt          string  `json:"run_at,omitempty" jsonschema:"description=Once time (RFC3339, YYYY-MM-DD HH:MM, or 30m)"`
-		CronExpr       string  `json:"cron_expr,omitempty" jsonschema:"description=5-field cron (min 5m)"`
-		MarketDaysOnly string  `json:"market_days_only,omitempty" jsonschema:"enum=none,enum=cn,enum=hk,enum=us,description=Trading-day filter for cron"`
-		Symbol         string  `json:"symbol,omitempty" jsonschema:"description=Ticker/name for price_alert (e.g. usNVDA, sh600519, BTC, 黄金)"`
-		Condition      string  `json:"condition,omitempty" jsonschema:"enum=above,enum=below,enum=pct_up,enum=pct_down,enum=pct_abs,description=Price alert trigger condition"`
-		Threshold      float64 `json:"threshold,omitempty" jsonschema:"description=Target price or daily % move (e.g. 3.0)"`
-		CooldownMin    int     `json:"cooldown_min,omitempty" jsonschema:"description=Alert cooldown minutes (0=one-shot)"`
-		Prompt         string  `json:"prompt,omitempty" jsonschema:"description=Reminder prompt or alert note"`
-		ID             int64   `json:"id,omitempty" jsonschema:"description=ID to cancel (set kind=price_alert for alerts)"`
+		Action         string  `json:"action" jsonschema:"required,enum=create,enum=list,enum=cancel"`
+		Kind           string  `json:"kind,omitempty" jsonschema:"enum=once,enum=cron,enum=price_alert"`
+		RunAt          string  `json:"run_at,omitempty" jsonschema_description:"Once time (RFC3339, YYYY-MM-DD HH:MM, or 30m)"`
+		CronExpr       string  `json:"cron_expr,omitempty" jsonschema_description:"5-field cron (min 5m)"`
+		MarketDaysOnly string  `json:"market_days_only,omitempty" jsonschema:"enum=none,enum=cn,enum=hk,enum=us" jsonschema_description:"Trading-day filter"`
+		Symbol         string  `json:"symbol,omitempty" jsonschema_description:"Ticker/name for price_alert (e.g. usNVDA, sh600519, BTC, 黄金)"`
+		Condition      string  `json:"condition,omitempty" jsonschema:"enum=above,enum=below,enum=pct_up,enum=pct_down,enum=pct_abs"`
+		Threshold      float64 `json:"threshold,omitempty" jsonschema_description:"Target price or daily % move"`
+		CooldownMin    int     `json:"cooldown_min,omitempty" jsonschema_description:"Cooldown minutes (0=one-shot)"`
+		Prompt         string  `json:"prompt,omitempty" jsonschema_description:"Reminder/alert note"`
+		ID             int64   `json:"id,omitempty" jsonschema_description:"Cancel ID (set kind=price_alert for alerts)"`
 	}
 	ScheduleTool    struct{ dynFuncTool[ScheduleArgs] }
 	SendStickerArgs struct {
-		Query  string `json:"query" jsonschema:"required,description=Sticker mood, caption, or visual cue"`
-		PackID string `json:"pack_id,omitempty" jsonschema:"description=Sticker pack filter"`
+		Query  string `json:"query" jsonschema:"required" jsonschema_description:"Sticker mood, caption, or visual cue"`
+		PackID string `json:"pack_id,omitempty" jsonschema_description:"Sticker pack filter"`
 	}
 	SendStickerTool struct{ funcTool[SendStickerArgs] }
 	SendMediaArgs   struct {
-		MediaID string `json:"media_id" jsonschema:"required,description=Channel media_id (e.g. m_0042)"`
+		MediaID string `json:"media_id" jsonschema:"required" jsonschema_description:"Channel media_id (e.g. m_0042)"`
 	}
 	SendMediaTool struct{ funcTool[SendMediaArgs] }
 	InteractArgs  struct {
-		Action        string `json:"action" jsonschema:"required,enum=poke,enum=react,enum=relay,description=Social action"`
-		EmojiID       string `json:"emoji_id,omitempty" jsonschema:"description=Emoji ID for react"`
-		TargetChannel string `json:"target_channel,omitempty" jsonschema:"description=Target channel_id for relay (admin only)"`
-		Text          string `json:"text,omitempty" jsonschema:"description=Message text for relay"`
+		Action        string `json:"action" jsonschema:"required,enum=poke,enum=react,enum=relay"`
+		EmojiID       string `json:"emoji_id,omitempty" jsonschema_description:"Emoji ID for react"`
+		TargetChannel string `json:"target_channel,omitempty" jsonschema_description:"Target channel_id for relay (admin only)"`
+		Text          string `json:"text,omitempty" jsonschema_description:"Message text for relay"`
 	}
 	InteractTool struct {
 		funcTool[InteractArgs]
@@ -120,9 +120,6 @@ func (t *RecallTool) SetLocation(loc *time.Location) {
 	if t != nil && loc != nil {
 		t.loc.Store(loc)
 	}
-}
-func parseOptionalTimeMs(raw string, endOfDay bool) int64 {
-	return parseOptionalTimeMsLoc(raw, endOfDay, time.Local)
 }
 func parseOptionalTimeMsLoc(raw string, endOfDay bool, loc *time.Location) int64 {
 	loc = cmp.Or(loc, time.Local)

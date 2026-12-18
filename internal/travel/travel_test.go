@@ -993,3 +993,33 @@ func TestPrebookTrailLuggageTTLCachePhotoAndErrandBoomerang(t *testing.T) {
 		t.Fatalf("expected CompleteChannelErrands to mark remaining errand done, n=%d err=%v", nDone, err)
 	}
 }
+
+func TestTravelConcurrentTicksRace(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	shLoc, _ := time.LoadLocation("Asia/Shanghai")
+	svc := NewService(st, nil, config.TravelConfig{
+		Enabled: true, HomeCity: "hangzhou", RouteStyle: "realistic", StayMinDays: 3, StayMaxDays: 5,
+		WeatherIntervalHours: 24, JournalIntervalHours: 24,
+	}, shLoc, "简洁群友", "", []string{"127.0.0.1"}, nil)
+	defer svc.Close()
+
+	now := time.Now()
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				_ = svc.Tick(ctx, now)
+			} else {
+				_ = svc.SnapshotForChannel(ctx, model.ChannelID("onebot:1:group:100"), now, shLoc)
+			}
+		}(i)
+	}
+	wg.Wait()
+}

@@ -69,8 +69,8 @@ func TestEmbedBatchingASRAndChatCachedTokens(t *testing.T) {
 					"message":       map[string]any{"content": "ok"},
 				}},
 				"usage": map[string]any{
-					"prompt_tokens":        1000,
-					"completion_tokens":    10,
+					"prompt_tokens":         1000,
+					"completion_tokens":     10,
 					"prompt_tokens_details": map[string]any{"cached_tokens": 920},
 				},
 			})

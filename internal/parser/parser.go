@@ -354,6 +354,8 @@ type Service struct {
 	sidecarClient *http.Client
 	endpoints     sync.Map
 	sf            singleflight.Group
+	blockedMu     sync.Mutex
+	blockedCache  *simplelru.LRU[string, time.Time]
 }
 
 var defaultEndpoints = map[string]string{
@@ -362,9 +364,44 @@ var defaultEndpoints = map[string]string{
 }
 
 func NewService(opts Options) *Service {
-	s := &Service{sidecarClient: &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{MaxIdleConns: 16, MaxIdleConnsPerHost: 8, IdleConnTimeout: 60 * time.Second}}}
+	bc, _ := simplelru.NewLRU[string, time.Time](256, nil)
+	s := &Service{
+		sidecarClient: &http.Client{Timeout: 95 * time.Second, Transport: &http.Transport{MaxIdleConns: 16, MaxIdleConnsPerHost: 8, IdleConnTimeout: 60 * time.Second}},
+		blockedCache:  bc,
+	}
 	s.UpdateOptions(opts)
 	return s
+}
+
+func (s *Service) isRecentlyBlocked(key string) bool {
+	if key == "" || s.blockedCache == nil {
+		return false
+	}
+	s.blockedMu.Lock()
+	defer s.blockedMu.Unlock()
+	exp, ok := s.blockedCache.Get(key)
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		s.blockedCache.Remove(key)
+		return false
+	}
+	return true
+}
+
+func (s *Service) markBlocked(keys ...string) {
+	if s.blockedCache == nil {
+		return
+	}
+	exp := time.Now().Add(90 * time.Second)
+	s.blockedMu.Lock()
+	defer s.blockedMu.Unlock()
+	for _, k := range keys {
+		if k != "" {
+			s.blockedCache.Add(k, exp)
+		}
+	}
 }
 func (s *Service) SetEndpointForTest(name, baseURL string) {
 	s.endpoints.Store(name, strings.TrimRight(strings.TrimSpace(baseURL), "/"))
@@ -459,7 +496,7 @@ func (s *Service) FetchMedia(ctx context.Context, asset MediaAsset, maxBytes int
 		return data, err
 	}
 	cli := st.deepClient
-	if u, err := url.Parse(rawURL); err == nil && hostDomain(strings.ToLower(u.Hostname()), overseasDomains...) {
+	if u, err := url.Parse(rawURL); err == nil && netutil.IsOverseasHost(u.Hostname()) {
 		cli = cmp.Or(st.overseasClient, cli)
 	}
 	hdrs := map[string]string{"User-Agent": defaultBrowserUA}
@@ -532,6 +569,9 @@ func (s *Service) Parse(ctx context.Context, rawURL string, popts ParseOptions) 
 		applyBilibiliTimestampFocus(cached, startSec)
 		return cached, nil
 	}
+	if s.isRecentlyBlocked(normOrig) {
+		return nil, ErrBlockedBySite
+	}
 	ch := s.sf.DoChan(normOrig+pick(popts.Deep, "|deep", ""), func() (any, error) {
 		if cached, ok := s.cacheGet(normOrig, popts.Deep); ok {
 			return parseVal{res: cached}, nil
@@ -597,6 +637,9 @@ func (s *Service) parseUncached(ctx context.Context, rawURL, normOrig string, po
 		res, err = s.extractWeixin(ctx, cli, targetURL, popts.Deep)
 	}
 	if err != nil || res == nil {
+		if errors.Is(err, ErrBlockedBySite) {
+			s.markBlocked(normOrig, canon)
+		}
 		return parseVal{}, cmp.Or(err, ErrEmptyContent)
 	}
 	res.OriginalURL, res.CanonicalURL, res.FetchedAt = rawURL, cmp.Or(res.CanonicalURL, canon), time.Now()
@@ -667,7 +710,6 @@ var (
 		{regexp.MustCompile(`(?i)(?:^|[^0-9A-Za-z/])av(\d{5,12})(?:$|[^0-9A-Za-z])`), "https://www.bilibili.com/video/av"},
 	}
 	githubSkipSet        = wordSet("search explore topics trending collections events sponsors settings notifications login signup features pricing about orgs marketplace")
-	overseasDomains      = strings.Fields("twimg.com x.com twitter.com fxtwitter.com vxtwitter.com googlevideo.com ytimg.com youtube.com tiktokcdn.com tiktok.com")
 	builtInIgnoreHosts   = wordSet("gchat.qpic.cn multimedia.nt.qq.com.cn c2cpicdw.qpic.cn p.qpic.cn qlogo.cn q1.qlogo.cn q2.qlogo.cn q4.qlogo.cn thirdqq.qlogo.cn vip.qq.com zb.vip.qq.com club.vip.qq.com gxh.vip.qq.com qun.qq.com ti.qq.com qm.qq.com jq.qq.com im.qq.com i0.hdslb.com i1.hdslb.com i2.hdslb.com mmbiz.qpic.cn wx.qlogo.cn pbs.twimg.com avatars.githubusercontent.com")
 	staticFileExts       = wordSet(".jpg .jpeg .png .gif .webp .bmp .ico .svg .avif .mp4 .mov .webm .mkv .avi .flv .m3u8 .mp3 .wav .ogg .flac .amr .silk .m4a .zip .rar .7z .tar .gz .xz .bz2 .apk .exe .msi .dmg .deb .rpm .iso .css .js .woff .woff2 .ttf")
 	shortenerHosts       = wordSet("b23.tv bili2233.cn t.co t.cn bit.ly tinyurl.com u.nu is.gd youtu.be dwz.cn 163cn.tv xhslink.com xhslink.cn v.douyin.com v.kuaishou.com")

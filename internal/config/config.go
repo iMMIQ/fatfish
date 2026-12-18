@@ -29,25 +29,25 @@ import (
 type (
 	// Config is the root configuration matching configs/fatfish.example.yaml.
 	Config struct {
-		DataDir                                           string           `yaml:"data_dir" default:"./data" pos:"1"`
-		Timezone                                          string           `yaml:"timezone" default:"Asia/Shanghai"`
-		Transport                                         TransportConfig  `yaml:"transport"`
-		Models                                            ModelsConfig     `yaml:"models"`
-		Persona                                           PersonaConfig    `yaml:"persona"`
-		Frame                                             FrameConfig      `yaml:"frame"`
-		Policy                                            PolicyConfig     `yaml:"policy"`
-		LinkParser                                        LinkParserConfig `yaml:"link_parser"`
-		Sticker                                           StickerConfig    `yaml:"sticker"`
+		DataDir                                           string            `yaml:"data_dir" default:"./data" pos:"1"`
+		Timezone                                          string            `yaml:"timezone" default:"Asia/Shanghai"`
+		Transport                                         TransportConfig   `yaml:"transport"`
+		Models                                            ModelsConfig      `yaml:"models"`
+		Persona                                           PersonaConfig     `yaml:"persona"`
+		Frame                                             FrameConfig       `yaml:"frame"`
+		Policy                                            PolicyConfig      `yaml:"policy"`
+		LinkParser                                        LinkParserConfig  `yaml:"link_parser"`
+		Sticker                                           StickerConfig     `yaml:"sticker"`
 		Travel                                            TravelConfig      `yaml:"travel"`
 		Trading                                           TradingConfig     `yaml:"trading"`
 		FlagCatcher                                       FlagCatcherConfig `yaml:"flag_catcher"`
 		Gazette                                           GazetteConfig     `yaml:"gazette"`
 		KB                                                KBConfig          `yaml:"kb"`
-		Tools                                             ToolsConfig      `yaml:"tools"`
-		MCP                                               MCPConfig        `yaml:"mcp"`
-		Console                                           ConsoleConfig    `yaml:"console"`
-		ConfigPath, PersonaPath, PersonaText, PersonaHash string           `yaml:"-"`
-		loc                                               *time.Location   `yaml:"-"`
+		Tools                                             ToolsConfig       `yaml:"tools"`
+		MCP                                               MCPConfig         `yaml:"mcp"`
+		Console                                           ConsoleConfig     `yaml:"console"`
+		ConfigPath, PersonaPath, PersonaText, PersonaHash string            `yaml:"-"`
+		loc                                               *time.Location    `yaml:"-"`
 	}
 	TransportConfig struct {
 		OneBot OneBotConfig `yaml:"onebot"`
@@ -63,14 +63,14 @@ type (
 		APITimeoutSec   int      `yaml:"api_timeout_sec" default:"10"`
 	}
 	ModelsConfig struct {
-		Primary         ModelEndpointConfig `yaml:"primary"`
-		PrimaryFallback ModelEndpointConfig `yaml:"primary_fallback"`
-		Fast            ModelEndpointConfig `yaml:"fast"`
-		Distill         ModelEndpointConfig `yaml:"distill"`
-		Embed           ModelEndpointConfig `yaml:"embed"`
-		Rerank          ModelEndpointConfig `yaml:"rerank"`
-		ASR             ModelEndpointConfig `yaml:"asr"`
-		Translate       ModelEndpointConfig `yaml:"translate"`
+		Primary          ModelEndpointConfig `yaml:"primary"`
+		PrimaryFallback  ModelEndpointConfig `yaml:"primary_fallback"`
+		Fast             ModelEndpointConfig `yaml:"fast"`
+		Distill          ModelEndpointConfig `yaml:"distill"`
+		Embed            ModelEndpointConfig `yaml:"embed"`
+		Rerank           ModelEndpointConfig `yaml:"rerank"`
+		ASR              ModelEndpointConfig `yaml:"asr"`
+		Translate        ModelEndpointConfig `yaml:"translate"`
 		Image            ModelEndpointConfig `yaml:"image"`
 		Decision         ModelEndpointConfig `yaml:"decision"`
 		DecisionFallback ModelEndpointConfig `yaml:"decision_fallback"`
@@ -285,9 +285,9 @@ type (
 		DryRun                  bool     `yaml:"dry_run"`
 		InitialTokens           float64  `yaml:"initial_tokens" default:"100000000" pos:"1"`
 		TokensPerCNY            float64  `yaml:"tokens_per_cny" default:"100" pos:"1"`
-		Style                   string   `yaml:"style" default:"adaptive" pos:"1"`          // "adaptive" | "balanced" | "momentum" | "value"
-		DecisionModel           string   `yaml:"decision_model" default:"primary" pos:"1"`  // "primary" | "primary_fallback" | "fast" | "distill"
-		AllowedMarkets          []string `yaml:"allowed_markets"`                           // defaults to all: cn, hk, us, crypto, commodity, fund
+		Style                   string   `yaml:"style" default:"adaptive" pos:"1"`         // "adaptive" | "balanced" | "momentum" | "value"
+		DecisionModel           string   `yaml:"decision_model" default:"primary" pos:"1"` // "primary" | "primary_fallback" | "fast" | "distill"
+		AllowedMarkets          []string `yaml:"allowed_markets"`                          // defaults to all: cn, hk, us, crypto, commodity, fund
 		MaxPositions            int      `yaml:"max_positions" default:"6" pos:"1" clamp:"1,20"`
 		MaxSinglePosPct         float64  `yaml:"max_single_pos_pct" default:"0.25" pos:"1"`
 		MaxOrderPct             float64  `yaml:"max_order_pct" default:"0.20" pos:"1"`
@@ -359,6 +359,7 @@ type (
 		Env            map[string]string `yaml:"env"`
 		TimeoutSec     int               `yaml:"timeout_sec"`
 		ReadOnly       bool              `yaml:"read_only,omitempty"`
+		InternalOnly   bool              `yaml:"internal_only,omitempty"`
 		MaxOutputRunes int               `yaml:"max_output_runes,omitempty"`
 	}
 	ConsoleConfig struct {
@@ -506,6 +507,7 @@ func applyCustomDefaults(cfg *Config) {
 	m.Distill.MaxConcurrent, m.Embed.Dim = cmp.Or(max(m.Distill.MaxConcurrent, 0), 1), cmp.Or(max(m.Embed.Dim, 0), 2048)
 	m.Embed.TimeoutSec, m.Rerank.TimeoutSec = cmp.Or(max(m.Embed.TimeoutSec, 0), 15), cmp.Or(max(m.Rerank.TimeoutSec, 0), 15)
 	m.ASR.TimeoutSec, m.Translate.TimeoutSec = cmp.Or(max(m.ASR.TimeoutSec, 0), 15), cmp.Or(max(m.Translate.TimeoutSec, 0), 30)
+	m.Image.TimeoutSec = cmp.Or(max(m.Image.TimeoutSec, 0), 45)
 	m.Decision.TimeoutSec = cmp.Or(max(m.Decision.TimeoutSec, 0), 5)
 	m.DecisionFallback.TimeoutSec = cmp.Or(max(m.DecisionFallback.TimeoutSec, 0), 10)
 	inRange := func(dst *int, lo, hi, def int) {
@@ -585,6 +587,28 @@ func validateBasic(cfg *Config) error {
 		return fmt.Errorf("config: invalid trading.style %q (use adaptive|balanced|momentum|value)", cfg.Trading.Style)
 	case !validOpt(cfg.Trading.DecisionModel, "primary", "primary_fallback", "fast", "distill"):
 		return fmt.Errorf("config: invalid trading.decision_model %q (use primary|primary_fallback|fast|distill)", cfg.Trading.DecisionModel)
+	case cfg.Trading.MaxSinglePosPct <= 0 || cfg.Trading.MaxSinglePosPct > 1:
+		return errors.New("config: trading.max_single_pos_pct must be in (0, 1]")
+	case cfg.Trading.MaxOrderPct <= 0 || cfg.Trading.MaxOrderPct > 1:
+		return errors.New("config: trading.max_order_pct must be in (0, 1]")
+	case cfg.Trading.MinCashPct < 0 || cfg.Trading.MinCashPct >= 1:
+		return errors.New("config: trading.min_cash_pct must be in [0, 1)")
+	case cfg.Trading.MaxCryptoPct < 0 || cfg.Trading.MaxCryptoPct > 1:
+		return errors.New("config: trading.max_crypto_pct must be in [0, 1]")
+	case cfg.Trading.DefaultStopLossPct <= 0 || cfg.Trading.DefaultStopLossPct >= 1:
+		return errors.New("config: trading.default_stop_loss_pct must be in (0, 1)")
+	case cfg.Trading.DefaultTakeProfitPct <= 0 || cfg.Trading.DefaultTakeProfitPct > 5:
+		return errors.New("config: trading.default_take_profit_pct must be in (0, 5]")
+	case cfg.Trading.MaxDrawdownCircuitPct <= 0 || cfg.Trading.MaxDrawdownCircuitPct >= 1:
+		return errors.New("config: trading.max_drawdown_circuit_pct must be in (0, 1)")
+	case cfg.Trading.WeeklyLossCircuitPct <= 0 || cfg.Trading.WeeklyLossCircuitPct >= 1:
+		return errors.New("config: trading.weekly_loss_circuit_pct must be in (0, 1)")
+	case cfg.Gazette.Weekday < 0 || cfg.Gazette.Weekday > 6:
+		return errors.New("config: gazette.weekday must be in [0, 6]")
+	case cfg.Gazette.Hour < 0 || cfg.Gazette.Hour > 23:
+		return errors.New("config: gazette.hour must be in [0, 23]")
+	case cfg.Gazette.Minute < 0 || cfg.Gazette.Minute > 59:
+		return errors.New("config: gazette.minute must be in [0, 59]")
 	}
 	return nil
 }
@@ -737,7 +761,7 @@ func (m *Manager) SaveAndReload(raw []byte) (*Config, error) {
 	defer m.reloadMu.Unlock()
 	cfg, err := ParseBytes(raw, filepath.Dir(m.path))
 	if err == nil {
-		cfg.ConfigPath = m.path
+		cfg.ConfigPath = absOrSelf(m.path)
 	}
 	return m.commitLocked(cfg, err, raw, func() error {
 		if werr := util.WriteFileAtomic(m.path, raw, 0o600); werr != nil {
@@ -754,6 +778,12 @@ func (m *Manager) SavePersona(text string) (*Config, error) {
 	cur := m.cur.Load()
 	if cur == nil || strings.TrimSpace(cur.PersonaPath) == "" {
 		return nil, errors.New("config: persona.file is not configured")
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("config: persona text cannot be empty")
+	}
+	if len(text) > 256<<10 {
+		return nil, errors.New("config: persona text exceeds 256 KiB limit")
 	}
 	if err := util.WriteFileAtomic(cur.PersonaPath, []byte(text), 0o600); err != nil {
 		return nil, fmt.Errorf("config: write persona: %w", err)

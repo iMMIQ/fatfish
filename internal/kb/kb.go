@@ -160,17 +160,23 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 		return nil, fmt.Errorf("kb: query or entity is required")
 	}
 
-	buildQ := func(raw string) string {
-		if qf, _ := store.BuildFTSQueryFiltered(raw, false); qf != "" {
-			return qf
+	buildQ := func(raw string, requireAll bool) (string, int) {
+		if qf, n := store.BuildFTSQueryFiltered(raw, requireAll); qf != "" {
+			return qf, n
 		}
-		return store.BuildFTSQuery(raw, false)
+		return store.BuildFTSQuery(raw, requireAll), 0
 	}
-	qExpr, eExpr := buildQ(query), buildQ(entity)
-	combExpr := buildQ(strings.TrimSpace(entity + " " + query))
-	var entOnly, entAndQ string
+	qAnd, qAndN := buildQ(query, true)
+	qExpr, _ := buildQ(query, false)
+	eExpr, _ := buildQ(entity, false)
+	combAnd, combAndN := buildQ(strings.TrimSpace(entity+" "+query), true)
+	combExpr, _ := buildQ(strings.TrimSpace(entity+" "+query), false)
+	var entOnly, entAndQStrict, entAndQ string
 	if eExpr != "" {
 		entOnly = fmt.Sprintf("entity_tokens : (%s)", eExpr)
+		if qAnd != "" && qAndN >= 2 && qAndN <= 5 {
+			entAndQStrict = fmt.Sprintf("entity_tokens : (%s) AND tokens : (%s)", eExpr, qAnd)
+		}
 		if qExpr != "" {
 			entAndQ = fmt.Sprintf("entity_tokens : (%s) AND tokens : (%s)", eExpr, qExpr)
 		}
@@ -193,14 +199,24 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 			}
 		}
 	}
-	// Progressive fallback: strict entity+query -> entity-only -> relax category -> global FTS.
+	// Progressive fallback: strict AND entity+query -> OR entity+query -> entity-only -> relax category -> global FTS (AND then OR).
+	addStage(1, entAndQStrict, category)
 	addStage(1, entAndQ, category)
 	addStage(limit, entOnly, category)
 	if category != "" {
-		addStage(limit, cmp.Or(entAndQ, entOnly), "")
+		addStage(limit, cmp.Or(entAndQStrict, entAndQ, entOnly), "")
+		if entAndQ != "" && entAndQ != entAndQStrict {
+			addStage(limit, entAndQ, "")
+		}
+	}
+	if combAnd != "" && combAndN >= 2 && combAndN <= 5 {
+		addStage(1, combAnd, category)
 	}
 	addStage(1, combExpr, category)
 	if category != "" {
+		if combAnd != "" && combAndN >= 2 && combAndN <= 5 {
+			addStage(1, combAnd, "")
+		}
 		addStage(1, combExpr, "")
 	}
 	if len(cands) == 0 {
@@ -240,16 +256,22 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 }
 
 func queryFTS(ctx context.Context, db *sql.DB, matchExpr, category string, limit int) ([]Chunk, error) {
-	sub := `SELECT c.id, bm25(kb_chunks_fts, 1.0, 2.5) AS score, c.priority
-		FROM kb_chunks_fts f JOIN kb_chunks c ON c.id = f.rowid WHERE kb_chunks_fts MATCH ?`
-	args := []any{matchExpr}
+	// Bound inner FTS5 posting scan via rank LIMIT before joining kb_chunks to avoid huge OR scans.
+	innerLimit := max(limit*6, 150)
 	if category != "" {
-		sub += ` AND c.category = ?`
+		innerLimit = max(limit*10, 220)
+	}
+	sub := `SELECT c.id, f.score, c.priority
+		FROM (SELECT rowid, bm25(kb_chunks_fts, 1.0, 2.5) AS score FROM kb_chunks_fts WHERE kb_chunks_fts MATCH ? ORDER BY rank LIMIT ?) f
+		JOIN kb_chunks c ON c.id = f.rowid`
+	args := []any{matchExpr, innerLimit}
+	if category != "" {
+		sub += ` WHERE c.category = ?`
 		args = append(args, category)
 	}
 	// Defer fetching multi-KB c.content until after top-K ranking completes.
 	q := `SELECT c.id, c.source, c.book_id, c.book_title, c.entity, c.breadcrumb, c.category, c.pub_year, c.priority, c.content, top.score
-		FROM (` + sub + ` ORDER BY score - (c.priority * 0.05) ASC LIMIT ?) top
+		FROM (` + sub + ` ORDER BY f.score - (c.priority * 0.05) ASC LIMIT ?) top
 		JOIN kb_chunks c ON c.id = top.id
 		ORDER BY top.score - (top.priority * 0.05) ASC`
 	rows, err := db.QueryContext(ctx, q, append(args, limit)...)

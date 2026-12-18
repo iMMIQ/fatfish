@@ -17,6 +17,12 @@ func (s *Service) RenderPNG(ctx context.Context, rep *WeeklyReport) ([]byte, err
 	s.mu.RLock()
 	fontPath := s.fontPath
 	s.mu.RUnlock()
+	cacheKey := fmt.Sprintf("%s|%s|%d|%d|%s|%s|%d|%s|%s",
+		rep.ChannelID, rep.PeriodLabel, rep.TotalMsgs, rep.ActiveMembers,
+		rep.Headline, rep.Subhead, len(rep.Flags), rep.BotTravelBill, rep.BotTradingBill)
+	if cached, ok := s.renderCache.Get(cacheKey); ok {
+		return cached, nil
+	}
 
 	const W = 940
 	hlCount := max(len(rep.Highlights), 1)
@@ -146,5 +152,9 @@ func (s *Service) RenderPNG(ctx context.Context, rep *WeeklyReport) ([]byte, err
 	}
 
 	b.Text(float64(W)/2, float64(H-34), 10, "#78716C", "middle", "", "大肥鱼本群抽象周刊 · 纯本地统计 · 仅供群友娱乐吃瓜")
-	return b.PNG(ctx, fontPath)
+	pngBytes, err := b.PNG(ctx, fontPath)
+	if err == nil && len(pngBytes) > 0 {
+		s.renderCache.Put(cacheKey, pngBytes)
+	}
+	return pngBytes, err
 }

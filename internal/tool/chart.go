@@ -122,7 +122,7 @@ type (
 		Name   string
 		Values []float64
 	}
-	Candle = market.Candle
+	Candle  = market.Candle
 	xyFrame struct {
 		b                          *svgrender.Builder
 		x0, y0, pw, ph, minY, maxY float64

@@ -133,8 +133,10 @@ func (s *fastLuminanceSource) Crop(left, top, width, height int) (gozxing.Lumina
 		top:                 s.top + top,
 	}, nil
 }
-func (s *fastLuminanceSource) Invert() gozxing.LuminanceSource { return gozxing.LuminanceSourceInvert(s) }
-func (s *fastLuminanceSource) String() string                  { return gozxing.LuminanceSourceString(s) }
+func (s *fastLuminanceSource) Invert() gozxing.LuminanceSource {
+	return gozxing.LuminanceSourceInvert(s)
+}
+func (s *fastLuminanceSource) String() string { return gozxing.LuminanceSourceString(s) }
 
 // DecodeQRText decodes a QR code from raw PNG/JPEG/GIF/WebP bytes in pure Go,
 // reusing a single fast luminance matrix across normal, TRY_HARDER, and zero-copy poster crops.
@@ -143,7 +145,7 @@ func DecodeQRText(raw []byte) string {
 		return ""
 	}
 	if cfg, _, cerr := image.DecodeConfig(bytes.NewReader(raw)); cerr == nil {
-		if cfg.Width < 48 || cfg.Height < 48 || int64(cfg.Width)*int64(cfg.Height) > 36_000_000 {
+		if cfg.Width < 48 || cfg.Height < 48 || int64(cfg.Width)*int64(cfg.Height) > 16_000_000 {
 			return ""
 		}
 	}

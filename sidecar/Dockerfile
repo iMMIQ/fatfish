@@ -31,6 +31,6 @@ EXPOSE 6186
 STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6186/healthz', timeout=2)"]
+    CMD ["sh", "-c", "http_proxy= https_proxy= HTTP_PROXY= HTTPS_PROXY= wget -q --spider -T 2 http://127.0.0.1:6186/healthz"]
 
 ENTRYPOINT ["python3", "/app/social_extractor.py"]

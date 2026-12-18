@@ -101,9 +101,11 @@ func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.C
 			delay := secDur(1.2 + rand.Float64()*2.0)
 			useDecisionSafe := r.decisionEnabled(cfg)
 			r.mgr.wg.Go(func() {
+				safeCtx, safeCancel := context.WithCancel(r.mgr.shutdownCtx)
+				defer safeCancel()
 				safeCh := make(chan bool, 1)
 				if useDecisionSafe {
-					go func() { safeCh <- r.checkPlusOneSafe(r.mgr.shutdownCtx, txt) }()
+					go func() { safeCh <- r.checkPlusOneSafe(safeCtx, txt) }()
 				} else {
 					safeCh <- true
 				}

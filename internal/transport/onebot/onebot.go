@@ -4,15 +4,13 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,21 +30,27 @@ import (
 const wsPingInterval, wsPongTimeout = 30 * time.Second, 90 * time.Second
 
 type (
+	pendingEntry struct {
+		ch   chan apiResponse
+		conn *websocket.Conn
+	}
 	// Client implements transport.Transport over OneBot v11 WebSocket (NapCat compatible).
 	// The WS reader goroutine strictly decodes and dispatches without performing heavy I/O.
 	Client struct {
-		cfg                        config.OneBotConfig
-		log                        *slog.Logger
-		selfID                     atomic.Value
-		echoSeq                    atomic.Int64
-		connMu, writeMu, pendingMu sync.Mutex
-		conn                       *websocket.Conn
-		revSrv                     *http.Server
-		httpCli                    *http.Client
-		pending                    map[string]chan apiResponse
-		inboundStopped             atomic.Bool
-		stopOnce                   sync.Once
-		stopCh                     chan struct{}
+		cfg               config.OneBotConfig
+		log               *slog.Logger
+		selfID            atomic.Value
+		echoSeq           atomic.Int64
+		connMu, pendingMu sync.Mutex
+		writeSem          chan struct{}
+		conn              *websocket.Conn
+		revSrv            *http.Server
+		httpBox           *netutil.ClientBox
+		httpCli           *http.Client // kept for internal test compatibility
+		pending           map[string]pendingEntry
+		inboundStopped    atomic.Bool
+		stopOnce          sync.Once
+		stopCh            chan struct{}
 	}
 	apiResponse struct {
 		Status  string          `json:"status"`
@@ -72,18 +76,50 @@ func (f *flexStr) UnmarshalJSON(b []byte) error {
 }
 func (f flexStr) int64() int64 { n, _ := strconv.ParseInt(string(f), 10, 64); return n }
 
+var streamBufPool = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, 32<<10) }}
+
 func New(cfg config.OneBotConfig, logger *slog.Logger) *Client {
-	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	box := netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 30 * time.Second})
 	c := &Client{
 		cfg: cfg, log: cmp.Or(logger, slog.Default()),
-		httpCli: &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
-			DialContext: dialer.DialContext, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 10 * time.Second,
-			MaxIdleConns: 16, MaxIdleConnsPerHost: 8, IdleConnTimeout: 60 * time.Second,
-		}},
-		pending: make(map[string]chan apiResponse), stopCh: make(chan struct{}),
+		writeSem: make(chan struct{}, 1),
+		httpBox:  box,
+		httpCli:  box.Get(),
+		pending:  make(map[string]pendingEntry), stopCh: make(chan struct{}),
 	}
 	c.selfID.Store(cfg.SelfID)
 	return c
+}
+
+// UpdateHTTPConfig updates SSRF allowlists and optional proxy settings for media downloads.
+func (c *Client) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
+	if c != nil && c.httpBox != nil {
+		c.httpBox.UpdateConfig(allowHosts, overseasProxyURL)
+	}
+}
+
+func (c *Client) mediaHTTPClient(timeout time.Duration) *http.Client {
+	var base *http.Client
+	if c.httpBox != nil {
+		base = c.httpBox.Get()
+	} else if c.httpCli != nil {
+		base = c.httpCli
+	} else {
+		base = netutil.NewSafeHTTPClient(netutil.SafeClientOptions{Timeout: timeout})
+	}
+	if timeout <= 0 || base.Timeout == timeout {
+		return base
+	}
+	cp := *base
+	cp.Timeout = timeout
+	return &cp
+}
+
+func tokenMatchesConstTime(want, got string) bool {
+	if want == "" {
+		return true
+	}
+	return got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 func (c *Client) SelfID() string     { s, _ := c.selfID.Load().(string); return cmp.Or(s, c.cfg.SelfID) }
 func (c *Client) StopInbound() error { c.inboundStopped.Store(true); return nil }
@@ -103,9 +139,16 @@ func (c *Client) startReverseServer(ctx context.Context, onMessage func(*model.M
 	srv := &http.Server{
 		Addr: c.cfg.WSListen, ReadHeaderTimeout: 10 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if c.cfg.Token != "" && strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") != c.cfg.Token && r.URL.Query().Get("access_token") != c.cfg.Token {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
+			if c.cfg.Token != "" {
+				auth := strings.TrimSpace(r.Header.Get("Authorization"))
+				if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
+					auth = strings.TrimSpace(auth[7:])
+				}
+				qTok := strings.TrimSpace(r.URL.Query().Get("access_token"))
+				if !tokenMatchesConstTime(c.cfg.Token, auth) && !tokenMatchesConstTime(c.cfg.Token, qTok) {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
 			}
 			conn, err := upgrader.Upgrade(w, r, nil)
 			if err != nil {
@@ -135,17 +178,22 @@ func (c *Client) Stop() error {
 	c.stopOnce.Do(func() {
 		close(c.stopCh)
 		c.connMu.Lock()
-		if c.revSrv != nil {
+		srv, conn := c.revSrv, c.conn
+		c.revSrv, c.conn = nil, nil
+		c.connMu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		c.failPendingFor(nil)
+		if srv != nil {
 			sdCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			_ = c.revSrv.Shutdown(sdCtx)
+			_ = srv.Shutdown(sdCtx)
 		}
-		if c.conn != nil {
-			_ = c.conn.Close()
-		}
-		c.connMu.Unlock()
-		if c.httpCli != nil {
-			c.httpCli.CloseIdleConnections()
+		if c.httpBox != nil {
+			if hc := c.httpBox.Get(); hc != nil {
+				hc.CloseIdleConnections()
+			}
 		}
 	})
 	return nil
@@ -201,13 +249,15 @@ func (c *Client) runLoop(ctx context.Context, onMessage func(*model.Message)) {
 }
 func (c *Client) attachAndReadLoop(ctx context.Context, conn *websocket.Conn, onMessage func(*model.Message)) {
 	c.connMu.Lock()
-	if c.conn != nil {
-		_ = c.conn.Close()
-	}
+	oldConn := c.conn
 	c.conn = conn
 	c.connMu.Unlock()
+	if oldConn != nil && oldConn != conn {
+		_ = oldConn.Close()
+		c.failPendingFor(oldConn)
+	}
 	defer c.detachConn(conn, nil)
-	conn.SetReadLimit(64 << 20)
+	conn.SetReadLimit(32 << 20)
 	_ = conn.SetReadDeadline(time.Now().Add(wsPongTimeout))
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(wsPongTimeout)) })
 	pingCtx, stopPing := context.WithCancel(ctx)
@@ -252,12 +302,10 @@ func (c *Client) detachConn(conn *websocket.Conn, cause error) {
 	}
 	c.connMu.Unlock()
 	_ = conn.Close()
-	if isCurrent {
-		if cause != nil {
-			c.log.Warn("onebot ws write failed, closed broken connection for reconnect", "err", cause)
-		}
-		c.failAllPending()
+	if isCurrent && cause != nil {
+		c.log.Warn("onebot ws write failed, closed broken connection for reconnect", "err", cause)
 	}
+	c.failPendingFor(conn)
 }
 
 type (
@@ -318,11 +366,11 @@ func (c *Client) handleFrame(raw []byte, onMessage func(*model.Message)) {
 		resp := frame.apiResponse
 		_ = json.Unmarshal(frame.Message, &resp.Message)
 		c.pendingMu.Lock()
-		ch := c.pending[frame.Echo]
+		pe, ok := c.pending[frame.Echo]
 		delete(c.pending, frame.Echo)
 		c.pendingMu.Unlock()
-		if ch != nil {
-			ch <- resp
+		if ok && pe.ch != nil {
+			pe.ch <- resp
 		}
 		return
 	}
@@ -508,116 +556,52 @@ func parseQQJSONCard(raw string) *model.Part {
 func (c *Client) callAPI(ctx context.Context, action string, params map[string]any) (apiResponse, error) {
 	return c.callAPIWithTimeout(ctx, action, params, 0)
 }
-func (c *Client) callAPIWithTimeout(ctx context.Context, action string, params map[string]any, timeout time.Duration) (apiResponse, error) {
-	c.connMu.Lock()
-	conn := c.conn
-	c.connMu.Unlock()
-	if conn == nil {
-		return apiResponse{}, errors.New("onebot: not connected")
-	}
-	echo, ch := fmt.Sprintf("ff_%d_%d", time.Now().UnixNano(), c.echoSeq.Add(1)), make(chan apiResponse, 1)
-	c.pendingMu.Lock()
-	c.pending[echo] = ch
-	c.pendingMu.Unlock()
-	defer func() { c.pendingMu.Lock(); delete(c.pending, echo); c.pendingMu.Unlock() }()
-	reqPayload, err := json.Marshal(map[string]any{"action": action, "params": params, "echo": echo})
-	if err != nil {
-		return apiResponse{}, err
-	}
-	timeout = cmp.Or(max(timeout, 0), time.Duration(max(c.cfg.APITimeoutSec, 10))*time.Second)
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	if reqCtx.Err() != nil {
-		return apiResponse{}, reqCtx.Err()
-	}
-	if dl, ok := reqCtx.Deadline(); ok && time.Until(dl) < 500*time.Millisecond {
-		return apiResponse{}, context.DeadlineExceeded
-	}
-	c.writeMu.Lock()
-	if reqCtx.Err() != nil {
-		c.writeMu.Unlock()
-		return apiResponse{}, reqCtx.Err()
-	}
-	writeDL := time.Now().Add(min(max(timeout, 5*time.Second), 60*time.Second))
-	if dl, ok := reqCtx.Deadline(); ok {
-		if time.Until(dl) < 500*time.Millisecond {
-			c.writeMu.Unlock()
-			return apiResponse{}, context.DeadlineExceeded
-		}
-		if dl.Before(writeDL) {
-			writeDL = dl
-		}
-	}
-	_ = conn.SetWriteDeadline(writeDL)
-	err = conn.WriteMessage(websocket.TextMessage, reqPayload)
-	c.writeMu.Unlock()
-	if err != nil {
-		c.detachConn(conn, err)
-		return apiResponse{}, err
+func (c *Client) acquireWriteSlot(ctx context.Context) error {
+	if c.writeSem == nil {
+		return nil
 	}
 	select {
-	case resp, ok := <-ch:
-		if !ok {
-			return apiResponse{}, errors.New("onebot: connection closed while awaiting response")
-		}
-		if resp.RetCode == 0 {
-			return resp, nil
-		}
-		if resp.RetCode == 1200 && !isForwardPackagingFailure(action, resp.Wording) {
-			return resp, fmt.Errorf("%w: %s", transport.ErrRiskMuted, resp.Wording)
-		}
-		return resp, fmt.Errorf("onebot api %s failed: retcode=%d msg=%s %s", action, resp.RetCode, resp.Message, resp.Wording)
-	case <-reqCtx.Done():
-		return apiResponse{}, reqCtx.Err()
+	case c.writeSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.stopCh:
+		return errors.New("onebot: client stopped")
 	}
+}
+
+func (c *Client) releaseWriteSlot() {
+	if c.writeSem != nil {
+		<-c.writeSem
+	}
+}
+
+func (c *Client) callAPIWithTimeout(ctx context.Context, action string, params map[string]any, timeout time.Duration) (apiResponse, error) {
+	return c.callAPIExec(ctx, action, timeout, func(conn *websocket.Conn, echo string) error {
+		reqPayload, err := json.Marshal(map[string]any{"action": action, "params": params, "echo": echo})
+		if err != nil {
+			return err
+		}
+		return conn.WriteMessage(websocket.TextMessage, reqPayload)
+	})
 }
 
 // callAPIStreaming writes a OneBot v11 action JSON frame directly into the WebSocket writer
 // so multi-megabyte media base64 payloads stream with O(1) ~32 KiB buffer RAM instead of 4-5x copies.
 func (c *Client) callAPIStreaming(ctx context.Context, action string, timeout time.Duration, writeParams func(w *bufio.Writer) error) (apiResponse, error) {
-	c.connMu.Lock()
-	conn := c.conn
-	c.connMu.Unlock()
-	if conn == nil {
-		return apiResponse{}, errors.New("onebot: not connected")
-	}
-	echo, ch := fmt.Sprintf("ff_%d_%d", time.Now().UnixNano(), c.echoSeq.Add(1)), make(chan apiResponse, 1)
-	c.pendingMu.Lock()
-	c.pending[echo] = ch
-	c.pendingMu.Unlock()
-	defer func() { c.pendingMu.Lock(); delete(c.pending, echo); c.pendingMu.Unlock() }()
-
-	timeout = cmp.Or(max(timeout, 0), time.Duration(max(c.cfg.APITimeoutSec, 10))*time.Second)
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	if reqCtx.Err() != nil {
-		return apiResponse{}, reqCtx.Err()
-	}
-	if dl, ok := reqCtx.Deadline(); ok && time.Until(dl) < 500*time.Millisecond {
-		return apiResponse{}, context.DeadlineExceeded
-	}
 	actionJSON, _ := json.Marshal(action)
-	echoJSON, _ := json.Marshal(echo)
-
-	c.writeMu.Lock()
-	if reqCtx.Err() != nil {
-		c.writeMu.Unlock()
-		return apiResponse{}, reqCtx.Err()
-	}
-	writeDL := time.Now().Add(min(max(timeout, 5*time.Second), 60*time.Second))
-	if dl, ok := reqCtx.Deadline(); ok {
-		if time.Until(dl) < 500*time.Millisecond {
-			c.writeMu.Unlock()
-			return apiResponse{}, context.DeadlineExceeded
+	return c.callAPIExec(ctx, action, timeout, func(conn *websocket.Conn, echo string) error {
+		echoJSON, _ := json.Marshal(echo)
+		wc, err := conn.NextWriter(websocket.TextMessage)
+		if err != nil {
+			return err
 		}
-		if dl.Before(writeDL) {
-			writeDL = dl
-		}
-	}
-	_ = conn.SetWriteDeadline(writeDL)
-	wc, err := conn.NextWriter(websocket.TextMessage)
-	if err == nil {
-		bw := bufio.NewWriterSize(wc, 32<<10)
+		bw := streamBufPool.Get().(*bufio.Writer)
+		bw.Reset(wc)
+		defer func() {
+			bw.Reset(nil)
+			streamBufPool.Put(bw)
+		}()
 		_, err = bw.WriteString(`{"action":`)
 		if err == nil {
 			_, err = bw.Write(actionJSON)
@@ -643,8 +627,54 @@ func (c *Client) callAPIStreaming(ctx context.Context, action string, timeout ti
 		if cerr := wc.Close(); err == nil {
 			err = cerr
 		}
+		return err
+	})
+}
+
+func (c *Client) callAPIExec(ctx context.Context, action string, timeout time.Duration, writeFrame func(conn *websocket.Conn, echo string) error) (apiResponse, error) {
+	timeout = cmp.Or(max(timeout, 0), time.Duration(max(c.cfg.APITimeoutSec, 10))*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if reqCtx.Err() != nil {
+		return apiResponse{}, reqCtx.Err()
 	}
-	c.writeMu.Unlock()
+	if dl, ok := reqCtx.Deadline(); ok && time.Until(dl) < 500*time.Millisecond {
+		return apiResponse{}, context.DeadlineExceeded
+	}
+	if err := c.acquireWriteSlot(reqCtx); err != nil {
+		return apiResponse{}, err
+	}
+	// Re-read active connection AFTER acquiring write slot so reconnects while waiting never write to a stale conn.
+	c.connMu.Lock()
+	conn := c.conn
+	c.connMu.Unlock()
+	if conn == nil {
+		c.releaseWriteSlot()
+		return apiResponse{}, errors.New("onebot: not connected")
+	}
+	if reqCtx.Err() != nil {
+		c.releaseWriteSlot()
+		return apiResponse{}, reqCtx.Err()
+	}
+	writeDL := time.Now().Add(min(max(timeout, 5*time.Second), 60*time.Second))
+	if dl, ok := reqCtx.Deadline(); ok {
+		if time.Until(dl) < 500*time.Millisecond {
+			c.releaseWriteSlot()
+			return apiResponse{}, context.DeadlineExceeded
+		}
+		if dl.Before(writeDL) {
+			writeDL = dl
+		}
+	}
+	echo, ch := fmt.Sprintf("ff_%d_%d", time.Now().UnixNano(), c.echoSeq.Add(1)), make(chan apiResponse, 1)
+	c.pendingMu.Lock()
+	c.pending[echo] = pendingEntry{ch: ch, conn: conn}
+	c.pendingMu.Unlock()
+	defer func() { c.pendingMu.Lock(); delete(c.pending, echo); c.pendingMu.Unlock() }()
+
+	_ = conn.SetWriteDeadline(writeDL)
+	err := writeFrame(conn, echo)
+	c.releaseWriteSlot()
 	if err != nil {
 		c.detachConn(conn, err)
 		return apiResponse{}, err
@@ -663,6 +693,8 @@ func (c *Client) callAPIStreaming(ctx context.Context, action string, timeout ti
 		return resp, fmt.Errorf("onebot api %s failed: retcode=%d msg=%s %s", action, resp.RetCode, resp.Message, resp.Wording)
 	case <-reqCtx.Done():
 		return apiResponse{}, reqCtx.Err()
+	case <-c.stopCh:
+		return apiResponse{}, errors.New("onebot: client stopped")
 	}
 }
 
@@ -745,19 +777,18 @@ func isForwardPackagingFailure(action, wording string) bool {
 	return (action == "send_group_forward_msg" || action == "send_private_forward_msg") &&
 		!util.ContainsAny(low, "禁言", "mute", "banned", "风控", "安全限制", "频繁", "被踢", "不在群") && util.ContainsAny(low, "转发消息", "res_id", "multimsg", "forward")
 }
-func (c *Client) failAllPending() {
+func (c *Client) failPendingFor(target *websocket.Conn) {
 	c.pendingMu.Lock()
-	for _, ch := range c.pending {
-		close(ch)
+	for echo, pe := range c.pending {
+		if target == nil || pe.conn == target {
+			close(pe.ch)
+			delete(c.pending, echo)
+		}
 	}
-	clear(c.pending)
 	c.pendingMu.Unlock()
 }
 func seg(typ string, data map[string]any) map[string]any {
 	return map[string]any{"type": typ, "data": data}
-}
-func base64Seg(typ string, raw []byte) map[string]any {
-	return seg(typ, map[string]any{"file": "base64://" + base64.StdEncoding.EncodeToString(raw)})
 }
 func parseIDOrString(s string) any {
 	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
@@ -960,18 +991,16 @@ func (c *Client) FetchAudio(ctx context.Context, fileID, outFormat string) ([]by
 	}
 	fname := "voice." + outFormat
 	if data.Base64 != "" {
+		if int64(len(data.Base64)*3/4) > 16<<20 {
+			return nil, "", netutil.ErrResponseTooLarge
+		}
 		raw, err := base64.StdEncoding.DecodeString(data.Base64)
 		return raw, fname, err
-	}
-	if data.File != "" {
-		if raw, err := os.ReadFile(data.File); err == nil {
-			return raw, fname, nil
-		}
 	}
 	if !isHTTPURL(data.URL) {
 		return nil, "", errors.New("onebot: get_record returned no readable audio data")
 	}
-	raw, _, code, err := netutil.FetchLimited(ctx, cmp.Or(c.httpCli, http.DefaultClient), data.URL, 16<<20, nil)
+	raw, _, code, err := netutil.FetchLimited(ctx, c.mediaHTTPClient(15*time.Second), data.URL, 16<<20, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -984,10 +1013,7 @@ func (c *Client) FetchVideo(ctx context.Context, rawURL, fileID string, maxBytes
 	if maxBytes <= 0 {
 		maxBytes = 25 << 20
 	}
-	vidCli := &http.Client{Timeout: 45 * time.Second}
-	if c.httpCli != nil && c.httpCli.Transport != nil {
-		vidCli.Transport = c.httpCli.Transport
-	}
+	vidCli := c.mediaHTTPClient(45 * time.Second)
 	fetchURL := func(u string) ([]byte, error) {
 		raw, _, code, err := netutil.FetchLimited(ctx, vidCli, u, maxBytes, nil)
 		if err != nil {
@@ -997,20 +1023,6 @@ func (c *Client) FetchVideo(ctx context.Context, rawURL, fileID string, maxBytes
 			return nil, fmt.Errorf("onebot: fetch video HTTP %d", code)
 		}
 		return raw, nil
-	}
-	readLocal := func(p string) ([]byte, bool, error) {
-		if p == "" || !filepath.IsAbs(p) {
-			return nil, false, nil
-		}
-		fi, err := os.Stat(p)
-		if err != nil {
-			return nil, false, nil
-		}
-		if fi.Size() > maxBytes {
-			return nil, true, netutil.ErrResponseTooLarge
-		}
-		raw, err := os.ReadFile(p)
-		return raw, true, err
 	}
 
 	if u := strings.TrimSpace(rawURL); isHTTPURL(u) {
@@ -1023,9 +1035,6 @@ func (c *Client) FetchVideo(ctx context.Context, rawURL, fileID string, maxBytes
 	fid := strings.TrimSpace(fileID)
 	if fid == "" {
 		return nil, "", errors.New("onebot: missing video url and file_id")
-	}
-	if raw, ok, err := readLocal(fid); ok {
-		return raw, cmp.Or(filepath.Base(fid), "video.mp4"), err
 	}
 	resp, err := c.callAPIWithTimeout(ctx, "get_file", map[string]any{"file_id": fid}, 25*time.Second)
 	if err != nil && ctx.Err() == nil && strings.Contains(err.Error(), "retcode=") {
@@ -1049,11 +1058,6 @@ func (c *Client) FetchVideo(ctx context.Context, rawURL, fileID string, maxBytes
 		return nil, "", netutil.ErrResponseTooLarge
 	}
 	fname := cmp.Or(strings.TrimSpace(data.FileName), "video.mp4")
-	for _, p := range []string{data.FilePath, data.File} {
-		if raw, ok, rerr := readLocal(p); ok {
-			return raw, fname, rerr
-		}
-	}
 	if u := strings.TrimSpace(data.URL); isHTTPURL(u) {
 		raw, uerr := fetchURL(u)
 		return raw, fname, uerr
@@ -1074,10 +1078,7 @@ func (c *Client) FetchFile(ctx context.Context, ch model.ChannelID, rawURL, file
 	if maxBytes <= 0 {
 		maxBytes = 10 << 20
 	}
-	fileCli := &http.Client{Timeout: 30 * time.Second}
-	if c.httpCli != nil && c.httpCli.Transport != nil {
-		fileCli.Transport = c.httpCli.Transport
-	}
+	fileCli := c.mediaHTTPClient(30 * time.Second)
 	if u := strings.TrimSpace(rawURL); isHTTPURL(u) {
 		raw, _, code, err := netutil.FetchLimited(ctx, fileCli, u, maxBytes, nil)
 		if err == nil && code >= 200 && code < 300 && len(raw) > 0 {

@@ -43,10 +43,20 @@ func (r *Room) onPerceptionPatch(key, seq, expEpoch int64, parts []model.Part, c
 				r.pendingMsgs[idx].RepliedToBot = true
 			}
 		}
-		if r.pendingTrigger != nil && match(r.pendingTrigger.msg) {
-			r.pendingTrigger.msg.Parts = parts
-			if remoteRepliedToBot {
-				r.pendingTrigger.msg.RepliedToBot = true
+		if r.pendingTrigger != nil {
+			if match(r.pendingTrigger.msg) {
+				r.pendingTrigger.msg.Parts = parts
+				if remoteRepliedToBot {
+					r.pendingTrigger.msg.RepliedToBot = true
+				}
+			}
+			for i := range r.pendingTrigger.extraTriggers {
+				if match(r.pendingTrigger.extraTriggers[i]) {
+					r.pendingTrigger.extraTriggers[i].Parts = parts
+					if remoteRepliedToBot {
+						r.pendingTrigger.extraTriggers[i].RepliedToBot = true
+					}
+				}
 			}
 		}
 		if ip != nil {
@@ -122,6 +132,7 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLink, ip *inflightPerception, e
 
 	previewBody, msgCntAtIngress, botName := strings.Join(previews, "\n---\n"), ip.msgCntAtIngress, r.botDisplayName(cfg)
 	textSentCh := make(chan struct{})
+	decisionDoneCh := make(chan struct{})
 	var textSentOK, cardSent, mediaAllowed atomic.Bool
 	mediaAllowed.Store(true)
 	mid, emojiID := trigMsg.PlatformMsgID, strings.TrimSpace(cfg.LinkParser.ReactionEmojiID)
@@ -143,15 +154,26 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLink, ip *inflightPerception, e
 
 	r.mgr.wg.Go(func() {
 		defer close(textSentCh)
+		decisionClosed := false
+		closeDecision := func() {
+			if !decisionClosed {
+				decisionClosed = true
+				close(decisionDoneCh)
+			}
+		}
+		defer closeDecision()
 		if !r.stillValid(expEpoch) {
+			mediaAllowed.Store(false)
 			return
 		}
 		switch r.checkLinkPreviewDecision(r.mgr.shutdownCtx, previewBody, fresh, cfg) {
 		case linkExpandSilent:
+			mediaAllowed.Store(false)
 			return
 		case linkExpandCardOnly:
 			mediaAllowed.Store(false)
 		}
+		closeDecision()
 		if sendLinkReaction != nil {
 			sendLinkReaction()
 		}
@@ -187,10 +209,30 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLink, ip *inflightPerception, e
 
 	if videoTarget != nil {
 		r.mgr.wg.Go(func() {
+			select {
+			case <-decisionDoneCh:
+			case <-r.stopCh:
+				return
+			case <-r.mgr.shutdownCtx.Done():
+				return
+			}
+			if !mediaAllowed.Load() || !r.stillValid(expEpoch) {
+				return
+			}
 			r.downloadAndSendLinkVideo(*videoTarget, expEpoch, cfg, botName, textSentCh, &textSentOK, &mediaAllowed)
 		})
 	} else if galleryTarget != nil {
 		r.mgr.wg.Go(func() {
+			select {
+			case <-decisionDoneCh:
+			case <-r.stopCh:
+				return
+			case <-r.mgr.shutdownCtx.Done():
+				return
+			}
+			if !mediaAllowed.Load() || !r.stillValid(expEpoch) {
+				return
+			}
 			r.downloadAndSendLinkGallery(*galleryTarget, expEpoch, cfg, botName, textSentCh, &textSentOK, &mediaAllowed, &cardSent)
 		})
 	}
@@ -329,7 +371,7 @@ func (r *Room) downloadAndSendLinkVideo(it parsedLink, expEpoch int64, cfg *conf
 			anCtx, anCancel := context.WithTimeout(r.mgr.shutdownCtx, 40*time.Second)
 			wantASR := cfg.Frame.IsVideoASREnabled() && r.mgr.Hub != nil && !r.mgr.Hub.IsCircuitOpen("asr")
 			anDone, analyzedPart := make(chan struct{}), basePart
-			go func() {
+			r.mgr.wg.Go(func() {
 				defer close(anDone)
 				defer anCancel()
 				analysis, aerr := r.mgr.Parser.AnalyzeVideoBytes(anCtx, videoBytes, parser.VideoAnalyzeOptions{
@@ -358,7 +400,7 @@ func (r *Room) downloadAndSendLinkVideo(it parsedLink, expEpoch int64, cfg *conf
 						analyzedPart.Transcript, analyzedPart.ASRStatus = strings.TrimSpace(tr), "ok"
 					}
 				}
-			}()
+			})
 			finalizePart = func(wait bool) model.Part {
 				if !wait {
 					anCancel()

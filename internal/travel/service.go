@@ -48,6 +48,7 @@ type (
 		log                                                 *slog.Logger
 		httpCli                                             *netutil.ClientBox
 		mu                                                  sync.RWMutex
+		opMu                                                sync.Mutex
 		photoMu                                             sync.Mutex
 		cfg                                                 config.TravelConfig
 		groupLoc                                            *time.Location
@@ -74,16 +75,16 @@ type (
 		renderCache                                         map[string][]byte
 	}
 	statusView struct {
-		st                   *model.TravelState
-		cur, next, planned   model.TravelCity
-		layover              model.TravelCity
-		stay                 *TravelStayProfile
-		luggage              []string
-		curLoc               *time.Location
-		localNow, etaTime    time.Time
-		destLabel, tzDelta   string
-		stayDay, totalDays   int
-		daysRoad, jetLagHrs  int
+		st                  *model.TravelState
+		cur, next, planned  model.TravelCity
+		layover             model.TravelCity
+		stay                *TravelStayProfile
+		luggage             []string
+		curLoc              *time.Location
+		localNow, etaTime   time.Time
+		destLabel, tzDelta  string
+		stayDay, totalDays  int
+		daysRoad, jetLagHrs int
 	}
 )
 
@@ -476,6 +477,8 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	if !s.Enabled() {
 		return nil
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	st, curCity, err := s.currentStateCity(ctx, now)
 	if err != nil {
 		return err
@@ -610,6 +613,8 @@ func (s *Service) canAttemptWeather(now time.Time) bool {
 
 // RefreshWeatherNow forces an immediate Open-Meteo refresh for the current city.
 func (s *Service) RefreshWeatherNow(ctx context.Context) (*WeatherInfo, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	now := time.Now()
 	st, city, err := s.currentStateCity(ctx, now)
 	if err != nil {
@@ -662,6 +667,8 @@ func (s *Service) refreshWeatherLocked(ctx context.Context, st *model.TravelStat
 
 // TriggerDiaryNow immediately writes a new micro-diary entry using the configured model.
 func (s *Service) TriggerDiaryNow(ctx context.Context) (*model.TravelJournalEntry, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	now := time.Now()
 	st, city, err := s.currentStateCity(ctx, now)
 	if err != nil {
@@ -687,6 +694,8 @@ func (s *Service) ForceTravel(ctx context.Context, query string, instant bool) (
 	if !ok {
 		return nil, model.TravelCity{}, fmt.Errorf("travel: city %q not found in global atlas", query)
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	now := time.Now()
 	st, cur, err := s.currentStateCity(ctx, now)
 	if err != nil {
@@ -742,11 +751,14 @@ func (s *Service) SuggestNext(ctx context.Context, ch model.ChannelID, memberID,
 	if err := s.store.AddTravelSuggestion(ctx, sg); err != nil {
 		return nil, city, err
 	}
-	// If an auto-picked next stop was pre-booked (>6h before departure), rebook onto the member's suggestion immediately.
-	if st != nil && st.Status == "staying" && st.PlannedNextCityID != "" && st.PlannedNextCityID != city.ID && st.DepartAt.Sub(now) > 6*time.Hour {
-		st.PlannedNextCityID = city.ID
-		_ = s.saveState(ctx, st)
+	// If an auto-picked next stop was pre-booked (>6h before departure), rebook onto the member's suggestion safely under opMu.
+	s.opMu.Lock()
+	if freshSt, ferr := s.EnsureState(ctx, now); ferr == nil && freshSt != nil &&
+		freshSt.Status == "staying" && freshSt.PlannedNextCityID != "" && freshSt.PlannedNextCityID != city.ID && freshSt.DepartAt.Sub(now) > 6*time.Hour {
+		freshSt.PlannedNextCityID = city.ID
+		_ = s.saveState(ctx, freshSt)
 	}
+	s.opMu.Unlock()
 	return sg, city, nil
 }
 
@@ -916,6 +928,19 @@ func (s *Service) writeRecentJournal(ctx context.Context, b *strings.Builder, li
 	}
 }
 
+func isConfiguredProactiveChannel(configured []string, ch model.ChannelID) bool {
+	if ch == "" || len(configured) == 0 {
+		return true
+	}
+	for _, raw := range configured {
+		v := strings.TrimSpace(raw)
+		if v == "*" || v == string(ch) || v == ch.NativeID() || v == "group:"+ch.NativeID() {
+			return true
+		}
+	}
+	return false
+}
+
 // SnapshotForChannel formats the KV-cache-friendly, anchor-based [Current Journey] section frozen ONCE per segment into [msg 1].
 func (s *Service) SnapshotForChannel(ctx context.Context, ch model.ChannelID, now time.Time, groupLoc *time.Location) string {
 	if !s.Enabled() {
@@ -925,8 +950,29 @@ func (s *Service) SnapshotForChannel(ctx context.Context, ch model.ChannelID, no
 	if err != nil {
 		return ""
 	}
-	var b strings.Builder
 	hintCityID := v.cur.ID
+	if v.st.Status == "in_transit" {
+		hintCityID = v.next.ID
+	}
+	s.mu.RLock()
+	proactiveChs := s.cfg.ProactiveChannels
+	s.mu.RUnlock()
+	if !isConfiguredProactiveChannel(proactiveChs, ch) {
+		var b strings.Builder
+		if v.st.Status == "in_transit" {
+			fmt.Fprintf(&b, "状态: 正在从 %s·%s 前往 %s（详细行程调 travel）\n", v.cur.CountryZH, v.cur.NameZH, v.destLabel)
+		} else {
+			wPart := ""
+			if v.st.WeatherSummary != "" {
+				wPart = "，" + v.st.WeatherSummary
+			}
+			fmt.Fprintf(&b, "位置: %s·%s（停留第%d/%d天%s；详查近况/寄明信片调 travel）\n",
+				v.cur.CountryZH, v.cur.NameZH, v.stayDay, v.totalDays, wPart)
+		}
+		b.WriteString(s.channelHint(ctx, ch, hintCityID, false))
+		return strings.TrimSpace(b.String())
+	}
+	var b strings.Builder
 	if v.st.Status == "in_transit" {
 		hintCityID = v.next.ID
 		destDelta := v.tzDelta
@@ -1525,25 +1571,26 @@ func (s *Service) writeJournal(ctx context.Context, st *model.TravelState, city 
 		req := infer.ChatRequest{
 			Messages: []infer.ChatMessage{{Role: "system", Content: sysPrompt}, {Role: "user", Content: ub.String()}}, Temperature: &temp, MaxTokens: 512,
 		}
-		roles := []string{role}
-		if role == "primary" && s.hub.HasPrimaryFallback() {
-			roles = append(roles, "primary_fallback")
-		}
-		for i, rName := range roles {
-			callCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
-			resp, err := s.hub.Chat(callCtx, rName, req)
-			cancel()
-			if err != nil {
-				s.log.Warn("travel journal model call failed", "role", rName, "attempt", i+1, "err", err)
-				continue
-			}
-			if resp != nil {
-				content, newCarryState, itemDelta = extractDiaryTags(resp.Content)
-				if content != "" {
-					break
-				}
+		// Hub.Chat("primary") already fails over to primary_fallback on error; only explicitly retry
+		// primary_fallback when primary returned HTTP 200 with empty content.
+		callCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
+		resp, err := s.hub.Chat(callCtx, role, req)
+		cancel()
+		if err != nil {
+			s.log.Warn("travel journal model call failed", "role", role, "err", err)
+		} else if resp != nil {
+			content, newCarryState, itemDelta = extractDiaryTags(resp.Content)
+			if content == "" {
 				s.log.Warn("travel journal model returned empty content",
-					"role", rName, "model", resp.ModelUsed, "finish_reason", resp.FinishReason, "comp_tok", resp.Usage.CompletionTokens)
+					"role", role, "model", resp.ModelUsed, "finish_reason", resp.FinishReason, "comp_tok", resp.Usage.CompletionTokens)
+				if role == "primary" && !resp.FallbackUsed && s.hub.HasPrimaryFallback() {
+					fbCtx, fbCancel := context.WithTimeout(ctx, 35*time.Second)
+					fbResp, fbErr := s.hub.Chat(fbCtx, "primary_fallback", req)
+					fbCancel()
+					if fbErr == nil && fbResp != nil {
+						content, newCarryState, itemDelta = extractDiaryTags(fbResp.Content)
+					}
+				}
 			}
 		}
 	}
@@ -1810,28 +1857,8 @@ func emptyOr(s, fallback string) string            { return cmp.Or(strings.TrimS
 func elapsedAtLeast(since, now time.Time, d time.Duration) bool {
 	return since.IsZero() || now.Sub(since) >= d
 }
-func inQuietHours(h, s, e int) bool {
-	return s != e && ((s > e && (h >= s || h < e)) || (s < e && h >= s && h < e))
-}
-
-// compactPersonaHint extracts voice/personality cues while skipping appearance-heavy lines to prevent forced puns.
-func compactPersonaHint(persona string) string {
-	var kept []string
-	total := 0
-	for l := range strings.SplitSeq(strings.TrimSpace(persona), "\n") {
-		if l = strings.TrimSpace(l); l == "" || strings.HasPrefix(l, "#") {
-			continue
-		}
-		if util.ContainsAny(l, "配色", "长发", "尾巴", "闭眼", "蒙眼", "常被画成") {
-			continue
-		}
-		if total += len([]rune(l)); total > 240 {
-			break
-		}
-		kept = append(kept, l)
-	}
-	return strings.Join(kept, " ")
-}
+func inQuietHours(h, s, e int) bool      { return util.InQuietHours(h, s, e) }
+func compactPersonaHint(p string) string { return util.CompactPersonaHint(p, 240) }
 
 func cleanDiaryOutput(raw string) string {
 	for part := range strings.SplitSeq(strings.TrimSpace(raw), "\n") {

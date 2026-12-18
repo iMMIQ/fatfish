@@ -29,6 +29,7 @@ var (
 
 	spendBustKWs = []string{"买了", "下单了", "刚入", "氪了", "剁手了", "冲了一单", "又买", "真香", "到货了"}
 	tradeBustKWs = []string{"抄底", "加仓了", "梭哈", "满仓", "追高", "开了多", "开了空", "又买了", "刚买进", "补仓"}
+	quitBustKWs  = []string{"喝了", "点了", "买了", "抽了", "玩了", "又", "真香", "真好", "刚点", "刚喝", "来一杯", "来一局"}
 	quitObjectRe = regexp.MustCompile(`戒(烟|酒|奶茶|咖啡|外卖|夜宵|游戏)`)
 )
 
@@ -84,7 +85,7 @@ func isFlagBustedByMessage(f model.MemberFlag, txt string, now time.Time, loc *t
 		if !strings.Contains(t, f.Keyword) {
 			return false
 		}
-		return util.ContainsAny(t, "喝了", "点了", "买了", "抽了", "玩了", "又", "真香", "真好", "刚点", "刚喝", "来一杯", "来一局")
+		return util.ContainsAny(t, quitBustKWs...)
 	default:
 		return false
 	}
@@ -116,6 +117,8 @@ func (r *Room) maybeCaptureMemberFlagAsync(msg *model.Message, cfg *config.Confi
 				},
 				Timeout:         3 * time.Second,
 				FallbackTimeout: 5 * time.Second,
+				PreferLocal:     true,
+				Background:      true,
 			})
 			if err == nil {
 				if p, _, ok := resp.Noul("is_real_flag"); ok && p < 0.55 {
@@ -153,12 +156,20 @@ func (r *Room) tryBustMemberFlag(ctx context.Context, msg *model.Message, cfg *c
 	if sinceRecent(r.lastFlagBust, now, cd) {
 		return nil, false
 	}
+	txt := strings.TrimSpace(msg.TextOnly())
+	if len([]rune(txt)) < 2 {
+		return nil, false
+	}
+	loc := cfg.Location()
+	// Fast in-memory pre-filter avoids a synchronous SQLite query inside the Room Actor on ~99% of messages.
+	h := now.In(loc).Hour()
+	if !(h >= 1 && h <= 5) && !util.ContainsAny(txt, spendBustKWs...) && !util.ContainsAny(txt, tradeBustKWs...) && !util.ContainsAny(txt, quitBustKWs...) {
+		return nil, false
+	}
 	flags, err := r.mgr.Store.ListActiveMemberFlags(ctx, r.ch, msg.SenderID, now, 6)
 	if err != nil || len(flags) == 0 {
 		return nil, false
 	}
-	txt := msg.TextOnly()
-	loc := cfg.Location()
 	for i := range flags {
 		if isFlagBustedByMessage(flags[i], txt, now, loc) {
 			f := flags[i]

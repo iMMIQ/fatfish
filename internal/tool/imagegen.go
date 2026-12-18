@@ -16,9 +16,9 @@ import (
 
 // GenerateImageArgs defines flat, $ref-free parameters for AI image generation and image-to-image editing.
 type GenerateImageArgs struct {
-	Prompt      string   `json:"prompt" jsonschema:"required,description=Visual prompt or edit instruction (ZH or EN)"`
-	MediaIDs    []string `json:"media_ids,omitempty" jsonschema:"description=Optional 1-2 channel media_id values (e.g. ['m_0042']) to edit/reference"`
-	AspectRatio string   `json:"aspect_ratio,omitempty" jsonschema:"enum=1:1,enum=16:9,enum=9:16,enum=4:3,enum=3:4,description=Output aspect ratio (default auto)"`
+	Prompt      string   `json:"prompt" jsonschema:"required" jsonschema_description:"Visual prompt or edit instruction (ZH or EN)"`
+	MediaIDs    []string `json:"media_ids,omitempty" jsonschema_description:"1-2 channel media_id values (e.g. ['m_0042']) to edit/reference"`
+	AspectRatio string   `json:"aspect_ratio,omitempty" jsonschema:"enum=1:1,enum=16:9,enum=9:16,enum=4:3,enum=3:4" jsonschema_description:"default auto"`
 }
 
 // ImageGenTool generates new images or edits existing channel images via Gemini native image models,
@@ -59,7 +59,7 @@ func (t *ImageGenTool) Name() string           { return "generate_image" }
 func (t *ImageGenTool) ReadOnly() bool         { return false }
 func (t *ImageGenTool) Timeout() time.Duration { return 60 * time.Second }
 func (t *ImageGenTool) Description() string {
-	return "Generate or edit an AI image (via media_id) and deliver it directly. Primary use: explicit requests to draw/edit images; rare secondary use: high-comedy meme edits/roast counter-attacks on funny group images (guarded by a strict 4h proactive cooldown). Use compute for charts/tables/diagrams."
+	return "Generate or edit an AI image (via media_id) and deliver it directly (4h proactive cooldown). Use compute for charts/tables/diagrams."
 }
 
 func isExplicitImageTurn(kind string) bool {

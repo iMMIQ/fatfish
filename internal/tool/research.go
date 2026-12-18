@@ -3,6 +3,8 @@ package tool
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,18 +21,20 @@ import (
 
 // DeepResearchArgs defines flat, $ref-free parameters for isolated multi-step cross-source research.
 type DeepResearchArgs struct {
-	Topic    string `json:"topic" jsonschema:"required,description=Research question or multi-item comparison topic"`
-	Focus    string `json:"focus,omitempty" jsonschema:"description=Constraints, budget, dates, or focus angles"`
-	MaxSteps int    `json:"max_steps,omitempty" jsonschema:"description=Max iterations (default 4, max 5)"`
+	Topic    string `json:"topic" jsonschema:"required" jsonschema_description:"Research question or comparison topic"`
+	Focus    string `json:"focus,omitempty" jsonschema_description:"Constraints, budget, dates, or focus angles"`
+	MaxSteps int    `json:"max_steps,omitempty" jsonschema_description:"Max iterations (default 4, max 5)"`
 }
 
 // DeepResearchTool runs an isolated read-only sub-agent loop across search/reader/KB/quote/weather tools
 // so heavy multi-source investigation returns one dense, source-cited brief without bloating the main KV cache.
 type DeepResearchTool struct {
-	hub      *infer.Hub
-	reg      *Registry
-	defsOnce sync.Once
-	cached   []infer.ToolDefinition
+	hub            *infer.Hub
+	reg            *Registry
+	defsOnce       sync.Once
+	cached         []infer.ToolDefinition
+	cachedPreenc   json.RawMessage
+	cachedToolHash string
 }
 
 func NewDeepResearchTool(hub *infer.Hub, reg *Registry) *DeepResearchTool {
@@ -54,8 +58,13 @@ func isResearchAllowedTool(name string) bool {
 }
 
 func (t *DeepResearchTool) subDefinitions() []infer.ToolDefinition {
+	defs, _, _ := t.subDefinitionsPreencoded()
+	return defs
+}
+
+func (t *DeepResearchTool) subDefinitionsPreencoded() ([]infer.ToolDefinition, json.RawMessage, string) {
 	if t.reg == nil {
-		return nil
+		return nil, nil, ""
 	}
 	t.defsOnce.Do(func() {
 		all := t.reg.Definitions()
@@ -66,8 +75,13 @@ func (t *DeepResearchTool) subDefinitions() []infer.ToolDefinition {
 			}
 		}
 		t.cached = out
+		if raw, err := json.Marshal(out); err == nil {
+			t.cachedPreenc = raw
+			sum := sha256.Sum256(raw)
+			t.cachedToolHash = hex.EncodeToString(sum[:8])
+		}
 	})
-	return t.cached
+	return t.cached, t.cachedPreenc, t.cachedToolHash
 }
 
 func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args DeepResearchArgs) (ToolResult, error) {
@@ -78,7 +92,7 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 	if t.hub == nil || t.reg == nil {
 		return ToolResult{}, errors.New("deep_research: inference hub or registry unavailable")
 	}
-	defs := t.subDefinitions()
+	defs, preencTools, toolsHash := t.subDefinitionsPreencoded()
 	if len(defs) == 0 {
 		return ToolResult{}, errors.New("deep_research: no read-only research tools available")
 	}
@@ -115,6 +129,8 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 		resp, err := t.hub.Chat(subCtx, "primary", infer.ChatRequest{
 			Messages:        msgs,
 			Tools:           defs,
+			PreencodedTools: preencTools,
+			ToolsHash:       toolsHash,
 			Temperature:     &temp,
 			ReasoningEffort: "low",
 			MaxTokens:       1800,
@@ -179,6 +195,8 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 		resp, err := t.hub.Chat(subCtx, "primary", infer.ChatRequest{
 			Messages:        msgs,
 			Tools:           defs,
+			PreencodedTools: preencTools,
+			ToolsHash:       toolsHash,
 			ToolChoice:      "none",
 			Temperature:     &temp,
 			ReasoningEffort: "low",

@@ -863,10 +863,23 @@ func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw [
 
 	var draftIntent string
 	if r.decisionConfigured(cfg) {
-		checkBytes, checkMime := raw, cmp.Or(canonicalMime, "image/jpeg")
-		if blobs := r.blobs(); blobs != nil && canonicalSHA != "" && canonicalMime != "" {
-			if canon, err := os.ReadFile(blobs.PathFor(canonicalSHA, canonicalMime)); err == nil && len(canon) > 0 {
-				checkBytes, checkMime = canon, canonicalMime
+		var checkBytes []byte
+		var checkMime string
+		if canonicalSHA != "" {
+			if tb, tm, ok := r.mgr.getDecisionThumb(canonicalSHA); ok && len(tb) > 0 {
+				checkBytes, checkMime = tb, tm
+			}
+		}
+		if len(checkBytes) == 0 {
+			checkBytes, checkMime = raw, cmp.Or(canonicalMime, "image/jpeg")
+			if blobs := r.blobs(); blobs != nil && canonicalSHA != "" && canonicalMime != "" {
+				if canon, err := os.ReadFile(blobs.PathFor(canonicalSHA, canonicalMime)); err == nil && len(canon) > 0 {
+					checkBytes, checkMime = canon, canonicalMime
+				}
+			}
+			checkBytes, checkMime = downscaleDecisionImage(checkBytes, checkMime)
+			if canonicalSHA != "" && len(checkBytes) > 0 {
+				r.mgr.putDecisionThumb(canonicalSHA, checkBytes, checkMime)
 			}
 		}
 		allow, mood := r.checkAutoCollectStickerDecision(ctx, cfg, checkBytes, checkMime)

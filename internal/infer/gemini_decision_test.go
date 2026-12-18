@@ -313,8 +313,8 @@ func TestHubDecidePreferLocalAndStats(t *testing.T) {
 	if localCalls.Load() != 1 || primaryCalls.Load() != 0 {
 		t.Fatalf("expected local=1 primary=0, got local=%d primary=%d", localCalls.Load(), primaryCalls.Load())
 	}
-	if !resp.FallbackUsed || resp.ModelUsed != "vllm-d3-mini" {
-		t.Fatalf("unexpected response meta: %+v", resp)
+	if resp.FallbackUsed || resp.ModelUsed != "vllm-d3-mini" {
+		t.Fatalf("unexpected response meta (PreferLocal first-choice should not set FallbackUsed): %+v", resp)
 	}
 	if st := hub.DecisionStats(); st.Calls != 1 || st.Fallbacks != 0 || st.Errors != 0 {
 		t.Fatalf("unexpected DecisionStats: %+v", st)

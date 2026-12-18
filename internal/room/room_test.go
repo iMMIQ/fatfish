@@ -161,11 +161,11 @@ type mockTransport struct {
 	failForward  atomic.Bool
 }
 
-func (m *mockTransport) Start(context.Context, func(*model.Message)) error             { return nil }
-func (m *mockTransport) StopInbound() error                                            { return nil }
-func (m *mockTransport) Stop() error                                                   { return nil }
-func (m *mockTransport) SelfID() string                                                { return "10001" }
-func (m *mockTransport) Probe(context.Context) error                                   { return nil }
+func (m *mockTransport) Start(context.Context, func(*model.Message)) error { return nil }
+func (m *mockTransport) StopInbound() error                                { return nil }
+func (m *mockTransport) Stop() error                                       { return nil }
+func (m *mockTransport) SelfID() string                                    { return "10001" }
+func (m *mockTransport) Probe(context.Context) error                       { return nil }
 func (m *mockTransport) SendImage(context.Context, model.ChannelID, []byte, string, transport.SendOptions) (string, error) {
 	return "img1", nil
 }
@@ -179,7 +179,7 @@ func (m *mockTransport) SendForward(_ context.Context, _ model.ChannelID, _ []tr
 	m.sentForwards.Add(1)
 	return "fwd1", nil
 }
-func (m *mockTransport) SendPoke(context.Context, model.ChannelID, string) error     { return nil }
+func (m *mockTransport) SendPoke(context.Context, model.ChannelID, string) error { return nil }
 func (m *mockTransport) SendReaction(context.Context, model.ChannelID, string, string) error {
 	return nil
 }

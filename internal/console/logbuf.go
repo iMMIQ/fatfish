@@ -38,7 +38,7 @@ func NewLogBroadcaster(out io.Writer, level slog.Level, maxSize int) *LogBroadca
 }
 
 func (l *LogBroadcaster) Write(p []byte) (int, error) {
-	line := string(bytes.TrimRight(p, "\r\n"))
+	line := string(bytes.ReplaceAll(bytes.TrimRight(p, "\r\n"), []byte("\n"), []byte(" ")))
 	if line == "" {
 		return len(p), nil
 	}
@@ -78,9 +78,15 @@ func (l *LogBroadcaster) Recent() []string {
 	return out
 }
 
+const maxLogSubscribers = 32
+
 func (l *LogBroadcaster) Subscribe() (chan string, func()) {
 	ch := make(chan string, 64)
 	l.mu.Lock()
+	if len(l.subs) >= maxLogSubscribers {
+		l.mu.Unlock()
+		return nil, func() {}
+	}
 	l.subs[ch] = struct{}{}
 	l.subCount.Store(int32(len(l.subs)))
 	l.mu.Unlock()

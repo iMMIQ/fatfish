@@ -15,13 +15,13 @@ import (
 
 // FlagArgs defines flat, $ref-free parameters for recording or inspecting channel-scoped member flags.
 type FlagArgs struct {
-	Action     string `json:"action" jsonschema:"required,enum=record,enum=list,enum=bust,description=record(save a member vow/flag)|list(show channel flags)|bust(mark a flag busted by ID)"`
-	Member     string `json:"member,omitempty" jsonschema:"description=Member name or ID (defaults to trigger sender)"`
-	Quote      string `json:"quote,omitempty" jsonschema:"description=The vow/flag quote to remember (required for record)"`
-	Category   string `json:"category,omitempty" jsonschema:"enum=sleep,enum=spend,enum=trade,enum=quit,enum=goal,enum=general,description=Flag category"`
-	Keyword    string `json:"keyword,omitempty" jsonschema:"description=Optional bust keyword (e.g. item/game/stock name)"`
-	CheckHours int    `json:"check_hours,omitempty" jsonschema:"description=Optional boomerang check delay in hours (default 72 for non-sleep flags; 0 for sleep)"`
-	ID         int64  `json:"id,omitempty" jsonschema:"description=Flag ID to mark busted (for action=bust)"`
+	Action     string `json:"action" jsonschema:"required,enum=record,enum=list,enum=bust"`
+	Member     string `json:"member,omitempty" jsonschema_description:"Member name/ID (default sender)"`
+	Quote      string `json:"quote,omitempty" jsonschema_description:"Vow/flag quote (for record)"`
+	Category   string `json:"category,omitempty" jsonschema:"enum=sleep,enum=spend,enum=trade,enum=quit,enum=goal,enum=general"`
+	Keyword    string `json:"keyword,omitempty" jsonschema_description:"Bust keyword (item/game/stock)"`
+	CheckHours int    `json:"check_hours,omitempty" jsonschema_description:"Check delay hours (default 72; 0=sleep)"`
+	ID         int64  `json:"id,omitempty" jsonschema_description:"Flag ID (for bust)"`
 }
 
 // FlagTool manages strictly channel-scoped member flags & boomerangs.
@@ -33,7 +33,7 @@ func NewFlagTool(st *store.Store) *FlagTool { return &FlagTool{store: st} }
 func (t *FlagTool) Name() string            { return "flag" }
 func (t *FlagTool) ReadOnly() bool          { return false }
 func (t *FlagTool) Description() string {
-	return "Record, list, or bust strictly channel-scoped member vows/flags (e.g. early sleep vows, quit vows, trading/spending flags) for playful boomerangs."
+	return "Record, list, or bust channel-scoped member vows/flags (sleep/spend/trade/quit/goal)."
 }
 func (t *FlagTool) ReadOnlyArgs(args FlagArgs) bool { return normAction(args.Action) == "list" }
 
@@ -113,8 +113,12 @@ func (t *FlagTool) Execute(ctx context.Context, tc ToolContext, args FlagArgs) (
 		if args.ID <= 0 {
 			return ToolResult{}, errors.New("flag.bust requires id")
 		}
-		if err := t.store.MarkFlagStatus(ctx, args.ID, "busted", now); err != nil {
+		n, err := t.store.MarkChannelFlagStatus(ctx, tc.ChannelID, args.ID, "busted", now)
+		if err != nil {
 			return ToolResult{}, err
+		}
+		if n == 0 {
+			return ToolResult{TextForLLM: fmt.Sprintf("本群未找到编号为 #%d 的 Flag。", args.ID)}, nil
 		}
 		return ToolResult{
 			TextForLLM: fmt.Sprintf("已将 Flag #%d 标记为当场破功（busted）。", args.ID),

@@ -18,11 +18,11 @@ import (
 
 // InspectVideoArgs configures targeted visual & audio inspection of a channel video or external video link.
 type InspectVideoArgs struct {
-	MediaID  string  `json:"media_id,omitempty" jsonschema:"description=Channel media_id (e.g. m_0042) of a video/animated image"`
-	URL      string  `json:"url,omitempty" jsonschema:"description=External video page or direct MP4 URL"`
-	StartSec float64 `json:"start_sec,omitempty" jsonschema:"description=Optional start second"`
-	EndSec   float64 `json:"end_sec,omitempty" jsonschema:"description=Optional end second"`
-	Question string  `json:"question" jsonschema:"required,description=Specific question about video visuals, text, or actions"`
+	MediaID  string  `json:"media_id,omitempty" jsonschema_description:"Channel media_id (e.g. m_0042) of a video/animated image"`
+	URL      string  `json:"url,omitempty" jsonschema_description:"External video page or direct MP4 URL"`
+	StartSec float64 `json:"start_sec,omitempty" jsonschema_description:"Start second"`
+	EndSec   float64 `json:"end_sec,omitempty" jsonschema_description:"End second"`
+	Question string  `json:"question" jsonschema:"required" jsonschema_description:"Specific question about video visuals, text, or actions"`
 }
 
 // InspectVideoTool performs an isolated multimodal VLM sub-call on high-res video keyframes (plus ASR)
@@ -123,7 +123,7 @@ func (t *InspectVideoTool) Execute(ctx context.Context, tc ToolContext, args Ins
 			fallbackDataUI = uri
 		}
 	} else {
-		if err := netutil.ValidateURL(rawURL); err != nil {
+		if err := netutil.ValidatePublicURL(ctx, rawURL, nil); err != nil {
 			return ToolResult{}, err
 		}
 		if psvc == nil || !psvc.HasSidecar() {
@@ -135,8 +135,13 @@ func (t *InspectVideoTool) Execute(ctx context.Context, tc ToolContext, args Ins
 			if res.Platform == "bilibili" && res.VideoBvid != "" && res.VideoCid > 0 {
 				vURL, bvid, cid = "", res.VideoBvid, res.VideoCid
 			} else if res.Video != nil && strings.TrimSpace(res.Video.URL) != "" {
+				if verr := netutil.ValidatePublicURL(ctx, res.Video.URL, nil); verr != nil {
+					return ToolResult{}, verr
+				}
 				vURL, hdrs = res.Video.URL, res.Video.Headers
 			}
+		} else if errors.Is(perr, netutil.ErrBlockedIP) {
+			return ToolResult{}, perr
 		}
 		an, aerr := psvc.AnalyzeVideoRemote(ctx, vURL, bvid, cid, hdrs, analyzeOpts)
 		if aerr != nil {

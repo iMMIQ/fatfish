@@ -107,6 +107,127 @@ func (s *Store) UpsertTradingPosition(ctx context.Context, p *model.TradingPosit
 		p.Thesis, p.Invalidation, p.PitchID, toUnixMs(p.OpenedAt), toUnixMs(p.UpdatedAt))
 }
 
+// TradingFillCommit bundles all mutations of a filled buy/sell execution into one atomic SQLite transaction.
+type TradingFillCommit struct {
+	Account          *model.TradingAccount
+	UpsertPosition   *model.TradingPosition
+	DeleteSymbol     string
+	Order            *model.TradingOrder
+	SupersedePending *model.TradingOrder
+	PitchID          int64
+	PitchStatus      string
+	PitchNote        string
+	Now              time.Time
+}
+
+// CommitTradingFill atomically applies position upsert/delete, filled order insert, optional pending-order cancellation,
+// optional pitch status update, and trading_account save inside a single transaction.
+func (s *Store) CommitTradingFill(ctx context.Context, c TradingFillCommit) error {
+	now := c.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		if c.DeleteSymbol != "" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM trading_positions WHERE symbol = ?`, c.DeleteSymbol); err != nil {
+				return err
+			}
+		} else if p := c.UpsertPosition; p != nil && p.Symbol != "" {
+			if p.OpenedAt.IsZero() {
+				p.OpenedAt = now
+			}
+			p.UpdatedAt = now
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO trading_positions(`+tradingPositionCols+`)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(symbol) DO UPDATE SET
+					name = excluded.name, market = excluded.market, currency = excluded.currency,
+					qty = excluded.qty, sellable_qty = excluded.sellable_qty,
+					bought_today_qty = excluded.bought_today_qty, bought_day_key = excluded.bought_day_key,
+					avg_cost_local = excluded.avg_cost_local, avg_fx_to_cny = excluded.avg_fx_to_cny,
+					avg_cost_tokens = excluded.avg_cost_tokens, last_price = excluded.last_price,
+					last_fx_to_cny = excluded.last_fx_to_cny, last_change_pct = excluded.last_change_pct,
+					high_water_price = excluded.high_water_price, stop_loss_price = excluded.stop_loss_price,
+					take_profit_price = excluded.take_profit_price, trailing_stop_pct = excluded.trailing_stop_pct,
+					trailing_active = excluded.trailing_active, thesis = excluded.thesis,
+					invalidation = excluded.invalidation, pitch_id = excluded.pitch_id,
+					opened_at = excluded.opened_at, updated_at = excluded.updated_at`,
+				p.Symbol, p.Name, p.Market, cmp.Or(p.Currency, "CNY"), p.Qty, p.SellableQty, p.BoughtTodayQty, p.BoughtDayKey,
+				p.AvgCostLocal, p.AvgFXToCNY, p.AvgCostTokens, p.LastPrice, p.LastFXToCNY, p.LastChangePct,
+				p.HighWaterPrice, p.StopLossPrice, p.TakeProfitPrice, p.TrailingStopPct, p.TrailingActive,
+				p.Thesis, p.Invalidation, p.PitchID, toUnixMs(p.OpenedAt), toUnixMs(p.UpdatedAt)); err != nil {
+				return err
+			}
+		}
+		if o := c.Order; o != nil {
+			if o.CreatedAt.IsZero() {
+				o.CreatedAt = now
+			}
+			id, err := execInsertID(ctx, tx, `
+				INSERT INTO trading_orders(symbol, name, market, currency, side, order_type, qty, limit_price, fill_price,
+					fx_to_cny, notional_tokens, fee_tokens, slippage_bps, realized_pnl, realized_pnl_pct,
+					stop_loss_price, take_profit_price, trailing_stop_pct, status, trigger_source,
+					thesis, invalidation, reason, pitch_id, expires_at, created_at, filled_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				o.Symbol, o.Name, o.Market, cmp.Or(o.Currency, "CNY"), o.Side, cmp.Or(o.OrderType, "market"),
+				o.Qty, o.LimitPrice, o.FillPrice, o.FXToCNY, o.NotionalTokens, o.FeeTokens, o.SlippageBps,
+				o.RealizedPnL, o.RealizedPnLPct, o.StopLossPrice, o.TakeProfitPrice, o.TrailingStopPct,
+				cmp.Or(o.Status, "filled"), cmp.Or(o.TriggerSource, "llm"), o.Thesis, o.Invalidation, o.Reason,
+				o.PitchID, toUnixMs(o.ExpiresAt), o.CreatedAt.UnixMilli(), toUnixMs(o.FilledAt))
+			if err != nil {
+				return err
+			}
+			o.ID = id
+		}
+		if sup := c.SupersedePending; sup != nil && sup.ID > 0 {
+			reason := sup.Reason
+			if c.Order != nil && c.Order.ID > 0 && reason == "" {
+				reason = "限价单已撮合转成交"
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE trading_orders SET status = ?, reason = ? WHERE id = ? AND status = 'pending'`,
+				cmp.Or(sup.Status, "cancelled"), reason, sup.ID); err != nil {
+				return err
+			}
+		}
+		if c.PitchID > 0 && c.PitchStatus != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE trading_pitches SET status = ?, decision_note = ?, evaluated_at = ? WHERE id = ?`,
+				c.PitchStatus, c.PitchNote, now.UnixMilli(), c.PitchID); err != nil {
+				return err
+			}
+		}
+		if a := c.Account; a != nil {
+			if a.StartedAt.IsZero() {
+				a.StartedAt = now
+			}
+			a.UpdatedAt = now
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO trading_account(id, `+tradingAccountCols+`)
+				VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET
+					initial_tokens = excluded.initial_tokens, cash_tokens = excluded.cash_tokens,
+					tokens_per_cny = excluded.tokens_per_cny, realized_pnl = excluded.realized_pnl,
+					total_fees = excluded.total_fees, peak_nav_tokens = excluded.peak_nav_tokens,
+					last_nav_tokens = excluded.last_nav_tokens, max_drawdown_pct = excluded.max_drawdown_pct,
+					win_trades = excluded.win_trades, loss_trades = excluded.loss_trades,
+					win_streak = excluded.win_streak, paused = excluded.paused,
+					circuit_until = excluded.circuit_until, circuit_reason = excluded.circuit_reason,
+					mood_text = excluded.mood_text, lessons_json = excluded.lessons_json,
+					last_decision_slot = excluded.last_decision_slot, last_decision_at = excluded.last_decision_at,
+					last_review_week = excluded.last_review_week, last_nav_day = excluded.last_nav_day,
+					last_proactive_at = excluded.last_proactive_at, started_at = excluded.started_at,
+					updated_at = excluded.updated_at`,
+				a.InitialTokens, a.CashTokens, a.TokensPerCNY, a.RealizedPnL, a.TotalFees,
+				a.PeakNavTokens, a.LastNavTokens, a.MaxDrawdownPct, a.WinTrades, a.LossTrades, a.WinStreak,
+				a.Paused, toUnixMs(a.CircuitUntil), a.CircuitReason, a.MoodText, cmp.Or(a.LessonsJSON, "[]"),
+				a.LastDecisionSlot, toUnixMs(a.LastDecisionAt), a.LastReviewWeek, a.LastNavDay, toUnixMs(a.LastProactiveAt),
+				toUnixMs(a.StartedAt), toUnixMs(a.UpdatedAt)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Store) DeleteTradingPosition(ctx context.Context, symbol string) error {
 	return s.exec(ctx, `DELETE FROM trading_positions WHERE symbol = ?`, symbol)
 }

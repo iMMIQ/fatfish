@@ -52,6 +52,13 @@ type (
 		lastEmergencyDay map[string]string // symbol -> YYYY-MM-DD dedup
 		lastPitchChkDay  string
 		lastBoardWeek    string
+		slotFailCount    map[string]int
+		slotNextRetry    map[string]time.Time
+		reviewFailCount  map[string]int
+		reviewNextRetry  map[string]time.Time
+		limitBlockUntil  map[int64]time.Time
+		lastSentinelAt   time.Time
+		lastSentinelSave time.Time
 		stopCh           chan struct{}
 		stopOnce         sync.Once
 		bgWG             sync.WaitGroup
@@ -86,10 +93,15 @@ func NewService(st *store.Store, hub *infer.Hub, mkt MarketProvider, cfg config.
 		store: st, hub: hub, mkt: mkt,
 		quant: newQuantClient(cfg.QuantEngineURL, cfg.QuantEngineToken),
 		log:   cmp.Or(logger, slog.Default()),
-		cfg: cfg, groupLoc: cmp.Or(groupLoc, time.UTC),
+		cfg:   cfg, groupLoc: cmp.Or(groupLoc, time.UTC),
 		personaHint:      compactPersonaHint(personaText),
 		fontPath:         fontPath,
 		lastEmergencyDay: make(map[string]string),
+		slotFailCount:    make(map[string]int),
+		slotNextRetry:    make(map[string]time.Time),
+		reviewFailCount:  make(map[string]int),
+		reviewNextRetry:  make(map[string]time.Time),
+		limitBlockUntil:  make(map[int64]time.Time),
 		stopCh:           make(chan struct{}),
 	}
 	s.enabled.Store(cfg.Enabled)
@@ -119,8 +131,11 @@ func (s *Service) SetHooks(disp Dispatcher, filter ChannelFilter) {
 
 func (s *Service) UpdateConfig(cfg config.TradingConfig, groupLoc *time.Location, personaText, fontPath string) {
 	s.mu.Lock()
+	urlChanged := s.cfg.QuantEngineURL != cfg.QuantEngineURL || s.cfg.QuantEngineToken != cfg.QuantEngineToken
 	s.cfg = cfg
-	s.quant = newQuantClient(cfg.QuantEngineURL, cfg.QuantEngineToken)
+	if urlChanged || (s.quant == nil && strings.TrimSpace(cfg.QuantEngineURL) != "") {
+		s.quant = newQuantClient(cfg.QuantEngineURL, cfg.QuantEngineToken)
+	}
 	s.groupLoc = cmp.Or(groupLoc, s.groupLoc)
 	s.personaHint = compactPersonaHint(personaText)
 	s.fontPath = cmp.Or(fontPath, s.fontPath)
@@ -238,10 +253,13 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	s.unlockSettledPositions(ctx, positions, now)
 	pendingOrders, _ := s.store.ListTradingOrders(ctx, "pending", 20)
 
-	// 1. Layer 1: Zero-LLM sentinel for open-market holdings & pending limit orders.
+	// 1. Layer 1: Zero-LLM sentinel for open-market holdings & pending limit orders
+	// (throttled to >=2m when no pending limit orders exist to avoid 1,440/day SQLite write & HTTP churn).
 	var sentinelEvents []tradeExecResult
 	var emergencySymbol, emergencyNote string
-	if s.mkt != nil && (len(positions) > 0 || len(pendingOrders) > 0) {
+	shouldPollSentinel := len(pendingOrders) > 0 || s.lastSentinelAt.IsZero() || now.Sub(s.lastSentinelAt) >= 2*time.Minute
+	if s.mkt != nil && (len(positions) > 0 || len(pendingOrders) > 0) && shouldPollSentinel {
+		s.lastSentinelAt = now
 		sentinelEvents, emergencySymbol, emergencyNote = s.runSentinelLocked(ctx, acct, positions, pendingOrders, cfg, now)
 		if len(sentinelEvents) > 0 {
 			s.rebuildHoldingKeywords(ctx)
@@ -256,36 +274,50 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 		s.recordDailyNavLocked(ctx, acct, positions, todayKey, now)
 	}
 
-	// 3. Layer 2: Scheduled autonomous decision windows or intraday emergency review.
+	// 3. Layer 2: Scheduled autonomous decision windows or intraday emergency review (with per-slot failure backoff).
 	var decisionRes *DecisionRunResult
 	if !acct.Paused && s.hub != nil && s.mkt != nil {
-		if slot := dueDecisionSlot(cfg, acct, now); slot != "" {
+		if slot := dueDecisionSlot(cfg, acct, now); slot != "" && s.canAttemptSlot(slot, now) {
 			res, derr := s.runAutonomousDecisionLocked(ctx, acct, cfg, slot, "", nil, now)
 			if derr != nil {
-				s.log.Warn("trading autonomous decision failed", "slot", slot, "err", derr)
+				s.recordSlotFailure(slot, now)
+				s.log.Warn("trading autonomous decision failed", "slot", slot, "fail_count", s.slotFailCount[slot], "err", derr)
 			} else {
+				delete(s.slotFailCount, slot)
+				delete(s.slotNextRetry, slot)
 				decisionRes = res
 				s.log.Info("trading decision completed", "slot", slot, "dry_run", res.DryRun,
 					"executed", len(res.Executed), "blocked", len(res.RiskBlocked), "research_steps", res.ResearchStep)
 			}
 		} else if emergencySymbol != "" && s.canRunEmergency(emergencySymbol, todayKey, acct, cfg, now) {
 			slot := "emergency:" + todayKey + ":" + emergencySymbol
-			res, derr := s.runAutonomousDecisionLocked(ctx, acct, cfg, slot, emergencyNote, nil, now)
-			if derr != nil {
-				s.log.Warn("trading emergency review failed", "symbol", emergencySymbol, "err", derr)
-			} else {
-				s.markEmergencyDone(emergencySymbol, todayKey)
-				decisionRes = res
-				s.log.Info("trading emergency review completed", "symbol", emergencySymbol, "executed", len(res.Executed))
+			if s.canAttemptSlot(slot, now) {
+				res, derr := s.runAutonomousDecisionLocked(ctx, acct, cfg, slot, emergencyNote, nil, now)
+				if derr != nil {
+					s.recordSlotFailure(slot, now)
+					s.log.Warn("trading emergency review failed", "symbol", emergencySymbol, "fail_count", s.slotFailCount[slot], "err", derr)
+				} else {
+					delete(s.slotFailCount, slot)
+					delete(s.slotNextRetry, slot)
+					s.markEmergencyDone(emergencySymbol, todayKey)
+					decisionRes = res
+					s.log.Info("trading emergency review completed", "symbol", emergencySymbol, "executed", len(res.Executed))
+				}
 			}
 		}
 	}
 
-	// 4. Weekly self-reflection (Saturday morning Shanghai >= 10:30).
+	// 4. Weekly self-reflection (Saturday morning Shanghai >= 10:30, with failure backoff).
 	isoYear, isoWeek := shNow.ISOWeek()
 	weekKey := fmt.Sprintf("%04d-W%02d", isoYear, isoWeek)
-	if !acct.Paused && shNow.Weekday() == time.Saturday && shNow.Hour() >= 10 && shNow.Minute() >= 30 && acct.LastReviewWeek != weekKey {
-		s.runWeeklyReviewLocked(ctx, acct, cfg, weekKey, now)
+	shMins := shNow.Hour()*60 + shNow.Minute()
+	if !acct.Paused && shNow.Weekday() == time.Saturday && shMins >= 10*60+30 && acct.LastReviewWeek != weekKey && s.canAttemptReview(weekKey, now) {
+		if s.runWeeklyReviewLocked(ctx, acct, cfg, weekKey, now) {
+			delete(s.reviewFailCount, weekKey)
+			delete(s.reviewNextRetry, weekKey)
+		} else {
+			s.recordReviewFailure(weekKey, now)
+		}
 	}
 
 	// 5. Dispatch proactive whitelist alerts for significant fills / stop-losses / pitch boomerangs.
@@ -317,6 +349,48 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 		s.maybeDispatchWeeklyLeaderboardLocked(ctx, now)
 	}
 	return nil
+}
+
+func (s *Service) canAttemptSlot(slot string, now time.Time) bool {
+	if s.slotFailCount[slot] >= 3 {
+		return false
+	}
+	if next, ok := s.slotNextRetry[slot]; ok && now.Before(next) {
+		return false
+	}
+	return true
+}
+
+func (s *Service) recordSlotFailure(slot string, now time.Time) {
+	if len(s.slotFailCount) > 32 {
+		clear(s.slotFailCount)
+		clear(s.slotNextRetry)
+	}
+	s.slotFailCount[slot]++
+	backoff := 5 * time.Minute
+	if s.slotFailCount[slot] >= 2 {
+		backoff = 15 * time.Minute
+	}
+	s.slotNextRetry[slot] = now.Add(backoff)
+}
+
+func (s *Service) canAttemptReview(weekKey string, now time.Time) bool {
+	if s.reviewFailCount[weekKey] >= 3 {
+		return false
+	}
+	if next, ok := s.reviewNextRetry[weekKey]; ok && now.Before(next) {
+		return false
+	}
+	return true
+}
+
+func (s *Service) recordReviewFailure(weekKey string, now time.Time) {
+	if len(s.reviewFailCount) > 8 {
+		clear(s.reviewFailCount)
+		clear(s.reviewNextRetry)
+	}
+	s.reviewFailCount[weekKey]++
+	s.reviewNextRetry[weekKey] = now.Add(30 * time.Minute)
 }
 
 func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAccount, positions []model.TradingPosition, pending []model.TradingOrder, cfg config.TradingConfig, now time.Time) (events []tradeExecResult, emergSym, emergNote string) {
@@ -376,6 +450,9 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 		if cfg.DryRun || acct.Paused {
 			continue
 		}
+		if until, blocked := s.limitBlockUntil[o.ID]; blocked && now.Before(until) {
+			continue
+		}
 		q := quotes[o.Symbol]
 		if q == nil || !isValidPrice(q.Price) {
 			continue
@@ -397,35 +474,46 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 					tpPct = o.TakeProfitPrice/o.LimitPrice - 1
 				}
 			}
+			sup := o
+			sup.Status = "cancelled"
+			sup.Reason = "限价买单触价撮合转成交"
 			res, err := s.executeBuyLocked(ctx, acct, curPos, cfg, buyRequest{
 				Symbol: o.Symbol, Snapshot: q, FXToCNY: fx, TargetTokens: o.NotionalTokens,
 				OrderType: "market", LimitPrice: o.LimitPrice, StopLossPct: slPct, TakeProfitPct: tpPct,
 				TrailingStopPct: o.TrailingStopPct, TriggerSource: "limit_match",
 				Thesis: o.Thesis, Invalidation: o.Invalidation, PitchID: o.PitchID,
+				SupersedeOrder: &sup,
 			}, now)
 			if err == nil && res != nil {
-				o.Status = "cancelled" // superseded by filled execution row
-				o.Reason = fmt.Sprintf("限价单已撮合转成交 #%d", res.Order.ID)
-				_ = s.store.UpdateTradingOrder(ctx, &o)
+				delete(s.limitBlockUntil, o.ID)
 				events = append(events, *res)
+			} else if err != nil {
+				s.limitBlockUntil[o.ID] = now.Add(30 * time.Minute)
 			}
 		} else {
+			sup := o
+			sup.Status = "cancelled"
+			sup.Reason = "限价卖单触价撮合转成交"
 			res, err := s.executeSellLocked(ctx, acct, cfg, sellRequest{
 				Symbol: o.Symbol, Snapshot: q, FXToCNY: fx, SellRatio: 1.0,
 				OrderType: "market", LimitPrice: o.LimitPrice, TriggerSource: "limit_match",
-				Reason: cmp.Or(o.Reason, "限价卖单触价成交"),
+				Reason: cmp.Or(o.Reason, "限价卖单触价成交"), SupersedeOrder: &sup,
 			}, now)
 			if err == nil && res != nil {
-				o.Status = "cancelled"
-				o.Reason = fmt.Sprintf("限价单已撮合转成交 #%d", res.Order.ID)
-				_ = s.store.UpdateTradingOrder(ctx, &o)
+				delete(s.limitBlockUntil, o.ID)
 				events = append(events, *res)
+			} else if err != nil {
+				s.limitBlockUntil[o.ID] = now.Add(30 * time.Minute)
 			}
 		}
 	}
 
 	// Refresh positions & evaluate hard stop-loss / trailing-stop / take-profit brackets.
-	positions, _ = s.store.ListTradingPositions(ctx)
+	if len(events) > 0 {
+		positions, _ = s.store.ListTradingPositions(ctx)
+	}
+	periodicSaveDue := s.lastSentinelSave.IsZero() || now.Sub(s.lastSentinelSave) >= 10*time.Minute
+	anyPersist := len(events) > 0 || periodicSaveDue
 	for i := range positions {
 		p := positions[i]
 		q := quotes[p.Symbol]
@@ -434,12 +522,14 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 		}
 		fx := getFX(p.Currency)
 		trigSrc, trigReason, hi, trailActive := checkBracketTrigger(p, q.Price, cfg)
+		priceMoved := p.LastPrice <= 0 || math.Abs(q.Price-p.LastPrice)/p.LastPrice >= 0.005
+		bracketChanged := hi != p.HighWaterPrice || trailActive != p.TrailingActive
 		p.LastPrice = q.Price
 		p.LastFXToCNY = fx
 		p.LastChangePct = q.ChangePct
 		p.HighWaterPrice = hi
 		p.TrailingActive = trailActive
-		_ = s.store.UpsertTradingPosition(ctx, &p)
+		positions[i] = p
 
 		if trigSrc != "" && !cfg.DryRun && !acct.Paused {
 			res, err := s.executeSellLocked(ctx, acct, cfg, sellRequest{
@@ -447,16 +537,22 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 				OrderType: "market", TriggerSource: trigSrc, Reason: trigReason,
 			}, now)
 			if err == nil && res != nil {
+				anyPersist = true
 				events = append(events, *res)
+				freshPos, _ := s.store.ListTradingPositions(ctx)
 				_ = s.store.AddTradingJournal(ctx, &model.TradingJournalEntry{
 					Kind:      trigSrc,
 					Symbol:    p.Symbol,
 					Diary:     res.SummaryLine,
-					NavTokens: ComputeValuation(acct, positions).NavTokens,
+					NavTokens: ComputeValuation(acct, freshPos).NavTokens,
 					CreatedAt: now,
 				})
 				continue
 			}
+		}
+		if priceMoved || bracketChanged || periodicSaveDue {
+			_ = s.store.UpsertTradingPosition(ctx, &p)
+			anyPersist = true
 		}
 		// Intraday anomaly detection (>= ±6.5%) for event-driven LLM review.
 		if emergSym == "" && math.Abs(q.ChangePct) >= 6.5 {
@@ -465,9 +561,16 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 		}
 	}
 
-	positions, _ = s.store.ListTradingPositions(ctx)
+	if len(events) > 0 {
+		positions, _ = s.store.ListTradingPositions(ctx)
+	}
+	prevCircuit := acct.CircuitUntil
+	prevPeak := acct.PeakNavTokens
 	s.evaluateCircuitBreakerLocked(ctx, acct, positions, cfg, now)
-	_ = s.store.SaveTradingAccount(ctx, acct)
+	if anyPersist || !acct.CircuitUntil.Equal(prevCircuit) || acct.PeakNavTokens != prevPeak {
+		_ = s.store.SaveTradingAccount(ctx, acct)
+		s.lastSentinelSave = now
+	}
 	return events, emergSym, emergNote
 }
 
@@ -595,6 +698,19 @@ func (s *Service) markEmergencyDone(sym, dayKey string) {
 
 // --- Chat-Facing Methods (Read-Only + Channel-Scoped Pitches) ---
 
+func isConfiguredProactiveChannel(configured []string, ch model.ChannelID) bool {
+	if ch == "" || len(configured) == 0 {
+		return true
+	}
+	for _, raw := range configured {
+		v := strings.TrimSpace(raw)
+		if v == "*" || v == string(ch) || v == ch.NativeID() || v == "group:"+ch.NativeID() {
+			return true
+		}
+	}
+	return false
+}
+
 // SnapshotForChannel builds the compact, KV-cache-friendly [Portfolio] section frozen ONCE per segment in [msg 1].
 func (s *Service) SnapshotForChannel(ctx context.Context, ch model.ChannelID, now time.Time) string {
 	if !s.Enabled() || s.store == nil {
@@ -606,6 +722,22 @@ func (s *Service) SnapshotForChannel(ctx context.Context, ch model.ChannelID, no
 	}
 	positions, _ := s.store.ListTradingPositions(ctx)
 	val := ComputeValuation(acct, positions)
+
+	s.mu.RLock()
+	proactiveChs := s.cfg.ProactiveChannels
+	s.mu.RUnlock()
+	if !isConfiguredProactiveChannel(proactiveChs, ch) {
+		var b strings.Builder
+		fmt.Fprintf(&b, "自主模拟盘: 总净值 %s (%+.2f%%, 现金 %.0f%%, 持仓 %d 只；查明细/推票调 portfolio)\n",
+			FormatTokens(val.NavTokens), val.ReturnPct, val.CashPct, len(positions))
+		if ch != "" {
+			if pitches, err := s.store.ListChannelTradingPitches(ctx, ch, 3); err == nil && len(pitches) > 0 && pitches[0].MemberName != "" {
+				p := pitches[0]
+				fmt.Fprintf(&b, "本群荐股彩蛋: %s 之前推过 %s(%s) [%s]\n", p.MemberName, p.Name, p.Symbol, pitchStatusZH(p.Status))
+			}
+		}
+		return strings.TrimSpace(b.String())
+	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "自主模拟盘(初始 %s): 总净值 %s (%+.2f%%, 现金 %.0f%%)\n",
@@ -1247,24 +1379,5 @@ func pitchStatusZH(st string) string {
 	}
 }
 
-func inQuietHours(h, start, end int) bool {
-	return start != end && ((start > end && (h >= start || h < end)) || (start < end && h >= start && h < end))
-}
-
-func compactPersonaHint(persona string) string {
-	var kept []string
-	total := 0
-	for l := range strings.SplitSeq(strings.TrimSpace(persona), "\n") {
-		if l = strings.TrimSpace(l); l == "" || strings.HasPrefix(l, "#") {
-			continue
-		}
-		if util.ContainsAny(l, "配色", "长发", "尾巴", "闭眼", "蒙眼", "常被画成") {
-			continue
-		}
-		if total += len([]rune(l)); total > 200 {
-			break
-		}
-		kept = append(kept, l)
-	}
-	return strings.Join(kept, " ")
-}
+func inQuietHours(h, start, end int) bool { return util.InQuietHours(h, start, end) }
+func compactPersonaHint(p string) string  { return util.CompactPersonaHint(p, 200) }

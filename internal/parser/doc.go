@@ -160,7 +160,11 @@ func extractXLSXPlainText(xlsxBytes []byte) (string, error) {
 	return ExtractXLSXText(xlsxBytes, 80, maxDocExtractOutputBytes)
 }
 
-func extractDOCXPlainText(docxBytes []byte) (string, error) {
+// ExtractDOCXText extracts bounded plain text from word/document.xml inside a .docx archive.
+func ExtractDOCXText(docxBytes []byte, maxOutputBytes int) (string, error) {
+	if maxOutputBytes <= 0 {
+		maxOutputBytes = maxDocExtractOutputBytes
+	}
 	zr, err := zip.NewReader(bytes.NewReader(docxBytes), int64(len(docxBytes)))
 	if err != nil {
 		return "", err
@@ -189,10 +193,14 @@ func extractDOCXPlainText(docxBytes []byte) (string, error) {
 				out.WriteByte('\n')
 			}
 		}
-		if out.Len() >= maxDocExtractOutputBytes {
+		if out.Len() >= maxOutputBytes {
 			out.WriteString("\n...(truncated)")
 			break
 		}
 	}
 	return strings.TrimSpace(out.String()), nil
+}
+
+func extractDOCXPlainText(docxBytes []byte) (string, error) {
+	return ExtractDOCXText(docxBytes, maxDocExtractOutputBytes)
 }

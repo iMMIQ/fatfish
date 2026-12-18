@@ -121,11 +121,11 @@ const (
 
 // Part represents a single normalized content segment in a Message.
 type Part struct {
-	Kind       PartKind `json:"kind"`
-	Text       string   `json:"text,omitempty"`
-	MediaID    string   `json:"media_id,omitempty"`
-	SHA256     string   `json:"sha256,omitempty"`
-	MimeType   string   `json:"mime_type,omitempty"`
+	Kind        PartKind `json:"kind"`
+	Text        string   `json:"text,omitempty"`
+	MediaID     string   `json:"media_id,omitempty"`
+	SHA256      string   `json:"sha256,omitempty"`
+	MimeType    string   `json:"mime_type,omitempty"`
 	Width       int      `json:"width,omitempty"`
 	Height      int      `json:"height,omitempty"`
 	FrameCount  int      `json:"frame_count,omitempty"` // >1 when SHA256 holds a multi-frame storyboard grid
@@ -133,14 +133,14 @@ type Part struct {
 	Transcript  string   `json:"transcript,omitempty"`
 	ASRStatus   string   `json:"asr_status,omitempty"`   // "" | "pending" | "ok" | "failed"
 	MediaStatus string   `json:"media_status,omitempty"` // "" | "pending" | "ok" | "too_large" | "failed" | "skipped"
-	Title      string   `json:"title,omitempty"`
-	Summary    string   `json:"summary,omitempty"`
-	URL        string   `json:"url,omitempty"`
-	FileID     string   `json:"file_id,omitempty"` // Platform file handle (e.g. OneBot record/file)
-	FileSize   int64    `json:"file_size,omitempty"`
-	RefMsgID   string   `json:"ref_msg_id,omitempty"`
-	TargetID   string   `json:"target_id,omitempty"`
-	Nodes      []Part   `json:"nodes,omitempty"`
+	Title       string   `json:"title,omitempty"`
+	Summary     string   `json:"summary,omitempty"`
+	URL         string   `json:"url,omitempty"`
+	FileID      string   `json:"file_id,omitempty"` // Platform file handle (e.g. OneBot record/file)
+	FileSize    int64    `json:"file_size,omitempty"`
+	RefMsgID    string   `json:"ref_msg_id,omitempty"`
+	TargetID    string   `json:"target_id,omitempty"`
+	Nodes       []Part   `json:"nodes,omitempty"`
 }
 
 // Message is the immutable normalized event persisted in L0 and passed to Rooms.
@@ -414,16 +414,16 @@ type MemberProfile struct {
 
 // MemberBehaviorStats holds zero-LLM SQL activity metrics used to derive deterministic behavior tags.
 type MemberBehaviorStats struct {
-	MemberID       string
-	MsgCount30d    int
-	LateNightMsgs  int
-	DaytimeMsgs    int
-	LongMsgs       int
-	QuestionMsgs   int
-	BotTurns30d    int
-	LastSeenAt     time.Time
-	PrevGapDays    int
-	AliasCount     int
+	MemberID      string
+	MsgCount30d   int
+	LateNightMsgs int
+	DaytimeMsgs   int
+	LongMsgs      int
+	QuestionMsgs  int
+	BotTurns30d   int
+	LastSeenAt    time.Time
+	PrevGapDays   int
+	AliasCount    int
 }
 
 // LoreEntry represents channel-specific slang, memes, or recurring references.
@@ -682,30 +682,30 @@ type TradingAccount struct {
 
 // TradingPosition tracks one open holding with dual native-currency and Token-denominated basis.
 type TradingPosition struct {
-	Symbol           string    `json:"symbol"`
-	Name             string    `json:"name"`
-	Market           string    `json:"market"`   // "cn" | "hk" | "us" | "crypto" | "commodity" | "fund"
-	Currency         string    `json:"currency"` // "CNY" | "HKD" | "USD"
-	Qty              float64   `json:"qty"`
-	SellableQty      float64   `json:"sellable_qty"`
-	BoughtTodayQty   float64   `json:"bought_today_qty"`
-	BoughtDayKey     string    `json:"bought_day_key,omitempty"`
-	AvgCostLocal     float64   `json:"avg_cost_local"`
-	AvgFXToCNY       float64   `json:"avg_fx_to_cny"`
-	AvgCostTokens    float64   `json:"avg_cost_tokens"` // cost per 1 unit in Token
-	LastPrice        float64   `json:"last_price"`
-	LastFXToCNY      float64   `json:"last_fx_to_cny"`
-	LastChangePct    float64   `json:"last_change_pct"`
-	HighWaterPrice   float64   `json:"high_water_price"`
-	StopLossPrice    float64   `json:"stop_loss_price"`
-	TakeProfitPrice  float64   `json:"take_profit_price"`
-	TrailingStopPct  float64   `json:"trailing_stop_pct"`
-	TrailingActive   bool      `json:"trailing_active"`
-	Thesis           string    `json:"thesis,omitempty"`
-	Invalidation     string    `json:"invalidation,omitempty"`
-	PitchID          int64     `json:"pitch_id,omitempty"`
-	OpenedAt         time.Time `json:"opened_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	Symbol          string    `json:"symbol"`
+	Name            string    `json:"name"`
+	Market          string    `json:"market"`   // "cn" | "hk" | "us" | "crypto" | "commodity" | "fund"
+	Currency        string    `json:"currency"` // "CNY" | "HKD" | "USD"
+	Qty             float64   `json:"qty"`
+	SellableQty     float64   `json:"sellable_qty"`
+	BoughtTodayQty  float64   `json:"bought_today_qty"`
+	BoughtDayKey    string    `json:"bought_day_key,omitempty"`
+	AvgCostLocal    float64   `json:"avg_cost_local"`
+	AvgFXToCNY      float64   `json:"avg_fx_to_cny"`
+	AvgCostTokens   float64   `json:"avg_cost_tokens"` // cost per 1 unit in Token
+	LastPrice       float64   `json:"last_price"`
+	LastFXToCNY     float64   `json:"last_fx_to_cny"`
+	LastChangePct   float64   `json:"last_change_pct"`
+	HighWaterPrice  float64   `json:"high_water_price"`
+	StopLossPrice   float64   `json:"stop_loss_price"`
+	TakeProfitPrice float64   `json:"take_profit_price"`
+	TrailingStopPct float64   `json:"trailing_stop_pct"`
+	TrailingActive  bool      `json:"trailing_active"`
+	Thesis          string    `json:"thesis,omitempty"`
+	Invalidation    string    `json:"invalidation,omitempty"`
+	PitchID         int64     `json:"pitch_id,omitempty"`
+	OpenedAt        time.Time `json:"opened_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // TradingOrder records pending limit orders and filled/cancelled/rejected executions.

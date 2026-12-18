@@ -34,14 +34,27 @@ type (
 		updatedAt string
 		expiresAt time.Time
 	}
+	quoteCacheEntry struct {
+		snap      *Snapshot
+		expiresAt time.Time
+	}
 	// Client fetches multi-asset realtime quotes, K-lines, FX, market pulse, finance telegraph news, and F10 fundamentals.
 	Client struct {
-		httpBox       *netutil.ClientBox
-		fxBaseURL     string
-		fxMu          sync.Mutex
-		fxCache       map[string]fxCacheEntry
-		fxSF          singleflight.Group
-		cryptoPrefIdx atomic.Int32
+		httpBox        *netutil.ClientBox
+		fxBaseURL      string
+		fxMu           sync.Mutex
+		fxCache        map[string]fxCacheEntry
+		fxSF           singleflight.Group
+		cacheMu        sync.Mutex
+		quoteCache     map[string]quoteCacheEntry
+		pulseCached    string
+		pulseExpiresAt time.Time
+		newsCached     []NewsItem
+		newsExpiresAt  time.Time
+		pulseSF        singleflight.Group
+		newsSF         singleflight.Group
+		cryptoPrefIdx  atomic.Int32
+		cryptoCooldown [4]atomic.Int64 // unix nanos until mirror retry allowed
 	}
 	// Snapshot carries realtime quote, valuation metadata, and optional K-line candles for one instrument.
 	Snapshot struct {
@@ -71,10 +84,47 @@ type (
 // NewClient constructs a multi-market finance data client with SSRF-safe HTTP transport.
 func NewClient(allowHosts []string) *Client {
 	return &Client{
-		httpBox:   netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 12 * time.Second, AllowHosts: allowHosts}),
-		fxBaseURL: "https://open.er-api.com/v6/latest",
-		fxCache:   make(map[string]fxCacheEntry),
+		httpBox:    netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 12 * time.Second, AllowHosts: allowHosts}),
+		fxBaseURL:  "https://open.er-api.com/v6/latest",
+		fxCache:    make(map[string]fxCacheEntry),
+		quoteCache: make(map[string]quoteCacheEntry),
 	}
+}
+
+func cloneSnapshot(sn *Snapshot) *Snapshot {
+	if sn == nil {
+		return nil
+	}
+	cp := *sn
+	cp.Candles = slices.Clone(sn.Candles)
+	return &cp
+}
+
+func (c *Client) getCachedQuote(sym string) (*Snapshot, bool) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if ent, ok := c.quoteCache[sym]; ok && time.Now().Before(ent.expiresAt) && ent.snap != nil {
+		return cloneSnapshot(ent.snap), true
+	}
+	return nil, false
+}
+
+func (c *Client) putCachedQuote(sym string, sn *Snapshot) {
+	if sn == nil || sn.Price <= 0 || sym == "" {
+		return
+	}
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if c.quoteCache == nil {
+		c.quoteCache = make(map[string]quoteCacheEntry)
+	}
+	if len(c.quoteCache) >= 512 {
+		clear(c.quoteCache)
+	}
+	// Store quote metadata without heavy K-line slice.
+	cp := *sn
+	cp.Candles = nil
+	c.quoteCache[sym] = quoteCacheEntry{snap: &cp, expiresAt: time.Now().Add(8 * time.Second)}
 }
 
 func (c *Client) UpdateAllowHosts(allowHosts []string) { c.httpBox.UpdateAllowHosts(allowHosts) }
@@ -334,11 +384,18 @@ func (c *Client) FetchBatch(ctx context.Context, symbols []string) map[string]*S
 			continue
 		}
 		seen[s] = true
+		if cached, ok := c.getCachedQuote(s); ok {
+			out[s] = cached
+			continue
+		}
 		if strings.ContainsRune(s, ':') {
 			otherSyms = append(otherSyms, s)
 		} else {
 			tencentSyms = append(tencentSyms, s)
 		}
+	}
+	if len(tencentSyms) == 0 && len(otherSyms) == 0 {
+		return out
 	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -346,6 +403,7 @@ func (c *Client) FetchBatch(ctx context.Context, symbols []string) map[string]*S
 		if sn == nil || sn.Price <= 0 {
 			return
 		}
+		c.putCachedQuote(sym, sn)
 		mu.Lock()
 		out[sym] = sn
 		mu.Unlock()
@@ -366,7 +424,7 @@ func (c *Client) FetchBatch(ctx context.Context, symbols []string) map[string]*S
 				g.SetLimit(4)
 				for _, sym := range missing {
 					g.Go(func() error {
-						if sn, err := c.FetchOne(ctx, sym, "day", 0, false); err == nil && sn != nil {
+						if sn, err := c.fetchOneInternal(ctx, sym, "day", 0, false, false); err == nil && sn != nil {
 							put(sym, sn)
 						}
 						return nil
@@ -382,7 +440,7 @@ func (c *Client) FetchBatch(ctx context.Context, symbols []string) map[string]*S
 			g.SetLimit(4)
 			for _, sym := range otherSyms {
 				g.Go(func() error {
-					if sn, err := c.FetchOne(ctx, sym, "day", 0, false); err == nil && sn != nil {
+					if sn, err := c.fetchOneInternal(ctx, sym, "day", 0, false, false); err == nil && sn != nil {
 						put(sym, sn)
 					}
 					return nil
@@ -397,23 +455,35 @@ func (c *Client) FetchBatch(ctx context.Context, symbols []string) map[string]*S
 
 // FetchOne fetches live quote and optional K-line history for one symbol.
 func (c *Client) FetchOne(ctx context.Context, raw, period string, days int, withKlines bool) (*Snapshot, error) {
+	return c.fetchOneInternal(ctx, raw, period, days, withKlines, true)
+}
+
+func (c *Client) fetchOneInternal(ctx context.Context, raw, period string, days int, withKlines, withFunding bool) (*Snapshot, error) {
 	sym, err := c.ResolveSymbol(ctx, raw)
 	if err != nil {
 		return nil, err
 	}
-	pair := func(q func() (*Snapshot, error), k func() []Candle) (*Snapshot, error) {
-		if !withKlines {
-			return q()
+	if !withKlines {
+		if cached, ok := c.getCachedQuote(sym); ok && (!withFunding || !strings.HasPrefix(sym, "crypto:") || cached.FundingRate != "") {
+			return cached, nil
 		}
+	}
+	pair := func(q func() (*Snapshot, error), k func() []Candle) (*Snapshot, error) {
 		var sn *Snapshot
 		var qErr error
-		var cds []Candle
-		util.RunParallel(func() { sn, qErr = q() }, func() { cds = k() })
-		if qErr != nil || sn == nil {
-			return nil, qErr
+		if !withKlines {
+			sn, qErr = q()
+		} else {
+			var cds []Candle
+			util.RunParallel(func() { sn, qErr = q() }, func() { cds = k() })
+			if qErr == nil && sn != nil {
+				sn.Candles = cds
+			}
 		}
-		sn.Candles = cds
-		return sn, nil
+		if qErr == nil && sn != nil {
+			c.putCachedQuote(sym, sn)
+		}
+		return sn, qErr
 	}
 	em := func(secid string) (*Snapshot, error) {
 		return pair(func() (*Snapshot, error) {
@@ -445,7 +515,7 @@ func (c *Client) FetchOne(ctx context.Context, raw, period string, days int, wit
 
 	switch pfx, rest, _ := strings.Cut(sym, ":"); pfx {
 	case "crypto":
-		return pair(func() (*Snapshot, error) { return c.fetchCryptoQuote(ctx, rest) }, func() []Candle { return c.fetchCryptoKlines(ctx, rest, period, days) })
+		return pair(func() (*Snapshot, error) { return c.fetchCryptoQuote(ctx, rest, withFunding) }, func() []Candle { return c.fetchCryptoKlines(ctx, rest, period, days) })
 	case "fx":
 		return c.FetchFXQuote(ctx, rest)
 	case "em":
@@ -521,19 +591,28 @@ func (c *Client) FetchTencentBatch(ctx context.Context, syms []string) (map[stri
 	if len(syms) == 0 {
 		return nil, nil
 	}
-	raw, _, _, err := netutil.FetchLimited(ctx, c.httpClient(), "https://qt.gtimg.cn/q="+url.QueryEscape(strings.Join(syms, ",")), 1<<20, nil)
-	if err != nil {
-		return nil, err
-	}
-	dec, derr := io.ReadAll(transform.NewReader(bytes.NewReader(raw), simplifiedchinese.GBK.NewDecoder()))
 	res := make(map[string]*Snapshot, len(syms))
-	for line := range strings.SplitSeq(pick(derr == nil, string(dec), string(raw)), ";") {
-		line = strings.TrimSpace(line)
-		if eq := strings.IndexByte(line, '='); eq > 2 && strings.HasPrefix(line, "v_") {
-			if sn := ParseTencentQuoteDetail(line, line[2:eq]); sn != nil {
-				res[line[2:eq]] = sn
+	var firstErr error
+	for chunk := range slices.Chunk(syms, 50) {
+		raw, err := c.fetchOK(ctx, "https://qt.gtimg.cn/q="+url.QueryEscape(strings.Join(chunk, ",")), 1<<20, nil)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		dec, derr := io.ReadAll(transform.NewReader(bytes.NewReader(raw), simplifiedchinese.GBK.NewDecoder()))
+		for line := range strings.SplitSeq(pick(derr == nil, string(dec), string(raw)), ";") {
+			line = strings.TrimSpace(line)
+			if eq := strings.IndexByte(line, '='); eq > 2 && strings.HasPrefix(line, "v_") {
+				if sn := ParseTencentQuoteDetail(line, line[2:eq]); sn != nil {
+					res[line[2:eq]] = sn
+				}
 			}
 		}
+	}
+	if len(res) == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return res, nil
 }
@@ -590,7 +669,10 @@ func ParseTencentQuote(raw string) (string, string) {
 }
 
 func (c *Client) FetchTencentKlines(ctx context.Context, klSym, period string, days int) []Candle {
-	raw, _, _, _ := netutil.FetchLimited(ctx, c.httpClient(), fmt.Sprintf("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,%s,,,%d,qfq", url.QueryEscape(klSym), period, days), 4<<20, nil)
+	raw, err := c.fetchOK(ctx, fmt.Sprintf("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,%s,,,%d,qfq", url.QueryEscape(klSym), period, days), 4<<20, nil)
+	if err != nil {
+		return nil
+	}
 	return ParseTencentKlineCandles(raw, klSym, period)
 }
 
@@ -667,7 +749,10 @@ func ParseEastmoneyQuote(raw []byte, displaySym string) (*Snapshot, error) {
 func (c *Client) fetchEastmoneyKlines(ctx context.Context, secid, period string, days int) []Candle {
 	u := fmt.Sprintf("https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=%s&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56&klt=%s&fqt=1&lmt=%d&end=20500101",
 		url.QueryEscape(secid), [3]string{"101", "102", "103"}[periodIndex[period]], days)
-	raw, _, _, _ := netutil.FetchLimited(ctx, c.httpClient(), u, 2<<20, emHeaders)
+	raw, err := c.fetchOK(ctx, u, 2<<20, emHeaders)
+	if err != nil {
+		return nil
+	}
 	return ParseEastmoneyKlines(raw)
 }
 
@@ -770,23 +855,42 @@ func (c *Client) fetchMirror(ctx context.Context, timeout time.Duration, u strin
 	return c.fetchOK(ctx, u, maxBytes, nil)
 }
 
-func (c *Client) fetchCryptoQuote(ctx context.Context, base string) (*Snapshot, error) {
-	base = strings.ToUpper(strings.TrimSpace(base))
-	esc := url.QueryEscape(base)
+func (c *Client) cryptoMirrorOrder() []int {
 	n := len(cryptoMirrors)
 	start := int(c.cryptoPrefIdx.Load()) % n
-	var lastErr error
+	nowNs := time.Now().UnixNano()
+	var ready, cooled []int
 	for step := range n {
 		mi := (start + step) % n
+		if mi < len(c.cryptoCooldown) && c.cryptoCooldown[mi].Load() > nowNs {
+			cooled = append(cooled, mi)
+		} else {
+			ready = append(ready, mi)
+		}
+	}
+	return append(ready, cooled...)
+}
+
+func (c *Client) fetchCryptoQuote(ctx context.Context, base string, withFunding bool) (*Snapshot, error) {
+	base = strings.ToUpper(strings.TrimSpace(base))
+	esc := url.QueryEscape(base)
+	var lastErr error
+	for _, mi := range c.cryptoMirrorOrder() {
 		m := cryptoMirrors[mi]
 		raw, err := c.fetchMirror(ctx, m.timeout, fmt.Sprintf(m.tickerFmt, esc), 256<<10)
 		if err != nil {
 			lastErr = err
+			if mi < len(c.cryptoCooldown) {
+				c.cryptoCooldown[mi].Store(time.Now().Add(60 * time.Second).UnixNano())
+			}
 			continue
 		}
 		if sn := m.parseTicker(raw, base); sn != nil {
 			c.cryptoPrefIdx.Store(int32(mi))
-			if m.isOKX {
+			if mi < len(c.cryptoCooldown) {
+				c.cryptoCooldown[mi].Store(0)
+			}
+			if m.isOKX && withFunding {
 				frRaw, _ := c.fetchMirror(ctx, 3*time.Second, "https://www.okx.com/api/v5/public/funding-rate?instId="+esc+"-USDT-SWAP", 64<<10)
 				if fr := gjson.GetBytes(frRaw, "data.0.fundingRate"); fr.Exists() {
 					sn.FundingRate = fmt.Sprintf("%+.4f%%/8h", gfloat(fr)*100)
@@ -800,14 +904,20 @@ func (c *Client) fetchCryptoQuote(ctx context.Context, base string) (*Snapshot, 
 
 func (c *Client) fetchCryptoKlines(ctx context.Context, base, period string, days int) []Candle {
 	esc, pi := url.QueryEscape(base), periodIndex[period]
-	n := len(cryptoMirrors)
-	start := int(c.cryptoPrefIdx.Load()) % n
-	for step := range n {
-		mi := (start + step) % n
+	for _, mi := range c.cryptoMirrorOrder() {
 		m := cryptoMirrors[mi]
-		raw, _ := c.fetchMirror(ctx, m.timeout, fmt.Sprintf(m.klineFmt, esc, m.intervals[pi], pick(m.maxLimit > 0, min(days, m.maxLimit), days)), 1<<20)
+		raw, err := c.fetchMirror(ctx, m.timeout, fmt.Sprintf(m.klineFmt, esc, m.intervals[pi], pick(m.maxLimit > 0, min(days, m.maxLimit), days)), 1<<20)
+		if err != nil {
+			if mi < len(c.cryptoCooldown) {
+				c.cryptoCooldown[mi].Store(time.Now().Add(60 * time.Second).UnixNano())
+			}
+			continue
+		}
 		if cds, err := parseColumnarKlines(raw, m.klineSpec); err == nil && len(cds) > 0 {
 			c.cryptoPrefIdx.Store(int32(mi))
+			if mi < len(c.cryptoCooldown) {
+				c.cryptoCooldown[mi].Store(0)
+			}
 			return cds
 		}
 	}
@@ -858,6 +968,30 @@ func FormatSnapshotReport(sn *Snapshot, period string, includeKlineTable bool) s
 
 // FetchMarketPulse returns a multi-market pulse snapshot (indices, CN breadth, top/bottom sectors, southbound flow).
 func (c *Client) FetchMarketPulse(ctx context.Context) (string, error) {
+	c.cacheMu.Lock()
+	if c.pulseCached != "" && time.Now().Before(c.pulseExpiresAt) {
+		out := c.pulseCached
+		c.cacheMu.Unlock()
+		return out, nil
+	}
+	c.cacheMu.Unlock()
+	ch := c.pulseSF.DoChan("pulse", func() (any, error) {
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		return c.fetchMarketPulseUncached(fctx)
+	})
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-ch:
+		if r.Err != nil {
+			return "", r.Err
+		}
+		return r.Val.(string), nil
+	}
+}
+
+func (c *Client) fetchMarketPulseUncached(ctx context.Context) (string, error) {
 	var sec [4]string
 	em := func(q, p string) gjson.Result {
 		r, _ := c.fetchGJSON(ctx, "https://push2.eastmoney.com/api/qt/"+q, p, 256<<10, emHeaders)
@@ -931,29 +1065,56 @@ func (c *Client) FetchMarketPulse(ctx context.Context) (string, error) {
 	if len(sections) == 0 {
 		return "", errors.New("quote(mode=market): market pulse data temporarily unavailable")
 	}
-	return fmt.Sprintf("市场全景快照 (%s)\n\n%s", time.Now().Format("2006-01-02 15:04"), strings.Join(sections, "\n\n")), nil
+	out := fmt.Sprintf("市场全景快照 (%s)\n\n%s", time.Now().Format("2006-01-02 15:04"), strings.Join(sections, "\n\n"))
+	c.cacheMu.Lock()
+	c.pulseCached, c.pulseExpiresAt = out, time.Now().Add(30*time.Second)
+	c.cacheMu.Unlock()
+	return out, nil
 }
 
 // FetchFinanceNewsItems pulls recent Cailianpress (with Eastmoney fallback) realtime finance telegraph items.
 func (c *Client) FetchFinanceNewsItems(ctx context.Context) ([]NewsItem, error) {
-	var items []NewsItem
-	pull := func(u, ref, path string, parse func(gjson.Result) NewsItem) {
-		res, _ := c.fetchGJSON(ctx, u, path, 1<<20, map[string]string{"Referer": ref})
-		res.ForEach(func(_, r gjson.Result) bool { items = append(items, parse(r)); return true })
+	c.cacheMu.Lock()
+	if len(c.newsCached) > 0 && time.Now().Before(c.newsExpiresAt) {
+		out := slices.Clone(c.newsCached)
+		c.cacheMu.Unlock()
+		return out, nil
 	}
-	pull("https://www.cls.cn/nodeapi/telegraphList?app=CailianpressWeb&os=web&sv=7.7.5&rn=20", "https://www.cls.cn/telegraph", "data.roll_data", func(r gjson.Result) NewsItem {
-		lvl := r.Get("level").String()
-		return NewsItem{time.Unix(r.Get("ctime").Int(), 0).Format("01-02 15:04"), strings.TrimSpace(r.Get("title").String()), strings.TrimSpace(r.Get("content").String()), lvl == "A" || lvl == "B"}
-	})
-	if len(items) == 0 {
-		pull("https://np-listapi.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_724&fastColumn=102&sortEnd=&pageSize=20&req_trace=1", "https://kuaixun.eastmoney.com/", "data.fastNewsList", func(r gjson.Result) NewsItem {
-			return NewsItem{r.Get("showTime").String(), strings.TrimSpace(r.Get("title").String()), strings.TrimSpace(r.Get("summary").String()), false}
+	c.cacheMu.Unlock()
+	ch := c.newsSF.DoChan("news", func() (any, error) {
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		var items []NewsItem
+		pull := func(u, ref, path string, parse func(gjson.Result) NewsItem) {
+			res, _ := c.fetchGJSON(fctx, u, path, 1<<20, map[string]string{"Referer": ref})
+			res.ForEach(func(_, r gjson.Result) bool { items = append(items, parse(r)); return true })
+		}
+		pull("https://www.cls.cn/nodeapi/telegraphList?app=CailianpressWeb&os=web&sv=7.7.5&rn=20", "https://www.cls.cn/telegraph", "data.roll_data", func(r gjson.Result) NewsItem {
+			lvl := r.Get("level").String()
+			return NewsItem{time.Unix(r.Get("ctime").Int(), 0).Format("01-02 15:04"), strings.TrimSpace(r.Get("title").String()), strings.TrimSpace(r.Get("content").String()), lvl == "A" || lvl == "B"}
 		})
+		if len(items) == 0 {
+			pull("https://np-listapi.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_724&fastColumn=102&sortEnd=&pageSize=20&req_trace=1", "https://kuaixun.eastmoney.com/", "data.fastNewsList", func(r gjson.Result) NewsItem {
+				return NewsItem{r.Get("showTime").String(), strings.TrimSpace(r.Get("title").String()), strings.TrimSpace(r.Get("summary").String()), false}
+			})
+		}
+		if len(items) == 0 {
+			return nil, errors.New("quote(mode=news): realtime finance telegraph temporarily unavailable")
+		}
+		c.cacheMu.Lock()
+		c.newsCached, c.newsExpiresAt = slices.Clone(items), time.Now().Add(30*time.Second)
+		c.cacheMu.Unlock()
+		return items, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-ch:
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		return slices.Clone(r.Val.([]NewsItem)), nil
 	}
-	if len(items) == 0 {
-		return nil, errors.New("quote(mode=news): realtime finance telegraph temporarily unavailable")
-	}
-	return items, nil
 }
 
 // FetchFinanceNews formats realtime finance telegraph lines filtered by optional keyword.
@@ -1014,7 +1175,7 @@ func (c *Client) FetchFundamentals(ctx context.Context, rawSym string) (string, 
 		return "", fmt.Errorf("quote(mode=fundamentals): %s", strings.Join(resolveErrs, "; "))
 	}
 	if len(resolved) == 1 {
-		out, err := c.fetchSingleFundamentals(ctx, resolved[0])
+		out, err := c.fetchSingleFundamentals(ctx, resolved[0], nil)
 		if err != nil {
 			return "", err
 		}
@@ -1023,11 +1184,13 @@ func (c *Client) FetchFundamentals(ctx context.Context, rawSym string) (string, 
 		}
 		return out, nil
 	}
+	// Pre-fetch all Tencent quotes in one batched HTTP call before parallel F10 fetches.
+	preQuotes := c.FetchBatch(ctx, resolved)
 	sections := make([]string, len(resolved))
 	errs := make([]error, len(resolved))
 	var wg sync.WaitGroup
 	for i, sym := range resolved {
-		wg.Go(func() { sections[i], errs[i] = c.fetchSingleFundamentals(ctx, sym) })
+		wg.Go(func() { sections[i], errs[i] = c.fetchSingleFundamentals(ctx, sym, preQuotes[sym]) })
 	}
 	wg.Wait()
 	var okParts []string
@@ -1048,7 +1211,7 @@ func (c *Client) FetchFundamentals(ctx context.Context, rawSym string) (string, 
 	return out, nil
 }
 
-func (c *Client) fetchSingleFundamentals(ctx context.Context, sym string) (string, error) {
+func (c *Client) fetchSingleFundamentals(ctx context.Context, sym string, preSnap *Snapshot) (string, error) {
 	var sp [5]string
 	supportedF10 := true
 	switch {
@@ -1062,7 +1225,7 @@ func (c *Client) fetchSingleFundamentals(ctx context.Context, sym string) (strin
 		supportedF10 = false
 	}
 	var (
-		sn   *Snapshot
+		sn   = preSnap
 		qerr error
 		res  gjson.Result
 		err  error
@@ -1070,13 +1233,17 @@ func (c *Client) fetchSingleFundamentals(ctx context.Context, sym string) (strin
 	if supportedF10 {
 		u := fmt.Sprintf("https://datacenter.eastmoney.com/securities/api/data/v1/get?reportName=%s&columns=SECURITY_CODE,SECURITY_NAME_ABBR,%s,BASIC_EPS&filter=(SECURITY_CODE%%3D%%22%s%%22)&pageSize=4&sortColumns=%s&sortTypes=-1",
 			sp[0], sp[1], url.QueryEscape(sp[3]), sp[2])
-		util.RunParallel(
-			func() { sn, qerr = c.FetchOne(ctx, sym, "day", 0, false) },
-			func() {
-				res, err = c.fetchGJSON(ctx, u, "result.data", 1<<20, map[string]string{"Referer": "https://emweb.securities.eastmoney.com/"})
-			},
-		)
-	} else {
+		if sn != nil {
+			res, err = c.fetchGJSON(ctx, u, "result.data", 1<<20, map[string]string{"Referer": "https://emweb.securities.eastmoney.com/"})
+		} else {
+			util.RunParallel(
+				func() { sn, qerr = c.FetchOne(ctx, sym, "day", 0, false) },
+				func() {
+					res, err = c.fetchGJSON(ctx, u, "result.data", 1<<20, map[string]string{"Referer": "https://emweb.securities.eastmoney.com/"})
+				},
+			)
+		}
+	} else if sn == nil {
 		sn, qerr = c.FetchOne(ctx, sym, "day", 0, false)
 	}
 	var b strings.Builder
@@ -1125,12 +1292,16 @@ func (c *Client) fetchFXTable(ctx context.Context, base string) (fxCacheEntry, e
 	if ok && now.Before(ent.expiresAt) && len(ent.rates) > 0 {
 		return ent, nil
 	}
-	v, err, _ := c.fxSF.Do(base, func() (any, error) {
+	// Use detached bounded context inside singleflight so one canceled caller never poisons waiters,
+	// and fall back to stale cached rates when live FX upstream fails transiently.
+	ch := c.fxSF.DoChan(base, func() (any, error) {
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+		defer cancel()
 		u := strings.TrimRight(cmp.Or(fxBaseURL, "https://open.er-api.com/v6/latest"), "/") + "/" + url.PathEscape(base)
 		parsed, err := netutil.FetchJSON[struct {
 			U string             `json:"time_last_update_utc"`
 			R map[string]float64 `json:"rates"`
-		}](ctx, c.httpClient(), u, 256<<10, map[string]string{"User-Agent": "fatfish-quote/1.0"})
+		}](fctx, c.httpClient(), u, 256<<10, map[string]string{"User-Agent": "fatfish-quote/1.0"})
 		if err != nil || len(parsed.R) == 0 {
 			return fxCacheEntry{}, fmt.Errorf("fx: fetch failed for %s: %v", base, err)
 		}
@@ -1144,10 +1315,21 @@ func (c *Client) fetchFXTable(ctx context.Context, base string) (fxCacheEntry, e
 		c.fxMu.Unlock()
 		return fresh, nil
 	})
-	if err != nil {
-		return fxCacheEntry{}, err
+	select {
+	case <-ctx.Done():
+		if ok && len(ent.rates) > 0 {
+			return ent, nil
+		}
+		return fxCacheEntry{}, ctx.Err()
+	case r := <-ch:
+		if r.Err != nil {
+			if ok && len(ent.rates) > 0 {
+				return ent, nil
+			}
+			return fxCacheEntry{}, r.Err
+		}
+		return r.Val.(fxCacheEntry), nil
 	}
-	return v.(fxCacheEntry), nil
 }
 
 // FetchFXQuote returns a reference FX pair snapshot (e.g. "USDCNY", "JPYCNY").

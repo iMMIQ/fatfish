@@ -12,7 +12,7 @@ import (
 
 // GazetteArgs defines flat, $ref-free parameters for the weekly channel tabloid tool.
 type GazetteArgs struct {
-	Days int `json:"days,omitempty" jsonschema:"description=Number of past days to summarize (default 7, range 1..30)"`
+	Days int `json:"days,omitempty" jsonschema_description:"Past days to summarize (default 7, range 1..30)"`
 }
 
 // GazetteTool renders a strictly channel-scoped weekly tabloid PNG summarizing highlights, night owls, echoes, and flags.
@@ -24,7 +24,7 @@ func NewGazetteTool(svc *gazette.Service) *GazetteTool { return &GazetteTool{svc
 func (t *GazetteTool) Name() string                    { return "gazette" }
 func (t *GazetteTool) ReadOnly() bool                  { return true }
 func (t *GazetteTool) Description() string {
-	return "Generate and send the channel's weekly abstract tabloid PNG (top talkers, night owl champion, recall king, top repeated phrase, highlights, busted flags, and bot's travel/trading bill)."
+	return "Generate and send the channel's weekly tabloid PNG (top talkers, night owl, echoes, highlights, busted flags, travel/trading bill)."
 }
 
 func (t *GazetteTool) Execute(ctx context.Context, tc ToolContext, args GazetteArgs) (ToolResult, error) {

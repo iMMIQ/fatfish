@@ -48,6 +48,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(created_at, id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     tokens,
+    ch_key,
     channel_id UNINDEXED,
     sender_id  UNINDEXED,
     created_at UNINDEXED,
@@ -110,6 +111,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_deliveries_ts ON deliveries(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_deliveries_chan_ts ON deliveries(channel_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS kv_metrics (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,7 +145,7 @@ CREATE TABLE IF NOT EXISTS episodes (
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_chan_ts ON episodes(channel_id, end_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_episodes_chan_seq ON episodes(channel_id, end_seq DESC, start_seq);
-CREATE INDEX IF NOT EXISTS idx_episodes_embed_len ON episodes(COALESCE(length(embed_f16), 0), id DESC);
+CREATE INDEX IF NOT EXISTS idx_episodes_embed_len ON episodes(COALESCE(length(embed_f16), 0), channel_id, id DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
     tokens, ch_key, channel_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'
@@ -170,6 +172,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     updated_at           INTEGER NOT NULL,
     PRIMARY KEY (channel_id, member_id)
 );
+CREATE INDEX IF NOT EXISTS idx_profiles_chan_pending ON profiles(channel_id, pending_obs DESC, updated_at DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS profiles_fts USING fts5(
     tokens, ch_key, channel_id UNINDEXED, member_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'
@@ -214,6 +217,8 @@ CREATE TABLE IF NOT EXISTS stickers (
     content_f16  BLOB,
     created_at   INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_stickers_status_created ON stickers(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_stickers_rel_path ON stickers(rel_path);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS stickers_fts USING fts5(
     tokens, pack_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'
@@ -240,6 +245,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     created_at       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
+CREATE INDEX IF NOT EXISTS idx_schedules_chan_enabled ON schedules(channel_id, enabled, next_run_at);
 
 CREATE TABLE IF NOT EXISTS price_alerts (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -267,7 +273,7 @@ CREATE TABLE IF NOT EXISTS daily_digests (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (channel_id, day_key)
 );
-CREATE INDEX IF NOT EXISTS idx_daily_digests_embed_len ON daily_digests(COALESCE(length(embed_f16), 0), created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_daily_digests_embed_len ON daily_digests(COALESCE(length(embed_f16), 0), channel_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS mcp_tool_cache (
     server_name TEXT PRIMARY KEY,
@@ -375,6 +381,7 @@ CREATE TABLE IF NOT EXISTS travel_visits (
     departed_at    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_travel_visits_ts ON travel_visits(arrived_at DESC);
+CREATE INDEX IF NOT EXISTS idx_travel_visits_city_ts ON travel_visits(city_id, arrived_at DESC);
 
 CREATE TABLE IF NOT EXISTS travel_suggestions (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -524,6 +531,7 @@ CREATE TABLE IF NOT EXISTS trading_pitches (
 );
 CREATE INDEX IF NOT EXISTS idx_trading_pitches_status ON trading_pitches(status, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_trading_pitches_chan ON trading_pitches(channel_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trading_pitches_chan_ts ON trading_pitches(channel_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS trading_watchlist (
     symbol     TEXT PRIMARY KEY,
@@ -550,5 +558,6 @@ CREATE TABLE IF NOT EXISTS member_flags (
     triggered_at   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_member_flags_chan_member ON member_flags(channel_id, member_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_member_flags_chan_status_ts ON member_flags(channel_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_member_flags_due ON member_flags(status, check_after_at ASC);
 `

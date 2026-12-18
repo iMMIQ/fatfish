@@ -210,9 +210,9 @@ func TestWriteErrorClosesBrokenConnAndAllowsReconnect(t *testing.T) {
 	cli := New(config.OneBotConfig{SelfID: "10001", APITimeoutSec: 5}, nil)
 	cli.conn = conn
 
-	// Register an unrelated pending caller to verify failAllPending unblocks it.
+	// Register an unrelated pending caller on this conn to verify failPendingFor unblocks it.
 	pendingCh := make(chan apiResponse, 1)
-	cli.pending["existing_echo"] = pendingCh
+	cli.pending["existing_echo"] = pendingEntry{ch: pendingCh, conn: conn}
 
 	// Close underlying net.Conn so conn.WriteMessage fails with an error.
 	_ = conn.UnderlyingConn().Close()
@@ -317,6 +317,11 @@ func TestParseVideoMFaceURLAndFetchVideoFallback(t *testing.T) {
 	defer wsSrv.Close()
 
 	cli := New(config.OneBotConfig{WSURL: "ws" + strings.TrimPrefix(wsSrv.URL, "http"), SelfID: "10001", APITimeoutSec: 5}, nil)
+	// Confirm LFI local path & private-IP SSRF are blocked by default before allowlisting loopback for this test.
+	if _, _, lfiErr := cli.FetchVideo(context.Background(), "", "/etc/hosts", 1<<20); lfiErr == nil {
+		t.Fatal("expected arbitrary local filesystem path in file_id to be blocked")
+	}
+	cli.UpdateHTTPConfig([]string{"127.0.0.1"}, "")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := cli.Start(ctx, nil); err != nil {

@@ -183,14 +183,22 @@ func TestResolveTurnRouteHybridBehavior(t *testing.T) {
 		t.Fatalf("expected tech advisory upgrade: dom=%q eff=%q recall=%v", dom, eff, recall)
 	}
 
-	// 3. Casual moderate factual question upgrades effort from none/minimal -> low even with moderate 3-way prob >= 0.55.
-	for _, casual := range []string{"none", "minimal"} {
-		dom, eff, recall = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{
-			ok: true, domain: AdvisoryDomainNone, domainProb: 0.80, tier: "low", tierProb: 0.60, seriousness: 0.95, needRecall: 0.75,
-		}, adv, casual)
-		if dom != AdvisoryDomainNone || eff != "low" || !recall {
-			t.Fatalf("expected casual %q -> low effort + recall: dom=%q eff=%q recall=%v", casual, dom, eff, recall)
-		}
+	// 3. Casual moderate factual question upgrades "none" -> "low", while keeping "minimal" pinned
+	// so Gemini 4 / Helium implicit KV prefix cache stays warm across casual turns.
+	dom, eff, recall = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{
+		ok: true, domain: AdvisoryDomainNone, domainProb: 0.80, tier: "low", tierProb: 0.60, seriousness: 0.95, needRecall: 0.75,
+	}, adv, "none")
+	if dom != AdvisoryDomainNone || eff != "low" || !recall {
+		t.Fatalf("expected casual none -> low effort + recall: dom=%q eff=%q recall=%v", dom, eff, recall)
+	}
+	dom, eff, recall = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{
+		ok: true, domain: AdvisoryDomainNone, domainProb: 0.80, tier: "low", tierProb: 0.60, seriousness: 0.95, needRecall: 0.75,
+	}, adv, "minimal")
+	if dom != AdvisoryDomainNone || eff != "minimal" || !recall {
+		t.Fatalf("expected casual minimal to stay pinned + recall: dom=%q eff=%q recall=%v", dom, eff, recall)
+	}
+	if !shouldSkipDecisionRouting(triggerState{kind: "mention", msg: model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "在吗"}}}}, AdvisoryDomainNone) {
+		t.Fatal("expected <=8-rune casual greeting '在吗' to skip remote decision routing")
 	}
 
 	// 4. shouldSkipDecisionRouting fast-paths trivial short banter/pokes while keeping questions, images & recall cues routed.

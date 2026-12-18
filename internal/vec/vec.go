@@ -43,7 +43,7 @@ func NewFlatF16Index(dim int, docCenteringAlpha float32) *FlatF16Index {
 }
 func (idx *FlatF16Index) slot(s int) []uint16 { return idx.data[s*idx.dim : (s+1)*idx.dim] }
 func (idx *FlatF16Index) withLock(fn func())  { idx.mu.Lock(); defer idx.mu.Unlock(); fn() }
-func (idx *FlatF16Index) Len() int { idx.mu.RLock(); defer idx.mu.RUnlock(); return len(idx.ids) }
+func (idx *FlatF16Index) Len() int            { idx.mu.RLock(); defer idx.mu.RUnlock(); return len(idx.ids) }
 func (idx *FlatF16Index) Has(id string) bool {
 	idx.mu.RLock()
 	_, ok := idx.pos[id]
@@ -83,7 +83,7 @@ func (idx *FlatF16Index) IsCentered() bool {
 }
 
 // ApplyCenteringInPlace computes mu_doc directly over already-loaded float16 slots and applies
-// d'_i = norm(d_i - alpha*mu_doc) in place using O(dim) scratch RAM.
+// d'_i = norm(d_i - alpha*mu_doc) in place using O(workers*dim) scratch RAM.
 func (idx *FlatF16Index) ApplyCenteringInPlace(alpha float32, minDocs int) bool {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
@@ -92,28 +92,77 @@ func (idx *FlatF16Index) ApplyCenteringInPlace(alpha float32, minDocs int) bool 
 		return false
 	}
 	lut := &f16ToF32LUT
+	workers := min(max(runtime.GOMAXPROCS(0), 1), 4)
+	if n < 256 {
+		workers = 1
+	}
 	mean := make([]float32, dim)
-	for s := range n {
-		slot := idx.slot(s)
-		for i, bits := range slot {
-			mean[i] += lut[bits]
+	if workers == 1 {
+		for s := range n {
+			slot := idx.slot(s)
+			for i, bits := range slot {
+				mean[i] += lut[bits]
+			}
+		}
+	} else {
+		partials := make([][]float32, workers)
+		var wg sync.WaitGroup
+		chunk := (n + workers - 1) / workers
+		for w := range workers {
+			lo := w * chunk
+			hi := min(lo+chunk, n)
+			if lo >= hi {
+				continue
+			}
+			partials[w] = make([]float32, dim)
+			wg.Go(func() {
+				local := partials[w]
+				for s := lo; s < hi; s++ {
+					slot := idx.slot(s)
+					for i, bits := range slot {
+						local[i] += lut[bits]
+					}
+				}
+			})
+		}
+		wg.Wait()
+		for _, p := range partials {
+			for i, v := range p {
+				mean[i] += v
+			}
 		}
 	}
 	invN := float32(1.0 / float64(n))
 	for i := range mean {
 		mean[i] *= invN
 	}
-	buf := make([]float32, dim)
-	for s := range n {
-		slot := idx.slot(s)
-		for i, bits := range slot {
-			buf[i] = lut[bits] - alpha*mean[i]
-		}
-		if NormalizeInPlace(buf) {
-			for i, x := range buf {
-				slot[i] = float16.Fromfloat32(x).Bits()
+	applyRange := func(lo, hi int) {
+		buf := make([]float32, dim)
+		for s := lo; s < hi; s++ {
+			slot := idx.slot(s)
+			for i, bits := range slot {
+				buf[i] = lut[bits] - alpha*mean[i]
+			}
+			if NormalizeInPlace(buf) {
+				for i, x := range buf {
+					slot[i] = float16.Fromfloat32(x).Bits()
+				}
 			}
 		}
+	}
+	if workers == 1 {
+		applyRange(0, n)
+	} else {
+		var wg sync.WaitGroup
+		chunk := (n + workers - 1) / workers
+		for w := range workers {
+			lo := w * chunk
+			hi := min(lo+chunk, n)
+			if lo < hi {
+				wg.Go(func() { applyRange(lo, hi) })
+			}
+		}
+		wg.Wait()
 	}
 	idx.alpha, idx.mean = alpha, mean
 	return true
@@ -211,7 +260,16 @@ func (idx *FlatF16Index) UpsertPreencoded(id string, blob []byte) bool {
 	}
 	idx.withLock(func() {
 		dst := idx.putSlot(id)
-		for i := range dst {
+		n := len(dst)
+		i := 0
+		for ; i+3 < n; i += 4 {
+			b := blob[i*2 : i*2+8]
+			dst[i] = uint16(b[0]) | uint16(b[1])<<8
+			dst[i+1] = uint16(b[2]) | uint16(b[3])<<8
+			dst[i+2] = uint16(b[4]) | uint16(b[5])<<8
+			dst[i+3] = uint16(b[6]) | uint16(b[7])<<8
+		}
+		for ; i < n; i++ {
 			dst[i] = binary.LittleEndian.Uint16(blob[i*2:])
 		}
 	})

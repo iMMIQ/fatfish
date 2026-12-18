@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -67,5 +68,46 @@ persona:
 	}
 	if updated.PersonaHash == oldHash || updated.PersonaText != "updated persona text" {
 		t.Fatalf("expected PersonaHash and PersonaText to update")
+	}
+	// Empty SavePersona must be rejected without modifying the persona file on disk.
+	if _, err := mgr.SavePersona("   \n\t "); err == nil {
+		t.Fatalf("expected empty SavePersona to fail validation")
+	}
+	if mgr.Get().PersonaText != "updated persona text" {
+		t.Fatalf("expected live persona unchanged after rejected empty SavePersona")
+	}
+
+	// Trading percentage & gazette schedule validation checks.
+	if _, err := mgr.SaveAndReload([]byte(raw + "trading:\n  max_single_pos_pct: 1.5\n")); err == nil {
+		t.Fatalf("expected trading.max_single_pos_pct > 1 to fail validation")
+	}
+	if _, err := mgr.SaveAndReload([]byte(raw + "gazette:\n  weekday: 7\n")); err == nil {
+		t.Fatalf("expected gazette.weekday > 6 to fail validation")
+	}
+	if _, err := mgr.SaveAndReload([]byte(raw + "gazette:\n  hour: 24\n")); err == nil {
+		t.Fatalf("expected gazette.hour > 23 to fail validation")
+	}
+	if mgr.Get().Models.Image.TimeoutSec != 45 {
+		t.Fatalf("expected default Models.Image.TimeoutSec=45, got %d", mgr.Get().Models.Image.TimeoutSec)
+	}
+}
+
+func TestExampleConfigParsesCleanly(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "configs", "fatfish.example.yaml")
+	raw, err := os.ReadFile(examplePath)
+	if err != nil {
+		t.Fatalf("read example config: %v", err)
+	}
+	cfg, err := ParseBytes(raw, filepath.Join("..", ".."))
+	if err != nil {
+		// If example persona file isn't checked into repo, clear only persona.file and verify full schema.
+		sanitized := bytes.ReplaceAll(raw, []byte(`file: "./personas/default.md"`), []byte(`file: ""`))
+		sanitized = bytes.ReplaceAll(sanitized, []byte(`file: "./personas/main.md"`), []byte(`file: ""`))
+		if cfg, err = ParseBytes(sanitized, filepath.Join("..", "..")); err != nil {
+			t.Fatalf("configs/fatfish.example.yaml failed to parse: %v", err)
+		}
+	}
+	if cfg.Timezone == "" || cfg.Frame.InputTokenBudget <= 0 {
+		t.Fatalf("unexpected parsed example config: tz=%q budget=%d", cfg.Timezone, cfg.Frame.InputTokenBudget)
 	}
 }

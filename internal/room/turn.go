@@ -44,6 +44,7 @@ func (r *Room) startTurn(trig triggerState) {
 	turnCtx, cancel := context.WithCancel(r.mgr.shutdownCtx)
 	r.turnActive = true
 	r.turnBusy.Store(true)
+	r.earlyBubbleActive.Store(false)
 	r.turnPhase.Store(turnPhaseGenerating)
 	r.turnCancel, r.turnTriggerKind, r.turnTriggerSender, r.turnTriggerMsg, r.turnEnqueuedAt = cancel, trig.kind, trig.msg.SenderID, cloneMessage(trig.msg), trig.enqueuedAt
 	if trig.kind == "poke" {
@@ -55,6 +56,7 @@ func (r *Room) startTurn(trig triggerState) {
 		r.post(func() {
 			r.turnActive = false
 			r.turnBusy.Store(false)
+			r.earlyBubbleActive.Store(false)
 			r.turnCancel, r.turnTriggerKind, r.turnTriggerSender, r.turnTriggerMsg, r.turnEnqueuedAt = nil, "", "", model.Message{}, time.Time{}
 			if out.committed {
 				r.turnSuperseded = 0
@@ -207,7 +209,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	var recallCh chan memory.QuickRecallMeta
 	var cancelRecall context.CancelFunc
 	recallQuery := ""
-	canQuickRecall := r.mgr.Memory != nil && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread")
+	canQuickRecall := r.mgr.Memory != nil && (isExplicitTriggerKind(trig.kind) || trig.kind == "thread" || trig.kind == "nickname")
 	if canQuickRecall {
 		recallQuery = buildQuickRecallQuery(trig, batch)
 	}
@@ -240,7 +242,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		return outcome
 	}
 	if closedSeg != nil {
-		r.mgr.wg.Go(func() { r.mgr.summarizeClosedSegment(closedSeg) })
+		r.mgr.enqueueClosedSegment(closedSeg)
 	}
 	outcome.segID = seg.ID
 	var newMemberDelta []string
@@ -386,7 +388,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	)
 	if !advisoryMode && isExplicitTriggerKind(trig.kind) && !trig.soloMonologue && r.mgr.Transport != nil && cfg.Policy.MaxReplyBubbles != 1 {
 		turnIn.OnEarlyBubble = func(cand string) bool {
-			if r.epoch.Load() != startEpoch || r.isStale(trig, cfg) || r.isMuted(time.Now()) {
+			if r.turnPhase.Load() != turnPhaseGenerating || r.epoch.Load() != startEpoch || r.isStale(trig, cfg) || r.isMuted(time.Now()) {
 				return false
 			}
 			if r.ch.IsGroup() && cfg.Policy.MaxMsgsPerMin > 0 && r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin) < 3 {
@@ -394,12 +396,21 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			}
 			sanitized := SanitizeReplyMarkdown(cand)
 			sanitized = stripRepeatedTailEmoji(sanitized, recentTailEmojis)
-			if sanitized != cand || sanitized == "" {
+			if sanitized == "" {
+				return false
+			}
+			// Match FormatBubblesWithMode softening & period stripping so delivery prefix-dedup stays exact.
+			formatted := formatBubbleLine(sanitized, cfg.Policy, true, 60)
+			if formatted == "" || formatted != formatBubbleLine(cand, cfg.Policy, true, 60) {
 				return false
 			}
 			replyTo, mentionUser := SmartReplyDecoration(trig, int(r.msgCount.Load()-trig.enqMsgCnt), cfg.Policy)
 			started := false
 			earlyOnce.Do(func() {
+				if r.turnPhase.Load() != turnPhaseGenerating {
+					return
+				}
+				r.earlyBubbleActive.Store(true)
 				started = true
 				done := make(chan struct{})
 				earlyMu.Lock()
@@ -412,14 +423,14 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 					if !r.ensureSlot(eCtx, cfg) || r.epoch.Load() != startEpoch {
 						return
 					}
-					pid, serr := r.sendText(eCtx, cfg, 4*time.Second, sanitized, transport.SendOptions{ReplyToMsgID: replyTo, MentionUserID: mentionUser})
+					pid, serr := r.sendText(eCtx, cfg, 4*time.Second, formatted, transport.SendOptions{ReplyToMsgID: replyTo, MentionUserID: mentionUser})
 					if serr != nil {
 						return
 					}
 					botName := r.botDisplayName(cfg)
-					r.recordBotMessage(eCtx, pid, botName, model.Part{Kind: model.PartText, Text: sanitized})
+					r.recordBotMessage(eCtx, pid, botName, model.Part{Kind: model.PartText, Text: formatted})
 					earlyMu.Lock()
-					earlySentItem = &model.SentItem{Kind: "text", PlatformMsgID: pid, Text: sanitized, SentAt: time.Now().UnixMilli()}
+					earlySentItem = &model.SentItem{Kind: "text", PlatformMsgID: pid, Text: formatted, SentAt: time.Now().UnixMilli()}
 					earlyMu.Unlock()
 				}()
 			})
@@ -454,7 +465,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			}
 		}
 		if r.epoch.Load() == startEpoch && r.mgr.Frames != nil {
-			_ = r.mgr.Frames.AppendFrozenFramesWithTrim(cCtx, seg, 0, userPayload, frame.StoredFramePayload{Role: "assistant", Text: es.Text})
+			_ = r.mgr.Frames.AppendFrozenFramesWithTrim(cCtx, seg, -1, userPayload, frame.StoredFramePayload{Role: "assistant", Text: es.Text})
 			outcome.committed, outcome.uncommittedBatch, outcome.botPhrases = true, nil, []string{es.Text}
 		}
 		r.mgr.statEarlyBubbleSent.Add(1)

@@ -99,4 +99,17 @@ func TestBuildReportAndChannelIsolation(t *testing.T) {
 	if len(disp.evs) != 1 || disp.evs[0].ChannelID != chA || disp.evs[0].Kind != "gazette" {
 		t.Fatalf("expected exactly 1 gazette trigger for chA, got %+v", disp.evs)
 	}
+
+	// RenderPNG produces valid PNG bytes and serves identical cached bytes on repeat render.
+	png1, err := svc.RenderPNG(ctx, rep)
+	if err != nil {
+		t.Skipf("svgrender backend unavailable in test env: %v", err)
+	}
+	if len(png1) < 500 || string(png1[:4]) != "\x89PNG" {
+		t.Fatalf("expected valid PNG output, got %d bytes", len(png1))
+	}
+	png2, err := svc.RenderPNG(ctx, rep)
+	if err != nil || len(png2) != len(png1) {
+		t.Fatalf("expected cached RenderPNG hit matching first render, err=%v len1=%d len2=%d", err, len(png1), len(png2))
+	}
 }

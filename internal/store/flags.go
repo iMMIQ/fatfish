@@ -3,6 +3,7 @@ package store
 import (
 	"cmp"
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -86,9 +87,15 @@ func (s *Store) ListDueFlags(ctx context.Context, now time.Time, limit int) ([]m
 		ms, ms, defaultLimit(limit, 5))
 }
 
-// MarkFlagStatus transitions a flag to busted/checked/expired.
+// MarkFlagStatus transitions a flag to busted/checked/expired (for system scheduler use).
 func (s *Store) MarkFlagStatus(ctx context.Context, id int64, status string, triggeredAt time.Time) error {
 	return s.exec(ctx, `UPDATE member_flags SET status = ?, triggered_at = ? WHERE id = ?`, status, toUnixMs(triggeredAt), id)
+}
+
+// MarkChannelFlagStatus transitions a flag scoped strictly to channel_id and returns rows affected.
+func (s *Store) MarkChannelFlagStatus(ctx context.Context, ch model.ChannelID, id int64, status string, triggeredAt time.Time) (int64, error) {
+	return execRowsAffected(ctx, s.writeDB, `UPDATE member_flags SET status = ?, triggered_at = ? WHERE id = ? AND channel_id = ?`,
+		status, toUnixMs(triggeredAt), id, string(ch))
 }
 
 // ExpireStaleFlags marks overdue active flags as expired.
@@ -118,13 +125,19 @@ type GazetteMessageRow struct {
 	CreatedAt  int64  `db:"created_at"`
 }
 
-// ListMessagesRange returns lightweight message rows in a channel since cutoff (capped).
+// ListMessagesRange returns the most recent lightweight message rows in a channel since cutoff,
+// ordered ascending by (created_at, id) so binary searches on CreatedAt stay valid and newest rows are preserved.
 func (s *Store) ListMessagesRange(ctx context.Context, ch model.ChannelID, since time.Time, limit int) ([]GazetteMessageRow, error) {
-	return selectAll[GazetteMessageRow](ctx, s.readDB,
+	rows, err := selectAll[GazetteMessageRow](ctx, s.readDB,
 		`SELECT id, sender_id, sender_name, from_bot, plain_text, created_at
 		 FROM messages WHERE channel_id = ? AND created_at >= ?
-		 ORDER BY id ASC LIMIT ?`,
+		 ORDER BY created_at DESC, id DESC LIMIT ?`,
 		string(ch), since.UnixMilli(), defaultLimit(limit, 8000))
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(rows)
+	return rows, nil
 }
 
 // ListRecentDailyDigests returns the most recent N daily digest reports for a channel.

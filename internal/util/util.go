@@ -105,3 +105,57 @@ func RunParallel(fns ...func()) {
 	}
 	wg.Wait()
 }
+
+// Pick returns a when cond is true, otherwise b.
+func Pick[T any](cond bool, a, b T) T {
+	if cond {
+		return a
+	}
+	return b
+}
+
+// InQuietHours reports whether hour (0..23) falls within [start, end), supporting overnight wrap (e.g. 23..9).
+func InQuietHours(hour, start, end int) bool {
+	return start != end && ((start > end && (hour >= start || hour < end)) || (start < end && hour >= start && hour < end))
+}
+
+var locCache sync.Map // tz name -> *time.Location
+
+// LoadLocationCached caches time.LoadLocation lookups across goroutines.
+func LoadLocationCached(tz string) (*time.Location, error) {
+	tz = strings.TrimSpace(tz)
+	if tz == "" {
+		return time.UTC, nil
+	}
+	if v, ok := locCache.Load(tz); ok {
+		return v.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(tz)
+	if err == nil {
+		locCache.Store(tz, loc)
+	}
+	return loc, err
+}
+
+// CompactPersonaHint extracts voice/personality cues from persona markdown while skipping
+// appearance-heavy lines to prevent forced puns in background diaries and trading notes.
+func CompactPersonaHint(persona string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = 240
+	}
+	var kept []string
+	total := 0
+	for l := range strings.SplitSeq(strings.TrimSpace(persona), "\n") {
+		if l = strings.TrimSpace(l); l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		if ContainsAny(l, "配色", "发色", "瞳色", "外貌", "外形", "穿搭", "形象", "画成", "尾巴", "耳朵", "服装") {
+			continue
+		}
+		if total += utf8.RuneCountInString(l); total > maxRunes {
+			break
+		}
+		kept = append(kept, l)
+	}
+	return strings.Join(kept, " ")
+}

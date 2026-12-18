@@ -37,9 +37,10 @@ var (
 
 type (
 	ComputeArgs struct {
-		Code string `json:"code" jsonschema:"required,description=Starlark script (NO f-strings/import/class/try). Preloaded: math, json, time, stats, finance, chart. chart API: line/bar/scatter/compare(title,labels,data); pie(title,labels,values); kline(title,candles=[[label,o,h,l,c,vol?]],subtitle=''); table(title,headers,rows,subtitle='',highlight_col=-1); card(title,sections=[{'heading','items'}],subtitle='',footer=''); tree/org(title,root={'label','sub','children'},subtitle=''); flow(title,nodes=[{'id','label','shape','group'}],edges=[['A','B','lbl']],direction='TB|LR'); mermaid(code,title=''); timeline(title,events=[{'date','title','desc'}]). Use print() for text."`
+		Code string `json:"code" jsonschema:"required" jsonschema_description:"Starlark script (no f-strings/import/class/try). Modules: math, json, time, stats, finance, chart. chart API: line/bar/scatter/compare(title,labels,data); pie(title,labels,values); kline(title,candles=[[lbl,o,h,l,c,vol?]],subtitle=''); table(title,headers,rows,subtitle='',highlight_col=-1); card(title,sections=[{'heading','items'}],subtitle='',footer=''); tree/org(title,root={'label','sub','children'},subtitle=''); flow(title,nodes=[{'id','label','shape','group'}],edges=[['A','B','lbl']],direction='TB|LR'); mermaid(code,title=''); timeline(title,events=[{'date','title','desc'}]). Use print() for text."`
 	}
 	ComputeTool struct {
+		mu       sync.RWMutex
 		renderer *ChartRenderer
 		maxSteps uint64
 		timeout  time.Duration
@@ -49,9 +50,26 @@ type (
 func NewComputeTool(fontPath string, maxSteps, timeoutSec int) *ComputeTool {
 	return &ComputeTool{renderer: NewChartRenderer(fontPath), maxSteps: uint64(cmp.Or(maxSteps, 500000)), timeout: time.Duration(cmp.Or(timeoutSec, 3)) * time.Second}
 }
-func (t *ComputeTool) Renderer() *ChartRenderer { return t.renderer }
-func (t *ComputeTool) Name() string             { return "compute" }
-func (t *ComputeTool) ReadOnly() bool           { return true }
+func (t *ComputeTool) UpdateConfig(fontPath string, maxSteps, timeoutSec int) {
+	t.mu.Lock()
+	if strings.TrimSpace(fontPath) != "" {
+		t.renderer = NewChartRenderer(fontPath)
+	}
+	if maxSteps > 0 {
+		t.maxSteps = uint64(maxSteps)
+	}
+	if timeoutSec > 0 {
+		t.timeout = time.Duration(timeoutSec) * time.Second
+	}
+	t.mu.Unlock()
+}
+func (t *ComputeTool) Renderer() *ChartRenderer {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.renderer
+}
+func (t *ComputeTool) Name() string   { return "compute" }
+func (t *ComputeTool) ReadOnly() bool { return true }
 func (t *ComputeTool) Description() string {
 	return "Run Starlark calculations (math/json/time/stats/finance) and render PNG charts (line/bar/pie/scatter/kline/compare), tables/cards, and diagrams (tree/org/flow/mermaid/timeline)."
 }
@@ -80,6 +98,10 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 			if val, ok := evalConstInt(countExpr); !ok || val > maxStarlarkRepeatMul || val < 0 || (baseMul > 1 && val > maxStarlarkRepeatMul/baseMul) {
 				return block("sequence multiplication requires small constant <= %d", maxStarlarkRepeatMul)
 			}
+		} else if _, isCall := seqExpr.(*syntax.CallExpr); isCall {
+			if val, ok := evalConstInt(countExpr); ok && val > maxStarlarkRepeatMul {
+				return block("multiplication by large constant (%d) exceeds %d", val, maxStarlarkRepeatMul)
+			}
 		}
 		return true
 	}
@@ -107,13 +129,30 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 			case *syntax.AssignStmt:
 				if lhs := identName(x.LHS); lhs != "" {
 					if m, isSeq := seqMultiplier(x.RHS, seqMul); isSeq {
+						if m > maxStarlarkRepeatMul {
+							return block("sequence size amplification (%d) exceeds %d", m, maxStarlarkRepeatMul)
+						}
 						seqMul[lhs] = max(seqMul[lhs], m)
 					}
-					if inLoop {
-						bin, isBin := x.RHS.(*syntax.BinaryExpr)
-						if (x.Op == syntax.PLUS_EQ && identName(x.RHS) == lhs) ||
-							(x.Op == syntax.EQ && isBin && bin.Op == syntax.PLUS && identName(bin.X) == lhs && identName(bin.Y) == lhs) {
-							return block("self-doubling %s inside loop", lhs)
+					if x.Op == syntax.PLUS_EQ {
+						if rhs := identName(x.RHS); rhs != "" && (seqMul[lhs] > 0 || seqMul[rhs] > 0) {
+							if inLoop {
+								return block("sequence growth (+=) inside loop on %s", lhs)
+							}
+							combined := seqMul[lhs] + max(seqMul[rhs], 1)
+							if combined > maxStarlarkRepeatMul {
+								return block("sequence growth (+=) exceeds %d", maxStarlarkRepeatMul)
+							}
+							seqMul[lhs] = combined
+						}
+					}
+					if x.Op == syntax.EQ {
+						if bin, isBin := x.RHS.(*syntax.BinaryExpr); isBin && bin.Op == syntax.PLUS {
+							_, lx := seqMultiplier(bin.X, seqMul)
+							_, ly := seqMultiplier(bin.Y, seqMul)
+							if inLoop && lx && ly && (identName(bin.X) != "" || identName(bin.Y) != "") {
+								return block("sequence concatenation growth inside loop on %s", lhs)
+							}
 						}
 					}
 				}
@@ -131,6 +170,25 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 					for _, arg := range x.Args {
 						if val, ok := evalConstInt(arg); ok && (val > maxStarlarkRangeLen || val < -maxStarlarkRangeLen) {
 							return block("range(%d) exceeds %d", val, maxStarlarkRangeLen)
+						}
+					}
+				}
+				if dot, ok := x.Fn.(*syntax.DotExpr); ok {
+					switch dot.Name.Name {
+					case "extend":
+						if inLoop {
+							if m, isSeq := seqMultiplier(dot.X, seqMul); isSeq && m > 0 {
+								return block("list.extend inside loop can exponentially amplify memory")
+							}
+						}
+					case "replace":
+						// Block OOM amplification via s.replace(sub, huge_str) when receiver/replacement is a large sequence.
+						if len(x.Args) >= 2 {
+							rm, _ := seqMultiplier(dot.X, seqMul)
+							am, _ := seqMultiplier(x.Args[1], seqMul)
+							if (rm > 64 && am > 64) || rm*am > maxStarlarkRepeatMul*4 {
+								return block("string.replace amplification exceeds safe limit")
+							}
 						}
 					}
 				}
@@ -233,14 +291,38 @@ func (t *ComputeTool) Execute(ctx context.Context, _ ToolContext, args ComputeAr
 			outBuf.WriteString(msg + "\n")
 		}
 	}}
-	thread.SetMaxExecutionSteps(t.maxSteps)
+	t.mu.RLock()
+	maxSteps, execTimeout := t.maxSteps, t.timeout
+	t.mu.RUnlock()
+	thread.SetMaxExecutionSteps(maxSteps)
 	defer context.AfterFunc(ctx, func() { thread.Cancel("execution cancelled") })()
-	cpuTimer := time.AfterFunc(t.timeout, func() {
-		if !inRender.Load() {
-			thread.Cancel("execution timeout exceeded")
+	var cpuTimer *time.Timer
+	var timerMu sync.Mutex
+	var armTimer func(d time.Duration)
+	armTimer = func(d time.Duration) {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		if cpuTimer != nil {
+			cpuTimer.Stop()
 		}
-	})
-	defer cpuTimer.Stop()
+		cpuTimer = time.AfterFunc(d, func() {
+			if inRender.Load() {
+				// Re-arm so Starlark code executing after a long PNG render still obeys the CPU timeout.
+				armTimer(min(execTimeout, 500*time.Millisecond))
+				return
+			}
+			thread.Cancel("execution timeout exceeded")
+		})
+	}
+	armTimer(execTimeout)
+	defer func() {
+		timerMu.Lock()
+		if cpuTimer != nil {
+			cpuTimer.Stop()
+			cpuTimer = nil
+		}
+		timerMu.Unlock()
+	}()
 
 	pre := starlark.StringDict{
 		"math": starmath.Module, "json": starjson.Module, "time": startime.Module,
@@ -334,9 +416,21 @@ func (t *ComputeTool) chartModule(ctx context.Context, makeChart starlark.Callab
 		if err := starlark.UnpackPositionalArgs("_render_chart", args, kwargs, 2, &kind, &rawJSON); err != nil {
 			return nil, err
 		}
+		if len(rawJSON) > 256<<10 {
+			return nil, fmt.Errorf("chart.%s: payload exceeds 256 KiB limit", kind)
+		}
 		var p chartPayload
 		if err := json.Unmarshal([]byte(rawJSON), &p); err != nil {
 			return nil, fmt.Errorf("chart.%s: invalid payload: %w", kind, err)
+		}
+		if len(p.Candles) > 300 {
+			p.Candles = p.Candles[len(p.Candles)-300:]
+		}
+		if len(p.Labels) > 200 {
+			p.Labels = p.Labels[:200]
+		}
+		if len(p.Values) > 200 {
+			p.Values = p.Values[:200]
 		}
 		if inRender != nil {
 			inRender.Store(true)
@@ -359,7 +453,7 @@ func (t *ComputeTool) chartModule(ctx context.Context, makeChart starlark.Callab
 }
 
 func (t *ComputeTool) dispatchRender(ctx context.Context, kind string, p *chartPayload) (pngBytes []byte, filename, receipt string, err error) {
-	rend := t.renderer.WithContext(ctx)
+	rend := t.Renderer().WithContext(ctx)
 	prefix, filePrefix, flowFile, tlWarn := "", "", "flow.png", "some events or text were truncated"
 	if kind == "mermaid" {
 		pm, perr := ParseMermaid(p.Code)

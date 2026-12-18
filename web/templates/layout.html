@@ -419,7 +419,11 @@
         <td class="muted">{{.Live.LiveDays}}d ({{printf "%+.1f%%" .Live.LiveReturnPct}})</td>
         <td>
           <a href="/api/trading/backtest.png?strategy={{.ID}}" target="_blank" class="muted">Tear-Sheet</a> ·
-          <button type="button" class="secondary" hx-post="/api/trading/quant/status" hx-vals='{"slug":"{{.ID}}","status":"{{if eq .Status "active"}}shadow{{else}}active{{end}}"}' hx-target="#quant-action-status">{{if eq .Status "active"}}To Shadow{{else}}Promote{{end}}</button>
+          <form style="display:inline" hx-post="/api/trading/quant/status" hx-target="#quant-action-status">
+            <input type="hidden" name="slug" value="{{.ID}}">
+            <input type="hidden" name="status" value="{{if eq .Status "active"}}shadow{{else}}active{{end}}">
+            <button type="submit" class="secondary">{{if eq .Status "active"}}To Shadow{{else}}Promote{{end}}</button>
+          </form>
         </td>
       </tr>{{end}}</tbody>
     </table>
@@ -492,8 +496,15 @@
 {{end}}</pre>
     <script>
       const box = document.getElementById('logbox');
+      const lines = box.textContent ? box.textContent.split('\n').filter(Boolean) : [];
+      const MAX_LINES = 600;
       const es = new EventSource('/api/logs/stream');
-      es.onmessage = (e) => { box.textContent += e.data + "\n"; box.scrollTop = box.scrollHeight; };
+      es.onmessage = (e) => {
+        lines.push(e.data);
+        if (lines.length > MAX_LINES) lines.splice(0, lines.length - MAX_LINES);
+        box.textContent = lines.join('\n') + '\n';
+        box.scrollTop = box.scrollHeight;
+      };
     </script>
   </div>
 {{end}}

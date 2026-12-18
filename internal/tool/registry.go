@@ -50,8 +50,8 @@ type (
 	// DynamicReadOnlyTool may be implemented by tools whose read-only status depends on call arguments.
 	DynamicReadOnlyTool[Args any] interface{ ReadOnlyArgs(args Args) bool }
 	// TimeoutTool may be implemented by tools needing a custom execution timeout (e.g. deep_research, inspect_video).
-	TimeoutTool interface{ Timeout() time.Duration }
-	funcTool[Args any]            struct {
+	TimeoutTool        interface{ Timeout() time.Duration }
+	funcTool[Args any] struct {
 		name, desc string
 		readOnly   bool
 		exec       func(context.Context, ToolContext, Args) (ToolResult, error)
@@ -272,14 +272,16 @@ func (r *Registry) Stats() []Stat {
 
 // FlattenedSchema generates a completely inlined JSON Schema with zero $ref/$defs and no $schema/$id.
 func FlattenedSchema(v any) (json.RawMessage, error) {
-	if raw, err := json.Marshal((&jsonschema.Reflector{DoNotReference: true, ExpandedStruct: true, AllowAdditionalProperties: false}).Reflect(v)); err != nil {
+	if raw, err := json.Marshal((&jsonschema.Reflector{DoNotReference: true, ExpandedStruct: true, AllowAdditionalProperties: true}).Reflect(v)); err != nil {
 		return nil, err
 	} else {
 		return StripSchemaMeta(raw)
 	}
 }
 
-// StripSchemaMeta inlines local $defs/definitions references and removes $schema, $id, $defs, and definitions keys.
+// StripSchemaMeta inlines local $defs/definitions references and removes redundant metadata keys
+// ($schema, $id, $defs, definitions, additionalProperties, title, $comment, examples, default)
+// to minimize tool declaration token footprint across both built-in and MCP tools.
 func StripSchemaMeta(raw json.RawMessage) (json.RawMessage, error) {
 	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -294,8 +296,9 @@ func StripSchemaMeta(raw json.RawMessage) (json.RawMessage, error) {
 	}
 	delete(m, "$schema")
 	delete(m, "$id")
-	if len(defs) > 0 {
-		m, _ = inlineSchemaRefs(m, defs, 0).(map[string]any)
+	m, _ = cleanSchemaNode(m, defs, 0).(map[string]any)
+	if m == nil {
+		m = map[string]any{}
 	}
 	if m["type"] == nil {
 		m["type"] = "object"
@@ -306,22 +309,26 @@ func StripSchemaMeta(raw json.RawMessage) (json.RawMessage, error) {
 	out, err := json.Marshal(m)
 	return json.RawMessage(out), err
 }
-func inlineSchemaRefs(v any, defs map[string]any, depth int) any {
+func cleanSchemaNode(v any, defs map[string]any, depth int) any {
 	if depth > 8 {
 		return map[string]any{"type": "object"}
 	}
 	switch x := v.(type) {
 	case map[string]any:
-		if ref, ok := x["$ref"].(string); ok {
-			if name := strings.TrimPrefix(strings.TrimPrefix(ref, "#/$defs/"), "#/definitions/"); name != ref && defs[name] != nil {
-				return inlineSchemaRefs(defs[name], defs, depth+1)
+		if len(defs) > 0 {
+			if ref, ok := x["$ref"].(string); ok {
+				if name := strings.TrimPrefix(strings.TrimPrefix(ref, "#/$defs/"), "#/definitions/"); name != ref && defs[name] != nil {
+					return cleanSchemaNode(defs[name], defs, depth+1)
+				}
 			}
 		}
 		out := make(map[string]any, len(x))
 		for k, val := range x {
-			if k != "$ref" {
-				out[k] = inlineSchemaRefs(val, defs, depth+1)
+			switch k {
+			case "$ref", "$schema", "$id", "$defs", "definitions", "additionalProperties", "title", "$comment", "examples", "default":
+				continue
 			}
+			out[k] = cleanSchemaNode(val, defs, depth+1)
 		}
 		if _, hadRef := x["$ref"]; hadRef && out["type"] == nil {
 			out["type"] = "object"
@@ -330,7 +337,7 @@ func inlineSchemaRefs(v any, defs map[string]any, depth int) any {
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = inlineSchemaRefs(item, defs, depth+1)
+			out[i] = cleanSchemaNode(item, defs, depth+1)
 		}
 		return out
 	}

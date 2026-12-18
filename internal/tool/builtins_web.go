@@ -1,14 +1,12 @@
 package tool
 
 import (
-	"archive/zip"
 	"bytes"
 	"cmp"
 	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"slices"
 	"strconv"
@@ -31,15 +29,15 @@ import (
 // --- 3. web_search ---
 
 type WebSearchArgs struct {
-	Query  string `json:"query" jsonschema:"required,description=Search query"`
-	Engine string `json:"engine,omitempty" jsonschema:"enum=bing,enum=baidu,enum=github,enum=hf_mirror,enum=arxiv,description=Source (default bing)"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max results (default 5, max 10)"`
+	Query  string `json:"query" jsonschema:"required" jsonschema_description:"Search query"`
+	Engine string `json:"engine,omitempty" jsonschema:"enum=bing,enum=baidu,enum=github,enum=hf_mirror,enum=arxiv" jsonschema_description:"default bing"`
+	Limit  int    `json:"limit,omitempty" jsonschema_description:"Max results (default 5, max 10)"`
 }
 
 type SpecializedWebSearchArgs struct {
-	Query  string `json:"query" jsonschema:"required,description=Search query"`
-	Engine string `json:"engine,omitempty" jsonschema:"enum=github,enum=hf_mirror,enum=arxiv,description=Source (default github)"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"description=Max results (default 5, max 10)"`
+	Query  string `json:"query" jsonschema:"required" jsonschema_description:"Search query"`
+	Engine string `json:"engine,omitempty" jsonschema:"enum=github,enum=hf_mirror,enum=arxiv" jsonschema_description:"default github"`
+	Limit  int    `json:"limit,omitempty" jsonschema_description:"Max results (default 5, max 10)"`
 }
 
 type SpecializedWebSearchTool struct{ *WebSearchTool }
@@ -152,19 +150,26 @@ func (t *WebSearchTool) Execute(ctx context.Context, _ ToolContext, args WebSear
 // --- 4. read_source ---
 
 type ReadSourceArgs struct {
-	URL       string `json:"url" jsonschema:"required,description=Target URL (social video/posts, GitHub, arXiv, HF, WeChat, web page, or PDF/XLSX/DOCX/TXT)"`
-	Query     string `json:"query,omitempty" jsonschema:"description=Optional focus query to extract relevant sections/subtitles"`
-	Pages     string `json:"pages,omitempty" jsonschema:"description=Optional PDF page range e.g. '1-5'"`
-	Translate bool   `json:"translate,omitempty" jsonschema:"description=Translate long foreign text to Simplified Chinese"`
+	URL       string `json:"url" jsonschema:"required" jsonschema_description:"Target URL (social video/posts, GitHub, arXiv, HF, WeChat, web page, or PDF/XLSX/DOCX/TXT)"`
+	Query     string `json:"query,omitempty" jsonschema_description:"Optional focus query for sections/subtitles"`
+	Pages     string `json:"pages,omitempty" jsonschema_description:"PDF page range e.g. '1-5'"`
+	Translate bool   `json:"translate,omitempty" jsonschema_description:"Translate long foreign text to Simplified Chinese"`
 }
 
 type ReadSourceTool struct {
-	httpBox      *netutil.ClientBox
-	parser       atomic.Pointer[parser.Service]
-	sharedParser atomic.Bool
-	parserMu     sync.Mutex
-	allowHosts   []string
-	hub          *infer.Hub
+	httpBox           *netutil.ClientBox
+	parser            atomic.Pointer[parser.Service]
+	sharedParser      atomic.Bool
+	parserMu          sync.Mutex
+	allowHosts        []string
+	hub               *infer.Hub
+	webReaderFallback func(ctx context.Context, rawURL string) (string, error)
+}
+
+func (t *ReadSourceTool) SetWebReaderFallback(fn func(ctx context.Context, rawURL string) (string, error)) {
+	t.parserMu.Lock()
+	t.webReaderFallback = fn
+	t.parserMu.Unlock()
 }
 
 func NewReadSourceTool(hub *infer.Hub, allowHosts []string) *ReadSourceTool {
@@ -241,6 +246,18 @@ func (t *ReadSourceTool) Execute(ctx context.Context, _ ToolContext, args ReadSo
 	firstPage, lastPage := parsePageRange(args.Pages)
 	psvc := t.ensureParser()
 	needDoc := psvc == nil || firstPage > 0 || lastPage > 0 || strings.HasSuffix(lowPath, ".xlsx") || strings.HasSuffix(lowPath, ".docx") || (strings.HasSuffix(lowPath, ".pdf") && !strings.Contains(host, "arxiv.org"))
+	t.parserMu.Lock()
+	wrFallback := t.webReaderFallback
+	t.parserMu.Unlock()
+	tryWebReader := func(origErr error) (string, error) {
+		if wrFallback == nil || errors.Is(origErr, netutil.ErrBlockedIP) || errors.Is(origErr, netutil.ErrInvalidScheme) {
+			return "", origErr
+		}
+		if fb, ferr := wrFallback(ctx, rawURL); ferr == nil && strings.TrimSpace(fb) != "" {
+			return fb, nil
+		}
+		return "", origErr
+	}
 	var content string
 	if !needDoc {
 		if res, err := psvc.Parse(ctx, rawURL, parser.ParseOptions{Deep: true}); err == nil && res != nil {
@@ -250,6 +267,8 @@ func (t *ReadSourceTool) Execute(ctx context.Context, _ ToolContext, args ReadSo
 			content = res.FormatForReadSource()
 		} else if errors.Is(err, parser.ErrUnsupportedContent) {
 			needDoc = true
+		} else if fb, ferr := tryWebReader(err); ferr == nil {
+			content = fb
 		} else {
 			return ToolResult{}, err
 		}
@@ -257,7 +276,11 @@ func (t *ReadSourceTool) Execute(ctx context.Context, _ ToolContext, args ReadSo
 	if needDoc {
 		var err error
 		if content, err = t.readGenericOrDoc(ctx, rawURL, lowPath, firstPage, lastPage); err != nil {
-			return ToolResult{}, err
+			if fb, ferr := tryWebReader(err); ferr == nil {
+				content = fb
+			} else {
+				return ToolResult{}, err
+			}
 		}
 	}
 	contentRunes := utf8.RuneCountInString(content)
@@ -350,6 +373,10 @@ func (t *ReadSourceTool) readGenericOrDoc(ctx context.Context, rawURL, lowPath s
 		body, title := strings.Join(strings.Fields(doc.Find("body").Text()), " "), strings.TrimSpace(doc.Find("title").First().Text())
 		return pick(title != "", "Title: "+title+"\n"+body, body), nil
 	default:
+		if strings.HasPrefix(lowCT, "image/") || strings.HasPrefix(lowCT, "video/") || strings.HasPrefix(lowCT, "audio/") ||
+			strings.Contains(lowCT, "octet-stream") || strings.Contains(lowCT, "zip") || bytes.IndexByte(data[:min(len(data), 1024)], 0) >= 0 {
+			return "", fmt.Errorf("read_source: unsupported binary content (%s, %d bytes)", cmp.Or(ct, "binary"), len(data))
+		}
 		return string(data), nil
 	}
 }
@@ -491,60 +518,14 @@ func lexicalOverlapScorePrecomputed(chunk, qLow string, terms []string) float64 
 	return float64(hits) / float64(len(terms))
 }
 
-func lexicalOverlapScore(chunk, query string) float64 {
-	qLow, terms := buildQueryTerms(query)
-	return lexicalOverlapScorePrecomputed(chunk, qLow, terms)
-}
-
-const (
-	maxDocUnzipBytes  = 32 << 20
-	maxDocXMLBytes    = 16 << 20
-	maxDocOutputBytes = 256 << 10
-)
+const maxDocOutputBytes = 256 << 10
 
 func extractXLSXText(xlsxBytes []byte) (string, error) {
 	return parser.ExtractXLSXText(xlsxBytes, 120, maxDocOutputBytes)
 }
 
 func extractDOCXText(docxBytes []byte) (string, error) {
-	zr, err := zip.NewReader(bytes.NewReader(docxBytes), int64(len(docxBytes)))
-	if err != nil {
-		return "", err
-	}
-	idx := slices.IndexFunc(zr.File, func(f *zip.File) bool { return f.Name == "word/document.xml" })
-	if idx < 0 {
-		return "", errors.New("docx: word/document.xml not found")
-	}
-	f := zr.File[idx]
-	if f.UncompressedSize64 > maxDocXMLBytes {
-		return "", fmt.Errorf("docx: word/document.xml exceeds %d MiB limit", maxDocXMLBytes>>20)
-	}
-	rc, err := f.Open()
-	if err != nil {
-		return "", err
-	}
-	defer rc.Close()
-	dec := xml.NewDecoder(io.LimitReader(rc, maxDocXMLBytes))
-	var out strings.Builder
-	for tok, err := dec.Token(); err == nil; tok, err = dec.Token() {
-		switch x := tok.(type) {
-		case xml.CharData:
-			out.Write(x)
-		case xml.EndElement:
-			if x.Name.Local == "p" {
-				out.WriteByte('\n')
-			}
-		}
-		if out.Len() >= maxDocOutputBytes {
-			out.WriteString("\n...(truncated)")
-			break
-		}
-	}
-	return strings.TrimSpace(out.String()), nil
-}
-
-func isAllDigits(s string) bool {
-	return s != "" && !strings.ContainsFunc(s, func(r rune) bool { return r < '0' || r > '9' })
+	return parser.ExtractDOCXText(docxBytes, maxDocOutputBytes)
 }
 
 func clipRunes(s string, maxRunes int) string {

@@ -125,6 +125,8 @@ type (
 		Stream             bool             `json:"-"`
 		StreamOptions      map[string]any   `json:"-"`
 		OnTextDelta        func(string)     `json:"-"`
+		OnStreamReset      func()           `json:"-"`
+		CanFallback        func() bool      `json:"-"`
 		PrimaryTimeout     time.Duration    `json:"-"`
 		TTFTTimeout        time.Duration    `json:"-"`
 		IdleTimeout        time.Duration    `json:"-"`
@@ -209,10 +211,13 @@ func NewHub(cfg config.ModelsConfig) *Hub {
 	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 	return &Hub{
 		cfg: cfg, heavySem: make(chan struct{}, max(cfg.Distill.MaxConcurrent, 1)), breakers: breakers, embCache: embCache, rerankCache: rerankCache,
-		client: &http.Client{Transport: &http.Transport{
-			DialContext: dialer.DialContext, Proxy: nil, ForceAttemptHTTP2: true,
-			MaxIdleConns: 64, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
-		}},
+		client: &http.Client{
+			CheckRedirect: safeInferRedirect,
+			Transport: &http.Transport{
+				DialContext: dialer.DialContext, Proxy: nil, ForceAttemptHTTP2: true,
+				MaxIdleConns: 64, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
+			},
+		},
 		proxyClients: make(map[string]*http.Client),
 		gemCache:     newGeminiCacheManager(),
 	}
@@ -253,7 +258,14 @@ func (h *Hub) HasRecentForegroundActivity(window time.Duration) bool {
 func (h *Hub) UpdateConfig(cfg config.ModelsConfig) {
 	h.mu.Lock()
 	h.cfg = cfg
+	oldProxies := h.proxyClients
+	h.proxyClients = make(map[string]*http.Client)
 	h.mu.Unlock()
+	for _, hc := range oldProxies {
+		if hc != nil {
+			hc.CloseIdleConnections()
+		}
+	}
 	if h.gemCache != nil {
 		h.gemCache.resetNegativeState()
 	}
@@ -350,6 +362,47 @@ func clampBatch(n int) int {
 	return n
 }
 
+func safeInferRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("infer: stopped after 5 redirects")
+	}
+	if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+		req.Header.Del("x-goog-api-key")
+		req.Header.Del("Authorization")
+	}
+	return nil
+}
+
+func redactSecretError(err error, secret string) error {
+	if err == nil {
+		return nil
+	}
+	s := err.Error()
+	changed := false
+	if secret != "" && strings.Contains(s, secret) {
+		s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		changed = true
+	}
+	if uerr, ok := errors.AsType[*url.Error](err); ok && uerr != nil && strings.Contains(uerr.URL, "@") {
+		if parsed, perr := url.Parse(uerr.URL); perr == nil && parsed.User != nil {
+			s = strings.ReplaceAll(s, parsed.User.String()+"@", "[REDACTED]@")
+			changed = true
+		}
+	}
+	if !changed {
+		return err
+	}
+	return errors.New(s)
+}
+
+func redactBody(body []byte, secret string, maxRunes int) string {
+	s := util.ClipRunes(string(body), maxRunes)
+	if secret != "" && strings.Contains(s, secret) {
+		s = strings.ReplaceAll(s, secret, "[REDACTED]")
+	}
+	return s
+}
+
 func (h *Hub) httpClientFor(proxyURL string) (*http.Client, error) {
 	p := strings.TrimSpace(proxyURL)
 	if p == "" {
@@ -363,7 +416,7 @@ func (h *Hub) httpClientFor(proxyURL string) (*http.Client, error) {
 	}
 	pu, err := url.Parse(p)
 	if err != nil || pu.Host == "" {
-		return nil, fmt.Errorf("infer: invalid proxy_url %q", p)
+		return nil, errors.New("infer: invalid proxy_url")
 	}
 	scheme := strings.ToLower(pu.Scheme)
 	if scheme == "socks5h" {
@@ -378,10 +431,13 @@ func (h *Hub) httpClientFor(proxyURL string) (*http.Client, error) {
 		return hc, nil
 	}
 	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
-	hc = &http.Client{Transport: &http.Transport{
-		DialContext: dialer.DialContext, Proxy: http.ProxyURL(pu), ForceAttemptHTTP2: true, MaxIdleConns: 32, MaxIdleConnsPerHost: 16,
-		IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
-	}}
+	hc = &http.Client{
+		CheckRedirect: safeInferRedirect,
+		Transport: &http.Transport{
+			DialContext: dialer.DialContext, Proxy: http.ProxyURL(pu), ForceAttemptHTTP2: true, MaxIdleConns: 32, MaxIdleConnsPerHost: 16,
+			IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
+		},
+	}
 	h.proxyClients[p] = hc
 	return hc, nil
 }
@@ -426,6 +482,7 @@ func (h *Hub) doPost(ctx context.Context, ep config.ModelEndpointConfig, cb *Cir
 	}
 	status, respBytes, err := h.doHTTP(ctx, ep, http.MethodPost, path, contentType, body, timeout, maxRespBytes)
 	if err != nil {
+		err = redactSecretError(err, ep.APIKey)
 		if cb != nil {
 			if ctx.Err() != nil {
 				cb.AbortProbe()
@@ -441,9 +498,13 @@ func (h *Hub) doPost(ctx context.Context, ep config.ModelEndpointConfig, cb *Cir
 				return nil, customErr
 			}
 		}
-		apiErr := fmt.Errorf("infer: %s HTTP %d: %s", label, status, util.ClipRunes(string(respBytes), 400))
+		apiErr := fmt.Errorf("infer: %s HTTP %d: %s", label, status, redactBody(respBytes, ep.APIKey, 400))
 		if cb != nil {
-			cb.Record(apiErr)
+			if status == http.StatusBadRequest {
+				cb.AbortProbe()
+			} else {
+				cb.Record(apiErr)
+			}
 		}
 		return nil, apiErr
 	}
@@ -469,9 +530,12 @@ func doJSON[Resp any](ctx context.Context, h *Hub, ep config.ModelEndpointConfig
 func (h *Hub) Chat(ctx context.Context, role string, req ChatRequest) (*ChatResponse, error) {
 	startPrimary := time.Now()
 	resp, err := h.chatOnce(ctx, role, req)
-	if err != nil && role == "primary" && ctx.Err() == nil && !IsContentFiltered(err) {
+	if err != nil && role == "primary" && ctx.Err() == nil && !IsContentFiltered(err) && (req.CanFallback == nil || req.CanFallback()) {
 		primaryMs := time.Since(startPrimary).Milliseconds()
 		if fbEp, _, fbErr := h.endpoint("primary_fallback"); fbErr == nil {
+			if req.OnStreamReset != nil {
+				req.OnStreamReset()
+			}
 			req.Model = ""
 			fbResp, err2 := h.chatOnce(ctx, "primary_fallback", req)
 			if err2 == nil {
@@ -555,7 +619,8 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 				return wrap(ErrContentFiltered)
 			}
 			if checkGemCache && (code == http.StatusBadRequest || code == http.StatusNotFound) {
-				if low := strings.ToLower(s); util.ContainsAny(low, "cached_content", "cachedcontent", "not_found", "not found", "expired", "invalid_argument") {
+				if low := strings.ToLower(s); util.ContainsAny(low, "cached_content", "cachedcontent") ||
+					(code == http.StatusNotFound && util.ContainsAny(low, "not_found", "not found", "expired")) {
 					cb.AbortProbe()
 					return wrap(errGeminiCacheInvalid)
 				}

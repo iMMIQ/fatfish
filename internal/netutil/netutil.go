@@ -28,12 +28,22 @@ var (
 	ErrBlockedIP         = errors.New("netutil: destination IP is blocked by SSRF policy")
 	ErrInvalidScheme     = errors.New("netutil: only http and https schemes are allowed")
 	ErrResponseTooLarge  = errors.New("netutil: response body exceeds maximum size")
-	extraBlockedPrefixes = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("240.0.0.0/4")}
-	sharedTrMu           sync.RWMutex
-	sharedTrs            = make(map[string]*http.Transport)
-	sharedProxyTrMu      sync.RWMutex
-	sharedProxyTrs       = make(map[string]*http.Transport)
-	overseasHostSet      map[string]struct{}
+	extraBlockedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+		netip.MustParsePrefix("100::/64"),
+		netip.MustParsePrefix("64:ff9b::/96"),
+		netip.MustParsePrefix("64:ff9b:1::/48"),
+		netip.MustParsePrefix("2002::/16"),
+	}
+	sharedTrMu      sync.RWMutex
+	sharedTrs       = make(map[string]*http.Transport)
+	sharedProxyTrMu sync.RWMutex
+	sharedProxyTrs  = make(map[string]*http.Transport)
+	overseasHostSet map[string]struct{}
 )
 
 func init() {
@@ -152,8 +162,55 @@ func newSafeTransport(dialTimeout time.Duration, allowHosts []string) *http.Tran
 	})
 }
 
+// ValidatePublicURL verifies scheme AND resolves the hostname to ensure every resolved IP is public (or allowlisted).
+func ValidatePublicURL(ctx context.Context, rawURL string, allowHosts []string) error {
+	if err := ValidateURL(rawURL); err != nil {
+		return err
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return err
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return fmt.Errorf("%w: missing host", ErrInvalidScheme)
+	}
+	al := parseAllowlist(allowHosts)
+	if _, ok := al.hosts[host]; ok {
+		return nil
+	}
+	if addr, perr := netip.ParseAddr(host); perr == nil {
+		if IsBlockedAddr(addr) && !al.allowsAddr(addr) {
+			return fmt.Errorf("%w: %s", ErrBlockedIP, addr)
+		}
+		return nil
+	}
+	// Hardcoded well-known overseas domains may resolve to Clash/Mihomo fake-IPs (198.18.0.0/15)
+	// or poisoned local DNS when routed through an overseas proxy; direct dials still enforce safeDialer.
+	if IsOverseasHost(host) {
+		return nil
+	}
+	rCtx, cancel := context.WithTimeout(cmp.Or(ctx, context.Background()), 5*time.Second)
+	defer cancel()
+	ips, derr := net.DefaultResolver.LookupNetIP(rCtx, "ip", host)
+	if derr != nil || len(ips) == 0 {
+		return fmt.Errorf("%w: resolve %q: %v", ErrBlockedIP, host, derr)
+	}
+	for _, ip := range ips {
+		if IsBlockedAddr(ip) && !al.allowsAddr(ip) {
+			return fmt.Errorf("%w: %s -> %s", ErrBlockedIP, host, ip)
+		}
+	}
+	return nil
+}
+
 // SharedSafeTransport returns a shared SSRF-safe *http.Transport for allowHosts (10s dial timeout).
 func SharedSafeTransport(allowHosts []string) *http.Transport {
+	return sharedSafeTransportWithTimeout(10*time.Second, allowHosts)
+}
+
+func sharedSafeTransportWithTimeout(dialTimeout time.Duration, allowHosts []string) *http.Transport {
+	dialTimeout = cmp.Or(max(dialTimeout, 0), 10*time.Second)
 	norm := make([]string, 0, len(allowHosts))
 	for _, h := range allowHosts {
 		if s := strings.ToLower(strings.TrimSpace(h)); s != "" {
@@ -161,7 +218,7 @@ func SharedSafeTransport(allowHosts []string) *http.Transport {
 		}
 	}
 	slices.Sort(norm)
-	key := strings.Join(norm, ",")
+	key := strings.Join(norm, ",") + "|" + dialTimeout.String()
 	sharedTrMu.RLock()
 	tr, ok := sharedTrs[key]
 	sharedTrMu.RUnlock()
@@ -173,13 +230,13 @@ func SharedSafeTransport(allowHosts []string) *http.Transport {
 	if tr, ok = sharedTrs[key]; ok {
 		return tr
 	}
-	if len(sharedTrs) >= 8 {
+	if len(sharedTrs) >= 16 {
 		for _, old := range sharedTrs {
 			old.CloseIdleConnections()
 		}
 		clear(sharedTrs)
 	}
-	tr = newSafeTransport(10*time.Second, allowHosts)
+	tr = newSafeTransport(dialTimeout, allowHosts)
 	sharedTrs[key] = tr
 	return tr
 }
@@ -222,7 +279,8 @@ var overseasHostSuffixes = []string{
 	"bing.com", "arxiv.org", "wikipedia.org", "wikimedia.org",
 	"reddit.com", "redd.it", "huggingface.co", "openai.com", "anthropic.com",
 	"binance.com", "binance.vision", "okx.com", "gateio.ws", "coingecko.com",
-	"er-api.com", "open-meteo.com", "openstreetmap.org",
+	"er-api.com", "open-meteo.com", "openstreetmap.org", "wttr.in", "noaa.gov",
+	"googlevideo.com", "tiktokcdn.com",
 	"reuters.com", "bloomberg.com", "wsj.com", "ft.com", "nytimes.com", "bbc.com", "cnbc.com", "yahoo.com",
 	"medium.com", "substack.com", "tiktok.com", "instagram.com", "threads.net", "vimeo.com",
 	"telegram.org", "t.me", "discord.com", "discord.gg",
@@ -273,22 +331,31 @@ func parseProxyURL(raw string) (*url.URL, bool) {
 	}
 }
 
+type safeProxyRoundTripper struct {
+	base       http.RoundTripper
+	allowHosts []string
+}
+
+func (s *safeProxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.URL != nil {
+		if err := ValidatePublicURL(req.Context(), req.URL.String(), s.allowHosts); err != nil {
+			return nil, err
+		}
+	}
+	return s.base.RoundTrip(req)
+}
+
 // NewSafeHTTPClient builds an http.Client with post-DNS SSRF blocking, pooling, optional UA, rate limit & overseas proxy routing.
 func NewSafeHTTPClient(opts SafeClientOptions) *http.Client {
 	opts.Timeout = cmp.Or(max(opts.Timeout, 0), 20*time.Second)
 	dialTimeout := min(opts.Timeout, 10*time.Second)
 	var rt http.RoundTripper
 	if pu, ok := parseProxyURL(opts.ProxyURL); ok {
-		rt = SharedProxyTransport(pu, dialTimeout)
+		rt = &safeProxyRoundTripper{base: SharedProxyTransport(pu, dialTimeout), allowHosts: slices.Clone(opts.AllowHosts)}
 	} else {
-		var direct *http.Transport
-		if dialTimeout == 10*time.Second {
-			direct = SharedSafeTransport(opts.AllowHosts)
-		} else {
-			direct = newSafeTransport(dialTimeout, opts.AllowHosts)
-		}
+		direct := sharedSafeTransportWithTimeout(dialTimeout, opts.AllowHosts)
 		if pu, ok := parseProxyURL(opts.OverseasProxyURL); ok {
-			rt = &overseasRoundTripper{direct: direct, proxy: SharedProxyTransport(pu, dialTimeout)}
+			rt = &overseasRoundTripper{direct: direct, proxy: &safeProxyRoundTripper{base: SharedProxyTransport(pu, dialTimeout), allowHosts: slices.Clone(opts.AllowHosts)}}
 		} else {
 			rt = direct
 		}

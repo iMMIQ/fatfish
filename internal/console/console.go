@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -42,15 +43,15 @@ type (
 		Listen, Token                                    string
 		TrustAuthHeader, TrustRoleHeader, TrustRoleValue string
 		Config                                           *config.Manager
-		Store         *store.Store
-		Hub           *infer.Hub
-		Rooms         *room.Manager
-		Memory        *memory.Service
-		Registry      *tool.Registry
-		Stickers      *sticker.Engine
-		Travel        *travel.Service
-		Trading       *trading.Service
-		Logs          *LogBroadcaster
+		Store                                            *store.Store
+		Hub                                              *infer.Hub
+		Rooms                                            *room.Manager
+		Memory                                           *memory.Service
+		Registry                                         *tool.Registry
+		Stickers                                         *sticker.Engine
+		Travel                                           *travel.Service
+		Trading                                          *trading.Service
+		Logs                                             *LogBroadcaster
 	}
 	loginFailEntry struct {
 		count       int
@@ -77,13 +78,13 @@ func pct(a, b int) float64 {
 }
 func NewServer(deps Dependencies) (*Server, error) {
 	t, err := template.New("layout.html").Funcs(template.FuncMap{
-		"pct":           pct,
-		"fmtPct100":     func(v float64) string { return fmt.Sprintf("%.1f%%", v*100) },
-		"fmtTokens":     trading.FormatTokens,
-		"fmtSignedTok":  trading.FormatSignedTokens,
-		"mktLabel":      trading.MarketLabelZH,
-		"trigSource":    trading.TriggerSourceZH,
-		"posValTokens":  trading.PositionValueTokens,
+		"pct":          pct,
+		"fmtPct100":    func(v float64) string { return fmt.Sprintf("%.1f%%", v*100) },
+		"fmtTokens":    trading.FormatTokens,
+		"fmtSignedTok": trading.FormatSignedTokens,
+		"mktLabel":     trading.MarketLabelZH,
+		"trigSource":   trading.TriggerSourceZH,
+		"posValTokens": trading.PositionValueTokens,
 		"posPnLPct": func(p model.TradingPosition, tpCNY float64) float64 {
 			_, pp := trading.PositionPnL(p, tpCNY)
 			return pp
@@ -93,7 +94,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 		return nil, fmt.Errorf("console: parse templates: %w", err)
 	}
 	s := &Server{deps: deps, tmpl: t, shutdownCh: make(chan struct{}), loginFails: make(map[string]loginFailEntry)}
-	s.http = &http.Server{Addr: deps.Listen, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second}
+	s.http = &http.Server{Addr: deps.Listen, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	return s, nil
 }
 func (s *Server) Handler() http.Handler { return s.http.Handler }
@@ -255,7 +256,11 @@ func (s *Server) routes() http.Handler {
 		if err != nil {
 			return "", err
 		}
-		beh, _ := d.Memory.RefreshChannelBehaviorTags(r.Context(), ch, time.Now(), time.Local)
+		loc := time.Local
+		if d.Config != nil && d.Config.Get() != nil {
+			loc = d.Config.Get().Location()
+		}
+		beh, _ := d.Memory.RefreshChannelBehaviorTags(r.Context(), ch, time.Now(), loc)
 		return fmt.Sprintf("Pruned %d orphan/bot rows, %d facts, %d jokes; refreshed %d behavior tags — refresh to view",
 			rep.DeletedProfiles, rep.PrunedFacts, rep.PrunedJokes, beh), nil
 	}))
@@ -263,6 +268,9 @@ func (s *Server) routes() http.Handler {
 		var review []model.Sticker
 		if d.Store != nil {
 			review, _ = d.Store.ListStickersMeta(r.Context(), "needs_review")
+			if len(review) > 100 {
+				review = review[:100]
+			}
 		}
 		s.render(w, "stickers", map[string]any{"ReviewStickers": review})
 	})
@@ -435,18 +443,64 @@ func (s *Server) routes() http.Handler {
 		s.render(w, "logs", map[string]any{"RecentLogs": recent})
 	})
 	p.HandleFunc("GET /api/logs/stream", require(d.Logs != nil, "logs", s.handleLogsStream))
+	capPprofSeconds := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if secStr := r.URL.Query().Get("seconds"); secStr != "" {
+				if sec, err := strconv.Atoi(secStr); err != nil || sec < 1 || sec > 60 {
+					http.Error(w, "pprof seconds must be between 1 and 60", http.StatusBadRequest)
+					return
+				}
+			}
+			next(w, r)
+		}
+	}
 	p.HandleFunc("GET /debug/pprof/", pprof.Index)
 	p.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
-	p.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+	p.HandleFunc("GET /debug/pprof/profile", capPprofSeconds(pprof.Profile))
 	p.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
-	p.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
-	mux.Handle("/", s.auth(p))
+	p.HandleFunc("POST /debug/pprof/symbol", pprof.Symbol)
+	p.HandleFunc("GET /debug/pprof/trace", capPprofSeconds(pprof.Trace))
+
+	csrf := http.NewCrossOriginProtection()
+	bodyLimit := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost || r.Method == http.MethodPut {
+				r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	mux.Handle("/", s.auth(csrf.Handler(bodyLimit(p))))
 	return mux
 }
 
-func (s *Server) tokenMatch(cand string) bool {
-	return s.deps.Token != "" && cand != "" && subtle.ConstantTimeCompare([]byte(cand), []byte(s.deps.Token)) == 1
+func (s *Server) currentToken() string {
+	if s.deps.Config != nil {
+		if cfg := s.deps.Config.Get(); cfg != nil && strings.TrimSpace(cfg.Console.Token) != "" {
+			return cfg.Console.Token
+		}
+	}
+	return s.deps.Token
 }
+
+func (s *Server) tokenMatch(cand string) bool {
+	tok := s.currentToken()
+	return tok != "" && cand != "" && subtle.ConstantTimeCompare([]byte(cand), []byte(tok)) == 1
+}
+
+func isTrustedProxyPeer(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil {
+		return false
+	}
+	u := addr.Unmap()
+	return u.IsLoopback() || u.IsPrivate() || u.IsLinkLocalUnicast()
+}
+
 func (s *Server) proxyAuthOK(r *http.Request) bool {
 	authHdr, roleHdr, roleVal := s.deps.TrustAuthHeader, s.deps.TrustRoleHeader, s.deps.TrustRoleValue
 	if s.deps.Config != nil {
@@ -455,12 +509,17 @@ func (s *Server) proxyAuthOK(r *http.Request) bool {
 		}
 	}
 	authHdr = strings.TrimSpace(authHdr)
-	if authHdr == "" || strings.TrimSpace(r.Header.Get(authHdr)) == "" {
+	if authHdr == "" || !isTrustedProxyPeer(r.RemoteAddr) {
+		return false
+	}
+	userVals := r.Header.Values(authHdr)
+	if len(userVals) != 1 || strings.TrimSpace(userVals[0]) == "" {
 		return false
 	}
 	if roleHdr = strings.TrimSpace(roleHdr); roleHdr != "" {
 		want := strings.TrimSpace(roleVal)
-		if want == "" || !strings.EqualFold(strings.TrimSpace(r.Header.Get(roleHdr)), want) {
+		roleVals := r.Header.Values(roleHdr)
+		if want == "" || len(roleVals) != 1 || !strings.EqualFold(strings.TrimSpace(roleVals[0]), want) {
 			return false
 		}
 	}
@@ -610,8 +669,17 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 		ch := model.ChannelID(selected)
 		data["Notes"], _ = s.deps.Store.ListNotes(ctx, ch, false)
 		data["Episodes"], _ = s.deps.Store.ListEpisodesMeta(ctx, ch, 30)
-		data["Profiles"], _ = s.deps.Store.ListProfiles(ctx, ch, 50)
-		data["MemberNames"], _ = s.deps.Store.GetMemberNames(ctx, ch)
+		profiles, _ := s.deps.Store.ListProfiles(ctx, ch, 50)
+		data["Profiles"] = profiles
+		ids := make([]string, 0, len(profiles))
+		for _, p := range profiles {
+			ids = append(ids, p.MemberID)
+		}
+		if len(ids) > 0 {
+			data["MemberNames"], _ = s.deps.Store.GetMemberNamesByIDs(ctx, ch, ids)
+		} else {
+			data["MemberNames"] = map[string]string{}
+		}
 		data["Lore"], _ = s.deps.Store.ListLore(ctx, ch, 50)
 	}
 	s.render(w, "memory", data)
@@ -654,19 +722,32 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	ch, unsub := s.deps.Logs.Subscribe()
+	if ch == nil {
+		http.Error(w, "too many active log stream subscribers", http.StatusServiceUnavailable)
+		return
+	}
+	defer unsub()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	ch, unsub := s.deps.Logs.Subscribe()
-	defer unsub()
+	heartbeat := time.NewTicker(25 * time.Second)
+	defer heartbeat.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-s.shutdownCh:
 			return
+		case <-heartbeat.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
 		case line := <-ch:
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", line)
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", line); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}

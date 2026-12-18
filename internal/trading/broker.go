@@ -12,6 +12,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/market"
 	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/store"
 )
 
 // MarketProvider abstracts internal/market.Client so broker/decision logic can be fully unit-tested offline.
@@ -248,11 +249,11 @@ func FormatQty(qty float64, mkt string) string {
 }
 
 type tradeExecResult struct {
-	Order        *model.TradingOrder
-	Position     *model.TradingPosition // nil if closed
-	ClosedPitch  *model.TradingPitch
-	Significant  bool
-	SummaryLine  string
+	Order       *model.TradingOrder
+	Position    *model.TradingPosition // nil if closed
+	ClosedPitch *model.TradingPitch
+	Significant bool
+	SummaryLine string
 }
 
 type buyRequest struct {
@@ -269,17 +270,19 @@ type buyRequest struct {
 	Invalidation    string
 	TriggerSource   string
 	PitchID         int64
+	SupersedeOrder  *model.TradingOrder
 }
 
 type sellRequest struct {
-	Symbol        string
-	Snapshot      *market.Snapshot
-	FXToCNY       float64
-	SellRatio     float64 // 0..1 (1.0 = full close of sellable qty)
-	OrderType     string  // "market" | "limit"
-	LimitPrice    float64
-	TriggerSource string
-	Reason        string
+	Symbol         string
+	Snapshot       *market.Snapshot
+	FXToCNY        float64
+	SellRatio      float64 // 0..1 (1.0 = full close of sellable qty)
+	OrderType      string  // "market" | "limit"
+	LimitPrice     float64
+	TriggerSource  string
+	Reason         string
+	SupersedeOrder *model.TradingOrder
 }
 
 // unlockSettledPositions releases T+1 locked shares once the market enters a new local trading day.
@@ -374,13 +377,14 @@ func (s *Service) executeBuyLocked(ctx context.Context, acct *model.TradingAccou
 		fee = calcFeeTokens(notional, rule.buyFeeBps, rule.minFeeCNY, tpCNY)
 	}
 
-	acct.CashTokens -= notional + fee
-	acct.TotalFees += fee
-
 	existing, err := s.store.GetTradingPosition(ctx, sym)
 	if err != nil {
 		return nil, err
 	}
+	nextAcct := *acct
+	nextAcct.CashTokens -= notional + fee
+	nextAcct.TotalFees += fee
+
 	dayKey := market.TradingDayKey(mkt, now)
 	var pos *model.TradingPosition
 	if existing != nil && existing.Qty > 0 {
@@ -408,7 +412,13 @@ func (s *Service) executeBuyLocked(ctx context.Context, acct *model.TradingAccou
 		pos.LastFXToCNY = fx
 		pos.LastChangePct = req.Snapshot.ChangePct
 		pos.HighWaterPrice = max(pos.HighWaterPrice, req.Snapshot.Price)
-		pos.StopLossPrice = max(pos.StopLossPrice, pos.AvgCostLocal*(1-slPct))
+		// Recalculate stop-loss safely when averaging down so StopLossPrice never stays above current price.
+		newSL := pos.AvgCostLocal * (1 - slPct)
+		if pos.StopLossPrice <= 0 || pos.StopLossPrice >= req.Snapshot.Price {
+			pos.StopLossPrice = min(newSL, req.Snapshot.Price*(1-slPct*0.5))
+		} else {
+			pos.StopLossPrice = max(pos.StopLossPrice, newSL)
+		}
 		pos.TakeProfitPrice = cmp.Or(pos.AvgCostLocal*(1+tpPct), pos.TakeProfitPrice)
 		if req.Thesis != "" {
 			pos.Thesis = req.Thesis
@@ -439,9 +449,6 @@ func (s *Service) executeBuyLocked(ctx context.Context, acct *model.TradingAccou
 			OpenedAt: now, UpdatedAt: now,
 		}
 	}
-	if err := s.store.UpsertTradingPosition(ctx, pos); err != nil {
-		return nil, err
-	}
 	ord := &model.TradingOrder{
 		Symbol: sym, Name: pos.Name, Market: mkt, Currency: cur,
 		Side: "buy", OrderType: "market", Qty: qty, FillPrice: fillPrice, FXToCNY: fx,
@@ -451,15 +458,23 @@ func (s *Service) executeBuyLocked(ctx context.Context, acct *model.TradingAccou
 		Thesis: req.Thesis, Invalidation: req.Invalidation, Reason: req.Thesis,
 		PitchID: req.PitchID, CreatedAt: now, FilledAt: now,
 	}
-	if err := s.store.AddTradingOrder(ctx, ord); err != nil {
-		return nil, err
-	}
+	var pitchStatus string
 	if req.PitchID > 0 {
-		_ = s.store.UpdateTradingPitchStatus(ctx, req.PitchID, "adopted", req.Thesis, now)
+		pitchStatus = "adopted"
 	}
-	if err := s.store.SaveTradingAccount(ctx, acct); err != nil {
+	if err := s.store.CommitTradingFill(ctx, store.TradingFillCommit{
+		Account:          &nextAcct,
+		UpsertPosition:   pos,
+		Order:            ord,
+		SupersedePending: req.SupersedeOrder,
+		PitchID:          req.PitchID,
+		PitchStatus:      pitchStatus,
+		PitchNote:        req.Thesis,
+		Now:              now,
+	}); err != nil {
 		return nil, err
 	}
+	*acct = nextAcct
 	return &tradeExecResult{
 		Order:       ord,
 		Position:    pos,
@@ -519,7 +534,7 @@ func (s *Service) executeSellLocked(ctx context.Context, acct *model.TradingAcco
 			Symbol: pos.Symbol, Name: pos.Name, Market: mkt, Currency: cur,
 			Side: "sell", OrderType: "limit", Qty: qty, LimitPrice: req.LimitPrice, FXToCNY: fx,
 			NotionalTokens: qty * req.LimitPrice * fx * tpCNY,
-			Status: "pending", TriggerSource: cmp.Or(req.TriggerSource, "llm"),
+			Status:         "pending", TriggerSource: cmp.Or(req.TriggerSource, "llm"),
 			Reason: req.Reason, PitchID: pos.PitchID, ExpiresAt: now.Add(72 * time.Hour), CreatedAt: now,
 		}
 		if err := s.store.AddTradingOrder(ctx, ord); err != nil {
@@ -546,37 +561,41 @@ func (s *Service) executeSellLocked(ctx context.Context, acct *model.TradingAcco
 		realizedPct = realizedPnL / costTok * 100.0
 	}
 
-	acct.CashTokens += max(0, notional-fee)
-	acct.RealizedPnL += realizedPnL
-	acct.TotalFees += fee
+	nextAcct := *acct
+	nextAcct.CashTokens += max(0, notional-fee)
+	nextAcct.RealizedPnL += realizedPnL
+	nextAcct.TotalFees += fee
 	if realizedPnL >= 0 {
-		acct.WinTrades++
-		if acct.WinStreak >= 0 {
-			acct.WinStreak++
+		nextAcct.WinTrades++
+		if nextAcct.WinStreak >= 0 {
+			nextAcct.WinStreak++
 		} else {
-			acct.WinStreak = 1
+			nextAcct.WinStreak = 1
 		}
 	} else {
-		acct.LossTrades++
-		if acct.WinStreak <= 0 {
-			acct.WinStreak--
+		nextAcct.LossTrades++
+		if nextAcct.WinStreak <= 0 {
+			nextAcct.WinStreak--
 		} else {
-			acct.WinStreak = -1
+			nextAcct.WinStreak = -1
 		}
 	}
 
 	var closedPitch *model.TradingPitch
+	var deleteSym, pitchStatus, pitchNote string
+	var pitchID int64
+	var upsertPos *model.TradingPosition
 	remaining := pos.Qty - qty
 	if remaining <= 1e-8 || fullClose {
 		if pos.PitchID > 0 {
 			if p, err := s.store.GetTradingPitch(ctx, pos.PitchID); err == nil && p != nil {
 				closedPitch = p
 			}
-			_ = s.store.UpdateTradingPitchStatus(ctx, pos.PitchID, "closed", fmt.Sprintf("平仓盈亏 %+.2f%% (%s)", realizedPct, FormatSignedTokens(realizedPnL)), now)
+			pitchID = pos.PitchID
+			pitchStatus = "closed"
+			pitchNote = fmt.Sprintf("平仓盈亏 %+.2f%% (%s)", realizedPct, FormatSignedTokens(realizedPnL))
 		}
-		if err := s.store.DeleteTradingPosition(ctx, pos.Symbol); err != nil {
-			return nil, err
-		}
+		deleteSym = pos.Symbol
 		pos = nil
 	} else {
 		pos.Qty = remaining
@@ -584,9 +603,7 @@ func (s *Service) executeSellLocked(ctx context.Context, acct *model.TradingAcco
 		pos.LastPrice = req.Snapshot.Price
 		pos.LastFXToCNY = fx
 		pos.LastChangePct = req.Snapshot.ChangePct
-		if err := s.store.UpsertTradingPosition(ctx, pos); err != nil {
-			return nil, err
-		}
+		upsertPos = pos
 	}
 
 	ord := &model.TradingOrder{
@@ -600,12 +617,20 @@ func (s *Service) executeSellLocked(ctx context.Context, acct *model.TradingAcco
 	if closedPitch != nil {
 		ord.PitchID = closedPitch.ID
 	}
-	if err := s.store.AddTradingOrder(ctx, ord); err != nil {
+	if err := s.store.CommitTradingFill(ctx, store.TradingFillCommit{
+		Account:          &nextAcct,
+		UpsertPosition:   upsertPos,
+		DeleteSymbol:     deleteSym,
+		Order:            ord,
+		SupersedePending: req.SupersedeOrder,
+		PitchID:          pitchID,
+		PitchStatus:      pitchStatus,
+		PitchNote:        pitchNote,
+		Now:              now,
+	}); err != nil {
 		return nil, err
 	}
-	if err := s.store.SaveTradingAccount(ctx, acct); err != nil {
-		return nil, err
-	}
+	*acct = nextAcct
 
 	sig := math.Abs(realizedPct) >= 7.0 || math.Abs(realizedPnL) >= acct.InitialTokens*0.02 ||
 		req.TriggerSource == "stop_loss" || req.TriggerSource == "take_profit" || req.TriggerSource == "trailing_stop"

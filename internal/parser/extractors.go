@@ -24,6 +24,7 @@ import (
 	readability "codeberg.org/readeck/go-readability/v2"
 	"github.com/PuerkitoBio/goquery"
 	"github.com/tidwall/gjson"
+	xhtm "golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
 
 	"github.com/iMMIQ/fatfish/internal/netutil"
@@ -200,7 +201,9 @@ func (s *Service) extractArxiv(ctx context.Context, cli *http.Client, targetURL 
 	_, pdfErr := detectPDFToText()
 	if deep && pdfErr == nil {
 		util.RunParallel(
-			func() { body, _, err = fetchOK(ctx, cli, s.endpoint("arxiv")+"/api/query?id_list="+url.QueryEscape(id), 2<<20, nil) },
+			func() {
+				body, _, err = fetchOK(ctx, cli, s.endpoint("arxiv")+"/api/query?id_list="+url.QueryEscape(id), 2<<20, nil)
+			},
 			func() {
 				if pdf, _, perr := fetchOK(ctx, cli, s.endpoint("arxivPDF")+"/pdf/"+id+".pdf", 10<<20, nil); perr == nil && len(pdf) > 0 {
 					if txt, eerr := ExtractPDFPages(ctx, pdf, 1, 4); eerr == nil {
@@ -288,6 +291,7 @@ func ExtractPDFPages(ctx context.Context, pdfBytes []byte, firstPage, lastPage i
 		args = append(args, "-l", strconv.Itoa(lastPage))
 	}
 	cmd := exec.CommandContext(ctx, bin, append(args, tmp.Name(), "-")...)
+	cmd.WaitDelay = 2 * time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", err
@@ -295,13 +299,21 @@ func ExtractPDFPages(ctx context.Context, pdfBytes []byte, firstPage, lastPage i
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("pdftotext start: %w", err)
 	}
-	out, rerr := io.ReadAll(io.LimitReader(stdout, 512<<10))
-	_, _ = io.Copy(io.Discard, stdout)
+	const maxPDFText = 512 << 10
+	out, rerr := io.ReadAll(io.LimitReader(stdout, maxPDFText+1))
+	truncated := len(out) > maxPDFText
+	if truncated {
+		out = out[:maxPDFText]
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
 	wErr := cmd.Wait()
 	if rerr != nil {
 		return "", fmt.Errorf("pdftotext read: %w", rerr)
 	}
-	if wErr != nil && len(out) == 0 {
+	if wErr != nil && !truncated && len(out) == 0 {
 		return "", fmt.Errorf("pdftotext failed: %w", wErr)
 	}
 	return strings.TrimSpace(string(out)), nil
@@ -581,6 +593,9 @@ func (s *Service) extractGenericHTML(ctx context.Context, cli *http.Client, targ
 			}
 		})
 	}
+	// Capture a lightweight plain-text fallback from the already-parsed DOM before ParseAndMutate mutates it
+	// so thin pages never need a second multi-MB HTML parse.
+	fallbackBody := extractPlainBodyText(doc.Nodes[0], 12000)
 	rp := readability.NewParser()
 	rp.MaxElemsToParse = 25000
 	art, rerr := rp.ParseAndMutate(doc.Nodes[0], baseU)
@@ -616,11 +631,8 @@ func (s *Service) extractGenericHTML(ctx context.Context, cli *http.Client, targ
 		author, title = cmp.Or(author, title), h1Text
 	}
 	if utf8.RuneCountInString(mainText) < 40 {
-		if fbDoc, ferr := goquery.NewDocumentFromReader(strings.NewReader(utf8Text)); ferr == nil {
-			fbDoc.Find("script, style, noscript, svg, nav, footer, header, aside, iframe, form").Remove()
-			if bt := collapseSpaces(fbDoc.Find("body").Text()); utf8.RuneCountInString(bt) > utf8.RuneCountInString(mainText) {
-				mainText = bt
-			}
+		if bt := collapseSpaces(fallbackBody); utf8.RuneCountInString(bt) > utf8.RuneCountInString(mainText) {
+			mainText = bt
 		}
 	}
 	mainRunes := utf8.RuneCountInString(mainText)
@@ -694,11 +706,61 @@ func decodeHTMLToUTF8(data []byte, ct string) string {
 		}
 	}
 	if r, err := charset.NewReader(bytes.NewReader(data), ct); err == nil {
-		if b, err := io.ReadAll(r); err == nil {
+		if b, err := io.ReadAll(io.LimitReader(r, 10<<20)); err == nil {
 			return string(b)
 		}
 	}
 	return string(data)
+}
+
+func extractPlainBodyText(root *xhtm.Node, maxBytes int) string {
+	if root == nil {
+		return ""
+	}
+	var body *xhtm.Node
+	var findBody func(*xhtm.Node)
+	findBody = func(n *xhtm.Node) {
+		if body != nil {
+			return
+		}
+		if n.Type == xhtm.ElementNode && strings.EqualFold(n.Data, "body") {
+			body = n
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			findBody(c)
+		}
+	}
+	findBody(root)
+	if body == nil {
+		body = root
+	}
+	var sb strings.Builder
+	var walk func(*xhtm.Node)
+	walk = func(n *xhtm.Node) {
+		if sb.Len() >= maxBytes {
+			return
+		}
+		if n.Type == xhtm.ElementNode {
+			switch strings.ToLower(n.Data) {
+			case "script", "style", "noscript", "svg", "nav", "footer", "header", "aside", "iframe", "form":
+				return
+			}
+		} else if n.Type == xhtm.TextNode {
+			if t := strings.TrimSpace(n.Data); t != "" {
+				if sb.Len() > 0 {
+					sb.WriteByte(' ')
+				}
+				sb.WriteString(t)
+			}
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(body)
+	return sb.String()
 }
 
 func resolveImgURL(base *url.URL, raw string) string {

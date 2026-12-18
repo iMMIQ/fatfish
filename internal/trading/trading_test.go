@@ -532,11 +532,11 @@ func TestQuantClientIntegrationAndPNGs(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/signals":
 			_ = json.NewEncoder(w).Encode(QuantSignalsResp{
-				AsOfDate: "2026-12-17",
+				AsOfDate:    "2026-12-17",
 				RiskOverlay: QuantRiskOverlay{ProjectedVolPct: 14.2, VolScale: 1.0, GrossWeightPct: 68.0},
 				CombinedTargets: map[string]QuantTargetSpec{
-					"usQQQ":      {Weight: 0.22, SLPct: 0.07, Strategies: []string{"dual_momentum", "turtle_atr"}, Market: "us", LastClose: 638.9},
-					"sh511010":   {Weight: 0.20, SLPct: 0.05, Strategies: []string{"all_weather_rp"}, Market: "cn", LastClose: 142.1},
+					"usQQQ":    {Weight: 0.22, SLPct: 0.07, Strategies: []string{"dual_momentum", "turtle_atr"}, Market: "us", LastClose: 638.9},
+					"sh511010": {Weight: 0.20, SLPct: 0.05, Strategies: []string{"all_weather_rp"}, Market: "cn", LastClose: 142.1},
 				},
 			})
 		case "/v1/overview":
@@ -553,8 +553,8 @@ func TestQuantClientIntegrationAndPNGs(t *testing.T) {
 				ID: "dual_momentum", Name: "跨市场双动量", Family: "dual_momentum", Status: "active",
 				Verdict: QuantVerdict{
 					TrainCutoffDate: "2025-12-17", Passed: true, LookaheadOK: true,
-					FullMetrics: QuantMetrics{StartDate: "2022-04-01", EndDate: "2026-12-17", TotalReturnPct: 62.5, CagrPct: 14.5, Sharpe: 1.12, Sortino: 1.45, Calmar: 1.42, MaxDrawdownPct: 10.2, TotalTrades: 48, WinRatePct: 58.3, ProfitFactor: 1.92, BenchReturnPct: 24.0},
-					OOSMetrics:  QuantMetrics{TotalReturnPct: 12.1, CagrPct: 12.1, Sharpe: 0.85, MaxDrawdownPct: 6.4, BenchReturnPct: -5.2},
+					FullMetrics:     QuantMetrics{StartDate: "2022-04-01", EndDate: "2026-12-17", TotalReturnPct: 62.5, CagrPct: 14.5, Sharpe: 1.12, Sortino: 1.45, Calmar: 1.42, MaxDrawdownPct: 10.2, TotalTrades: 48, WinRatePct: 58.3, ProfitFactor: 1.92, BenchReturnPct: 24.0},
+					OOSMetrics:      QuantMetrics{TotalReturnPct: 12.1, CagrPct: 12.1, Sharpe: 0.85, MaxDrawdownPct: 6.4, BenchReturnPct: -5.2},
 					Stress2xMetrics: QuantMetrics{CagrPct: 11.2, Sharpe: 0.94},
 					Curve: []QuantCurvePoint{
 						{Date: "2022-04-01", NavPct: 0, BenchPct: 0},
@@ -602,5 +602,50 @@ func TestQuantClientIntegrationAndPNGs(t *testing.T) {
 		if derr != nil || img.Bounds().Dx() < 800 || img.Bounds().Dy() < 300 {
 			t.Fatalf("invalid %s PNG: bounds=%v err=%v", name, img.Bounds(), derr)
 		}
+	}
+}
+
+func TestCommitTradingFillAtomicRollback(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	now := time.Now()
+	acct := &model.TradingAccount{
+		InitialTokens: 100_000_000, CashTokens: 100_000_000, TokensPerCNY: 100,
+		PeakNavTokens: 100_000_000, LastNavTokens: 100_000_000, StartedAt: now, UpdatedAt: now,
+	}
+	if err := st.SaveTradingAccount(ctx, acct); err != nil {
+		t.Fatalf("SaveTradingAccount: %v", err)
+	}
+	// Cancel context to force transaction rollback and verify no partial state is written.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	nextAcct := *acct
+	nextAcct.CashTokens = 90_000_000
+	err = st.CommitTradingFill(cctx, store.TradingFillCommit{
+		Account: &nextAcct,
+		UpsertPosition: &model.TradingPosition{
+			Symbol: "crypto:BTC", Name: "BTC", Market: "crypto", Currency: "USD",
+			Qty: 1, SellableQty: 1, AvgCostLocal: 100000, AvgFXToCNY: 7.25, AvgCostTokens: 10_000_000,
+			OpenedAt: now, UpdatedAt: now,
+		},
+		Order: &model.TradingOrder{
+			Symbol: "crypto:BTC", Name: "BTC", Market: "crypto", Currency: "USD",
+			Side: "buy", OrderType: "market", Qty: 1, FillPrice: 100000, Status: "filled", CreatedAt: now, FilledAt: now,
+		},
+		Now: now,
+	})
+	if err == nil {
+		t.Fatal("expected CommitTradingFill error on canceled ctx")
+	}
+	afterAcct, _ := st.GetTradingAccount(ctx)
+	if afterAcct.CashTokens != 100_000_000 {
+		t.Fatalf("expected rolled-back cash=100M, got %v", afterAcct.CashTokens)
+	}
+	if pos, _ := st.GetTradingPosition(ctx, "crypto:BTC"); pos != nil {
+		t.Fatalf("expected no leaked position after rollback, got %+v", pos)
 	}
 }

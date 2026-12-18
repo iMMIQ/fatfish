@@ -61,11 +61,11 @@ type stubTransport struct {
 	pokes int
 }
 
-func (s *stubTransport) Start(context.Context, func(*model.Message)) error             { return nil }
-func (s *stubTransport) StopInbound() error                                            { return nil }
-func (s *stubTransport) Stop() error                                                   { return nil }
-func (s *stubTransport) Probe(context.Context) error                                   { return nil }
-func (s *stubTransport) SelfID() string                                                { return "10001" }
+func (s *stubTransport) Start(context.Context, func(*model.Message)) error { return nil }
+func (s *stubTransport) StopInbound() error                                { return nil }
+func (s *stubTransport) Stop() error                                       { return nil }
+func (s *stubTransport) Probe(context.Context) error                       { return nil }
+func (s *stubTransport) SelfID() string                                    { return "10001" }
 func (s *stubTransport) SendText(context.Context, model.ChannelID, string, transport.SendOptions) (string, error) {
 	return "1", nil
 }
@@ -82,7 +82,9 @@ func (s *stubTransport) SendPoke(context.Context, model.ChannelID, string) error
 	s.pokes++
 	return nil
 }
-func (s *stubTransport) SendReaction(context.Context, model.ChannelID, string, string) error { return nil }
+func (s *stubTransport) SendReaction(context.Context, model.ChannelID, string, string) error {
+	return nil
+}
 func (s *stubTransport) FetchAudio(context.Context, string, string) ([]byte, string, error) {
 	return nil, "", nil
 }
@@ -92,7 +94,9 @@ func (s *stubTransport) FetchVideo(context.Context, string, string, int64) ([]by
 func (s *stubTransport) GetMessage(context.Context, model.ChannelID, string) (*model.Message, error) {
 	return nil, nil
 }
-func (s *stubTransport) GetForward(context.Context, string, int) ([]model.Part, error) { return nil, nil }
+func (s *stubTransport) GetForward(context.Context, string, int) ([]model.Part, error) {
+	return nil, nil
+}
 
 func TestInteractPokeMaxOncePerTurn(t *testing.T) {
 	st := &stubTransport{}

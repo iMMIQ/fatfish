@@ -35,14 +35,25 @@ console:
 	defer application.Close()
 
 	defs := application.Registry.Definitions()
-	if len(defs) != 16 {
-		t.Fatalf("expected 16 built-in tools, got %d", len(defs))
+	if len(defs) != 15 {
+		t.Fatalf("expected 15 built-in tools, got %d", len(defs))
 	}
 
 	raw := string(application.Registry.FrozenJSON())
-	for _, forbidden := range []string{"$ref", "$defs", "$schema", "$id"} {
+	for _, forbidden := range []string{"$ref", "$defs", "$schema", "$id", `"additionalProperties"`, `"title":`} {
 		if strings.Contains(raw, forbidden) {
 			t.Fatalf("built-in tool schema contains forbidden token %q: %s", forbidden, raw)
+		}
+	}
+	for _, d := range defs {
+		if d.Function.Name == "compute" {
+			s := string(d.Function.Parameters)
+			if !strings.Contains(s, "chart API:") || !strings.Contains(s, "timeline(") {
+				t.Fatalf("compute schema truncated (comma-splitting regression): %s", s)
+			}
+		}
+		if strings.Count(string(d.Function.Parameters), "(") != strings.Count(string(d.Function.Parameters), ")") {
+			t.Fatalf("tool %q schema has unbalanced parentheses (possible jsonschema comma truncation): %s", d.Function.Name, string(d.Function.Parameters))
 		}
 	}
 

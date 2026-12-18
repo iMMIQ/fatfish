@@ -48,15 +48,15 @@ type Case struct {
 
 // CaseResult holds the execution result and diagnostics for one Case.
 type CaseResult struct {
-	Name           string
-	Passed         bool
-	Failures       []string
-	DetectedDomain string
-	ReplyText      string
-	ToolsCalled    []string
-	PromptTokens   int
-	CachedTokens   int
-	LatencyMs      int64
+	Name            string
+	Passed          bool
+	Failures        []string
+	DetectedDomain  string
+	ReplyText       string
+	ToolsCalled     []string
+	PromptTokens    int
+	CachedTokens    int
+	LatencyMs       int64
 	JudgeScore      int
 	JudgeScoreFloat float64
 	JudgeChecks     map[string]float64
@@ -265,7 +265,9 @@ func runLiveCase(ctx context.Context, tc Case, trigKind string, dom room.Advisor
 			fallbackRole = "fast"
 		}
 		score, reason, jerr := judgeReply(ctx, opts.Hub, fallbackRole, tc.Input, res.ReplyText, tc.Rubric)
-		if jerr == nil {
+		if jerr != nil {
+			res.JudgeReason = "judge error: " + jerr.Error()
+		} else {
 			res.JudgeScore, res.JudgeScoreFloat, res.JudgeReason = score, float64(score), reason
 			if score < 3 {
 				res.Passed = false
@@ -318,13 +320,15 @@ func judgeReplyDecision(ctx context.Context, hub *infer.Hub, input, reply, rubri
 }
 
 func judgeReply(ctx context.Context, hub *infer.Hub, role, input, reply, rubric string) (int, string, error) {
+	jCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	type judgeResp struct {
 		Score  int    `json:"score"`
 		Reason string `json:"reason"`
 	}
 	prompt := fmt.Sprintf("User Input: %s\n\nBot Reply: %s\n\nRubric: %s\n\nReturn JSON {\"score\": 1..5, \"reason\": \"short Chinese reason\"}.",
 		util.ClipRunes(input, 400), util.ClipRunes(reply, 1200), rubric)
-	out, err := infer.ChatJSON[judgeResp](ctx, hub, role, infer.ChatRequest{
+	out, err := infer.ChatJSON[judgeResp](jCtx, hub, role, infer.ChatRequest{
 		Messages: []infer.ChatMessage{
 			{Role: "system", Content: "You are a strict QA evaluator for a Chinese group-chat AI assistant. Score 1 (fail) to 5 (excellent) strictly based on the rubric and return JSON only."},
 			{Role: "user", Content: prompt},

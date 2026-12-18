@@ -3,6 +3,7 @@ package trading
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -453,11 +454,19 @@ func (s *Service) RenderTradeReceiptPNG(ctx context.Context, orderID int64) ([]b
 
 // RenderQuantStrategiesPNG renders a dark terminal multi-strategy quant matrix & autonomous agent status card.
 func (s *Service) RenderQuantStrategiesPNG(ctx context.Context) ([]byte, error) {
-	_, _, _, fontPath := s.snapshotMeta()
 	ov, err := s.QuantOverview(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return s.RenderQuantStrategiesFromOverview(ctx, ov)
+}
+
+// RenderQuantStrategiesFromOverview renders the matrix card from an already-fetched QuantOverviewResp.
+func (s *Service) RenderQuantStrategiesFromOverview(ctx context.Context, ov *QuantOverviewResp) ([]byte, error) {
+	if ov == nil {
+		return nil, errors.New("quant overview unavailable")
+	}
+	_, _, _, fontPath := s.snapshotMeta()
 	const W = 960
 	rows := min(len(ov.Strategies), 8)
 	tblH := max(rows, 1)*40 + 44
@@ -544,11 +553,19 @@ func (s *Service) RenderQuantStrategiesPNG(ctx context.Context) ([]byte, error) 
 
 // RenderBacktestTearSheetPNG renders an institutional backtest tear-sheet PNG with shaded blind Lockbox region.
 func (s *Service) RenderBacktestTearSheetPNG(ctx context.Context, slug string) ([]byte, error) {
-	_, _, _, fontPath := s.snapshotMeta()
 	_, info, err := s.QuantBacktestSummary(ctx, slug)
 	if err != nil {
 		return nil, err
 	}
+	return s.RenderBacktestTearSheetFromInfo(ctx, info)
+}
+
+// RenderBacktestTearSheetFromInfo renders the tear-sheet card from an already-fetched QuantStrategyInfo.
+func (s *Service) RenderBacktestTearSheetFromInfo(ctx context.Context, info *QuantStrategyInfo) ([]byte, error) {
+	if info == nil {
+		return nil, errors.New("quant strategy report unavailable")
+	}
+	_, _, _, fontPath := s.snapshotMeta()
 	pts := info.Verdict.Curve
 	if len(pts) < 2 {
 		return s.RenderQuantStrategiesPNG(ctx)

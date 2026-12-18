@@ -276,7 +276,7 @@ func (s *Service) ensureStayProfile(ctx context.Context, st *model.TravelState, 
 		callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
 		if resp, err := s.hub.Chat(callCtx, role, infer.ChatRequest{
-			Messages: []infer.ChatMessage{{Role: "system", Content: stayPlanSystemPrompt}, {Role: "user", Content: ub.String()}},
+			Messages:    []infer.ChatMessage{{Role: "system", Content: stayPlanSystemPrompt}, {Role: "user", Content: ub.String()}},
 			Temperature: &temp, MaxTokens: 512,
 		}); err == nil && resp != nil {
 			if parsed := parseStayJSONLoose(resp.Content); parsed != nil {
@@ -521,7 +521,7 @@ func (s *Service) distillVisitHighlight(ctx context.Context, city model.TravelCi
 	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if resp, err := s.hub.Chat(callCtx, role, infer.ChatRequest{
-		Messages: []infer.ChatMessage{{Role: "system", Content: highlightSystemPrompt}, {Role: "user", Content: ub.String()}},
+		Messages:    []infer.ChatMessage{{Role: "system", Content: highlightSystemPrompt}, {Role: "user", Content: ub.String()}},
 		Temperature: &temp, MaxTokens: 256,
 	}); err == nil && resp != nil {
 		if h := cleanDiaryOutput(resp.Content); h != "" {

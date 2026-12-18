@@ -975,7 +975,7 @@ func TestMemoryP0UncoveredWindowsGapRepairAndOverlapCoverage(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{{
 				"finish_reason": "stop",
-				"message": map[string]any{"content": `{"topic":"讨论测试","summary":"群友连续讨论了架构细节","participants":[{"id":"100001","role_in_topic":"主讲"}],"notable_quotes":["金句示例"]}`},
+				"message":       map[string]any{"content": `{"topic":"讨论测试","summary":"群友连续讨论了架构细节","participants":[{"id":"100001","role_in_topic":"主讲"}],"notable_quotes":["金句示例"]}`},
 			}},
 		})
 	}))
@@ -1065,7 +1065,7 @@ func TestMemoryP0P1PreFilterDigestVecRawContextAndLoreHygiene(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{
 					"finish_reason": "stop",
-					"message": map[string]any{"content": `{"entries":[{"term":"量子拉面","meaning":"群里特指深夜加班吃的宵夜面","source_ids":["L1","L2"]}]}`},
+					"message":       map[string]any{"content": `{"entries":[{"term":"量子拉面","meaning":"群里特指深夜加班吃的宵夜面","source_ids":["L1","L2"]}]}`},
 				}},
 			})
 		}

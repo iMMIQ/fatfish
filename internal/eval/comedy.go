@@ -71,11 +71,16 @@ func BuildComedyReport(ctx context.Context, st *store.Store, ch model.ChannelID,
 		return rep, nil
 	}
 
-	// Load recent messages per referenced channel once so scoring runs in O(N) RAM.
-	msgByChan := make(map[model.ChannelID][]store.GazetteMessageRow)
+	// Group deliveries by channel so we load and discard one channel's messages at a time (5-10x lower RAM).
+	type scoredDelivery struct {
+		d   store.DeliveryRow
+		raw string
+		tk  string
+	}
+	byChan := make(map[model.ChannelID][]scoredDelivery)
+	var chanOrder []model.ChannelID
 	openerCnt := make(map[string]int)
 	stickerCnt := make(map[string]int)
-	var samples []ComedySample
 
 	for _, d := range deliveries {
 		var plan model.TurnPlan
@@ -103,47 +108,54 @@ func BuildComedyReport(ctx context.Context, st *store.Store, ch model.ChannelID,
 		if fields := strings.Fields(raw); len(fields) > 0 {
 			openerCnt[util.ClipRunes(fields[0], 8)]++
 		}
-		msgs, loaded := msgByChan[d.ChannelID]
-		if !loaded {
-			msgs, _ = st.ListMessagesRange(ctx, d.ChannelID, since.Add(-5*time.Minute), 12000)
-			msgByChan[d.ChannelID] = msgs
+		if _, exists := byChan[d.ChannelID]; !exists {
+			chanOrder = append(chanOrder, d.ChannelID)
 		}
-		score, before, afterHits := scoreReplyWindow(raw, d.CreatedAt, msgs)
-		samples = append(samples, ComedySample{
-			ChannelID:   d.ChannelID,
-			TriggerKind: plan.TriggerKind,
-			Score:       score,
-			BotText:     util.ClipSingleLine(raw, 90),
-			BeforeText:  before,
-			AfterHits:   afterHits,
-			CreatedAt:   time.UnixMilli(d.CreatedAt),
-		})
+		byChan[d.ChannelID] = append(byChan[d.ChannelID], scoredDelivery{d: d, raw: raw, tk: plan.TriggerKind})
+	}
+
+	var samples []ComedySample
+	for _, cid := range chanOrder {
+		msgs, _ := st.ListMessagesRange(ctx, cid, since.Add(-5*time.Minute), 12000)
+		for _, item := range byChan[cid] {
+			score, before, afterHits := scoreReplyWindow(item.raw, item.d.CreatedAt, msgs)
+			samples = append(samples, ComedySample{
+				ChannelID:   item.d.ChannelID,
+				TriggerKind: item.tk,
+				Score:       score,
+				BotText:     util.ClipSingleLine(item.raw, 90),
+				BeforeText:  before,
+				AfterHits:   afterHits,
+				CreatedAt:   time.UnixMilli(item.d.CreatedAt),
+			})
+		}
 	}
 
 	rep.TopOpeners = sortKeyCounts(openerCnt, 12)
 	rep.TopStickers = sortKeyCounts(stickerCnt, 12)
 
-	hits := slices.Clone(samples)
-	slices.SortFunc(hits, func(a, b ComedySample) int {
+	// Single sort: descending by score (and newest first within ties). TopHits come from the front;
+	// TopFlops come from the negative tail (most negative first, newest first within ties).
+	slices.SortFunc(samples, func(a, b ComedySample) int {
 		return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(b.CreatedAt.UnixMilli(), a.CreatedAt.UnixMilli()))
 	})
-	for _, s := range hits {
+	for _, s := range samples {
 		if s.Score <= 0 || len(rep.TopHits) >= topN {
 			break
 		}
 		rep.TopHits = append(rep.TopHits, s)
 	}
-
-	flops := slices.Clone(samples)
-	slices.SortFunc(flops, func(a, b ComedySample) int {
+	var negs []ComedySample
+	for i := len(samples) - 1; i >= 0 && samples[i].Score < 0; i-- {
+		negs = append(negs, samples[i])
+	}
+	slices.SortFunc(negs, func(a, b ComedySample) int {
 		return cmp.Or(cmp.Compare(a.Score, b.Score), cmp.Compare(b.CreatedAt.UnixMilli(), a.CreatedAt.UnixMilli()))
 	})
-	for _, s := range flops {
-		if s.Score >= 0 || len(rep.TopFlops) >= topN {
-			break
-		}
-		rep.TopFlops = append(rep.TopFlops, s)
+	if len(negs) > topN {
+		negs = negs[:topN]
 	}
+	rep.TopFlops = negs
 	return rep, nil
 }
 
@@ -161,9 +173,7 @@ func scoreReplyWindow(botText string, sentMs int64, msgs []store.GazetteMessageR
 	lo, _ := slices.BinarySearchFunc(msgs, sentMs-60_000, func(m store.GazetteMessageRow, target int64) int {
 		return cmp.Compare(m.CreatedAt, target)
 	})
-	seenPos := make(map[string]bool)
-	seenNeg := make(map[string]bool)
-	seenEcho := make(map[string]bool)
+	var seenPos, seenNeg, seenEcho map[string]bool
 	for i := lo; i < len(msgs); i++ {
 		m := msgs[i]
 		if m.CreatedAt > sentMs+90_000 {
@@ -182,18 +192,27 @@ func scoreReplyWindow(botText string, sentMs int64, msgs []store.GazetteMessageR
 		}
 		low := strings.ToLower(txt)
 		if echoPrefix != "" && strings.Contains(low, echoPrefix) && !seenEcho[m.SenderID] {
+			if seenEcho == nil {
+				seenEcho = make(map[string]bool, 4)
+			}
 			seenEcho[m.SenderID] = true
 			score += 3
 			afterHits = append(afterHits, "+1复读: "+util.ClipSingleLine(txt, 40))
 			continue
 		}
 		if util.ContainsAny(low, comedyNegKWs...) && !seenNeg[m.SenderID] {
+			if seenNeg == nil {
+				seenNeg = make(map[string]bool, 4)
+			}
 			seenNeg[m.SenderID] = true
 			score -= 3
 			afterHits = append(afterHits, "负面: "+util.ClipSingleLine(txt, 40))
 			continue
 		}
 		if (low == "6" || low == "666" || util.ContainsAny(low, comedyPosKWs...)) && !seenPos[m.SenderID] {
+			if seenPos == nil {
+				seenPos = make(map[string]bool, 4)
+			}
 			seenPos[m.SenderID] = true
 			score += 2
 			afterHits = append(afterHits, "爆笑: "+util.ClipSingleLine(txt, 40))

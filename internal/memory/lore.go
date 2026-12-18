@@ -268,15 +268,14 @@ func (s *Service) ConsolidateChannelLore(ctx context.Context, ch model.ChannelID
 		return rep, nil
 	}
 
-	// Replace the consolidated pool atomically: delete pool IDs and write curated set.
+	// Replace the consolidated pool atomically inside a single SQLite transaction.
 	poolIDs := make([]int64, len(pool))
 	for i, e := range pool {
 		poolIDs[i] = e.ID
 	}
-	if _, err := s.store.DeleteLoreByIDs(ctx, poolIDs); err != nil {
+	if err := s.store.ReplaceLorePoolAtomic(ctx, poolIDs, curated); err != nil {
 		return rep, err
 	}
-	_ = s.store.ReplaceLoreEntriesBatch(ctx, curated)
 	_ = s.store.SetMeta(ctx, metaKey, strconv.FormatInt(nowMs, 10))
 	rep.ConsolidatedTo = len(curated)
 	return rep, nil

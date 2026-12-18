@@ -54,8 +54,12 @@ type (
 		hub       *infer.Hub
 		log       *slog.Logger
 		transport *http.Transport
+		bgCtx     context.Context
+		bgCancel  context.CancelFunc
+		bgWG      sync.WaitGroup
 		mu        sync.Mutex
 		servers   map[string]*mcpServerConn
+		cached    map[string][]CachedMCPTool
 	}
 	rtFunc func(*http.Request) (*http.Response, error)
 )
@@ -91,17 +95,41 @@ func (c *mcpServerConn) release(ms *mcpSession, invalidate bool) {
 	}
 }
 func NewMCPBridge(st *store.Store, logger *slog.Logger) *MCPBridge {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &MCPBridge{
-		store: st, log: cmp.Or(logger, slog.Default()), servers: make(map[string]*mcpServerConn),
+		store: st, log: cmp.Or(logger, slog.Default()),
+		bgCtx: bgCtx, bgCancel: bgCancel,
+		servers: make(map[string]*mcpServerConn), cached: make(map[string][]CachedMCPTool),
 		transport: &http.Transport{ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second},
 	}
 }
 func (b *MCPBridge) SetHub(hub *infer.Hub) { b.mu.Lock(); b.hub = hub; b.mu.Unlock() }
 func (b *MCPBridge) Close() {
+	if b.bgCancel != nil {
+		b.bgCancel()
+	}
+	_ = util.WaitGroupTimeout(&b.bgWG, 2*time.Second)
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	conns := make([]*mcpServerConn, 0, len(b.servers))
 	for _, conn := range b.servers {
-		conn.release(nil, true)
+		conns = append(conns, conn)
+	}
+	b.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, conn := range conns {
+		conn.mu.Lock()
+		ms := conn.session
+		if ms != nil {
+			conn.session, ms.detached = nil, true
+		}
+		conn.mu.Unlock()
+		if ms != nil && ms.sess != nil {
+			wg.Go(func() { _ = ms.sess.Close() })
+		}
+	}
+	_ = util.WaitGroupTimeout(&wg, 2*time.Second)
+	if b.transport != nil {
+		b.transport.CloseIdleConnections()
 	}
 }
 func forEachServer(ctx context.Context, servers []config.MCPServerConfig, fn func(context.Context, int, config.MCPServerConfig)) {
@@ -116,7 +144,8 @@ func forEachServer(ctx context.Context, servers []config.MCPServerConfig, fn fun
 }
 
 // InitAndRegister discovers configured MCP servers in parallel, refreshes `mcp_tool_cache`,
-// or falls back to cached tool declarations on outage so `tools` never flaps.
+// or serves warm cached manifests immediately at boot while refreshing sessions asynchronously
+// so slow remote MCP endpoints never delay startup or flap OpenAI `tools` declarations.
 func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPServerConfig, reg *Registry) {
 	discovered := make([][]CachedMCPTool, len(servers))
 	forEachServer(ctx, servers, func(gctx context.Context, i int, scfg config.MCPServerConfig) {
@@ -130,25 +159,59 @@ func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPSer
 				_ = json.Unmarshal([]byte(raw), &cachedTools)
 			}
 		}
-		discoverTO := mcpTimeout(scfg.TimeoutSec)
-		if len(cachedTools) > 0 && discoverTO > 4*time.Second {
-			// When a cached manifest exists in SQLite, cap boot discovery to 4s so slow MCP servers never delay /healthz.
-			discoverTO = 4 * time.Second
+		if len(cachedTools) > 0 {
+			// Warm SQLite manifest exists: register immediately (<1ms) and refresh/prewarm asynchronously.
+			discovered[i] = cachedTools
+			b.mu.Lock()
+			b.cached[scfg.Name] = slices.Clone(cachedTools)
+			b.mu.Unlock()
+			b.bgWG.Go(func() {
+				rctx, cancel := context.WithTimeout(b.bgCtx, min(mcpTimeout(scfg.TimeoutSec), 12*time.Second))
+				defer cancel()
+				tools, err := b.discoverServer(rctx, conn, min(mcpTimeout(scfg.TimeoutSec), 12*time.Second))
+				if err != nil {
+					if b.bgCtx.Err() == nil {
+						b.log.Warn("mcp background refresh failed, keeping cached manifest", "server", scfg.Name, "err", err)
+					}
+					return
+				}
+				if len(tools) > 0 {
+					b.mu.Lock()
+					b.cached[scfg.Name] = slices.Clone(tools)
+					b.mu.Unlock()
+					if b.store != nil {
+						if raw, merr := json.Marshal(tools); merr == nil {
+							_ = b.store.SaveMCPToolCache(rctx, scfg.Name, string(raw))
+						}
+					}
+				}
+			})
+			return
 		}
+		discoverTO := mcpTimeout(scfg.TimeoutSec)
 		dctx, dcancel := context.WithTimeout(gctx, discoverTO)
 		tools, err := b.discoverServer(dctx, conn, discoverTO)
 		dcancel()
 		if err != nil {
-			b.log.Warn("mcp server unavailable at boot, loading cached manifest", "server", scfg.Name, "err", err)
-			tools = cachedTools
-		} else if len(tools) > 0 && b.store != nil {
-			if raw, merr := json.Marshal(tools); merr == nil {
-				_ = b.store.SaveMCPToolCache(gctx, scfg.Name, string(raw))
+			b.log.Warn("mcp server unavailable at boot and no cached manifest", "server", scfg.Name, "err", err)
+			return
+		}
+		if len(tools) > 0 {
+			b.mu.Lock()
+			b.cached[scfg.Name] = slices.Clone(tools)
+			b.mu.Unlock()
+			if b.store != nil {
+				if raw, merr := json.Marshal(tools); merr == nil {
+					_ = b.store.SaveMCPToolCache(gctx, scfg.Name, string(raw))
+				}
 			}
 		}
 		discovered[i] = tools
 	})
 	for i, scfg := range servers {
+		if scfg.InternalOnly {
+			continue
+		}
 		timeout, maxRunes := mcpTimeout(scfg.TimeoutSec), cmp.Or(max(scfg.MaxOutputRunes, 0), defaultMCPMaxOutputRunes)
 		for _, ct := range discovered[i] {
 			_ = reg.RegisterRaw(Entry{
@@ -161,6 +224,64 @@ func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPSer
 			})
 		}
 	}
+}
+
+// HasWebReader reports whether any configured MCP server (public or internal_only) provides web_reader.
+func (b *MCPBridge) HasWebReader() bool {
+	if b == nil {
+		return false
+	}
+	srv, _ := b.findWebReaderTarget()
+	return srv != ""
+}
+
+func (b *MCPBridge) findWebReaderTarget() (serverName, remoteName string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for name, tools := range b.cached {
+		lowName := strings.ToLower(name)
+		for _, ct := range tools {
+			lowRemote := strings.ToLower(ct.RemoteName)
+			if strings.Contains(lowName, "web_reader") || strings.Contains(lowRemote, "webreader") || strings.Contains(lowRemote, "web_reader") {
+				return name, ct.RemoteName
+			}
+		}
+	}
+	for name := range b.servers {
+		if strings.Contains(strings.ToLower(name), "web_reader") {
+			return name, "webReader"
+		}
+	}
+	return "", ""
+}
+
+// InvokeWebReader calls a configured web_reader MCP server internally as a fallback for ReadSourceTool.
+func (b *MCPBridge) InvokeWebReader(ctx context.Context, rawURL string) (string, error) {
+	if b == nil {
+		return "", fmt.Errorf("mcp bridge unavailable")
+	}
+	serverName, remoteName := b.findWebReaderTarget()
+	if serverName == "" || remoteName == "" {
+		return "", fmt.Errorf("web_reader mcp server not configured")
+	}
+	b.mu.Lock()
+	conn := b.servers[serverName]
+	b.mu.Unlock()
+	if conn == nil {
+		return "", fmt.Errorf("web_reader mcp server unavailable")
+	}
+	argsJSON, _ := json.Marshal(map[string]any{"url": rawURL})
+	timeout := mcpTimeout(conn.cfg.TimeoutSec)
+	maxRunes := cmp.Or(max(conn.cfg.MaxOutputRunes, 0), defaultMCPMaxOutputRunes)
+	res, err := b.invoke(ctx, serverName, remoteName, argsJSON, timeout, maxRunes)
+	if err != nil {
+		return "", err
+	}
+	txt := strings.TrimSpace(res.TextForLLM)
+	if txt == "" || strings.Contains(txt, "temporarily unavailable") {
+		return "", fmt.Errorf("web_reader returned empty/unavailable")
+	}
+	return txt, nil
 }
 
 func (b *MCPBridge) discoverServer(ctx context.Context, conn *mcpServerConn, timeout time.Duration) ([]CachedMCPTool, error) {
@@ -367,7 +488,12 @@ func (b *MCPBridge) connect(ctx context.Context, scfg config.MCPServerConfig) (*
 			return nil, fmt.Errorf("mcp: stdio server %q missing command", scfg.Name)
 		}
 		cmd := exec.Command(scfg.Command, scfg.Args...)
-		cmd.Env = os.Environ()
+		// Pass minimal safe environment variables instead of full os.Environ() to avoid leaking app secrets.
+		for _, k := range []string{"PATH", "HOME", "TMPDIR", "TZ", "LANG", "LC_ALL", "XDG_CACHE_HOME"} {
+			if v, ok := os.LookupEnv(k); ok {
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+		}
 		for k, v := range scfg.Env {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
@@ -378,7 +504,7 @@ func (b *MCPBridge) connect(ctx context.Context, scfg config.MCPServerConfig) (*
 		}
 		base := cmp.Or[http.RoundTripper](b.transport, http.DefaultTransport)
 		httpCli := &http.Client{
-			Timeout: time.Duration(max(scfg.TimeoutSec, 30)) * time.Second,
+			Timeout: mcpTimeout(scfg.TimeoutSec),
 			Transport: rtFunc(func(req *http.Request) (*http.Response, error) {
 				clone := req.Clone(req.Context())
 				for k, v := range scfg.Headers {

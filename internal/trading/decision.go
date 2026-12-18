@@ -219,11 +219,9 @@ func (s *Service) runAutonomousDecisionLocked(ctx context.Context, acct *model.T
 		{Role: "user", Content: brief},
 	}
 
+	// Hub.Chat("primary") already performs transparent failover to primary_fallback on error,
+	// so calling primary once avoids double-hitting primary_fallback and double-tripping breakers.
 	role := cmp.Or(strings.TrimSpace(cfg.DecisionModel), "primary")
-	roles := []string{role}
-	if role == "primary" && s.hub.HasPrimaryFallback() {
-		roles = append(roles, "primary_fallback")
-	}
 
 	var finalContent string
 	var modelUsed string
@@ -238,21 +236,14 @@ func (s *Service) runAutonomousDecisionLocked(ctx context.Context, acct *model.T
 		if round < maxResearchRounds {
 			req.Tools = researchToolDefs
 		}
-		var resp *infer.ChatResponse
-		var callErr error
-		for _, rName := range roles {
-			callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-			resp, callErr = s.hub.Chat(callCtx, rName, req)
-			cancel()
-			if callErr == nil && resp != nil {
-				modelUsed = resp.ModelUsed
-				break
-			}
-			s.log.Warn("trading decision model call failed", "role", rName, "round", round, "err", callErr)
-		}
+		callCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+		resp, callErr := s.hub.Chat(callCtx, role, req)
+		cancel()
 		if callErr != nil || resp == nil {
+			s.log.Warn("trading decision model call failed", "role", role, "round", round, "err", callErr)
 			return res, cmp.Or(callErr, fmt.Errorf("trading: empty decision model response"))
 		}
+		modelUsed = resp.ModelUsed
 		if len(resp.ToolCalls) == 0 || round == maxResearchRounds {
 			finalContent = resp.Content
 			break
@@ -265,13 +256,34 @@ func (s *Service) runAutonomousDecisionLocked(ctx context.Context, acct *model.T
 			ExtraContent:     resp.ExtraContent,
 			ToolCalls:        resp.ToolCalls,
 		})
-		for _, tc := range resp.ToolCalls {
-			toolOut := s.execResearchTool(ctx, tc.Function.Name, tc.Function.Arguments, candSnaps)
+		// Execute read-only research tools concurrently to cut multi-tool round latency.
+		toolOuts := make([]string, len(resp.ToolCalls))
+		var toolWG sync.WaitGroup
+		var candMu sync.Mutex
+		for idx, tc := range resp.ToolCalls {
+			toolWG.Go(func() {
+				candMu.Lock()
+				snapCopy := make(map[string]*market.Snapshot, len(candSnaps))
+				for k, v := range candSnaps {
+					snapCopy[k] = v
+				}
+				candMu.Unlock()
+				out := s.execResearchTool(ctx, tc.Function.Name, tc.Function.Arguments, snapCopy)
+				candMu.Lock()
+				for k, v := range snapCopy {
+					candSnaps[k] = v
+				}
+				candMu.Unlock()
+				toolOuts[idx] = out
+			})
+		}
+		toolWG.Wait()
+		for idx, tc := range resp.ToolCalls {
 			messages = append(messages, infer.ChatMessage{
 				Role:       "tool",
 				ToolCallID: tc.ID,
 				Name:       tc.Function.Name,
-				Content:    toolOut,
+				Content:    toolOuts[idx],
 			})
 		}
 	}
@@ -577,23 +589,32 @@ func (s *Service) assembleDecisionBrief(
 		fxCache  = map[string]float64{"CNY": 1.0}
 	)
 
-	// Fetch isolated quant ensemble signals first/in parallel so its recommended symbols are included in quote radar.
+	// Launch quant ensemble signals concurrently with pulse/news/FX/core candidate fetches.
+	var wg sync.WaitGroup
+	var quantExtra []candMeta
 	if qc := s.quantClient(); qc != nil {
 		preVal := ComputeValuation(acct, positions)
-		qCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		sig, qerr := qc.FetchSignals(qCtx, preVal.NavTokens, preVal.CashPct/100.0, preVal.DrawdownPct/100.0, cfg.QuantTargetVolPct)
-		cancel()
-		if qerr != nil {
-			s.log.Warn("trading quant signals unavailable, falling back to CIO brief", "err", qerr)
-		} else if sig != nil {
-			quantSig = sig
-			for sym := range sig.CombinedTargets {
-				addCand(sym, "量化信号")
+		wg.Go(func() {
+			qCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			defer cancel()
+			sig, qerr := qc.FetchSignals(qCtx, preVal.NavTokens, preVal.CashPct/100.0, preVal.DrawdownPct/100.0, cfg.QuantTargetVolPct)
+			if qerr != nil {
+				s.log.Warn("trading quant signals unavailable, falling back to CIO brief", "err", qerr)
+				return
 			}
-		}
+			if sig != nil {
+				snapsMu.Lock()
+				quantSig = sig
+				for sym := range sig.CombinedTargets {
+					if !seen[sym] {
+						seen[sym] = true
+						quantExtra = append(quantExtra, candMeta{sym: sym, tag: "量化信号"})
+					}
+				}
+				snapsMu.Unlock()
+			}
+		})
 	}
-
-	var wg sync.WaitGroup
 	wg.Go(func() {
 		pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
@@ -613,23 +634,32 @@ func (s *Service) assembleDecisionBrief(
 		fxCache["USD"], fxCache["USDT"], fxCache["HKD"] = usd, usd, hkd
 		snapsMu.Unlock()
 	})
-	// Fetch quotes + 30-day K-lines in bounded parallel for candidates.
+	// Fetch quotes + 30-day K-lines in bounded parallel for initial candidates.
 	sem := make(chan struct{}, 6)
-	for _, cm := range cands {
-		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			if sn, err := s.mkt.FetchOne(qCtx, cm.sym, "day", 30, true); err == nil && sn != nil && sn.Price > 0 {
-				snapsMu.Lock()
-				snaps[cm.sym] = sn
-				snaps[sn.Symbol] = sn
-				snapsMu.Unlock()
-			}
-		})
+	fetchCandList := func(list []candMeta, w *sync.WaitGroup) {
+		for _, cm := range list {
+			w.Go(func() {
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				if sn, err := s.mkt.FetchOne(qCtx, cm.sym, "day", 30, true); err == nil && sn != nil && sn.Price > 0 {
+					snapsMu.Lock()
+					snaps[cm.sym] = sn
+					snaps[sn.Symbol] = sn
+					snapsMu.Unlock()
+				}
+			})
+		}
 	}
+	fetchCandList(cands, &wg)
 	wg.Wait()
+	if len(quantExtra) > 0 {
+		cands = append(cands, quantExtra...)
+		var wg2 sync.WaitGroup
+		fetchCandList(quantExtra, &wg2)
+		wg2.Wait()
+	}
 
 	// Refresh in-memory position quotes for accurate valuation inside the brief.
 	for i := range positions {
@@ -806,9 +836,9 @@ const weeklyReviewSystemPrompt = `你在为一位拥有自主交易权的模拟�
 - diary: 30~70字纯简体中文第一人称口语周总结（真实反思本周赚亏原因，不写研报腔，资金只提 Token 不提元/美元）。
 - lessons: 字符串数组，最多6条（每条12~30字），结合原有教训与本周新经历去重精炼出最实用的交易纪律。`
 
-func (s *Service) runWeeklyReviewLocked(ctx context.Context, acct *model.TradingAccount, cfg config.TradingConfig, weekKey string, now time.Time) {
+func (s *Service) runWeeklyReviewLocked(ctx context.Context, acct *model.TradingAccount, cfg config.TradingConfig, weekKey string, now time.Time) bool {
 	if s.hub == nil {
-		return
+		return false
 	}
 	positions, _ := s.store.ListTradingPositions(ctx)
 	orders, _ := s.store.ListTradingOrders(ctx, "filled", 25)
@@ -850,7 +880,7 @@ func (s *Service) runWeeklyReviewLocked(ctx context.Context, acct *model.Trading
 		Temperature: &temp, MaxTokens: 600,
 	})
 	if err != nil || resp == nil {
-		return
+		return false
 	}
 	var out struct {
 		Diary   string   `json:"diary"`
@@ -870,7 +900,9 @@ func (s *Service) runWeeklyReviewLocked(ctx context.Context, acct *model.Trading
 				CreatedAt: now,
 			})
 		}
+		return true
 	}
+	return false
 }
 
 func parseDecisionPlan(raw string) *decisionPlan {

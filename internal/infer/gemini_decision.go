@@ -293,9 +293,12 @@ func (h *Hub) Decide(ctx context.Context, req DecisionRequest) (*DecisionRespons
 		}
 		resp, callErr := h.decideOnce(ctx, role, req)
 		if callErr == nil {
-			resp.FallbackUsed = role == "decision_fallback"
+			resp.FallbackUsed = triedFirst
 			if triedFirst {
 				h.decisionFBs.Add(1)
+				h.logger().Warn("decision primary failed, served by fallback",
+					"primary_role", roles[0], "fallback_role", role, "fallback_model", resp.ModelUsed,
+					"primary_err", util.ClipRunes(firstErr.Error(), 220), "fallback_latency_ms", resp.LatencyMs)
 			}
 			h.decisionLatMs.Add(resp.LatencyMs)
 			return resp, nil
@@ -430,6 +433,7 @@ func (h *Hub) decideOnce(ctx context.Context, role string, req DecisionRequest) 
 	start := time.Now()
 	resp, err := hc.Do(httpReq)
 	if err != nil {
+		err = redactSecretError(err, ep.APIKey)
 		if cb != nil {
 			if ctx.Err() != nil {
 				cb.AbortProbe()
@@ -448,7 +452,7 @@ func (h *Hub) decideOnce(ctx context.Context, role string, req DecisionRequest) 
 		return nil, fmt.Errorf("infer: %s read: %w", role, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		bodyText := util.ClipRunes(string(raw), 320)
+		bodyText := redactBody(raw, ep.APIKey, 320)
 		apiErr := fmt.Errorf("infer: %s HTTP %d: %s", role, resp.StatusCode, bodyText)
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			low := strings.ToLower(bodyText)

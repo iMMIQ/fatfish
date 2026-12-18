@@ -163,8 +163,12 @@ func (c *ChartRenderer) RenderFlowWithStats(title, subtitle, direction string, n
 	for _, n := range nodes {
 		addNode(n)
 	}
-	cleanEdges := make([]FlowEdge, 0, len(edges))
+	cleanEdges := make([]FlowEdge, 0, min(len(edges), 128))
 	for _, e := range edges {
+		if len(cleanEdges) >= 128 {
+			stats.Truncated = true
+			break
+		}
 		if e.From, e.To = strings.TrimSpace(e.From), strings.TrimSpace(e.To); e.From != "" && e.To != "" && addNode(FlowNode{ID: e.From}) && addNode(FlowNode{ID: e.To}) {
 			e.Style = cmp.Or(e.Style, "solid")
 			cleanEdges = append(cleanEdges, e)

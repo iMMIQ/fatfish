@@ -21,8 +21,10 @@ jobs:
       - name: Install SVG & Graphviz runtime tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends librsvg2-bin graphviz poppler-utils
 
-      - name: Vet & Race Tests
+      - name: Format, Vet & Race Tests
         run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "Unformatted Go files:"; echo "$unformatted"; exit 1; fi
           go vet ./...
           go test -race -count=1 ./...
 
@@ -37,9 +39,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: docker/setup-buildx-action@v3
+
       - name: Build & Smoke-Test Main Image
         run: |
-          docker buildx build --load -t fatfish:ci .
+          docker buildx build --load --cache-from type=gha,scope=main --cache-to type=gha,mode=max,scope=main -t fatfish:ci .
           docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
             --cap-drop=ALL --security-opt=no-new-privileges:true \
             --entrypoint sh fatfish:ci -c '
@@ -56,7 +60,7 @@ jobs:
 
       - name: Build & Smoke-Test Sidecar Image
         run: |
-          docker buildx build --load -t fatfish-sidecar:ci ./sidecar
+          docker buildx build --load --cache-from type=gha,scope=sidecar --cache-to type=gha,mode=max,scope=sidecar -t fatfish-sidecar:ci ./sidecar
           docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
             --cap-drop=ALL --security-opt=no-new-privileges:true \
             --entrypoint sh fatfish-sidecar:ci -c '

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/iMMIQ/fatfish/internal/config"
-	"github.com/iMMIQ/fatfish/internal/util"
 )
 
 type wireChatRequest struct {
@@ -120,7 +119,12 @@ func (h *Hub) doChatStream(
 	}
 	idleBudget := req.IdleTimeout
 	if idleBudget <= 0 {
-		idleBudget = min(timeout, 12*time.Second)
+		eff := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
+		if eff == "medium" || eff == "high" || eff == "xhigh" {
+			idleBudget = min(timeout, 25*time.Second)
+		} else {
+			idleBudget = min(timeout, 12*time.Second)
+		}
 	}
 
 	var (
@@ -166,7 +170,11 @@ func (h *Hub) doChatStream(
 	}
 
 	resp, err := hc.Do(httpReq)
+	// Drop references to the marshaled multimodal request body immediately after headers/error return.
+	payload = nil
+	httpReq = nil
 	if err != nil {
+		err = redactSecretError(err, ep.APIKey)
 		stopWatchdog()
 		if kind := watchdogKind.Load(); kind == 1 {
 			err = fmt.Errorf("ttft timeout after %s: %w", ttftBudget, err)
@@ -192,9 +200,13 @@ func (h *Hub) doChatStream(
 				return out, customErr
 			}
 		}
-		apiErr := fmt.Errorf("infer: %s HTTP %d: %s", label, resp.StatusCode, util.ClipRunes(string(body), 400))
+		apiErr := fmt.Errorf("infer: %s HTTP %d: %s", label, resp.StatusCode, redactBody(body, ep.APIKey, 400))
 		if cb != nil {
-			cb.Record(apiErr)
+			if resp.StatusCode == http.StatusBadRequest {
+				cb.AbortProbe()
+			} else {
+				cb.Record(apiErr)
+			}
 		}
 		return out, apiErr
 	}
@@ -291,8 +303,6 @@ func (h *Hub) doChatStream(
 		if data == "[DONE]" {
 			break
 		}
-		gotFirstData = true
-		resetWatchdog(idleBudget, 2)
 
 		var chunk wireStreamChunk
 		if uerr := json.Unmarshal([]byte(data), &chunk); uerr != nil {
@@ -302,6 +312,9 @@ func (h *Hub) doChatStream(
 			usage = *chunk.Usage
 		}
 		if len(chunk.Choices) == 0 {
+			if gotFirstData {
+				resetWatchdog(idleBudget, 2)
+			}
 			continue
 		}
 		sawChoice = true
@@ -310,6 +323,14 @@ func (h *Hub) doChatStream(
 			finishReason = c0.FinishReason
 		}
 		d := c0.Delta
+		// Only transition from TTFT watchdog to shorter idle watchdog once real output/reasoning/tool tokens begin,
+		// so empty role-only opening SSE frames don't cut short medium/high thinking turns.
+		if d.Content != "" || d.ReasoningContent != "" || len(d.ToolCalls) > 0 || c0.FinishReason != "" {
+			gotFirstData = true
+			resetWatchdog(idleBudget, 2)
+		} else if gotFirstData {
+			resetWatchdog(idleBudget, 2)
+		}
 		if d.ReasoningContent != "" {
 			reasoningBuf.WriteString(d.ReasoningContent)
 		}
