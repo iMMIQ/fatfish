@@ -87,7 +87,7 @@ type (
 		TopP                *float64 `yaml:"top_p,omitempty"`
 		PresencePenalty     *float64 `yaml:"presence_penalty,omitempty"`
 		FrequencyPenalty    *float64 `yaml:"frequency_penalty,omitempty"`
-		ReasoningEffort     string   `yaml:"reasoning_effort,omitempty"` // "none" | "low" | "medium" | "high"
+		ReasoningEffort     string   `yaml:"reasoning_effort,omitempty"` // "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
 		ThinkingType        string   `yaml:"thinking_type,omitempty"`    // "enabled" | "disabled"
 		ExplicitCache       bool     `yaml:"explicit_cache,omitempty"`   // Optional Gemini explicit context caching
 		ExplicitCacheTTLSec int      `yaml:"explicit_cache_ttl_sec,omitempty"`

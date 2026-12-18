@@ -231,7 +231,14 @@ func TestGeminiExplicitCacheBackoffInvalidationAndReset(t *testing.T) {
 
 func TestGeminiNativeGoogleSearchImageAndVideo(t *testing.T) {
 	pngSample := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 1, 2, 3}
+	var gotVideoThinkingLevel string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("key") != "" {
+			t.Errorf("native Gemini request must not leak API key in query string: %s", r.URL.RawQuery)
+		}
+		if r.Header.Get("x-goog-api-key") != "k" {
+			t.Errorf("expected x-goog-api-key header, got %q", r.Header.Get("x-goog-api-key"))
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.Contains(r.URL.Path, "gemini-3.8-flash:generateContent"):
@@ -253,7 +260,14 @@ func TestGeminiNativeGoogleSearchImageAndVideo(t *testing.T) {
 					}},
 				}},
 			})
-		case strings.Contains(r.URL.Path, "gemini-4-hydrogen:generateContent"):
+		case strings.Contains(r.URL.Path, "gemini-helium:generateContent"):
+			var reqBody map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			if gc, ok := reqBody["generationConfig"].(map[string]any); ok {
+				if tc, ok := gc["thinkingConfig"].(map[string]any); ok {
+					gotVideoThinkingLevel, _ = tc["thinkingLevel"].(string)
+				}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"candidates": []map[string]any{{
 					"content": map[string]any{"parts": []map[string]any{{"text": "视频里一只猫跳上了键盘"}}},
@@ -266,7 +280,7 @@ func TestGeminiNativeGoogleSearchImageAndVideo(t *testing.T) {
 	defer srv.Close()
 
 	hub := NewHub(config.ModelsConfig{
-		Primary: config.ModelEndpointConfig{BaseURL: srv.URL + "/v1beta/openai", APIKey: "k", Model: "gemini-4-hydrogen"},
+		Primary: config.ModelEndpointConfig{BaseURL: srv.URL + "/v1beta/openai", APIKey: "k", Model: "gemini-helium"},
 		Image:   config.ModelEndpointConfig{Model: "gemini-3.1-flash-image"},
 	})
 	gs, err := hub.GoogleSearch(context.Background(), "gemini-3.8-flash", "latest go release")
@@ -280,5 +294,8 @@ func TestGeminiNativeGoogleSearchImageAndVideo(t *testing.T) {
 	vidAns, err := hub.InspectVideoNative(context.Background(), []byte("fake-mp4-bytes"), "猫在干嘛")
 	if err != nil || !strings.Contains(vidAns, "键盘") {
 		t.Fatalf("InspectVideoNative failed: ans=%q err=%v", vidAns, err)
+	}
+	if gotVideoThinkingLevel != "LOW" {
+		t.Fatalf("expected InspectVideoNative thinkingLevel=LOW on gemini-helium, got %q", gotVideoThinkingLevel)
 	}
 }

@@ -399,6 +399,65 @@ func TestRunnerAdvisoryOverridesAndMaxToolIterations(t *testing.T) {
 	}
 }
 
+func TestRunnerUpgradesMinimalEffortOnToolSynthesis(t *testing.T) {
+	var efforts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req infer.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		efforts = append(efforts, req.ReasoningEffort)
+		w.Header().Set("Content-Type", "application/json")
+		if len(efforts) == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{
+							{"id": "c1", "type": "function", "function": map[string]any{"name": "read_a", "arguments": `{"x":"1"}`}},
+						},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "done"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	st, _ := store.Open(t.TempDir(), 512, 5)
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: srv.URL + "/v1beta/openai", Model: "gemini-helium", ReasoningEffort: "low", TimeoutSec: 5},
+	})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, TrimHighWater: 0.8, TrimLowWater: 0.5, SegmentIdleMinutes: 30, MaxImagesPerRequest: 6, ImageTokenReserve: 1600})
+	reg := tool.NewRegistry(5 * time.Second)
+	var running, maxConc atomic.Int32
+	_ = tool.Register[stubArgs](reg, &stubReadTool{name: "read_a", running: &running, maxConc: &maxConc})
+	reg.Freeze()
+
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "5")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, frame.ScopeHash("p", reg.Hash(), "gemini-helium"), nil)
+
+	out, err := NewRunner(hub, st, fb, reg, nil).Run(context.Background(), TurnInput{
+		ChannelID:       ch,
+		Epoch:           1,
+		Segment:         seg,
+		PersonaText:     "persona",
+		UserPayload:     frame.StoredFramePayload{Role: "user", Text: "check"},
+		ReasoningEffort: "minimal",
+	})
+	if err != nil || out.Text != "done" {
+		t.Fatalf("unexpected result: out=%+v err=%v", out, err)
+	}
+	if len(efforts) != 2 || efforts[0] != "minimal" || efforts[1] != "low" {
+		t.Fatalf("expected effort escalation [minimal low], got %v", efforts)
+	}
+}
+
 type stubDynamicTool struct {
 	running *atomic.Int32
 	maxConc *atomic.Int32

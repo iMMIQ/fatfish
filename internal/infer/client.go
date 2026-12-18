@@ -638,25 +638,39 @@ func isGeminiOpenAICompat(baseURL, model string) bool {
 		strings.HasPrefix(m, "google/gemini-")
 }
 
+func isGeminiHeliumModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(m, "gemini-helium") || strings.HasPrefix(m, "google/gemini-helium")
+}
+
+func isGemini4Model(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(m, "gemini-4") || strings.HasPrefix(m, "google/gemini-4")
+}
+
 // normalizeChatRequest adapts provider-specific quirks without mutating caller-owned message slices.
 func normalizeChatRequest(ep config.ModelEndpointConfig, req *ChatRequest) {
 	if isGeminiOpenAICompat(ep.BaseURL, req.Model) {
-		// Gemini's OpenAI compatibility endpoint rejects frequency_penalty, vendor-specific thinking blocks,
-		// "minimal" effort on Gemini 3.8+/4 models, and "none"/"minimal" (mapped to MINIMAL) on Gemini 4 models.
+		// Gemini's OpenAI compatibility endpoint rejects frequency_penalty and vendor-specific thinking blocks.
+		// Reasoning effort support differs by generation:
+		// - gemini-helium supports "minimal" (near-off) and rejects "none" -> map "none" to "minimal".
+		// - gemini-4-* (hydrogen/carbon/neon) rejects both "minimal" and "none" -> map to "low".
+		// - earlier Gemini models accept "none" for disabled thinking -> map "minimal" to "none".
 		req.FrequencyPenalty = nil
 		req.Thinking = nil
-		lowModel := strings.ToLower(strings.TrimSpace(req.Model))
-		isGemini4 := strings.HasPrefix(lowModel, "gemini-4") || strings.HasPrefix(lowModel, "google/gemini-4")
 		eff := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
-		if isGemini4 && (eff == "minimal" || eff == "none") {
+		switch {
+		case isGeminiHeliumModel(req.Model) && (eff == "minimal" || eff == "none"):
+			req.ReasoningEffort = "minimal"
+		case isGemini4Model(req.Model) && (eff == "minimal" || eff == "none"):
 			req.ReasoningEffort = "low"
-		} else if eff == "minimal" {
+		case eff == "minimal":
 			req.ReasoningEffort = "none"
 		}
 		// Gemini counts internal thinking tokens against max_tokens; reserve headroom so short utility calls don't truncate empty.
 		if req.MaxTokens > 0 {
 			headroom := geminiThinkingTokenHeadroom
-			if strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "none") {
+			if normEff := strings.ToLower(strings.TrimSpace(req.ReasoningEffort)); normEff == "none" || normEff == "minimal" {
 				headroom = 256
 			}
 			req.MaxTokens += headroom
@@ -696,6 +710,11 @@ func normalizeChatRequest(ep config.ModelEndpointConfig, req *ChatRequest) {
 			req.Messages = cloned
 		}
 		return
+	}
+	// Non-Gemini fallback compatibility: map Gemini-style "minimal" to endpoint default (or "low")
+	// unless the target endpoint itself explicitly configures "minimal".
+	if strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "minimal") && !strings.EqualFold(strings.TrimSpace(ep.ReasoningEffort), "minimal") {
+		req.ReasoningEffort = cmp.Or(strings.TrimSpace(ep.ReasoningEffort), "low")
 	}
 	// Strip Gemini-only extra_body/extra_content when routing historical frames to non-Gemini providers (e.g. fallback).
 	if len(req.ExtraBody) > 0 {

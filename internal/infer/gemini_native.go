@@ -217,18 +217,14 @@ func (h *Hub) doGeminiNativePOST(ctx context.Context, ep config.ModelEndpointCon
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	fullURL := geminiNativeBaseURL(ep.BaseURL) + path
-	if ep.APIKey != "" {
-		sep := "?"
-		if strings.Contains(fullURL, "?") {
-			sep = "&"
-		}
-		fullURL += sep + "key=" + url.QueryEscape(ep.APIKey)
-	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, fullURL, bytes.NewReader(payload))
 	if err != nil {
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if ep.APIKey != "" {
+		req.Header.Set("x-goog-api-key", ep.APIKey)
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return 0, nil, err
@@ -463,6 +459,13 @@ func (h *Hub) InspectVideoNative(ctx context.Context, mp4 []byte, question strin
 	if !ok {
 		return "", errors.New("infer: no Gemini endpoint configured for native video inspection")
 	}
+	genCfg := map[string]any{
+		"temperature":     0.2,
+		"maxOutputTokens": 1536,
+	}
+	if isGeminiHeliumModel(ep.Model) || isGemini4Model(ep.Model) {
+		genCfg["thinkingConfig"] = map[string]any{"thinkingLevel": "LOW"}
+	}
 	body := map[string]any{
 		"systemInstruction": map[string]any{
 			"parts": []map[string]any{{
@@ -481,10 +484,7 @@ func (h *Hub) InspectVideoNative(ctx context.Context, mp4 []byte, question strin
 				{"text": "请分析这段视频并回答：" + strings.TrimSpace(question)},
 			},
 		}},
-		"generationConfig": map[string]any{
-			"temperature":     0.2,
-			"maxOutputTokens": 768,
-		},
+		"generationConfig": genCfg,
 	}
 	status, raw, err := h.doGeminiNativePOST(ctx, ep, "/models/"+url.PathEscape(ep.Model)+":generateContent", body, 45*time.Second, 4<<20)
 	if err != nil {

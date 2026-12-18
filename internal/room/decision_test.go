@@ -183,12 +183,14 @@ func TestResolveTurnRouteHybridBehavior(t *testing.T) {
 		t.Fatalf("expected tech advisory upgrade: dom=%q eff=%q recall=%v", dom, eff, recall)
 	}
 
-	// 3. Casual moderate factual question upgrades effort from none -> low even with moderate 3-way prob >= 0.55.
-	dom, eff, recall = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{
-		ok: true, domain: AdvisoryDomainNone, domainProb: 0.80, tier: "low", tierProb: 0.60, seriousness: 0.95, needRecall: 0.75,
-	}, adv, "none")
-	if dom != AdvisoryDomainNone || eff != "low" || !recall {
-		t.Fatalf("expected casual low effort + recall: dom=%q eff=%q recall=%v", dom, eff, recall)
+	// 3. Casual moderate factual question upgrades effort from none/minimal -> low even with moderate 3-way prob >= 0.55.
+	for _, casual := range []string{"none", "minimal"} {
+		dom, eff, recall = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{
+			ok: true, domain: AdvisoryDomainNone, domainProb: 0.80, tier: "low", tierProb: 0.60, seriousness: 0.95, needRecall: 0.75,
+		}, adv, casual)
+		if dom != AdvisoryDomainNone || eff != "low" || !recall {
+			t.Fatalf("expected casual %q -> low effort + recall: dom=%q eff=%q recall=%v", casual, dom, eff, recall)
+		}
 	}
 
 	// 4. shouldSkipDecisionRouting fast-paths trivial short banter/pokes while keeping questions, images & recall cues routed.

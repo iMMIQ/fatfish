@@ -479,7 +479,7 @@ func resolveTurnRoute(regexDomain AdvisoryDomain, regexRecall bool, route turnDe
 		}
 	} else {
 		reasoningEffort = strings.TrimSpace(casualEffort)
-		if route.ok && strings.EqualFold(reasoningEffort, "none") && route.tier == "low" && route.tierProb >= 0.55 && route.seriousness >= 0.90 {
+		if route.ok && (strings.EqualFold(reasoningEffort, "none") || strings.EqualFold(reasoningEffort, "minimal")) && route.tier == "low" && route.tierProb >= 0.55 && route.seriousness >= 0.90 {
 			reasoningEffort = "low"
 		}
 	}

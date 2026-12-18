@@ -574,6 +574,23 @@ func TestNormalizeGemini4ReasoningEffort(t *testing.T) {
 			t.Fatalf("gemini-4 effort %q should normalize to low, got %q", eff, req.ReasoningEffort)
 		}
 	}
+	epHelium := config.ModelEndpointConfig{BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-helium"}
+	for _, eff := range []string{"none", "minimal", "MINIMAL"} {
+		req := ChatRequest{Model: epHelium.Model, ReasoningEffort: eff, MaxTokens: 100}
+		normalizeChatRequest(epHelium, &req)
+		if req.ReasoningEffort != "minimal" {
+			t.Fatalf("gemini-helium effort %q should normalize to minimal, got %q", eff, req.ReasoningEffort)
+		}
+		if req.MaxTokens != 356 {
+			t.Fatalf("gemini-helium minimal should reserve 256 headroom (got %d)", req.MaxTokens)
+		}
+	}
+	epFallback := config.ModelEndpointConfig{BaseURL: "https://api.example.com/v4", Model: "fallback-chat", ReasoningEffort: "low"}
+	reqFB := ChatRequest{Model: epFallback.Model, ReasoningEffort: "minimal"}
+	normalizeChatRequest(epFallback, &reqFB)
+	if reqFB.ReasoningEffort != "low" {
+		t.Fatalf("non-gemini fallback should downgrade minimal to endpoint default low, got %q", reqFB.ReasoningEffort)
+	}
 	ep3 := config.ModelEndpointConfig{BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-3.8-flash"}
 	req3 := ChatRequest{Model: ep3.Model, ReasoningEffort: "minimal"}
 	normalizeChatRequest(ep3, &req3)

@@ -238,9 +238,9 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			}
 		}
 		req := in.chatReq(msgs, defs, preencodedTools, toolsHash)
-		// If casual turn started with reasoning_effort=none and actually invoked tools,
+		// If casual turn started with reasoning_effort=none/minimal and actually invoked tools,
 		// upgrade tool-synthesis iterations to low for sharper multi-step grounding.
-		if iter > 1 && strings.EqualFold(req.ReasoningEffort, "none") {
+		if iter > 1 && (strings.EqualFold(req.ReasoningEffort, "none") || strings.EqualFold(req.ReasoningEffort, "minimal")) {
 			req.ReasoningEffort = "low"
 		}
 		if iter == 1 && in.OnEarlyBubble != nil && earlyBubbleSent == "" {
