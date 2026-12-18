@@ -333,3 +333,7 @@ console:
   enabled: true
   listen: "127.0.0.1:6185"
   token: "${FATFISH_CONSOLE_TOKEN}"
+  # Optional reverse-proxy SSO auth headers (disabled by default; enable ONLY when port 6185 is exclusively behind a trusted authenticating proxy that strips spoofed client headers):
+  trust_auth_header: "" # e.g. "Remote-User" or "X-Auth-User"
+  trust_role_header: "" # Optional role header that must match trust_role_value
+  trust_role_value: ""  # Expected role value (case-insensitive) when trust_role_header is set

@@ -231,7 +231,11 @@ func New(configPath string, enableTransport bool) (*App, error) {
 
 	if cfg.Console.Enabled {
 		if a.Console, err = console.NewServer(console.Dependencies{
-			Listen: cfg.Console.Listen, Token: tok, Config: a.Config, Store: a.Store,
+			Listen: cfg.Console.Listen, Token: tok,
+			TrustAuthHeader: cfg.Console.TrustAuthHeader,
+			TrustRoleHeader: cfg.Console.TrustRoleHeader,
+			TrustRoleValue:  cfg.Console.TrustRoleValue,
+			Config: a.Config, Store: a.Store,
 			Hub: a.Hub, Rooms: a.Rooms, Memory: a.Memory, Registry: a.Registry, Stickers: a.Stickers,
 			Travel: a.Travel, Trading: a.Trading, Logs: a.Logs,
 		}); err != nil {

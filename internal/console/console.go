@@ -39,8 +39,9 @@ const sessionCookieName = "fatfish_session"
 
 type (
 	Dependencies struct {
-		Listen, Token string
-		Config        *config.Manager
+		Listen, Token                                    string
+		TrustAuthHeader, TrustRoleHeader, TrustRoleValue string
+		Config                                           *config.Manager
 		Store         *store.Store
 		Hub           *infer.Hub
 		Rooms         *room.Manager
@@ -177,7 +178,13 @@ func (s *Server) routes() http.Handler {
 	mux, p := http.NewServeMux(), http.NewServeMux()
 	staticFS, _ := fs.Sub(web.Assets, "static")
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
-	mux.HandleFunc("GET /login", func(w http.ResponseWriter, _ *http.Request) { s.render(w, "login", nil) })
+	mux.HandleFunc("GET /login", func(w http.ResponseWriter, r *http.Request) {
+		if s.proxyAuthOK(r) {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		s.render(w, "login", nil)
+	})
 	mux.HandleFunc("POST /login", s.handleLoginSubmit)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 
@@ -440,8 +447,31 @@ func (s *Server) routes() http.Handler {
 func (s *Server) tokenMatch(cand string) bool {
 	return s.deps.Token != "" && cand != "" && subtle.ConstantTimeCompare([]byte(cand), []byte(s.deps.Token)) == 1
 }
+func (s *Server) proxyAuthOK(r *http.Request) bool {
+	authHdr, roleHdr, roleVal := s.deps.TrustAuthHeader, s.deps.TrustRoleHeader, s.deps.TrustRoleValue
+	if s.deps.Config != nil {
+		if cfg := s.deps.Config.Get(); cfg != nil {
+			authHdr, roleHdr, roleVal = cfg.Console.TrustAuthHeader, cfg.Console.TrustRoleHeader, cfg.Console.TrustRoleValue
+		}
+	}
+	authHdr = strings.TrimSpace(authHdr)
+	if authHdr == "" || strings.TrimSpace(r.Header.Get(authHdr)) == "" {
+		return false
+	}
+	if roleHdr = strings.TrimSpace(roleHdr); roleHdr != "" {
+		want := strings.TrimSpace(roleVal)
+		if want == "" || !strings.EqualFold(strings.TrimSpace(r.Header.Get(roleHdr)), want) {
+			return false
+		}
+	}
+	return true
+}
 func (s *Server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.proxyAuthOK(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		tok, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		ck, ckErr := r.Cookie(sessionCookieName)
 		if !(hasBearer && s.tokenMatch(strings.TrimSpace(tok))) && !(ckErr == nil && s.tokenMatch(ck.Value)) {

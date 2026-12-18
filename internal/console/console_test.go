@@ -96,6 +96,96 @@ policy:
 	}
 }
 
+func TestConsoleTrustedProxyHeaderAuth(t *testing.T) {
+	const testTok = "unit-test-console-tok"
+	srv, err := NewServer(Dependencies{
+		Listen:          "127.0.0.1:0",
+		Token:           testTok,
+		TrustAuthHeader: "X-Auth-User",
+		TrustRoleHeader: "X-Auth-Role",
+		TrustRoleValue:  "ADMIN",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Missing headers -> redirect to /login for HTML, 401 for API.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+		t.Fatalf("expected 303 /login without headers, got %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Non-admin role -> denied even with user header.
+	reqNormal := httptest.NewRequest(http.MethodGet, "/api/stickers/search?q=hi", nil)
+	reqNormal.Header.Set("X-Auth-User", "alice")
+	reqNormal.Header.Set("X-Auth-Role", "NORMAL")
+	recNormal := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNormal, reqNormal)
+	if recNormal.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for non-admin role, got %d", recNormal.Code)
+	}
+
+	// Missing user header -> denied even with admin role.
+	reqNoUser := httptest.NewRequest(http.MethodGet, "/api/stickers/search?q=hi", nil)
+	reqNoUser.Header.Set("X-Auth-Role", "ADMIN")
+	recNoUser := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recNoUser, reqNoUser)
+	if recNoUser.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without user header, got %d", recNoUser.Code)
+	}
+
+	// Valid user + admin role (case-insensitive) -> 200 dashboard without token.
+	reqAdmin := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqAdmin.Header.Set("X-Auth-User", "alice")
+	reqAdmin.Header.Set("X-Auth-Role", "admin")
+	recAdmin := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recAdmin, reqAdmin)
+	if recAdmin.Code != http.StatusOK || !strings.Contains(recAdmin.Body.String(), "fatfish") {
+		t.Fatalf("expected 200 dashboard for trusted admin proxy headers, got %d", recAdmin.Code)
+	}
+
+	// Visiting /login while trusted proxy headers are present redirects straight to /.
+	reqLogin := httptest.NewRequest(http.MethodGet, "/login", nil)
+	reqLogin.Header.Set("X-Auth-User", "alice")
+	reqLogin.Header.Set("X-Auth-Role", "ADMIN")
+	recLogin := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recLogin, reqLogin)
+	if recLogin.Code != http.StatusSeeOther || recLogin.Header().Get("Location") != "/" {
+		t.Fatalf("expected 303 / on /login with trusted headers, got %d loc=%q", recLogin.Code, recLogin.Header().Get("Location"))
+	}
+
+	// Bearer token still works without proxy headers (for scripts/API).
+	reqTok := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqTok.Header.Set("Authorization", "Bearer "+testTok)
+	recTok := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recTok, reqTok)
+	if recTok.Code != http.StatusOK {
+		t.Fatalf("expected 200 with bearer token, got %d", recTok.Code)
+	}
+
+	// Fail-closed when role header is configured with empty role value.
+	srvFailClosed, err := NewServer(Dependencies{
+		Listen:          "127.0.0.1:0",
+		Token:           testTok,
+		TrustAuthHeader: "X-Auth-User",
+		TrustRoleHeader: "X-Auth-Role",
+		TrustRoleValue:  "",
+	})
+	if err != nil {
+		t.Fatalf("NewServer fail-closed: %v", err)
+	}
+	reqFC := httptest.NewRequest(http.MethodGet, "/api/stickers/search?q=hi", nil)
+	reqFC.Header.Set("X-Auth-User", "alice")
+	reqFC.Header.Set("X-Auth-Role", "ADMIN")
+	recFC := httptest.NewRecorder()
+	srvFailClosed.Handler().ServeHTTP(recFC, reqFC)
+	if recFC.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when trust_role_value is empty, got %d", recFC.Code)
+	}
+}
+
 func TestLogBroadcasterWithAttrsConcurrentSafe(t *testing.T) {
 	lb := NewLogBroadcaster(io.Discard, slog.LevelInfo, 50)
 	baseLogger := slog.New(lb)

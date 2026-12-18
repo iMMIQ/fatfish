@@ -362,9 +362,12 @@ type (
 		MaxOutputRunes int               `yaml:"max_output_runes,omitempty"`
 	}
 	ConsoleConfig struct {
-		Enabled bool   `yaml:"enabled" default:"true"`
-		Listen  string `yaml:"listen" default:"127.0.0.1:6185" pos:"1"`
-		Token   string `yaml:"token"`
+		Enabled         bool   `yaml:"enabled" default:"true"`
+		Listen          string `yaml:"listen" default:"127.0.0.1:6185" pos:"1"`
+		Token           string `yaml:"token"`
+		TrustAuthHeader string `yaml:"trust_auth_header"`
+		TrustRoleHeader string `yaml:"trust_role_header"`
+		TrustRoleValue  string `yaml:"trust_role_value"`
 	}
 	Validator func(*Config) error
 	// Manager provides lock-free atomic reads and safe hot-reloading via fsnotify.
