@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -657,4 +658,137 @@ func (s *Service) RenderBacktestTearSheetPNG(ctx context.Context, slug string) (
 	}
 	b.Text(float64(W)/2, float64(H-30), 10, "#64748B", "middle", "", tradingDisclaimer)
 	return b.PNG(ctx, fontPath)
+}
+
+type pitchRankRow struct {
+	pitch      model.TradingPitch
+	curPrice   float64
+	returnPct  float64
+	hasLivePct bool
+}
+
+// RenderPitchLeaderboardPNG renders a strictly channel-scoped "本群野生股神红黑榜" PNG
+// ranking member stock pitches by live % return since pitch time.
+func (s *Service) RenderPitchLeaderboardPNG(ctx context.Context, ch model.ChannelID) ([]byte, string, error) {
+	if s == nil || s.store == nil {
+		return nil, "", fmt.Errorf("trading service unavailable")
+	}
+	_, _, _, fontPath := s.snapshotMeta()
+	pitches, err := s.store.ListChannelTradingPitches(ctx, ch, 25)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(pitches) == 0 {
+		return nil, "本群目前还没有群友荐股记录，平时聊到看好的标的随时可以推给我记账。", nil
+	}
+	syms := make([]string, 0, len(pitches))
+	seen := make(map[string]bool, len(pitches))
+	for _, p := range pitches {
+		if p.Symbol != "" && !seen[p.Symbol] {
+			seen[p.Symbol] = true
+			syms = append(syms, p.Symbol)
+		}
+	}
+	var quotes map[string]*market.Snapshot
+	if s.mkt != nil && len(syms) > 0 {
+		qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		quotes = s.mkt.FetchBatch(qCtx, syms)
+		cancel()
+	}
+	rows := make([]pitchRankRow, 0, len(pitches))
+	for _, p := range pitches {
+		row := pitchRankRow{pitch: p}
+		if q := quotes[p.Symbol]; q != nil && q.Price > 0 && p.PitchPrice > 0 {
+			row.curPrice = q.Price
+			row.returnPct = (q.Price/p.PitchPrice - 1) * 100.0
+			row.hasLivePct = true
+		}
+		rows = append(rows, row)
+	}
+	slices.SortFunc(rows, func(a, b pitchRankRow) int {
+		if a.hasLivePct != b.hasLivePct {
+			if a.hasLivePct {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(b.returnPct, a.returnPct), cmp.Compare(b.pitch.ID, a.pitch.ID))
+	})
+	if len(rows) > 10 {
+		rows = rows[:10]
+	}
+
+	const W = 940
+	rowH := 48.0
+	H := 230 + len(rows)*int(rowH) + 54
+	b := svgrender.New(W, H, "#090F1E")
+	b.Rect(20, 20, float64(W-40), float64(H-40), "#0F172A", "#1E293B", 1.3, 14)
+	b.Raw(fmt.Sprintf(`<path d="M20,34A14,14 0 0 1 34,20H%dA14,14 0 0 1 %d,34V82H20Z" fill="#172038"/>`, W-34, W-20))
+	b.Line(20, 82, float64(W-20), 82, "#F59E0B", 2.0, "")
+	b.Text(44, 56, 20, "#F8FAFC", "", "700", "本群野生股神红黑榜 · PITCH LEADERBOARD")
+	b.Text(float64(W-44), 56, 12, "#FBBF24", "end", "700", fmt.Sprintf("仅本群战绩 | %s", time.Now().In(market.ShanghaiLocation()).Format("01-02 15:04")))
+
+	// Highlight top & bottom badges
+	best := rows[0]
+	worst := rows[len(rows)-1]
+	b.Rect(44, 98, 416, 66, "#1B2338", "#F59E0B", 1.1, 10)
+	b.Text(58, 119, 11, "#FBBF24", "", "700", "红榜榜首 · 本群股神")
+	bestLine := fmt.Sprintf("%s → %s (%+.2f%%)", best.pitch.MemberName, best.pitch.Name, best.returnPct)
+	if !best.hasLivePct {
+		bestLine = fmt.Sprintf("%s → %s (待刷新行情)", best.pitch.MemberName, best.pitch.Name)
+	}
+	b.Text(58, 146, 15, "#F8FAFC", "", "700", svgrender.FirstLine(bestLine, 390, 15))
+
+	b.Rect(480, 98, 416, 66, "#13262A", "#34D399", 1.1, 10)
+	b.Text(494, 119, 11, "#34D399", "", "700", "黑榜焦点 · 荣誉反指")
+	worstLine := "暂无反指选手"
+	if len(rows) >= 2 && worst.hasLivePct {
+		worstLine = fmt.Sprintf("%s → %s (%+.2f%%)", worst.pitch.MemberName, worst.pitch.Name, worst.returnPct)
+	}
+	b.Text(494, 146, 15, "#F8FAFC", "", "700", svgrender.FirstLine(worstLine, 390, 15))
+
+	// Table header
+	y := 196.0
+	b.Rect(44, y-22, float64(W-88), 30, "#16213A", "#243352", 0.9, 6)
+	b.Text(60, y-3, 11, "#94A3B8", "", "700", "#")
+	b.Text(96, y-3, 11, "#94A3B8", "", "700", "荐股群友")
+	b.Text(250, y-3, 11, "#94A3B8", "", "700", "标的")
+	b.Text(460, y-3, 11, "#94A3B8", "", "700", "推荐价 → 现价")
+	b.Text(670, y-3, 11, "#94A3B8", "", "700", "涨跌幅")
+	b.Text(790, y-3, 11, "#94A3B8", "", "700", "状态")
+
+	var sb strings.Builder
+	sb.WriteString("本群野生股神红黑榜：\n")
+	for i, r := range rows {
+		ry := y + 14 + float64(i)*rowH
+		bg := "#111B30"
+		if i%2 == 1 {
+			bg = "#142038"
+		}
+		b.Rect(44, ry, float64(W-88), rowH-6, bg, "#1E2D4A", 0.7, 6)
+		rankCol := "#CBD5E1"
+		if i == 0 {
+			rankCol = "#FBBF24"
+		} else if i == len(rows)-1 && len(rows) >= 2 && r.returnPct < 0 {
+			rankCol = "#34D399"
+		}
+		b.Text(60, ry+26, 13, rankCol, "", "700", fmt.Sprintf("%d", i+1))
+		b.Text(96, ry+26, 13, "#F8FAFC", "", "600", svgrender.FirstLine(r.pitch.MemberName, 140, 13))
+		b.Text(250, ry+26, 13, "#E2E8F0", "", "600", svgrender.FirstLine(r.pitch.Name+" ("+r.pitch.Symbol+")", 198, 13))
+		priceTxt := fmt.Sprintf("%.4g → --", r.pitch.PitchPrice)
+		pctTxt := "--"
+		pctCol := "#94A3B8"
+		if r.hasLivePct {
+			priceTxt = fmt.Sprintf("%.4g → %.4g", r.pitch.PitchPrice, r.curPrice)
+			pctTxt = fmt.Sprintf("%+.2f%%", r.returnPct)
+			pctCol = pnlColor(r.returnPct)
+		}
+		b.Text(460, ry+26, 12, "#CBD5E1", "", "", svgrender.FirstLine(priceTxt, 195, 12))
+		b.Text(670, ry+26, 14, pctCol, "", "700", pctTxt)
+		b.Text(790, ry+26, 11, "#94A3B8", "", "", pitchStatusZH(r.pitch.Status))
+		fmt.Fprintf(&sb, "%d. %s 推 %s(%s): %s [%s]\n", i+1, r.pitch.MemberName, r.pitch.Name, r.pitch.Symbol, pctTxt, pitchStatusZH(r.pitch.Status))
+	}
+	b.Text(float64(W)/2, float64(H-30), 10, "#64748B", "middle", "", tradingDisclaimer)
+	png, err := b.PNG(ctx, fontPath)
+	return png, strings.TrimSpace(sb.String()), err
 }

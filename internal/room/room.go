@@ -51,7 +51,7 @@ type Room struct {
 	outSent []time.Time // rolling 60s outbound timestamps
 
 	lastProactive, lastProactiveReact, lastLinkProactive, lastPlusOne                       time.Time
-	lastPokeReply, lastReversePoke, lastRecallGossip, pokeWindowAt                          time.Time
+	lastPokeReply, lastReversePoke, lastRecallGossip, lastFlagBust, pokeWindowAt            time.Time
 	debounceAt, turnEnqueuedAt, threadLastAt, proactiveBackoffUntil                         time.Time
 	lastBotReplyAt, lastHumanShortAt                                                        time.Time
 	pokeStreak, turnSuperseded, threadTurns                                                 int
@@ -104,6 +104,7 @@ const (
 	plusOneNone plusOneAction = iota
 	plusOneEcho
 	plusOneBreak
+	plusOneTwist
 )
 
 type inflightPerception struct {
@@ -129,9 +130,10 @@ type triggerState struct {
 	msg                                                     model.Message
 	extraTriggers                                           []model.Message
 	kind                                                    string
-	proactive, reactAllowed, soloMonologue                  bool
+	proactive, reactAllowed, soloMonologue, afterPeerBot    bool
 	botSleeping, botInFlight, isLateNight, travelPresenceOK bool
 	recentReactEmojis                                       []string
+	flagBustNote                                            string
 	advisoryDomain                                          AdvisoryDomain
 	enqueuedAt                                              time.Time
 	enqMsgCnt                                               uint64
@@ -567,7 +569,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		pokeBystander = false
 	}
 
-	plusOneBreakTriggered, backoffActive := false, !r.proactiveBackoffUntil.IsZero() && now.Before(r.proactiveBackoffUntil)
+	plusOneBreakTriggered, plusOneTwistTriggered, backoffActive := false, false, !r.proactiveBackoffUntil.IsZero() && now.Before(r.proactiveBackoffUntil)
 	if isGroup && !mentionOnly && !dismissedBot && !memberQuiet && !backoffActive && pol.PlusOne.Enabled && !msg.MentionedBot && !msg.RepliedToBot && !pokedForPolicy {
 		switch r.tryPlusOne(ctx, msg, cfg) {
 		case plusOneEcho:
@@ -575,6 +577,8 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 			return 0, false
 		case plusOneBreak:
 			plusOneBreakTriggered = true
+		case plusOneTwist:
+			plusOneTwistTriggered = true
 		}
 	}
 
@@ -615,9 +619,17 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	}
 
 	var shouldReply, pokeBystanderTriggered bool
+	var bustedFlag *model.MemberFlag
+	if isGroup && !mentionOnly && !dismissedBot && !memberQuiet && !backoffActive && !isPokeOnly && !msg.MentionedBot && !msg.RepliedToBot {
+		if bf, busted := r.tryBustMemberFlag(ctx, msg, cfg, now); busted {
+			bustedFlag = bf
+		} else {
+			r.maybeCaptureMemberFlagAsync(msg, cfg, now)
+		}
+	}
 	switch {
 	case dismissedBot:
-	case !isGroup || plusOneBreakTriggered:
+	case !isGroup || plusOneBreakTriggered || plusOneTwistTriggered || bustedFlag != nil:
 		shouldReply = true
 	case mentionOnly:
 		shouldReply = msg.MentionedBot
@@ -648,19 +660,33 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		return 0, false
 	}
 
-	trigKind, proactive := classifyTrigger(isGroup, msg, plusOneBreakTriggered, pokedForPolicy, pokeBystanderTriggered, inThread, env.HitNickname, bystanderFollowup)
+	trigKind, proactive := classifyTrigger(isGroup, msg, plusOneBreakTriggered, plusOneTwistTriggered, bustedFlag != nil, pokedForPolicy, pokeBystanderTriggered, inThread, env.HitNickname, bystanderFollowup)
 	if (proactive || trigKind == "nickname") && (!cooldownOK || (r.pendingTrigger != nil && !r.pendingTrigger.proactive && r.pendingTrigger.kind != "nickname")) {
 		return 0, false
 	}
 
 	activeAdvDomain, soloMonologue := pick(sameActiveThread, r.threadAdvisoryDomain, AdvisoryDomainNone), false
-	if isGroup && activeAdvDomain == AdvisoryDomainNone && trigKind != "dm" && trigKind != "plus_one_break" &&
+	if isGroup && activeAdvDomain == AdvisoryDomainNone && trigKind != "dm" && trigKind != "plus_one_break" && trigKind != "plus_one_twist" && trigKind != "flag_bust" &&
 		!(pol.Advisory.IsEnabled() && DetectAdvisoryDomainWithPrev(msg.TextOnly(), trigKind, false, AdvisoryDomainNone) != AdvisoryDomainNone) {
 		soloCount := r.countRecentSoloTurns(msg.SenderID, now)
 		if soloCount >= 4 && (trigKind == "thread" || trigKind == "poke" || trigKind == "nickname" || proactive) {
 			return 0, false
 		}
 		soloMonologue = soloCount >= 3
+	}
+
+	afterPeerBot := false
+	if isGroup && !isPokeOnly && activeAdvDomain == AdvisoryDomainNone && len(r.pendingMsgs) >= 2 {
+		prev := r.pendingMsgs[len(r.pendingMsgs)-2]
+		if prev.SenderRole == "ignored_bot" && !prev.CreatedAt.IsZero() && now.Sub(prev.CreatedAt) <= 90*time.Second && len([]rune(strings.TrimSpace(prev.PlainText()))) >= 8 {
+			afterPeerBot = true
+		}
+	}
+
+	var flagBustNote string
+	if bustedFlag != nil {
+		flagBustNote = fmt.Sprintf("[立Flag破功证据: %s %s曾立Flag「%s」]",
+			bustedFlag.CreatedAt.In(cfg.Location()).Format("01-02 15:04"), cmp.Or(bustedFlag.MemberName, msg.SenderName), bustedFlag.Quote)
 	}
 
 	var extraTriggers []model.Message
@@ -670,7 +696,8 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	}
 	r.pendingTrigger = &triggerState{
 		msg: cloneMessage(*msg), extraTriggers: extraTriggers, kind: trigKind, proactive: proactive,
-		soloMonologue: soloMonologue, botSleeping: botSleeping, botInFlight: botInFlight, isLateNight: isLateNight,
+		soloMonologue: soloMonologue, afterPeerBot: afterPeerBot, flagBustNote: flagBustNote,
+		botSleeping: botSleeping, botInFlight: botInFlight, isLateNight: isLateNight,
 		travelPresenceOK: travelPresenceOK, advisoryDomain: activeAdvDomain, enqueuedAt: time.Now(), enqMsgCnt: r.msgCount.Load(),
 	}
 	r.maybeSupersedeInFlightTurn(msg.SenderID, trigKind, now)
@@ -680,7 +707,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		return secDur(pol.MentionWaitSec) + extraWait, true
 	case msg.MentionedBot || msg.RepliedToBot:
 		return secDur(max(pol.ExplicitDebounceSec, 0)) + extraWait, true
-	case plusOneBreakTriggered:
+	case plusOneBreakTriggered || plusOneTwistTriggered:
 		return 0, true
 	case pokedForPolicy:
 		return secDur(posOr(pol.ExplicitDebounceSec, 0.8)) + extraWait, true
@@ -731,16 +758,17 @@ func (r *Room) handleSlashCommand(plain string, msg *model.Message, cfg *config.
 	return false
 }
 
-func classifyTrigger(isGroup bool, msg *model.Message, plusOneBreak, poked, pokeBystander, inThread, hitNickname, bystanderFollowup bool) (string, bool) {
+func classifyTrigger(isGroup bool, msg *model.Message, plusOneBreak, plusOneTwist, flagBust, poked, pokeBystander, inThread, hitNickname, bystanderFollowup bool) (string, bool) {
 	type cond struct {
 		ok   bool
 		kind string
 		pro  bool
 	}
 	for _, c := range [...]cond{
-		{!isGroup, "dm", false}, {plusOneBreak, "plus_one_break", false}, {msg.MentionedBot, "mention", false},
-		{msg.RepliedToBot, "reply", false}, {poked, "poke", false}, {pokeBystander, "poke_bystander", true},
-		{inThread, "thread", false}, {hitNickname, "nickname", false}, {bystanderFollowup, "bystander", true},
+		{!isGroup, "dm", false}, {plusOneBreak, "plus_one_break", false}, {plusOneTwist, "plus_one_twist", false},
+		{flagBust, "flag_bust", false}, {msg.MentionedBot, "mention", false}, {msg.RepliedToBot, "reply", false},
+		{poked, "poke", false}, {pokeBystander, "poke_bystander", true}, {inThread, "thread", false},
+		{hitNickname, "nickname", false}, {bystanderFollowup, "bystander", true},
 	} {
 		if c.ok {
 			return c.kind, c.pro
@@ -755,7 +783,7 @@ func (r *Room) onSystemTrigger(ev model.SystemTriggerEvent) bool {
 		r.mgr.Logger.Info("skipping scheduled trigger while muted", "channel", r.ch, "schedule_id", ev.ScheduleID)
 		return false
 	}
-	if (ev.Kind == "travel" || ev.Kind == "trading") && r.isMentionOnly() {
+	if (ev.Kind == "travel" || ev.Kind == "trading" || ev.Kind == "flag" || ev.Kind == "gazette") && r.isMentionOnly() {
 		r.mgr.Logger.Info("skipping proactive system trigger in mention-only channel", "channel", r.ch, "kind", ev.Kind)
 		return false
 	}
@@ -768,6 +796,10 @@ func (r *Room) onSystemTrigger(ev model.SystemTriggerEvent) bool {
 		prefix, trigKind = "[Travel Event] ", "travel"
 	case "trading":
 		prefix, trigKind = "[Trading Event] ", "trading"
+	case "flag":
+		prefix, trigKind = "[Flag Boomerang Event] ", "flag"
+	case "gazette":
+		prefix, trigKind = "[Weekly Gazette Event] ", "gazette"
 	}
 	trigMsg := model.Message{ChannelID: r.ch, SenderID: "system", SenderName: "System", Parts: []model.Part{{Kind: model.PartText, Text: prefix + ev.Prompt}}, CreatedAt: ev.CreatedAt}
 	r.pushPending(trigMsg)

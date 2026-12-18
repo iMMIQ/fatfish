@@ -24,21 +24,25 @@ type GenerateImageArgs struct {
 // ImageGenTool generates new images or edits existing channel images via Gemini native image models,
 // returning DirectMedia for immediate channel delivery with per-user and per-channel cooldown guards.
 type ImageGenTool struct {
-	hub          *infer.Hub
-	store        *store.Store
-	mu           sync.Mutex
-	userCooldown time.Duration
-	chanCooldown time.Duration
-	lastUser     map[string]time.Time
-	lastChan     map[model.ChannelID]time.Time
+	hub               *infer.Hub
+	store             *store.Store
+	mu                sync.Mutex
+	userCooldown      time.Duration
+	chanCooldown      time.Duration
+	proactiveCooldown time.Duration
+	lastUser          map[string]time.Time
+	lastChan          map[model.ChannelID]time.Time
+	lastProactiveChan map[model.ChannelID]time.Time
 }
 
 func NewImageGenTool(hub *infer.Hub, st *store.Store, userCooldownSec, chanCooldownSec int) *ImageGenTool {
 	t := &ImageGenTool{
-		hub:      hub,
-		store:    st,
-		lastUser: make(map[string]time.Time),
-		lastChan: make(map[model.ChannelID]time.Time),
+		hub:               hub,
+		store:             st,
+		proactiveCooldown: 4 * time.Hour,
+		lastUser:          make(map[string]time.Time),
+		lastChan:          make(map[model.ChannelID]time.Time),
+		lastProactiveChan: make(map[model.ChannelID]time.Time),
 	}
 	t.UpdateCooldowns(userCooldownSec, chanCooldownSec)
 	return t
@@ -55,15 +59,28 @@ func (t *ImageGenTool) Name() string           { return "generate_image" }
 func (t *ImageGenTool) ReadOnly() bool         { return false }
 func (t *ImageGenTool) Timeout() time.Duration { return 60 * time.Second }
 func (t *ImageGenTool) Description() string {
-	return "Generate or edit an AI image (via media_id) and deliver it directly. Use ONLY when explicitly asked to draw/edit images (use compute for charts/tables/diagrams)."
+	return "Generate or edit an AI image (via media_id) and deliver it directly. Primary use: explicit requests to draw/edit images; rare secondary use: high-comedy meme edits/roast counter-attacks on funny group images (guarded by a strict 4h proactive cooldown). Use compute for charts/tables/diagrams."
+}
+
+func isExplicitImageTurn(kind string) bool {
+	return kind == "" || kind == "mention" || kind == "reply" || kind == "dm"
 }
 
 func (t *ImageGenTool) checkAndReserveCooldown(tc ToolContext, now time.Time) error {
-	if tc.IsAdmin {
-		return nil
-	}
+	explicit := isExplicitImageTurn(tc.TriggerKind)
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !explicit && t.proactiveCooldown > 0 {
+		if last, ok := t.lastProactiveChan[tc.ChannelID]; ok {
+			if rem := t.proactiveCooldown - now.Sub(last); rem > 0 {
+				return fmt.Errorf("generate_image: 主动二创梗图冷却中（请直接文字/表情包回复，不必生图）")
+			}
+		}
+		t.lastProactiveChan[tc.ChannelID] = now
+	}
+	if tc.IsAdmin && explicit {
+		return nil
+	}
 	if t.chanCooldown > 0 {
 		if last, ok := t.lastChan[tc.ChannelID]; ok {
 			if rem := t.chanCooldown - now.Sub(last); rem > 0 {
@@ -99,6 +116,9 @@ func (t *ImageGenTool) releaseCooldown(tc ToolContext, stamp time.Time) {
 	t.mu.Lock()
 	if t.lastChan[tc.ChannelID].Equal(stamp) {
 		delete(t.lastChan, tc.ChannelID)
+	}
+	if t.lastProactiveChan[tc.ChannelID].Equal(stamp) {
+		delete(t.lastProactiveChan, tc.ChannelID)
 	}
 	userKey := string(tc.ChannelID) + "|" + tc.SenderID
 	if t.lastUser[userKey].Equal(stamp) {

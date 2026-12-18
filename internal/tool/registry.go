@@ -30,6 +30,7 @@ type (
 		SenderID, SenderName string
 		IsAdmin              bool
 		TriggerMsgID         string
+		TriggerKind          string
 		Epoch, SegmentID     int64
 		PokedThisTurn        *atomic.Bool
 	}

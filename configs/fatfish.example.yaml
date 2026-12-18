@@ -163,6 +163,7 @@ policy:
     min_users: 3
     repeat_prob: 0.32
     break_prob: 0.06
+    twist_prob: 0.06
     cooldown_sec: 180
   poke:
     mode: "bot_only" # bot_only | all | ignore
@@ -288,6 +289,19 @@ trading:
   proactive_quiet_start_hour: 23
   proactive_quiet_end_hour: 9
   proactive_min_gap_hours: 24
+
+flag_catcher:
+  enabled: true
+  bust_cooldown_sec: 300
+  max_per_channel: 30
+
+gazette:
+  enabled: true
+  proactive_enabled: false
+  proactive_channels: []         # explicit whitelist group IDs for weekly Sunday tabloid PNG
+  weekday: 0                     # 0=Sunday .. 6=Saturday
+  hour: 20
+  minute: 30
 
 tools:
   default_timeout_sec: 30

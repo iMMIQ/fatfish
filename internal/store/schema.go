@@ -534,4 +534,21 @@ CREATE TABLE IF NOT EXISTS trading_watchlist (
     added_at   INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS member_flags (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id     TEXT NOT NULL,
+    member_id      TEXT NOT NULL,
+    member_name    TEXT NOT NULL,
+    quote          TEXT NOT NULL,
+    category       TEXT NOT NULL DEFAULT 'general',
+    keyword        TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'active',
+    check_after_at INTEGER NOT NULL DEFAULT 0,
+    expires_at     INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL,
+    triggered_at   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_member_flags_chan_member ON member_flags(channel_id, member_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_member_flags_due ON member_flags(status, check_after_at ASC);
 `

@@ -191,7 +191,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		appendEphemeralHint(&msgs[len(msgs)-1], hint)
 	}
 	newFrames := []frame.StoredFramePayload{userFrame}
-	tc := tool.ToolContext{ChannelID: in.ChannelID, SenderID: in.SenderID, SenderName: in.SenderName, IsAdmin: in.IsAdmin, TriggerMsgID: in.TriggerMsgID, Epoch: in.Epoch, SegmentID: in.Segment.ID, PokedThisTurn: &atomic.Bool{}}
+	tc := tool.ToolContext{ChannelID: in.ChannelID, SenderID: in.SenderID, SenderName: in.SenderName, IsAdmin: in.IsAdmin, TriggerMsgID: in.TriggerMsgID, TriggerKind: in.TriggerKind, Epoch: in.Epoch, SegmentID: in.Segment.ID, PokedThisTurn: &atomic.Bool{}}
 	var (
 		directMedia                                                               []model.DirectMedia
 		finalText, earlyBubbleSent                                                string

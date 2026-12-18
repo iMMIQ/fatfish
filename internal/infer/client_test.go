@@ -564,3 +564,20 @@ func TestGeminiMaxTokensHeadroomAndPrimaryTimeoutFailover(t *testing.T) {
 		t.Fatalf("expected fast failover on PrimaryTimeout, got resp=%+v err=%v", fbResp, err)
 	}
 }
+
+func TestNormalizeGemini4ReasoningEffort(t *testing.T) {
+	ep4 := config.ModelEndpointConfig{BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-4-hydrogen"}
+	for _, eff := range []string{"none", "minimal", "MINIMAL"} {
+		req := ChatRequest{Model: ep4.Model, ReasoningEffort: eff}
+		normalizeChatRequest(ep4, &req)
+		if req.ReasoningEffort != "low" {
+			t.Fatalf("gemini-4 effort %q should normalize to low, got %q", eff, req.ReasoningEffort)
+		}
+	}
+	ep3 := config.ModelEndpointConfig{BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-3.8-flash"}
+	req3 := ChatRequest{Model: ep3.Model, ReasoningEffort: "minimal"}
+	normalizeChatRequest(ep3, &req3)
+	if req3.ReasoningEffort != "none" {
+		t.Fatalf("gemini-3.8 minimal should normalize to none, got %q", req3.ReasoningEffort)
+	}
+}

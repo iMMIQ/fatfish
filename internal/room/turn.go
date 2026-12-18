@@ -37,8 +37,8 @@ func (r *Room) startTurn(trig triggerState) {
 	seenCopy, tailEmojisCopy, lastSegID := maps.Clone(r.seenInSegment), slices.Clone(r.recentTailEmojis), r.lastSegID
 
 	trig.reactAllowed = !(trig.kind == "link" && strings.TrimSpace(cfg.LinkParser.ReactionEmojiID) != "") &&
-		!(cfg.Policy.ProactiveCooldownSec > 0 && sinceRecent(r.lastProactiveReact, now, intSec(max(cfg.Policy.ProactiveCooldownSec*5, 300)))) &&
-		!(trig.msg.SenderID != "" && r.lastReactByUser.has(trig.msg.SenderID, now, 15*time.Minute))
+		!(cfg.Policy.ProactiveCooldownSec > 0 && sinceRecent(r.lastProactiveReact, now, intSec(max(cfg.Policy.ProactiveCooldownSec*2, 120)))) &&
+		!(trig.msg.SenderID != "" && r.lastReactByUser.has(trig.msg.SenderID, now, 6*time.Minute))
 	trig.recentReactEmojis = slices.Clone(r.recentReactEmojis)
 
 	turnCtx, cancel := context.WithCancel(r.mgr.shutdownCtx)
@@ -343,6 +343,13 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			"injected", qr.Text != "")
 	}
 
+	if trig.flagBustNote != "" {
+		if strings.TrimSpace(userPayload.Text) != "" {
+			userPayload.Text += "\n" + trig.flagBustNote
+		} else {
+			userPayload.Text = trig.flagBustNote
+		}
+	}
 	if modeTag := buildTurnModeTag(trig, advisoryDomain); modeTag != "" {
 		if strings.TrimSpace(userPayload.Text) != "" {
 			userPayload.Text += "\n" + modeTag
@@ -473,7 +480,8 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			r.mgr.Logger.Warn("overrode unexpected skip on explicit trigger", "channel", r.ch, "trigger", trig.kind, "seg_id", seg.ID)
 			out.Skipped = false
 			if r.mgr.Stickers != nil && cfg.Sticker.Enabled {
-				out.StickerIntent = "歪头疑惑 探头看你"
+				fallbacks := [...]string{"歪头疑惑 探头看你", "探头暗中观察 好奇", "歪头卖萌 眨眼", "挠头 发呆", "托腮看你 等你说话"}
+				out.StickerIntent = fallbacks[rand.Intn(len(fallbacks))]
 				out.NewFrames = append(out.NewFrames, frame.StoredFramePayload{Role: "assistant", Text: "[[sticker: " + out.StickerIntent + "]]"})
 			} else {
 				out.Text = "？"
@@ -573,8 +581,11 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 
 var directTriggerTags = map[string]string{
 	"plus_one_break": "[触发: 复读打断] 多名群友刷屏复读，用1~15字俏皮话自然打断即可。",
-	"poke_bystander": "[触发: 旁观互戳] 群友互戳非戳你，有梗就吃瓜调侃一句，否则 [[skip]]。",
-	"recall_gossip":  "[触发: 撤回吃瓜] 群友秒撤消息，1~12字顺口调侃(勿复述敏感隐私)，否则 [[skip]]。",
+	"plus_one_twist": "[触发: 复读歪楼] 多名群友刷屏复读同一句话，顺着原句格式魔改歪楼或加半句反转吐槽（1~18字，不要机械原样复读，说完即止）。",
+	"poke":           "[触发: 被戳反击] 群友戳了你，别老套路复读“戳啥/还没睡醒”；可结合当下旅居城市、模拟盘盈亏或刚聊的话题花式短怼一句，或只丢个贴切表情包（1~12字即可）。",
+	"poke_bystander": "[触发: 旁观互戳] 群友互戳非戳你，有梗就吃瓜调侃一句(1~12字)或贴吃瓜表情，否则 [[skip]]。",
+	"recall_gossip":  "[触发: 撤回吃瓜] 群友秒撤消息，绝不复述敏感隐私原文；可含蓄点破2~3个非敏感关键词或装作没看见暗中观察调侃(1~12字)，否则 [[skip]]。",
+	"flag_bust":      "[触发: 立Flag抓现行] 这位群友之前立的Flag刚刚当场破功（见上下文标注），用1~16字精准回旋镖一击封喉调侃，说完即止别说教。",
 	"link":           "[触发: 链接点评] 系统已发链接预览，勿复读标题播放量，只补一句有意思的短评或 [[skip]]。",
 	"bystander":      "[触发: 群友接茬] 你刚发完言对方紧接说话，顺着接茬/调侃就回1~15字，另起话题或跟别人聊直接 [[skip]]。",
 }
@@ -650,6 +661,9 @@ func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
 	case trig.kind == "thread" && !hasPartKind(trig.msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6:
 		tag = "[触发: 续聊短句] 对方回复极短，若已自然收尾可直接 [[skip]] 或单发 [[sticker: 情绪]]。"
 	}
+	if trig.afterPeerBot && !advisoryMode && trig.kind != "cron" && trig.kind != "travel" && trig.kind != "trading" {
+		tag = strings.TrimPrefix(tag+"\n[氛围提示: 上一条刚是群里其他Bot的回复，可顺嘴轻巧调侃一句同行反差，绝不直接@或唤醒对方]", "\n")
+	}
 	if trig.botInFlight && !advisoryMode && trig.kind != "cron" && trig.kind != "travel" && trig.kind != "trading" {
 		tag = strings.TrimPrefix(tag+"\n[瞬时状态: 航班途中信号不太稳，回话简短随口]", "\n")
 	}
@@ -673,6 +687,7 @@ func (r *Room) isStale(trig triggerState, cfg *config.Config) bool {
 
 func buildProactiveGatePrompt(botName, trigKind string, reactAllowed bool, recentReacts []string) string {
 	isLink, isBystander := trigKind == "link", trigKind == "bystander"
+	isRecallGossip, isPokeBystander := trigKind == "recall_gossip", trigKind == "poke_bystander"
 	intro, ignoreRule, replyRule := "正在潜水看群聊，判断对最新消息怎么反应（宁缺毋滥，不要刷屏抢话）：",
 		"普通灌水、常规闲聊、技术排错、行情播报、别人正在明确互聊或没啥好玩点时，保持潜水。",
 		"当有明显的接梗/吐槽/反击点、聊到你熟悉的梗或旅居城市，或大家聊得很热且你顺口接一句 2~10 字短评很自然时选择（不要打断别人明显在 @ 别人的对话）。"
@@ -687,6 +702,16 @@ func buildProactiveGatePrompt(botName, trigKind string, reactAllowed bool, recen
 		ignoreRule = "默认首选！解析文本本身已经够清楚了，没必要额外多嘴，保持潜水。"
 		replyRule = "仅当这个内容真的很有梗/反转/引起你强烈吐槽欲时，按你的性格顺口接一句短评（不要为了回复而回复）。"
 		reactRule = "内容有趣或吃瓜点明显但不必打字时，贴一个贴合语境的 QQ 表情表态（避免机械重复 182）。\n\n若选 \"react\"，emoji_id 必须从以下数字 ID 中选一个：\n76(赞), 66(爱心), 182(笑哭), 179(doge/狗头), 271(吃瓜), 357(裂开，仅明显翻车/惨案时用), 181(戳一戳), 319(比心)"
+	} else if isRecallGossip {
+		intro = "有群友刚刚撤回了一条消息（见记录里撤回内容），判断要不要含蓄吃瓜调侃一句："
+		ignoreRule = "如果撤回内容涉及敏感隐私（密码/手机号/证件/真实纠纷）或群友气氛烦躁，保持潜水。"
+		replyRule = "如果是搞笑口误/立flag/日常吃瓜且无隐私风险，选 reply 用 1~12 字含蓄俏皮调侃一句。"
+		reactRule = "如果想悄悄表示看见了但不打字，选 react 贴 271(吃瓜) 或 179(doge)。\n\n若选 \"react\"，emoji_id 必须从以下数字 ID 中选一个：\n271(吃瓜), 179(doge/狗头), 182(笑哭)"
+	} else if isPokeBystander {
+		intro = "群里有两位群友刚刚互戳玩闹，判断要不要吃瓜反应："
+		ignoreRule = "如果群里正在聊正经事或气氛不合适，保持潜水。"
+		replyRule = "如果气氛很嗨适合顺嘴吃瓜调侃一句 2~10 字，选 reply。"
+		reactRule = "首选轻巧吃瓜！悄悄贴 271(吃瓜) 或 179(doge) 围观。\n\n若选 \"react\"，emoji_id 必须从以下数字 ID 中选一个：\n271(吃瓜), 179(doge/狗头), 182(笑哭)"
 	}
 	base := fmt.Sprintf("你是群友“%s”，%s\n- \"ignore\"：%s\n- \"reply\"：%s\n", botName, intro, ignoreRule, replyRule)
 	if !reactAllowed {

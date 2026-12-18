@@ -35,6 +35,9 @@ type (
 	TradingHooks interface {
 		Tick(ctx context.Context, now time.Time) error
 	}
+	GazetteHooks interface {
+		Tick(ctx context.Context, now time.Time) error
+	}
 	SegmentHooks interface {
 		PrecloseIdleSegments(ctx context.Context, now time.Time) int
 	}
@@ -47,9 +50,10 @@ type (
 		hub                                                                *infer.Hub
 		dispatcher                                                         Dispatcher
 		memHooks                                                           MemoryHooks
-		travelHooks                                                        TravelHooks
-		tradingHooks                                                       TradingHooks
-		segHooks                                                           SegmentHooks
+		travelHooks                                                                               TravelHooks
+		tradingHooks                                                                              TradingHooks
+		gazetteHooks                                                                              GazetteHooks
+		segHooks                                                                                  SegmentHooks
 		chanFilter                                                         ChannelFilter
 		loc                                                                *time.Location
 		maxPerChannel, minIntervalMin, embedDim                            int
@@ -62,7 +66,7 @@ type (
 		nextSchedWake, nextSchedChecked, alertsCheckedAt                   time.Time
 		alertsKnownEmpty                                                   bool
 		bgGPUSem                                                           chan struct{}
-		distillBusy, digestBusy, maintBusy, alertBusy, travelBusy, tradingBusy, segBusy atomic.Bool
+		distillBusy, digestBusy, maintBusy, alertBusy, flagBusy, travelBusy, tradingBusy, gazetteBusy, segBusy atomic.Bool
 	}
 )
 
@@ -79,6 +83,7 @@ func (s *Scheduler) location() *time.Location                      { return cmp.
 func (s *Scheduler) SetMemoryHooks(h MemoryHooks, f ChannelFilter) { s.memHooks, s.chanFilter = h, f }
 func (s *Scheduler) SetTravelHooks(h TravelHooks)                  { s.withLock(func() { s.travelHooks = h }) }
 func (s *Scheduler) SetTradingHooks(h TradingHooks)                { s.withLock(func() { s.tradingHooks = h }) }
+func (s *Scheduler) SetGazetteHooks(h GazetteHooks)                { s.withLock(func() { s.gazetteHooks = h }) }
 func (s *Scheduler) SetSegmentHooks(h SegmentHooks)                { s.withLock(func() { s.segHooks = h }) }
 func (s *Scheduler) RunIncrementalDistill(ctx context.Context)     { _ = s.runIncrementalDistill(ctx) }
 func (s *Scheduler) SetMediaQuotas(roomMiB, totalMiB int) {
@@ -259,6 +264,14 @@ func (s *Scheduler) Start(ctx context.Context) {
 			runTrading(now)
 		case now := <-travelTicker.C:
 			runTravel(now)
+			if gh := rlockGet(&s.mu, &s.gazetteHooks); gh != nil {
+				spawn(&s.gazetteBusy, func() {
+					if err := gh.Tick(ctx, now); err != nil && ctx.Err() == nil {
+						s.log.Warn("gazette tick failed", "err", err)
+					}
+				})
+			}
+			spawn(&s.flagBusy, func() { s.checkDueFlags(ctx, now) })
 			if sh := rlockGet(&s.mu, &s.segHooks); sh != nil {
 				spawn(&s.segBusy, func() {
 					if det, ok := sh.(interface {
@@ -708,4 +721,38 @@ func parseFlexibleTime(s string, loc *time.Location) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("unrecognized time format %q", s)
+}
+
+func (s *Scheduler) checkDueFlags(ctx context.Context, now time.Time) {
+	if s.store == nil || s.dispatcher == nil {
+		return
+	}
+	_, _ = s.store.ExpireStaleFlags(ctx, now)
+	hr := now.In(s.location()).Hour()
+	if hr < 10 || hr >= 22 {
+		return
+	}
+	due, err := s.store.ListDueFlags(ctx, now, 4)
+	if err != nil || len(due) == 0 {
+		return
+	}
+	mo, _ := s.chanFilter.(interface{ IsMentionOnly(model.ChannelID) bool })
+	for _, f := range due {
+		if !f.ChannelID.IsGroup() || !s.channelAllowed(f.ChannelID) || (mo != nil && mo.IsMentionOnly(f.ChannelID)) {
+			_ = s.store.MarkFlagStatus(ctx, f.ID, "expired", now)
+			continue
+		}
+		if chState, cerr := s.store.EnsureChannel(ctx, f.ChannelID); cerr == nil && !chState.MuteUntil.IsZero() && chState.MuteUntil.After(now) {
+			continue
+		}
+		daysAgo := max(int(now.Sub(f.CreatedAt).Hours()/24), 1)
+		prompt := fmt.Sprintf("%d 天前本群的 %s 立了个 Flag：「%s」。现在正好到了验收时间，按活人群友口吻轻松回旋镖问一句进度或调侃一句（1~2条极短口语，绝不说教、绝不泄露别群内容）；觉得此刻不适合打扰就直接输出 [[skip]]。",
+			daysAgo, cmp.Or(f.MemberName, f.MemberID), f.Quote)
+		_ = s.store.MarkFlagStatus(ctx, f.ID, "checked", now)
+		s.dispatcher.DispatchSystem(model.SystemTriggerEvent{
+			ChannelID: f.ChannelID, Kind: "flag", CreatorID: "flag", CreatedAt: now, Prompt: prompt,
+		})
+		s.log.Info("dispatched due flag boomerang", "channel", f.ChannelID, "flag_id", f.ID, "category", f.Category)
+		return // at most one due flag boomerang per tick
+	}
 }

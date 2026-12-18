@@ -17,6 +17,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/console"
 	"github.com/iMMIQ/fatfish/internal/cron"
 	"github.com/iMMIQ/fatfish/internal/frame"
+	"github.com/iMMIQ/fatfish/internal/gazette"
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/kb"
 	"github.com/iMMIQ/fatfish/internal/market"
@@ -46,6 +47,7 @@ type App struct {
 	Stickers *sticker.Engine
 	Travel   *travel.Service
 	Trading  *trading.Service
+	Gazette  *gazette.Service
 	KB       *kb.Service
 	Registry *tool.Registry
 	MCP      *tool.MCPBridge
@@ -133,6 +135,9 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	quoteTool := tool.NewQuoteToolWithClient(marketClient, a.Compute.Renderer())
 	a.Sched.SetPriceFetcher(quoteTool)
 	a.Trading = trading.NewService(a.Store, a.Hub, marketClient, cfg.Trading, cfg.Location(), cfg.PersonaText, cfg.Tools.ChartFontPath, a.Logger)
+	a.Travel.SetBudgetHint(a.Trading)
+	a.Gazette = gazette.NewService(a.Store, a.Hub, cfg.Gazette, cfg.Location(), cfg.Tools.ChartFontPath, cfg.Policy.IgnoredBots, a.Logger)
+	a.Gazette.SetBotBillProviders(a.Travel.GazetteTravelBill, a.Trading.GazetteTradingBill)
 	weatherTool := tool.NewWeatherTool(cfg.Tools.SSRFAllowHosts)
 	httpConfigUpdaters := []interface{ UpdateHTTPConfig([]string, string) }{webSearchTool, readSourceTool, quoteTool, weatherTool, a.Travel}
 	if cfg.Tools.OverseasProxyURL != "" {
@@ -159,6 +164,10 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		tool.Register[tool.SendStickerArgs](a.Registry, tool.NewSendStickerTool(a.Stickers, a.Store)),
 		tool.Register[tool.SendMediaArgs](a.Registry, tool.NewSendMediaTool(a.Store)),
 		tool.Register[tool.InteractArgs](a.Registry, interactTool),
+		tool.Register[tool.FlagArgs](a.Registry, tool.NewFlagTool(a.Store)),
+	}
+	if cfg.Gazette.IsEnabled() {
+		regErrs = append(regErrs, tool.Register[tool.GazetteArgs](a.Registry, tool.NewGazetteTool(a.Gazette)))
 	}
 	var googleSearchTool *tool.GoogleSearchTool
 	if a.Hub.HasGemini() || strings.TrimSpace(cfg.Tools.GoogleSearchModel) != "" {
@@ -216,6 +225,8 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	a.Sched.SetTravelHooks(a.Travel)
 	a.Trading.SetHooks(a.Rooms, a.Policy)
 	a.Sched.SetTradingHooks(a.Trading)
+	a.Gazette.SetHooks(a.Rooms, a.Policy)
+	a.Sched.SetGazetteHooks(a.Gazette)
 	a.Sched.SetSegmentHooks(a.Rooms)
 
 	if cfg.Console.Enabled {
@@ -247,6 +258,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		a.Travel.UpdateConfig(newCfg.Travel, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath, newCfg.Tools.SSRFAllowHosts)
 		a.Travel.SetSearchModel(newCfg.Tools.GoogleSearchModel)
 		a.Trading.UpdateConfig(newCfg.Trading, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath)
+		a.Gazette.UpdateConfig(newCfg.Gazette, newCfg.Location(), newCfg.Tools.ChartFontPath, newCfg.Policy.IgnoredBots)
 		if a.KB != nil {
 			a.KB.UpdatePath(newCfg.KB.Path)
 		}

@@ -161,3 +161,23 @@ func TestMoodClusterAntiRepeatDecay(t *testing.T) {
 		t.Fatalf("expected distinct-mood candidate untouched, got score=%.3f", cands[1].FinalScore)
 	}
 }
+
+func TestComedyVarietyAdjustments(t *testing.T) {
+	eng := NewEngine(nil, nil, config.StickerConfig{}, 4, nil)
+	eng.stickers = map[string]model.Sticker{
+		"recent_roll": {StickerID: "recent_roll", IntentText: "翻白眼 无语 嫌弃"},
+		"cand_roll":   {StickerID: "cand_roll", IntentText: "翻白眼 死鱼眼 嫌弃"},
+		"cand_meme":   {StickerID: "cand_meme", IntentText: "吃瓜 看戏", OCRText: "还有这种好事"},
+	}
+	cands := []SearchHit{
+		{Sticker: eng.stickers["cand_roll"], FinalScore: 1.0, DecayFactor: 1.0},
+		{Sticker: eng.stickers["cand_meme"], FinalScore: 1.0, DecayFactor: 1.0},
+	}
+	eng.applyComedyVarietyAdjustments(cands, []string{"recent_roll"})
+	if cands[0].FinalScore >= 0.9 {
+		t.Fatalf("expected dismissive sticker damped after recent eye-roll, got %.3f", cands[0].FinalScore)
+	}
+	if cands[1].FinalScore <= 1.05 {
+		t.Fatalf("expected concise OCR text meme boosted, got %.3f", cands[1].FinalScore)
+	}
+}

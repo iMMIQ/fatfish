@@ -14,7 +14,7 @@ import (
 // PortfolioArgs defines the flat, $ref-free schema for the bot's autonomous paper-trading portfolio tool.
 // Direct buy/sell execution is intentionally NOT exposed to chat; all trades are decided autonomously by the background engine.
 type PortfolioArgs struct {
-	Action   string `json:"action" jsonschema:"required,enum=status,enum=history,enum=card,enum=curve,enum=receipt,enum=strategies,enum=backtest,enum=pitch,enum=watch,description=status|history|card(holdings PNG)|curve(NAV vs benchmark PNG)|receipt(trade slip PNG)|strategies(quant strategy matrix PNG)|backtest(strategy backtest tear-sheet PNG)|pitch(record member stock pitch)|watch(add to watchlist)"`
+	Action   string `json:"action" jsonschema:"required,enum=status,enum=history,enum=card,enum=curve,enum=receipt,enum=strategies,enum=backtest,enum=leaderboard,enum=pitch,enum=watch,description=status|history|card(holdings PNG)|curve(NAV vs benchmark PNG)|receipt(trade slip PNG)|strategies(quant strategy matrix PNG)|backtest(strategy backtest tear-sheet PNG)|leaderboard(channel member pitch red/black leaderboard PNG)|pitch(record member stock pitch)|watch(add to watchlist)"`
 	Symbol   string `json:"symbol,omitempty" jsonschema:"description=Ticker or stock name for pitch/watch (e.g. usNVDA, sh600519, hk00700, BTC, 黄金)"`
 	Strategy string `json:"strategy,omitempty" jsonschema:"description=Optional strategy slug for action=backtest (e.g. dual_momentum, turtle_atr, all_weather_rp; defaults to top active)"`
 	Note     string `json:"note,omitempty" jsonschema:"description=Short reason/note for pitch or watch"`
@@ -33,7 +33,7 @@ func (t *PortfolioTool) Description() string {
 }
 func (t *PortfolioTool) ReadOnlyArgs(args PortfolioArgs) bool {
 	a := strings.ToLower(strings.TrimSpace(args.Action))
-	return a == "" || a == "status" || a == "history" || a == "card" || a == "curve" || a == "receipt" || a == "strategies" || a == "backtest"
+	return a == "" || a == "status" || a == "history" || a == "card" || a == "curve" || a == "receipt" || a == "strategies" || a == "backtest" || a == "leaderboard"
 }
 
 func (t *PortfolioTool) Execute(ctx context.Context, tc ToolContext, args PortfolioArgs) (ToolResult, error) {
@@ -107,6 +107,18 @@ func (t *PortfolioTool) Execute(ctx context.Context, tc ToolContext, args Portfo
 		return ToolResult{
 			TextForLLM:  "已生成并附带发送量化策略回测战报卡。\n" + txt,
 			DirectMedia: []model.DirectMedia{{Data: png, MimeType: "image/png", Filename: "quant_backtest.png", Caption: "量化策略回测战报"}},
+		}, nil
+	case "leaderboard":
+		png, summary, err := t.svc.RenderPitchLeaderboardPNG(ctx, tc.ChannelID)
+		if err != nil {
+			return ToolResult{TextForLLM: err.Error()}, nil
+		}
+		if len(png) == 0 {
+			return ToolResult{TextForLLM: summary}, nil
+		}
+		return ToolResult{
+			TextForLLM:  "已生成并附带发送本群野生股神红黑榜。\n" + summary,
+			DirectMedia: []model.DirectMedia{{Data: png, MimeType: "image/png", Filename: "pitch_leaderboard.png", Caption: "本群野生股神红黑榜"}},
 		}, nil
 	case "card", "curve", "receipt":
 		var (

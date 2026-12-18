@@ -45,6 +45,8 @@ func main() {
 		err = cmdReindex(args)
 	case "eval":
 		err = cmdEval(args)
+	case "comedy-report":
+		err = cmdComedyReport(args)
 	case "healthcheck":
 		err = cmdHealthcheck(args)
 	case "-h", "--help", "help":
@@ -73,6 +75,7 @@ Usage:
   fatfish profiles    -c fatfish.yaml [--channel <id>] [--audit] [--prune] [--consolidate] [--force] [--dry-run] [--limit 20]
   fatfish reindex     -c fatfish.yaml [--eval queries.yaml] [--enrich] [--tag]
   fatfish eval        -c fatfish.yaml --suite configs/eval.example.yaml [--live] [--judge]
+  fatfish comedy-report -c fatfish.yaml [--days 7] [--channel <id>] [--limit 10]
   fatfish healthcheck [-url http://127.0.0.1:6185/healthz] [-timeout 3s]`)
 }
 
@@ -582,6 +585,23 @@ func cmdEval(args []string) error {
 		if rep.Failed > 0 {
 			return fmt.Errorf("eval: %d/%d case(s) failed", rep.Failed, rep.Total)
 		}
+		return nil
+	})
+}
+
+func cmdComedyReport(args []string) error {
+	var chRaw string
+	var days, limit int
+	return withApp("comedy-report", args, false, func(fs *flag.FlagSet) {
+		fs.StringVar(&chRaw, "channel", "", "optional channel ID filter")
+		fs.IntVar(&days, "days", 7, "lookback days (default 7)")
+		fs.IntVar(&limit, "limit", 10, "max top hits / flops to display")
+	}, func(a *app.App, ctx context.Context) error {
+		rep, err := eval.BuildComedyReport(ctx, a.Store, model.ChannelID(chRaw), days, limit)
+		if err != nil {
+			return err
+		}
+		fmt.Print(rep.Format())
 		return nil
 	})
 }

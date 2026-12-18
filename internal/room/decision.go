@@ -170,6 +170,7 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 	}
 	botName := r.botDisplayName(cfg)
 	isLink, isBystander := trig.kind == "link", trig.kind == "bystander"
+	isRecallGossip, isPokeBystander := trig.kind == "recall_gossip", trig.kind == "poke_bystander"
 
 	var imgBytes []byte
 	var imgMime string
@@ -183,6 +184,10 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 		replyInst = fmt.Sprintf("你是 QQ 群友「%s」。你刚发完言，另一位群友紧接着发了最新消息：对方是否明显在顺着你刚才的话接茬、追问或调侃互动，值得简短自然地接一句？（另起话题或跟别人聊天选否）", botName)
 	case isLink:
 		replyInst = fmt.Sprintf("你是 QQ 群友「%s」。群友刚分享了一条链接（系统已展开预览）：这条内容是否特别有梗、有反转或明显戳中吐槽点，值得你顺口补一句 2~12 字短评？（普通资讯、平淡分享或营销内容选否）", botName)
+	case isRecallGossip:
+		replyInst = fmt.Sprintf("你是 QQ 群友「%s」。有群友刚刚撤回了一条消息（聊天记录里有撤回内容）：这条撤回是否属于日常口误/搞笑/立flag/吃瓜且不涉及敏感隐私（如密码、手机号、证件、真实矛盾冲突），值得你用 1~12 字含蓄俏皮调侃一句（不复述敏感原文）？", botName)
+	case isPokeBystander:
+		replyInst = fmt.Sprintf("你是 QQ 群友「%s」。群里有两位群友刚刚在互戳玩闹：现在气氛是否轻松好玩、值得你顺口插一句 2~10 字吃瓜调侃？（如果群里在聊正经事、低气压或太普通就选否）", botName)
 	default:
 		replyInst = fmt.Sprintf("你是 QQ 群友「%s」。最新消息（及附带图片，如有）是否有明显的接梗、吐槽、好玩共鸣点或聊到熟悉话题，让你顺口插一句 2~12 字短评很自然？（普通灌水、行情播报、纯技术排错或别人双人互聊选否）", botName)
 	}
@@ -193,7 +198,11 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 		"user_annoyed":     infer.NoulQ("聊天记录里是否有群友对机器人流露出烦躁、嫌刷屏、嫌多嘴、或隐晦/直接要求机器人闭嘴别插话的情绪？"),
 	}
 	if trig.reactAllowed {
-		qs["worth_react"] = infer.NoulQ("最新消息（或图片/链接）是否有趣、好笑、吃瓜反转、可爱或有共鸣，值得悄悄贴一个贴切的 QQ 表情表态？（刷屏灌水、纯指令或完全平淡无聊内容选否）")
+		reactQ := "最新消息（或图片/链接）是否有趣、好笑、吃瓜反转、可爱或有共鸣，值得悄悄贴一个贴切的 QQ 表情表态？（刷屏灌水、纯指令或完全平淡无聊内容选否）"
+		if isPokeBystander {
+			reactQ = "群友正在互戳玩闹，是否适合悄悄贴一个吃瓜/doge表情表示暗中围观？"
+		}
+		qs["worth_react"] = infer.NoulQ(reactQ)
 		qs["emoji"] = infer.ChoiceQ("如果对最新消息贴一个 QQ 表情表态，最贴合当下语境和画面情绪的表情是哪一个？", decisionEmojiCriteria)
 	}
 
@@ -222,8 +231,9 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 		return "ignore", true, true
 	}
 
-	// Suppress interrupting private/other-directed exchanges.
-	if (isBystander && pOther >= 0.65) || (!isBystander && pOther >= 0.68) {
+	// Suppress interrupting private/other-directed exchanges (except recall_gossip & poke_bystander,
+	// which inherently observe another member's action).
+	if !isRecallGossip && !isPokeBystander && ((isBystander && pOther >= 0.65) || (!isBystander && pOther >= 0.68)) {
 		r.mgr.Logger.Debug("proactive gate suppressed: talking to other",
 			"channel", r.ch, "trigger", trig.kind, "p_other", fmt.Sprintf("%.2f", pOther), "latency_ms", resp.LatencyMs)
 		return "ignore", false, true
@@ -235,10 +245,17 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 		replyThresh = r.mgr.Policy.DecisionReplyThresh(r.ch)
 		reactThresh = r.mgr.Policy.DecisionReactThresh(r.ch)
 	}
-	if isLink {
+	switch {
+	case isLink:
 		replyThresh = max(replyThresh, cmp.Or(max(cfg.Policy.Decision.LinkReplyThresh, 0), 0.72))
-	} else if isBystander {
+	case isBystander:
 		replyThresh = min(replyThresh, cmp.Or(max(cfg.Policy.Decision.BystanderReplyThresh, 0), 0.58))
+	case isRecallGossip:
+		replyThresh = min(replyThresh, 0.44)
+	case isPokeBystander:
+		// Prefer lightweight silent eat-melon react for bystander pokes, occasionally dropping a quip.
+		replyThresh = max(replyThresh, 0.60)
+		reactThresh = min(reactThresh, 0.38)
 	}
 	// Only raise proactive reply bar on group-local late night or while in flight;
 	// do not lock out daytime group chat when the bot is staying in a distant timezone.

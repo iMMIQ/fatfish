@@ -237,6 +237,9 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 	}
 	applyRecentDecay(cands, recent, 0.85, 8.0)
 	applyRecentDecay(cands, globalRecent, 0.45, 5.0)
+	if !opts.ExplicitLookup {
+		e.applyComedyVarietyAdjustments(cands, recent)
+	}
 	candIDs := make([]string, len(cands))
 	for i, c := range cands {
 		candIDs[i] = c.Sticker.StickerID
@@ -305,6 +308,44 @@ func applyRecentDecay(cands []SearchHit, recent []string, strength, tau float64)
 		if pos, used := firstPos[cands[i].Sticker.StickerID]; used {
 			d := 1.0 - strength*math.Exp(-float64(pos)/tau)
 			cands[i].DecayFactor, cands[i].FinalScore = cands[i].DecayFactor*d, cands[i].FinalScore*d
+		}
+	}
+}
+
+var dismissiveStickerKWs = []string{"翻白眼", "白眼", "死鱼眼", "嫌弃", "不屑", "懒得理", "懒得搭理", "敷衍"}
+
+func isDismissiveSticker(st model.Sticker) bool {
+	return util.ContainsAny(st.IntentText+" "+st.ContentText, dismissiveStickerKWs...)
+}
+
+// applyComedyVarietyAdjustments dampens overused eye-roll/dismissive stickers when recently played
+// in the channel and gently lifts concise captioned text-meme stickers (OCRText 2..18 runes).
+func (e *Engine) applyComedyVarietyAdjustments(cands []SearchHit, recent []string) {
+	recentDismissive := false
+	if len(recent) > 0 {
+		limit := min(len(recent), 6)
+		e.mu.RLock()
+		for _, id := range recent[:limit] {
+			if st, ok := e.stickers[id]; ok && isDismissiveSticker(st) {
+				recentDismissive = true
+				break
+			}
+		}
+		e.mu.RUnlock()
+	}
+	for i := range cands {
+		mult := 1.0
+		if recentDismissive && isDismissiveSticker(cands[i].Sticker) {
+			mult *= 0.68
+		}
+		if ocr := strings.TrimSpace(cands[i].Sticker.OCRText); ocr != "" {
+			if n := len([]rune(ocr)); n >= 2 && n <= 18 {
+				mult *= 1.12
+			}
+		}
+		if mult != 1.0 {
+			cands[i].DecayFactor *= mult
+			cands[i].FinalScore *= mult
 		}
 	}
 }

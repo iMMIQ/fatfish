@@ -641,10 +641,16 @@ func isGeminiOpenAICompat(baseURL, model string) bool {
 // normalizeChatRequest adapts provider-specific quirks without mutating caller-owned message slices.
 func normalizeChatRequest(ep config.ModelEndpointConfig, req *ChatRequest) {
 	if isGeminiOpenAICompat(ep.BaseURL, req.Model) {
-		// Gemini's OpenAI compatibility endpoint rejects frequency_penalty, vendor-specific thinking blocks, and "minimal" effort on Gemini 3.8+/4 models.
+		// Gemini's OpenAI compatibility endpoint rejects frequency_penalty, vendor-specific thinking blocks,
+		// "minimal" effort on Gemini 3.8+/4 models, and "none"/"minimal" (mapped to MINIMAL) on Gemini 4 models.
 		req.FrequencyPenalty = nil
 		req.Thinking = nil
-		if strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "minimal") {
+		lowModel := strings.ToLower(strings.TrimSpace(req.Model))
+		isGemini4 := strings.HasPrefix(lowModel, "gemini-4") || strings.HasPrefix(lowModel, "google/gemini-4")
+		eff := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
+		if isGemini4 && (eff == "minimal" || eff == "none") {
+			req.ReasoningEffort = "low"
+		} else if eff == "minimal" {
 			req.ReasoningEffort = "none"
 		}
 		// Gemini counts internal thinking tokens against max_tokens; reserve headroom so short utility calls don't truncate empty.

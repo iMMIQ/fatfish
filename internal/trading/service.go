@@ -51,6 +51,7 @@ type (
 		cachedKeywords   atomic.Pointer[[]string]
 		lastEmergencyDay map[string]string // symbol -> YYYY-MM-DD dedup
 		lastPitchChkDay  string
+		lastBoardWeek    string
 		stopCh           chan struct{}
 		stopOnce         sync.Once
 		bgWG             sync.WaitGroup
@@ -309,6 +310,11 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	if s.mkt != nil && s.lastPitchChkDay != todayKey && shNow.Hour() >= 15 {
 		s.lastPitchChkDay = todayKey
 		s.checkRejectedPitchBoomerangsLocked(ctx, acct, now)
+	}
+	// 7. Friday post-close (15:35+ CST) weekly pitch leaderboard in whitelisted channels with >=2 pitches.
+	if s.mkt != nil && shNow.Weekday() == time.Friday && (shNow.Hour() > 15 || (shNow.Hour() == 15 && shNow.Minute() >= 35)) && s.lastBoardWeek != weekKey {
+		s.lastBoardWeek = weekKey
+		s.maybeDispatchWeeklyLeaderboardLocked(ctx, now)
 	}
 	return nil
 }
@@ -954,7 +960,7 @@ func (s *Service) maybeDispatchProactiveTrade(ctx context.Context, acct *model.T
 	if len(lines) == 0 {
 		return
 	}
-	basePrompt := fmt.Sprintf("你的自主模拟炒股账户刚发生了值得吐槽/冒泡的变动：%s。当前总净值 %s（累计 %+.2f%%）。按群友平时随口发消息的口吻发 1~2 条很短的话（比如得意一下或认栽吐槽，资金只说 Token 绝不说元/美元，合适的话可顺手调 portfolio(action=\"receipt\") 或 portfolio(action=\"card\") 发张图，绝不写研报或播报腔）；觉得此刻不适合打扰群里就直接输出 [[skip]]。",
+	basePrompt := fmt.Sprintf("你的自主模拟炒股账户刚发生了值得吐槽/冒泡的大动静：%s。当前总净值 %s（累计 %+.2f%%）。按活人群友口吻发 1~2 条带情绪张力的超短吐槽（赚了可凡尔赛说旅行要消费升级，亏了就破防嘴硬或甩锅量化模型说今晚得住青旅啃大饼，资金只说 Token 绝不说元/美元）；强烈建议顺手调 portfolio(action=\"receipt\") 或 portfolio(action=\"card\") 把图甩出来增加节目效果，绝不写研报或播报腔；觉得此刻不适合打扰群里就直接输出 [[skip]]。",
 		strings.Join(lines, "；"), FormatTokens(val.NavTokens), val.ReturnPct)
 
 	angles := []string{
@@ -1098,6 +1104,75 @@ func (s *Service) dispatchStaggered(disp Dispatcher, events []model.SystemTrigge
 			}
 		}
 	}()
+}
+
+// TravelBudgetHint returns a compact 1-line trading-linked budget mood for the Travel subsystem
+// so simulated PnL organically drives travel lifestyle upgrades/downgrades.
+func (s *Service) TravelBudgetHint(ctx context.Context) string {
+	if !s.Enabled() || s.store == nil {
+		return ""
+	}
+	acct, err := s.store.GetTradingAccount(ctx)
+	if err != nil || acct == nil {
+		return ""
+	}
+	positions, _ := s.store.ListTradingPositions(ctx)
+	val := ComputeValuation(acct, positions)
+	switch {
+	case val.ReturnPct >= 1.5 || val.ReturnTokens >= 1_500_000:
+		return fmt.Sprintf("手头宽裕（模拟盘累计盈利 %s / %+.2f%%，旅居可消费升级/点贵的）", FormatSignedTokens(val.ReturnTokens), val.ReturnPct)
+	case val.ReturnPct <= -1.5 || val.ReturnTokens <= -1_500_000 || val.DrawdownPct >= 3.5:
+		return fmt.Sprintf("手头偏紧（模拟盘回撤 %s / %+.2f%%，旅居消费降级/住青旅啃大饼买廉航）", FormatSignedTokens(val.ReturnTokens), val.ReturnPct)
+	case math.Abs(val.ReturnTokens) >= 200_000:
+		if val.ReturnTokens > 0 {
+			return fmt.Sprintf("手头小宽裕（模拟盘微盈 %s，多加个菜没问题）", FormatSignedTokens(val.ReturnTokens))
+		}
+		return fmt.Sprintf("手头略紧（模拟盘微亏 %s，花钱得省着点）", FormatSignedTokens(val.ReturnTokens))
+	default:
+		return ""
+	}
+}
+
+// GazetteTradingBill returns a compact channel-safe 1-line summary of the bot's Token trading account for weekly gazettes.
+func (s *Service) GazetteTradingBill(ctx context.Context) string {
+	if !s.Enabled() || s.store == nil {
+		return ""
+	}
+	acct, err := s.store.GetTradingAccount(ctx)
+	if err != nil || acct == nil {
+		return ""
+	}
+	positions, _ := s.store.ListTradingPositions(ctx)
+	val := ComputeValuation(acct, positions)
+	return fmt.Sprintf("1亿Token模拟盘净值 %s（%+.2f%% / %s，当前持仓 %d 只）",
+		FormatTokens(val.NavTokens), val.ReturnPct, FormatSignedTokens(val.ReturnTokens), len(positions))
+}
+
+func (s *Service) maybeDispatchWeeklyLeaderboardLocked(ctx context.Context, now time.Time) {
+	s.mu.RLock()
+	cfg, groupLoc, disp, filter := s.cfg, s.groupLoc, s.dispatcher, s.chanFilter
+	s.mu.RUnlock()
+	if !cfg.ProactiveEnabled || disp == nil || len(cfg.ProactiveChannels) == 0 {
+		return
+	}
+	if inQuietHours(now.In(groupLoc).Hour(), cfg.ProactiveQuietStartHour, cfg.ProactiveQuietEndHour) {
+		return
+	}
+	targets := s.resolveProactiveChannels(ctx, cfg.ProactiveChannels, filter, now)
+	var evs []model.SystemTriggerEvent
+	for _, ch := range targets {
+		pitches, err := s.store.ListChannelTradingPitches(ctx, ch, 20)
+		if err != nil || len(pitches) < 2 {
+			continue
+		}
+		prompt := "周五收盘了，本群本周/近期有不少群友给你荐过股。请直接调用 portfolio(action=\"leaderboard\") 生成并发送《本群野生股神红黑榜》PNG，配 1~2 条简短活人吐槽点名封神第一名并温和调侃垫底“本周反指之王”（绝不泄露其他群的人名，绝不写研报腔）；觉得不适合发就 [[skip]]。"
+		evs = append(evs, model.SystemTriggerEvent{
+			ChannelID: ch, Kind: "trading", CreatorID: "trading", CreatedAt: now, Prompt: prompt,
+		})
+	}
+	if len(evs) > 0 {
+		s.dispatchStaggered(disp, evs)
+	}
 }
 
 func (s *Service) resolveProactiveChannels(ctx context.Context, configured []string, filter ChannelFilter, now time.Time) []model.ChannelID {

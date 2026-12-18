@@ -38,9 +38,11 @@ type (
 		Policy                                            PolicyConfig     `yaml:"policy"`
 		LinkParser                                        LinkParserConfig `yaml:"link_parser"`
 		Sticker                                           StickerConfig    `yaml:"sticker"`
-		Travel                                            TravelConfig     `yaml:"travel"`
-		Trading                                           TradingConfig    `yaml:"trading"`
-		KB                                                KBConfig         `yaml:"kb"`
+		Travel                                            TravelConfig      `yaml:"travel"`
+		Trading                                           TradingConfig     `yaml:"trading"`
+		FlagCatcher                                       FlagCatcherConfig `yaml:"flag_catcher"`
+		Gazette                                           GazetteConfig     `yaml:"gazette"`
+		KB                                                KBConfig          `yaml:"kb"`
 		Tools                                             ToolsConfig      `yaml:"tools"`
 		MCP                                               MCPConfig        `yaml:"mcp"`
 		Console                                           ConsoleConfig    `yaml:"console"`
@@ -196,6 +198,7 @@ type (
 		MinUsers    int     `yaml:"min_users" default:"3"`
 		RepeatProb  float64 `yaml:"repeat_prob" default:"0.32"`
 		BreakProb   float64 `yaml:"break_prob" default:"0.06"`
+		TwistProb   float64 `yaml:"twist_prob" default:"0.06"`
 		CooldownSec int     `yaml:"cooldown_sec" default:"180"`
 	}
 	PokeConfig struct {
@@ -310,6 +313,19 @@ type (
 		ProactiveQuietEndHour   int      `yaml:"proactive_quiet_end_hour" default:"9"`
 		ProactiveMinGapHours    float64  `yaml:"proactive_min_gap_hours" default:"24" pos:"1"`
 	}
+	FlagCatcherConfig struct {
+		Enabled         *bool `yaml:"enabled,omitempty"` // Default true
+		BustCooldownSec int   `yaml:"bust_cooldown_sec" default:"300" pos:"1"`
+		MaxPerChannel   int   `yaml:"max_per_channel" default:"30" pos:"1"`
+	}
+	GazetteConfig struct {
+		Enabled           *bool    `yaml:"enabled,omitempty"` // Default true for on-demand tool
+		ProactiveEnabled  bool     `yaml:"proactive_enabled"`
+		ProactiveChannels []string `yaml:"proactive_channels"`
+		Weekday           int      `yaml:"weekday" default:"0"` // 0=Sunday .. 6=Saturday
+		Hour              int      `yaml:"hour" default:"20"`
+		Minute            int      `yaml:"minute" default:"30"`
+	}
 	KBConfig struct {
 		Enabled    bool   `yaml:"enabled"`
 		Path       string `yaml:"path"`
@@ -381,6 +397,8 @@ func (d DecisionPolicyConfig) IsEnabled() bool       { return boolOr(d.Enabled, 
 func (c LinkParserConfig) IsSendVideoEnabled() bool  { return boolOr(c.SendVideo, true) }
 func (c LinkParserConfig) IsSendImagesEnabled() bool { return boolOr(c.SendImages, true) }
 func (t ToolsConfig) IsDeepResearchEnabled() bool    { return boolOr(t.DeepResearchEnabled, true) }
+func (f FlagCatcherConfig) IsEnabled() bool          { return boolOr(f.Enabled, true) }
+func (g GazetteConfig) IsEnabled() bool              { return boolOr(g.Enabled, true) }
 func (c *Config) IsAdmin(userID string) bool {
 	return slices.Contains(c.Transport.OneBot.AdminIDs, userID)
 }

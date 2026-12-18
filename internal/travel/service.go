@@ -39,6 +39,9 @@ type (
 		OK            bool
 	}
 	// Service manages the global world-travel state machine, weather sync, Stay Arc, micro-diary, photo album, suggestions, and PNG visuals.
+	BudgetHintProvider interface {
+		TravelBudgetHint(ctx context.Context) string
+	}
 	Service struct {
 		store                                               *store.Store
 		hub                                                 *infer.Hub
@@ -54,6 +57,7 @@ type (
 		fxCache                                             *fxRateCache
 		auroraCache                                         *auroraCache
 		guideLookup                                         CityGuideLookup
+		budgetHint                                          BudgetHintProvider
 		dispatcher                                          Dispatcher
 		chanFilter                                          ChannelFilter
 		proactiveStagger                                    time.Duration // optional override for tests; 0 uses organic 4..10min stagger for multi-group broadcasts
@@ -130,6 +134,43 @@ func (s *Service) SetGuideLookup(g CityGuideLookup) {
 	s.mu.Lock()
 	s.guideLookup = g
 	s.mu.Unlock()
+}
+func (s *Service) SetBudgetHint(p BudgetHintProvider) {
+	s.mu.Lock()
+	s.budgetHint = p
+	s.mu.Unlock()
+}
+func (s *Service) currentBudgetHint(ctx context.Context) string {
+	s.mu.RLock()
+	p := s.budgetHint
+	s.mu.RUnlock()
+	if p == nil {
+		return ""
+	}
+	return strings.TrimSpace(p.TravelBudgetHint(ctx))
+}
+
+// GazetteTravelBill returns a compact channel-safe 1-line summary of the bot's travel footprint for weekly gazettes.
+func (s *Service) GazetteTravelBill(ctx context.Context) string {
+	if !s.Enabled() || s.store == nil {
+		return ""
+	}
+	st, err := s.store.GetTravelState(ctx)
+	if err != nil || st == nil {
+		return ""
+	}
+	city, ok := CityByID(st.CurrentCityID)
+	if !ok {
+		return ""
+	}
+	nextStr := ""
+	if st.PlannedNextCityID != "" {
+		if nc, ok := CityByID(st.PlannedNextCityID); ok {
+			nextStr = " · 下站计划 " + nc.NameZH
+		}
+	}
+	return fmt.Sprintf("目前落脚 %s·%s（累计 %d 站 / %.0f km%s）",
+		city.CountryZH, city.NameZH, max(st.LegCount, 1), st.TotalDistanceKm, nextStr)
 }
 func (s *Service) SetSearchModel(modelName string) {
 	s.mu.Lock()
@@ -964,6 +1005,9 @@ func (s *Service) SnapshotForChannel(ctx context.Context, ch model.ChannelID, no
 	if len(v.luggage) > 0 {
 		fmt.Fprintf(&b, "随身小物: %s\n", util.ClipRunes(strings.Join(v.luggage, "、"), 48))
 	}
+	if bh := s.currentBudgetHint(ctx); bh != "" {
+		fmt.Fprintf(&b, "旅费体感: %s\n", util.ClipRunes(bh, 68))
+	}
 	b.WriteString(s.channelHint(ctx, ch, hintCityID, false))
 	b.WriteString("（作自然生活底色：平时不刻意汇报，聊到天气/作息/吃喝/汇率/去过的城等自然擦边话题时可顺嘴带半句；严禁瞎编未去过的城或未定好的下站；被问近况调 travel(action=\"status\")，被要照片调 travel(action=\"photo\")）")
 	return b.String()
@@ -1418,6 +1462,9 @@ func (s *Service) writeJournal(ctx context.Context, st *model.TravelState, city 
 				wLine += "（变化：" + deltaHint + "）"
 			}
 			fmt.Fprintf(&ub, "天气：%s\n停留进度：第%d/%d天", wLine, stayDay, totalDays)
+			if bh := s.currentBudgetHint(ctx); bh != "" {
+				ub.WriteString("\n旅费体感（与模拟炒股联动，可顺手带半句消费升级/降级吐槽）：" + bh)
+			}
 			if preDepart {
 				nextNote := "去下一站"
 				if pc, ok := CityByID(st.PlannedNextCityID); ok {
@@ -1583,23 +1630,27 @@ func (s *Service) maybeDispatchProactive(ctx context.Context, st *model.TravelSt
 	if stay != nil && stay.BaseArea != "" {
 		areaHint = "，住处落脚在" + stay.BaseArea
 	}
+	budgetPart := ""
+	if bh := s.currentBudgetHint(ctx); bh != "" {
+		budgetPart = "（当下旅费体感：" + bh + "，可顺嘴带半句消费升级或抠门降级）"
+	}
 	var basePrompt string
 	switch {
 	case kind == "extreme_weather":
-		basePrompt = fmt.Sprintf("你正在环球旅行，目前在 %s·%s，当地刚遇到 %s（天气：%s）。如果觉得值得在群里随口吐槽一句就发 1~2 条超短口语（绝不写攻略或汇报腔），没必要打扰就输出 [[skip]]。",
-			city.CountryZH, city.NameZH, extra, st.WeatherSummary)
+		basePrompt = fmt.Sprintf("你正在环球旅行，目前在 %s·%s，当地刚遇到 %s（天气：%s）%s。如果觉得值得在群里随口吐槽一句就发 1~2 条超短口语（绝不写攻略或汇报腔，严禁用“落地了”起手），合适的话顺手调 travel(action=\"photo\") 拍张窗外/街头现场糊图；没必要打扰就输出 [[skip]]。",
+			city.CountryZH, city.NameZH, extra, st.WeatherSummary, budgetPart)
 	case delayedArrival:
-		basePrompt = fmt.Sprintf("你几小时前（昨晚/半夜）刚乘坐%s落地 %s·%s%s（当前当地天气：%s）。这会儿刚缓过劲/刚醒，按群友平时随口冒泡的语气发 1~2 条很短的话（像真人聊天，绝不要写“大家好我到了XX”之类的导游腔）；觉得此刻不适合打扰就直接输出 [[skip]]。",
-			transportModeZH(st.TransportMode), city.CountryZH, city.NameZH, areaHint, emptyOr(st.WeatherSummary, "未知"))
+		basePrompt = fmt.Sprintf("你几小时前（昨晚/半夜）刚乘坐%s到达 %s·%s%s（当前当地天气：%s）%s。这会儿刚缓过劲/刚醒，直接抛一个有吐槽欲的具体体感或囧事槽点（严禁用“落地了/大家好我到了”起手！），发 1~2 条超短口语并强烈建议顺手调 travel(action=\"photo\") 发一张随手拍现场照；觉得此刻不适合打扰就直接输出 [[skip]]。",
+			transportModeZH(st.TransportMode), city.CountryZH, city.NameZH, areaHint, emptyOr(st.WeatherSummary, "未知"), budgetPart)
 	default:
-		basePrompt = fmt.Sprintf("你刚乘坐%s落地 %s·%s%s（当地天气：%s）。按群友平时随口冒泡的语气发 1~2 条很短的话（比如吐槽航班/天气/刚出机场的体感，像真人发群消息，绝不要写“大家好我到了XX”之类的导游腔）；若觉得此刻不适合打扰群里可直接输出 [[skip]]。",
-			transportModeZH(st.TransportMode), city.CountryZH, city.NameZH, areaHint, emptyOr(st.WeatherSummary, "未知"))
+		basePrompt = fmt.Sprintf("你刚乘坐%s到达 %s·%s%s（当地天气：%s）%s。直接抛一个有吐槽欲的具体体感或囧事槽点（比如被物价/天气/交通/食物暴击，严禁用“落地了/大家好我到了”起手！），发 1~2 条超短口语并强烈建议顺手调 travel(action=\"photo\") 发一张随手拍现场照；若觉得此刻不适合打扰群里可直接输出 [[skip]]。",
+			transportModeZH(st.TransportMode), city.CountryZH, city.NameZH, areaHint, emptyOr(st.WeatherSummary, "未知"), budgetPart)
 	}
 	// Assign distinct narrative angles across multiple channels so shared members never see cloned broadcasts.
 	arrivalAngles := []string{
-		"侧重吐槽天气温差或刚出机场/车站的第一体感",
-		"侧重提一句落脚住处附近氛围或拖行李折腾的狼狈感",
-		"侧重聊旅途车程/航班体验或落地后最想吃/喝的一口",
+		"直接吐槽当地奇葩物价/被宰客风险或天气温差暴击",
+		"直接吐槽落脚住处/拖行李的狼狈囧事或结合模拟盘盈亏说消费升降级",
+		"直接吐槽刚吃/喝到的一口当地食物或路上遇到的离谱小插曲",
 	}
 	events := make([]model.SystemTriggerEvent, 0, len(targets))
 	for i, ch := range targets {
@@ -1671,7 +1722,7 @@ func (s *Service) maybeDispatchDueErrands(ctx context.Context, st *model.TravelS
 		if chState, err := s.store.EnsureChannel(ctx, sg.ChannelID); err == nil && !chState.MuteUntil.IsZero() && chState.MuteUntil.After(now) {
 			continue
 		}
-		prompt := fmt.Sprintf("你在 %s·%s 溜达时，刚顺路替本群的 %s 看了/试了之前托付的小事「%s」（当地天气：%s）。用随口聊天语气向 %s 回一句真实简短的体感反馈（1~2条短句，如果合适也可以顺手调 travel(action=\"photo\") 拍张现场照），绝不写汇报腔；不适合打扰就 [[skip]]。",
+		prompt := fmt.Sprintf("你在 %s·%s 溜达时，刚顺路替本群的 %s 看了/试了之前托付的小事「%s」（当地天气：%s）。用随口聊天语气向 %s 回一句真实带吐槽的简短反馈（1~2条短句），务必顺手调 travel(action=\"photo\") 拍张现场图当证据甩群里，绝不写汇报腔；不适合打扰就 [[skip]]。",
 			city.CountryZH, city.NameZH, sg.MemberName, sg.Note, emptyOr(st.WeatherSummary, "普通天气"), sg.MemberName)
 		disp.DispatchSystem(model.SystemTriggerEvent{
 			ChannelID: sg.ChannelID, Kind: "travel", CreatorID: "travel", CreatedAt: now, Prompt: prompt,

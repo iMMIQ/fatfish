@@ -796,3 +796,19 @@ type TradingWatchItem struct {
 	AddedAt   time.Time `json:"added_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
+
+// MemberFlag tracks a strictly channel-scoped member vow / flag for red-handed busts or due boomerangs.
+type MemberFlag struct {
+	ID           int64     `json:"id"`
+	ChannelID    ChannelID `json:"channel_id"`
+	MemberID     string    `json:"member_id"`
+	MemberName   string    `json:"member_name"`
+	Quote        string    `json:"quote"`
+	Category     string    `json:"category"` // "sleep" | "spend" | "trade" | "quit" | "goal" | "general"
+	Keyword      string    `json:"keyword,omitempty"`
+	Status       string    `json:"status"` // "active" | "busted" | "checked" | "expired"
+	CheckAfterAt time.Time `json:"check_after_at,omitempty"`
+	ExpiresAt    time.Time `json:"expires_at,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	TriggeredAt  time.Time `json:"triggered_at,omitempty"`
+}

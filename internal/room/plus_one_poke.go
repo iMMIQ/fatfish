@@ -137,6 +137,11 @@ func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.C
 		r.recentPlusOnePhrases.set(norm, now, 64, 3*time.Hour)
 		return plusOneBreak
 	}
+	if cfg.Policy.PlusOne.TwistProb > 0 && roll < cfg.Policy.PlusOne.RepeatProb+cfg.Policy.PlusOne.BreakProb+cfg.Policy.PlusOne.TwistProb {
+		r.lastPlusOne = now
+		r.recentPlusOnePhrases.set(norm, now, 64, 3*time.Hour)
+		return plusOneTwist
+	}
 	return plusOneNone
 }
 
