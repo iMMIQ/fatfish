@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -61,6 +62,10 @@ type App struct {
 	Logs     *console.LogBroadcaster
 	Logger   *slog.Logger
 	Compute  *tool.ComputeTool
+
+	inferErrCh   chan model.InferError
+	inferErrDone chan struct{}
+	inferErrOnce sync.Once
 }
 
 // New initializes all subsystems from configPath without starting background loops yet.
@@ -95,6 +100,26 @@ func New(configPath string, enableTransport bool) (*App, error) {
 
 	a.Hub = infer.NewHub(cfg.Models)
 	a.Hub.SetLogger(a.Logger)
+	a.inferErrCh = make(chan model.InferError, 64)
+	a.inferErrDone = make(chan struct{})
+	go func() {
+		defer close(a.inferErrDone)
+		for ev := range a.inferErrCh {
+			c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = a.Store.RecordInferError(c, ev)
+			cancel()
+		}
+	}()
+	a.Hub.SetErrorSink(func(ev infer.ErrorEvent) {
+		select {
+		case a.inferErrCh <- model.InferError{
+			Role: ev.Role, ModelID: ev.ModelID, StatusCode: ev.StatusCode,
+			ErrKind: ev.ErrKind, ErrText: ev.ErrText, FallbackUsed: ev.FallbackUsed,
+			LatencyMs: ev.LatencyMs, CreatedAt: ev.CreatedAt,
+		}:
+		default:
+		}
+	})
 	a.Frames = frame.NewBuilder(a.Store, cfg.Frame)
 	a.Memory = memory.NewService(a.Store, a.Hub, cfg.Models.Embed.Dim, a.Logger)
 	a.Memory.SetIgnoredBots(cfg.Policy.IgnoredBots)
@@ -357,19 +382,30 @@ func (a *App) Serve(ctx context.Context) error {
 	defer runCancel()
 
 	bootStart := time.Now()
-	var epCount, stkCount int
-	var epErr, stkErr error
-	var epDur, stkDur time.Duration
-	util.RunParallel(
-		func() { t0 := time.Now(); epCount, epErr = a.Memory.LoadIndex(runCtx); epDur = time.Since(t0) },
-		func() { t0 := time.Now(); stkCount, stkErr = a.Stickers.LoadIndex(runCtx); stkDur = time.Since(t0) },
-	)
-	if epErr == nil {
-		a.Logger.Info("loaded episode vectors", "count", epCount, "elapsed_ms", epDur.Milliseconds())
-	}
-	if stkErr == nil {
-		a.Logger.Info("loaded sticker vectors", "count", stkCount, "elapsed_ms", stkDur.Milliseconds())
-	}
+	// Warm float16 vector indexes asynchronously so /healthz and OneBot WS come online immediately
+	// even on slow rotational storage; semantic search degrades cleanly to FTS5 until warmup finishes.
+	indexDone := make(chan struct{})
+	go func() {
+		defer close(indexDone)
+		util.RunParallel(
+			func() {
+				t0 := time.Now()
+				if n, err := a.Memory.LoadIndex(runCtx); err == nil {
+					a.Logger.Info("loaded episode vectors", "count", n, "elapsed_ms", time.Since(t0).Milliseconds())
+				} else if runCtx.Err() == nil {
+					a.Logger.Warn("failed to load episode vectors", "err", err)
+				}
+			},
+			func() {
+				t0 := time.Now()
+				if n, err := a.Stickers.LoadIndex(runCtx); err == nil {
+					a.Logger.Info("loaded sticker vectors", "count", n, "elapsed_ms", time.Since(t0).Milliseconds())
+				} else if runCtx.Err() == nil {
+					a.Logger.Warn("failed to load sticker vectors", "err", err)
+				}
+			},
+		)
+	}()
 	if err := a.Config.Watch(runCtx, func(err error) { a.Logger.Warn("config hot-reload rejected", "err", err) }); err != nil {
 		a.Logger.Warn("config fsnotify watch disabled", "err", err)
 	}
@@ -397,6 +433,11 @@ func (a *App) Serve(ctx context.Context) error {
 			case <-schedDone:
 			case <-time.After(2 * time.Second):
 				a.Logger.Warn("scheduler shutdown wait timed out after transport start failure")
+			}
+			select {
+			case <-indexDone:
+			case <-time.After(2 * time.Second):
+				a.Logger.Warn("index warmup shutdown wait timed out after transport start failure")
 			}
 			if a.Rooms != nil {
 				a.Rooms.Drain(2 * time.Second)
@@ -441,6 +482,11 @@ func (a *App) Serve(ctx context.Context) error {
 	case <-schedDone:
 	case <-time.After(budget(2 * time.Second)):
 		a.Logger.Warn("scheduler shutdown wait timed out")
+	}
+	select {
+	case <-indexDone:
+	case <-time.After(budget(2 * time.Second)):
+		a.Logger.Warn("index warmup shutdown wait timed out")
 	}
 	if a.Trans != nil {
 		_ = a.Trans.Stop()
@@ -526,6 +572,18 @@ func (a *App) closeErr() error {
 	if a.KB != nil {
 		_ = a.KB.Close()
 	}
+	if a.Hub != nil {
+		a.Hub.SetErrorSink(nil)
+	}
+	a.inferErrOnce.Do(func() {
+		if a.inferErrCh != nil {
+			close(a.inferErrCh)
+			select {
+			case <-a.inferErrDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	})
 	if a.Store != nil {
 		return a.Store.Close()
 	}

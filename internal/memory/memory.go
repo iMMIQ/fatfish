@@ -39,6 +39,7 @@ type Service struct {
 	hub           *infer.Hub
 	log           *slog.Logger
 	dim           int
+	loadMu        sync.Mutex
 	mu            sync.RWMutex
 	loc           *time.Location
 	epCenterAlpha float32
@@ -212,6 +213,9 @@ func (s *Service) UpsertDailyDigestVecWithTS(ch model.ChannelID, dayKey string, 
 // from SQLite into RAM outside the write lock, pre-reserving per-channel slabs to prevent
 // slices.Grow reallocation spikes, applies per-channel Doc-Centering, and swaps in O(1).
 func (s *Service) LoadIndex(ctx context.Context) (int, error) {
+	s.loadMu.Lock()
+	defer s.loadMu.Unlock()
+
 	s.mu.RLock()
 	alpha := s.epCenterAlpha
 	s.mu.RUnlock()

@@ -279,6 +279,10 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 	if trig.isLateNight || trig.botInFlight {
 		replyThresh = max(replyThresh, cmp.Or(max(cfg.Policy.Decision.NightReplyThresh, 0), 0.80))
 	}
+	if replyBoost, reactBoost := r.dismissThresholdBoost(time.Now()); replyBoost > 0 {
+		replyThresh = min(replyThresh+replyBoost, 0.92)
+		reactThresh = min(reactThresh+reactBoost, 0.90)
+	}
 
 	out := "ignore"
 	if pReply >= replyThresh && (!trig.reactAllowed || pReply >= pReact-0.03) {

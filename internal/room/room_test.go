@@ -2400,3 +2400,48 @@ tools:
 		t.Fatalf("expected r.outSent to record exact count 3, got %d", cnt)
 	}
 }
+
+func TestChannelDismissQuietEscalationAndPersistence(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 256, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	mgr := &Manager{Store: st, shutdownCtx: context.Background()}
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "90107")
+	r := newRoom(mgr, ch)
+
+	now := time.Now()
+	if cd := r.effectiveProactiveCooldownSec(120, now); cd != 120 {
+		t.Fatalf("expected base cooldown 120, got %d", cd)
+	}
+	if rb, _ := r.dismissThresholdBoost(now); rb != 0 {
+		t.Fatalf("expected zero initial boost, got %.2f", rb)
+	}
+
+	// 1st dismissal -> level 1: 2x cooldown, +0.10 reply / +0.08 react boost.
+	r.noteChannelDismissal(now)
+	if cd := r.effectiveProactiveCooldownSec(120, now.Add(time.Minute)); cd != 240 {
+		t.Fatalf("expected level-1 cooldown 240, got %d", cd)
+	}
+	if rb, rtb := r.dismissThresholdBoost(now.Add(time.Minute)); rb != 0.10 || rtb != 0.08 {
+		t.Fatalf("expected level-1 boost (0.10, 0.08), got (%.2f, %.2f)", rb, rtb)
+	}
+
+	// 2nd dismissal within quiet window -> level 2: 2.5x cooldown, +0.16 / +0.12 boost.
+	r.noteChannelDismissal(now.Add(10 * time.Minute))
+	mgr.wg.Wait()
+	if cd := r.effectiveProactiveCooldownSec(120, now.Add(11*time.Minute)); cd != 300 {
+		t.Fatalf("expected level-2 cooldown 300, got %d", cd)
+	}
+	if rb, rtb := r.dismissThresholdBoost(now.Add(11 * time.Minute)); rb != 0.16 || rtb != 0.12 {
+		t.Fatalf("expected level-2 boost (0.16, 0.12), got (%.2f, %.2f)", rb, rtb)
+	}
+
+	// Fresh Room instance should restore level-2 quiet state from kv_meta across restarts.
+	r2 := newRoom(mgr, ch)
+	r2.loadDismissQuietOnce(context.Background())
+	if lvl := r2.activeDismissQuietLevel(now.Add(15 * time.Minute)); lvl != 2 {
+		t.Fatalf("expected restored level-2 quiet state, got %d", lvl)
+	}
+}

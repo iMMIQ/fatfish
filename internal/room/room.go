@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math/rand"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,9 @@ type Room struct {
 	stopOne sync.Once
 
 	epoch, muteUntilNano, lastRiskAtNano atomic.Int64
+	dismissQuietUntilNano                atomic.Int64
+	dismissQuietLevel                    atomic.Int32
+	dismissQuietLoaded                   atomic.Bool
 	consecRiskHits, turnPhase            atomic.Int32
 	msgCount                             atomic.Uint64
 	turnBusy, earlyBubbleActive          atomic.Bool
@@ -181,6 +185,81 @@ func (r *Room) stillValid(expEpoch int64) bool {
 	return r.epoch.Load() == expEpoch && !r.isMuted(time.Now())
 }
 func (r *Room) isMuted(now time.Time) bool { return r.muteUntilNano.Load() > now.UnixNano() }
+
+func (r *Room) dismissQuietMetaKey() string { return "chan_dismiss_quiet:" + string(r.ch) }
+
+func (r *Room) loadDismissQuietOnce(ctx context.Context) {
+	if !r.ch.IsGroup() || r.mgr == nil || r.mgr.Store == nil || !r.dismissQuietLoaded.CompareAndSwap(false, true) {
+		return
+	}
+	raw, err := r.mgr.Store.GetMeta(ctx, r.dismissQuietMetaKey())
+	if err != nil || raw == "" {
+		return
+	}
+	msStr, lvlStr, ok := strings.Cut(raw, ":")
+	if !ok {
+		return
+	}
+	ms, err1 := strconv.ParseInt(msStr, 10, 64)
+	lvl, err2 := strconv.Atoi(lvlStr)
+	if err1 != nil || err2 != nil || lvl <= 0 {
+		return
+	}
+	untilNano := time.UnixMilli(ms).UnixNano()
+	if untilNano > time.Now().UnixNano() {
+		r.dismissQuietUntilNano.Store(untilNano)
+		r.dismissQuietLevel.Store(int32(min(lvl, 2)))
+	}
+}
+
+func (r *Room) noteChannelDismissal(now time.Time) {
+	if !r.ch.IsGroup() {
+		return
+	}
+	lvl := int32(1)
+	if now.UnixNano() < r.dismissQuietUntilNano.Load() {
+		lvl = min(r.dismissQuietLevel.Load()+1, 2)
+	}
+	dur := pick(lvl >= 2, 24*time.Hour, 12*time.Hour)
+	until := now.Add(dur)
+	r.dismissQuietLevel.Store(lvl)
+	r.dismissQuietUntilNano.Store(until.UnixNano())
+	r.dismissQuietLoaded.Store(true)
+	if r.mgr != nil && r.mgr.Store != nil {
+		key := r.dismissQuietMetaKey()
+		val := strconv.FormatInt(until.UnixMilli(), 10) + ":" + strconv.Itoa(int(lvl))
+		r.goTimeout(3*time.Second, func(c context.Context) { _ = r.mgr.Store.SetMeta(c, key, val) })
+	}
+}
+
+func (r *Room) activeDismissQuietLevel(now time.Time) int32 {
+	if !r.ch.IsGroup() || now.UnixNano() >= r.dismissQuietUntilNano.Load() {
+		return 0
+	}
+	return r.dismissQuietLevel.Load()
+}
+
+func (r *Room) effectiveProactiveCooldownSec(baseSec int, now time.Time) int {
+	switch r.activeDismissQuietLevel(now) {
+	case 1:
+		return baseSec * 2
+	case 2:
+		return (baseSec * 5) / 2
+	default:
+		return baseSec
+	}
+}
+
+func (r *Room) dismissThresholdBoost(now time.Time) (replyBoost, reactBoost float64) {
+	switch r.activeDismissQuietLevel(now) {
+	case 1:
+		return 0.10, 0.08
+	case 2:
+		return 0.16, 0.12
+	default:
+		return 0, 0
+	}
+}
 func (r *Room) noteReaction(senderName, msgLabel, emojiID string, now time.Time) {
 	r.pushPending(model.Message{
 		ChannelID: r.ch, SenderID: "system", SenderName: "系统", SilentNotice: true, CreatedAt: now,
@@ -562,6 +641,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		if until := now.Add(12 * time.Minute); until.After(r.proactiveBackoffUntil) {
 			r.proactiveBackoffUntil = until
 		}
+		r.noteChannelDismissal(now)
 		if r.mgr.Memory != nil && isHumanID(msg.SenderID) {
 			uid := msg.SenderID
 			if r.quietCache == nil {
@@ -603,7 +683,9 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	}
 	sameActiveThread := r.threadUserID == msg.SenderID && !mentionedOther && !repliedToOther && sinceRecent(r.threadLastAt, now, intSec(threadWindowSec))
 	inThread := !mentionOnly && !dismissedBot && !memberQuiet && !isPokeOnly && sameActiveThread && r.threadTurns < threadMax && !sinceRecent(r.threadLastAt, now, secDur(pol.ThreadMinIntervalSec))
-	cooldownOK := !backoffActive && !memberQuiet && !sinceRecent(r.lastProactive, now, intSec(r.mgr.Policy.ProactiveCooldownSec(r.ch)))
+	r.loadDismissQuietOnce(ctx)
+	cooldownSec := r.effectiveProactiveCooldownSec(r.mgr.Policy.ProactiveCooldownSec(r.ch), now)
+	cooldownOK := !backoffActive && !memberQuiet && !sinceRecent(r.lastProactive, now, intSec(cooldownSec))
 	hasImage := hasPartKind(msg.Parts, model.PartImage)
 	hitLore := isGroup && !mentionOnly && !dismissedBot && !memberQuiet && r.matchChannelLore(ctx, textOnly, now)
 	hitTravelCity := isGroup && !mentionOnly && !dismissedBot && !memberQuiet && r.mgr.Travel != nil && matchAnyKeyword(textOnly, r.mgr.Travel.CurrentCityKeywords())

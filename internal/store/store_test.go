@@ -8,6 +8,7 @@ import (
 	"image/gif"
 	"image/png"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -498,5 +499,59 @@ func TestBlobPathValidationEscapeLikeAndNotesCacheConcurrency(t *testing.T) {
 	notes, err := st.ListNotes(ctx, ch, false)
 	if err != nil || len(notes) != 1 || notes[0].Content != "final-val" {
 		t.Fatalf("expected latest note 'final-val', got %+v err=%v", notes, err)
+	}
+}
+
+func TestCountEpisodesUsesCoveringIndexAndInferErrors(t *testing.T) {
+	st, err := Open(t.TempDir(), 256, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Verify CountEpisodesByChannel avoids table lookups by using covering idx_episodes_embed_len.
+	rows, err := st.readDB.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT channel_id AS k, COUNT(*) AS v FROM episodes WHERE COALESCE(length(embed_f16), 0) > 0 GROUP BY +channel_id`)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan plan: %v", err)
+		}
+		details = append(details, detail)
+	}
+	joined := strings.Join(details, " | ")
+	if !strings.Contains(joined, "COVERING INDEX idx_episodes_embed_len") {
+		t.Fatalf("expected COVERING INDEX idx_episodes_embed_len, got: %s", joined)
+	}
+
+	// Verify InferError persistence & 14d retention pruning.
+	now := time.Now()
+	if err := st.RecordInferError(ctx, model.InferError{
+		Role: "primary", ModelID: "test-model", StatusCode: 503, ErrKind: "capacity_503",
+		ErrText: "upstream overloaded", FallbackUsed: true, LatencyMs: 1200, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("RecordInferError recent: %v", err)
+	}
+	if err := st.RecordInferError(ctx, model.InferError{
+		Role: "primary", ModelID: "test-model", StatusCode: 429, ErrKind: "rate_limit_429",
+		ErrText: "old error", FallbackUsed: false, LatencyMs: 400, CreatedAt: now.AddDate(0, 0, -20),
+	}); err != nil {
+		t.Fatalf("RecordInferError old: %v", err)
+	}
+	if _, err := st.PruneHistoricalDataWithRetention(ctx, now, 0); err != nil {
+		t.Fatalf("PruneHistoricalDataWithRetention: %v", err)
+	}
+	list, err := st.ListRecentInferErrors(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListRecentInferErrors: %v", err)
+	}
+	if len(list) != 1 || list[0].StatusCode != 503 || !list[0].FallbackUsed || list[0].ErrKind != "capacity_503" {
+		t.Fatalf("unexpected infer_errors after prune: %+v", list)
 	}
 }

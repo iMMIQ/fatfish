@@ -129,6 +129,19 @@ CREATE TABLE IF NOT EXISTS kv_metrics (
 );
 CREATE INDEX IF NOT EXISTS idx_kv_metrics_ts ON kv_metrics(created_at DESC);
 
+CREATE TABLE IF NOT EXISTS infer_errors (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    role          TEXT NOT NULL,
+    model_id      TEXT NOT NULL,
+    status_code   INTEGER NOT NULL DEFAULT 0,
+    err_kind      TEXT NOT NULL DEFAULT '',
+    err_text      TEXT NOT NULL DEFAULT '',
+    fallback_used INTEGER NOT NULL DEFAULT 0,
+    latency_ms    INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_infer_errors_ts ON infer_errors(created_at DESC);
+
 CREATE TABLE IF NOT EXISTS episodes (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     channel_id        TEXT NOT NULL,

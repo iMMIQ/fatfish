@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -199,6 +200,19 @@ type Hub struct {
 	embCache         *lru.Cache[string, []float32]
 	rerankCache      *lru.Cache[string, rerankCacheEntry]
 	gemCache         *geminiCacheManager
+	errorSink        atomic.Pointer[func(ErrorEvent)]
+}
+
+// ErrorEvent describes an upstream inference failure or primary->fallback transition.
+type ErrorEvent struct {
+	Role         string
+	ModelID      string
+	StatusCode   int
+	ErrKind      string
+	ErrText      string
+	FallbackUsed bool
+	LatencyMs    int64
+	CreatedAt    time.Time
 }
 
 func NewHub(cfg config.ModelsConfig) *Hub {
@@ -226,6 +240,74 @@ func NewHub(cfg config.ModelsConfig) *Hub {
 func (h *Hub) SetLogger(l *slog.Logger) {
 	if h != nil {
 		h.log.Store(l)
+	}
+}
+
+func (h *Hub) SetErrorSink(fn func(ErrorEvent)) {
+	if h == nil {
+		return
+	}
+	if fn == nil {
+		h.errorSink.Store(nil)
+		return
+	}
+	h.errorSink.Store(&fn)
+}
+
+func (h *Hub) emitError(role, modelID string, err error, fallbackUsed bool, latencyMs int64) {
+	if h == nil || err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	fnPtr := h.errorSink.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		return
+	}
+	// Avoid flooding storage with background circuit-open short-circuits; still keep primary fallbacks.
+	if errors.Is(err, ErrCircuitOpen) && !fallbackUsed {
+		return
+	}
+	code, kind := classifyInferError(err)
+	(*fnPtr)(ErrorEvent{
+		Role:         role,
+		ModelID:      modelID,
+		StatusCode:   code,
+		ErrKind:      kind,
+		ErrText:      util.ClipRunes(err.Error(), 240),
+		FallbackUsed: fallbackUsed,
+		LatencyMs:    latencyMs,
+		CreatedAt:    time.Now(),
+	})
+}
+
+func classifyInferError(err error) (statusCode int, kind string) {
+	if err == nil {
+		return 0, ""
+	}
+	msg := err.Error()
+	if idx := strings.Index(msg, "HTTP "); idx >= 0 && idx+8 <= len(msg) {
+		if n, perr := strconv.Atoi(msg[idx+5 : idx+8]); perr == nil && n >= 100 && n <= 599 {
+			statusCode = n
+		}
+	}
+	switch {
+	case errors.Is(err, ErrCircuitOpen):
+		return statusCode, "circuit_open"
+	case IsContentFiltered(err):
+		return statusCode, "content_filter"
+	case IsCapacityUnavailable(err):
+		return statusCode, "capacity_503"
+	case IsDeviceMemoryExceeded(err):
+		return statusCode, "device_oom"
+	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(msg), "timeout"):
+		return statusCode, "timeout"
+	case statusCode == http.StatusTooManyRequests:
+		return statusCode, "rate_limit_429"
+	case statusCode >= 500:
+		return statusCode, "upstream_5xx"
+	case statusCode >= 400:
+		return statusCode, "upstream_4xx"
+	default:
+		return statusCode, "network_or_decode"
 	}
 }
 
@@ -530,32 +612,44 @@ func doJSON[Resp any](ctx context.Context, h *Hub, ep config.ModelEndpointConfig
 func (h *Hub) Chat(ctx context.Context, role string, req ChatRequest) (*ChatResponse, error) {
 	startPrimary := time.Now()
 	resp, err := h.chatOnce(ctx, role, req)
-	if err != nil && role == "primary" && ctx.Err() == nil && !IsContentFiltered(err) && (req.CanFallback == nil || req.CanFallback()) {
+	if err != nil {
 		primaryMs := time.Since(startPrimary).Milliseconds()
-		if fbEp, _, fbErr := h.endpoint("primary_fallback"); fbErr == nil {
-			if req.OnStreamReset != nil {
-				req.OnStreamReset()
+		primaryModel := req.Model
+		if primaryModel == "" {
+			if ep, _, eerr := h.endpoint(role); eerr == nil {
+				primaryModel = ep.Model
 			}
-			req.Model = ""
-			fbResp, err2 := h.chatOnce(ctx, "primary_fallback", req)
-			if err2 == nil {
-				fbResp.FallbackUsed = true
-				h.logger().Warn("primary chat failed, served by primary_fallback",
+		}
+		if role == "primary" && ctx.Err() == nil && !IsContentFiltered(err) && (req.CanFallback == nil || req.CanFallback()) {
+			if fbEp, _, fbErr := h.endpoint("primary_fallback"); fbErr == nil {
+				if req.OnStreamReset != nil {
+					req.OnStreamReset()
+				}
+				req.Model = ""
+				fbResp, err2 := h.chatOnce(ctx, "primary_fallback", req)
+				if err2 == nil {
+					fbResp.FallbackUsed = true
+					h.emitError("primary", primaryModel, err, true, primaryMs)
+					h.logger().Warn("primary chat failed, served by primary_fallback",
+						"primary_err", util.ClipRunes(err.Error(), 240),
+						"primary_latency_ms", primaryMs,
+						"fallback_model", fbEp.Model,
+						"fallback_latency_ms", fbResp.LatencyMs,
+					)
+					return fbResp, nil
+				}
+				h.emitError("primary", primaryModel, err, false, primaryMs)
+				h.emitError("primary_fallback", fbEp.Model, err2, false, time.Since(startPrimary).Milliseconds()-primaryMs)
+				h.logger().Warn("primary and primary_fallback chat both failed",
 					"primary_err", util.ClipRunes(err.Error(), 240),
 					"primary_latency_ms", primaryMs,
 					"fallback_model", fbEp.Model,
-					"fallback_latency_ms", fbResp.LatencyMs,
+					"fallback_err", util.ClipRunes(err2.Error(), 240),
 				)
-				return fbResp, nil
+				return nil, fmt.Errorf("primary failed (%v); fallback failed: %w", err, err2)
 			}
-			h.logger().Warn("primary and primary_fallback chat both failed",
-				"primary_err", util.ClipRunes(err.Error(), 240),
-				"primary_latency_ms", primaryMs,
-				"fallback_model", fbEp.Model,
-				"fallback_err", util.ClipRunes(err2.Error(), 240),
-			)
-			return nil, fmt.Errorf("primary failed (%v); fallback failed: %w", err, err2)
 		}
+		h.emitError(role, primaryModel, err, false, primaryMs)
 	}
 	return resp, err
 }

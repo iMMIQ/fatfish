@@ -30,19 +30,28 @@ type BreakerSnapshot struct {
 	TotalErrors int64        `json:"total_errors"`
 }
 
-// CircuitBreaker implements 3 consecutive failures -> Open (30s) -> Half-Open single probe.
+// CircuitBreaker implements 3 consecutive failures -> Open (30s) -> Half-Open single probe,
+// with exponential cooldown backoff (30s -> 60s -> 120s -> 240s -> 300s) on consecutive failed probes.
 type CircuitBreaker struct {
 	mu               sync.Mutex
 	failureThreshold int
 	openDuration     time.Duration
+	maxOpenDuration  time.Duration
+	consecOpens      int
 	probeInFlight    bool
 	snap             BreakerSnapshot
 }
 
 func NewCircuitBreaker(name string, failureThreshold int, openDuration time.Duration) *CircuitBreaker {
+	base := cmp.Or(max(openDuration, 0), 30*time.Second)
+	maxDur := base * 10
+	if base >= 10*time.Second && maxDur > 5*time.Minute {
+		maxDur = 5 * time.Minute
+	}
 	return &CircuitBreaker{
 		failureThreshold: cmp.Or(max(failureThreshold, 0), 3),
-		openDuration:     cmp.Or(max(openDuration, 0), 30*time.Second),
+		openDuration:     base,
+		maxOpenDuration:  maxDur,
 		snap:             BreakerSnapshot{Name: name, State: StateClosed},
 	}
 }
@@ -80,7 +89,7 @@ func (cb *CircuitBreaker) Record(err error) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 	if err == nil {
-		cb.snap.State, cb.snap.Failures, cb.snap.LastError, cb.probeInFlight = StateClosed, 0, "", false
+		cb.snap.State, cb.snap.Failures, cb.snap.LastError, cb.probeInFlight, cb.consecOpens = StateClosed, 0, "", false, 0
 		return
 	}
 	cb.recordFailureLocked(err, false, cb.openDuration)
@@ -93,6 +102,18 @@ func (cb *CircuitBreaker) Trip(err error, cooldown time.Duration) {
 	cb.recordFailureLocked(err, true, cooldown)
 }
 
+func (cb *CircuitBreaker) backoffDurationLocked() time.Duration {
+	if cb.consecOpens <= 1 {
+		return cb.openDuration
+	}
+	shift := min(cb.consecOpens-1, 4)
+	d := cb.openDuration << shift
+	if d <= 0 || d > cb.maxOpenDuration {
+		return cb.maxOpenDuration
+	}
+	return d
+}
+
 func (cb *CircuitBreaker) recordFailureLocked(err error, forceOpen bool, cooldown time.Duration) {
 	cb.snap.TotalErrors++
 	if err != nil {
@@ -101,8 +122,14 @@ func (cb *CircuitBreaker) recordFailureLocked(err error, forceOpen bool, cooldow
 	cb.snap.Failures++
 	cb.probeInFlight = false
 	if forceOpen || cb.snap.State == StateHalfOpen || cb.snap.Failures >= cb.failureThreshold {
+		if cb.snap.State == StateHalfOpen {
+			cb.consecOpens++
+		} else if cb.consecOpens == 0 {
+			cb.consecOpens = 1
+		}
 		cb.snap.State = StateOpen
-		until := time.Now().Add(max(cooldown, cb.openDuration))
+		eff := max(cooldown, cb.backoffDurationLocked())
+		until := time.Now().Add(eff)
 		if until.After(cb.snap.OpenUntil) {
 			cb.snap.OpenUntil = until
 		}

@@ -42,7 +42,7 @@ func escapeLike(s string) string {
 	return likeEscaper.Replace(s)
 }
 
-const currentSchemaVersion = 6
+const currentSchemaVersion = 7
 
 // Open initializes SQLite WAL databases, runs schema migrations, and initializes BlobStore.
 func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
@@ -936,6 +936,13 @@ func (s *Store) RecordKVMetric(ctx context.Context, m model.KVMetric) error {
 func (s *Store) RecentKVMetrics(ctx context.Context, limit int) ([]model.KVMetric, error) {
 	return selectAll[model.KVMetric](ctx, s.readDB, `SELECT id, channel_id, segment_id, model_id, attempt, prompt_tokens, cached_tokens, completion_tokens, prefix_hash, miss_reason, latency_ms, created_at FROM kv_metrics ORDER BY id DESC LIMIT ?`, defaultLimit(limit, 50))
 }
+func (s *Store) RecordInferError(ctx context.Context, e model.InferError) error {
+	return s.exec(ctx, `INSERT INTO infer_errors (role, model_id, status_code, err_kind, err_text, fallback_used, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.Role, e.ModelID, e.StatusCode, e.ErrKind, e.ErrText, pick(e.FallbackUsed, 1, 0), e.LatencyMs, tsOrNow(e.CreatedAt))
+}
+func (s *Store) ListRecentInferErrors(ctx context.Context, limit int) ([]model.InferError, error) {
+	return selectAll[model.InferError](ctx, s.readDB, `SELECT id, role, model_id, status_code, err_kind, err_text, fallback_used, latency_ms, created_at FROM infer_errors ORDER BY id DESC LIMIT ?`, defaultLimit(limit, 50))
+}
 
 // --- L1 Episodes & L2 Profiles / Lore / Notes ---
 
@@ -1074,7 +1081,9 @@ func (s *Store) ListEpisodesMeta(ctx context.Context, ch model.ChannelID, limit 
 	return selectAll[model.Episode](ctx, s.readDB, episodeSelect+` WHERE channel_id = ? ORDER BY end_ts DESC LIMIT ?`, string(ch), defaultLimit(limit, 200))
 }
 func (s *Store) CountEpisodesByChannel(ctx context.Context) (map[model.ChannelID]int, error) {
-	return queryMap[model.ChannelID, int](ctx, s.readDB, `SELECT channel_id AS k, COUNT(*) AS v FROM episodes WHERE COALESCE(length(embed_f16), 0) > 0 GROUP BY channel_id`)
+	// Unary +channel_id prevents SQLite from choosing idx_episodes_chan_seq (which forces random
+	// table lookups to evaluate length(embed_f16)) and directs it to covering idx_episodes_embed_len.
+	return queryMap[model.ChannelID, int](ctx, s.readDB, `SELECT channel_id AS k, COUNT(*) AS v FROM episodes WHERE COALESCE(length(embed_f16), 0) > 0 GROUP BY +channel_id`)
 }
 func (s *Store) AuditChannelEpisodeStats(ctx context.Context, ch model.ChannelID, expectedBytes int) (total, missing int, err error) {
 	err = s.readDB.QueryRowContext(ctx,
@@ -2045,7 +2054,7 @@ func (s *Store) DailyDigestEmbedStats(ctx context.Context) (count int, maxCreate
 	return count, maxCreatedAt, err
 }
 func (s *Store) CountDailyDigestsByChannel(ctx context.Context) (map[model.ChannelID]int, error) {
-	return queryMap[model.ChannelID, int](ctx, s.readDB, `SELECT channel_id AS k, COUNT(*) AS v FROM daily_digests WHERE COALESCE(length(embed_f16), 0) > 0 GROUP BY channel_id`)
+	return queryMap[model.ChannelID, int](ctx, s.readDB, `SELECT channel_id AS k, COUNT(*) AS v FROM daily_digests WHERE COALESCE(length(embed_f16), 0) > 0 GROUP BY +channel_id`)
 }
 func (s *Store) StreamDailyDigestEmbeds(ctx context.Context, fn func(ch model.ChannelID, dayKey string, blob []byte)) (int, error) {
 	type row struct {
@@ -2133,6 +2142,7 @@ func (s *Store) PruneHistoricalData(ctx context.Context, now time.Time) (total i
 func (s *Store) PruneHistoricalDataWithRetention(ctx context.Context, now time.Time, ftsRetentionDays int) (total int64, err error) {
 	now = pick(now.IsZero(), time.Now(), now)
 	c7 := now.AddDate(0, 0, -7).UnixMilli()
+	c14 := now.AddDate(0, 0, -14).UnixMilli()
 	c30 := now.AddDate(0, 0, -30).UnixMilli()
 	c90 := now.AddDate(0, 0, -90).UnixMilli()
 	c180 := now.AddDate(0, 0, -180).UnixMilli()
@@ -2141,6 +2151,7 @@ func (s *Store) PruneHistoricalDataWithRetention(ctx context.Context, now time.T
 		arg int64
 	}{
 		{`DELETE FROM kv_metrics WHERE created_at < ?`, c30},
+		{`DELETE FROM infer_errors WHERE created_at < ?`, c14},
 		{`DELETE FROM deliveries WHERE created_at < ?`, c30},
 		{`DELETE FROM sticker_uses WHERE used_at < ?`, c30},
 		{`DELETE FROM frames WHERE segment_id IN (SELECT id FROM segments WHERE closed_at > 0 AND closed_at < ?)`, c7},

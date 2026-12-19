@@ -615,3 +615,75 @@ func TestCircuitBreakerTripCooldownNotShortenedByConcurrentRecord(t *testing.T) 
 		t.Fatalf("expected concurrent Record() not to shorten active 3m Trip() cooldown, got %v", remAfter)
 	}
 }
+
+func TestCircuitBreakerExponentialBackoffAndErrorSink(t *testing.T) {
+	cb := NewCircuitBreaker("primary", 2, 25*time.Millisecond)
+	for range 2 {
+		_ = cb.Allow()
+		cb.Record(errors.New("err"))
+	}
+	rem1 := cb.RemainingCooldown()
+	if rem1 <= 0 || rem1 > 35*time.Millisecond {
+		t.Fatalf("expected initial ~25ms cooldown, got %v", rem1)
+	}
+	// First half-open probe fails -> should back off to ~50ms (2x).
+	time.Sleep(30 * time.Millisecond)
+	if err := cb.Allow(); err != nil {
+		t.Fatalf("expected 1st half-open probe allowed: %v", err)
+	}
+	cb.Record(errors.New("probe fail 1"))
+	rem2 := cb.RemainingCooldown()
+	if rem2 < 35*time.Millisecond {
+		t.Fatalf("expected doubled cooldown (~50ms) after failed half-open probe, got %v", rem2)
+	}
+	// Second half-open probe fails -> should back off to ~100ms (4x).
+	time.Sleep(55 * time.Millisecond)
+	if err := cb.Allow(); err != nil {
+		t.Fatalf("expected 2nd half-open probe allowed: %v", err)
+	}
+	cb.Record(errors.New("probe fail 2"))
+	rem3 := cb.RemainingCooldown()
+	if rem3 < 75*time.Millisecond {
+		t.Fatalf("expected 4x cooldown (~100ms) after 2nd failed half-open probe, got %v", rem3)
+	}
+	// Third half-open probe succeeds -> resets consecOpens so next open starts back at 25ms.
+	time.Sleep(105 * time.Millisecond)
+	if err := cb.Allow(); err != nil {
+		t.Fatalf("expected 3rd half-open probe allowed: %v", err)
+	}
+	cb.Record(nil)
+	for range 2 {
+		_ = cb.Allow()
+		cb.Record(errors.New("fresh err"))
+	}
+	if remReset := cb.RemainingCooldown(); remReset > 35*time.Millisecond {
+		t.Fatalf("expected backoff reset to base 25ms after recovery, got %v", remReset)
+	}
+
+	// Verify Hub.SetErrorSink captures primary->fallback transition with HTTP status classification.
+	priSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"rate limit"}`, http.StatusTooManyRequests)
+	}))
+	defer priSrv.Close()
+	fbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "ok"}}},
+		})
+	}))
+	defer fbSrv.Close()
+	hub := NewHub(config.ModelsConfig{
+		Primary:         config.ModelEndpointConfig{BaseURL: priSrv.URL, Model: "pri-m", TimeoutSec: 5},
+		PrimaryFallback: config.ModelEndpointConfig{BaseURL: fbSrv.URL, Model: "fb-m", TimeoutSec: 5},
+	})
+	var got []ErrorEvent
+	hub.SetErrorSink(func(ev ErrorEvent) { got = append(got, ev) })
+	resp, err := hub.Chat(context.Background(), "primary", ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil || !resp.FallbackUsed {
+		t.Fatalf("expected fallback success, got resp=%+v err=%v", resp, err)
+	}
+	if len(got) != 1 || got[0].Role != "primary" || got[0].StatusCode != 429 || got[0].ErrKind != "rate_limit_429" || !got[0].FallbackUsed {
+		t.Fatalf("unexpected error sink events: %+v", got)
+	}
+}

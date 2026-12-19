@@ -522,6 +522,19 @@ type KVMetric struct {
 	CreatedAt        time.Time `json:"created_at"`
 }
 
+// InferError records an upstream inference failure or primary->fallback event for post-mortem diagnostics.
+type InferError struct {
+	ID           int64     `json:"id"`
+	Role         string    `json:"role"`
+	ModelID      string    `json:"model_id"`
+	StatusCode   int       `json:"status_code"`
+	ErrKind      string    `json:"err_kind"`
+	ErrText      string    `json:"err_text"`
+	FallbackUsed bool      `json:"fallback_used"`
+	LatencyMs    int64     `json:"latency_ms"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
 // SnapshotInput provides the channel-scoped memory components used ONCE when opening a new Frame segment.
 // Lives in internal/model so internal/memory does not need to import internal/frame (SPEC §2 DAG).
 type SnapshotInput struct {
