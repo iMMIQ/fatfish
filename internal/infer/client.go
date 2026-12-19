@@ -1271,18 +1271,85 @@ func (h *Hub) Translate(ctx context.Context, text, targetLang string) (string, e
 	if strings.TrimSpace(text) == "" {
 		return "", nil
 	}
-	req := ChatRequest{Messages: []ChatMessage{
-		{Role: "system", Content: "Translate the following content accurately into " + cmp.Or(targetLang, "Simplified Chinese") + ". Output only the translation."},
-		{Role: "user", Content: text},
-	}}
-	resp, err := h.Chat(ctx, "translate", req)
-	if err != nil {
-		resp, err = h.Chat(ctx, "primary", req)
+	temp := 0.15
+	baseReq := ChatRequest{
+		Messages: []ChatMessage{
+			{Role: "system", Content: "Translate the following content accurately into " + cmp.Or(targetLang, "Simplified Chinese") + ". Output only the translation."},
+			{Role: "user", Content: text},
+		},
+		Temperature: &temp,
 	}
-	if err != nil {
-		return "", err
+	// Explicit 3-tier translation chain: translate -> primary (low reasoning) -> distill.
+	// Calls chatOnce directly so primary never bounces into primary_fallback (which may alias translate).
+	steps := []struct {
+		role            string
+		reasoningEffort string
+		primaryTimeout  time.Duration
+	}{
+		{role: "translate"},
+		{role: "primary", reasoningEffort: "low", primaryTimeout: 15 * time.Second},
+		{role: "distill"},
 	}
-	return strings.TrimSpace(resp.Content), nil
+	type failedAttempt struct {
+		role      string
+		model     string
+		err       error
+		latencyMs int64
+	}
+	seen := make(map[string]struct{}, len(steps))
+	var attempts []failedAttempt
+	var lastErr error
+	for _, step := range steps {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		ep, _, err := h.endpoint(step.role)
+		if err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
+			continue
+		}
+		key := strings.TrimRight(strings.TrimSpace(ep.BaseURL), "/") + "|" + strings.TrimSpace(ep.Model)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
+		req := baseReq
+		req.ReasoningEffort = step.reasoningEffort
+		req.PrimaryTimeout = step.primaryTimeout
+		start := time.Now()
+		resp, err := h.chatOnce(ctx, step.role, req)
+		if err == nil {
+			if len(attempts) > 0 {
+				for _, a := range attempts {
+					h.emitError(a.role, a.model, a.err, true, a.latencyMs)
+				}
+				last := attempts[len(attempts)-1]
+				h.logger().Warn("translate failed over to fallback role",
+					"role", step.role,
+					"model", ep.Model,
+					"latency_ms", resp.LatencyMs,
+					"prev_role", last.role,
+					"prev_err", util.ClipRunes(last.err.Error(), 240),
+				)
+			}
+			return strings.TrimSpace(resp.Content), nil
+		}
+		attempts = append(attempts, failedAttempt{
+			role:      step.role,
+			model:     ep.Model,
+			err:       err,
+			latencyMs: time.Since(start).Milliseconds(),
+		})
+		lastErr = err
+	}
+	for _, a := range attempts {
+		h.emitError(a.role, a.model, a.err, false, a.latencyMs)
+	}
+	return "", lastErr
 }
 func (h *Hub) ProbeEndpoint(ctx context.Context, role string) error {
 	if role == "decision" || role == "decision_fallback" {

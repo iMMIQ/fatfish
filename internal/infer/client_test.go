@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -244,6 +245,96 @@ func TestCircuitBreakerAbortProbeAndTranslateFallback(t *testing.T) {
 	out, err := hub.Translate(context.Background(), "hello", "Simplified Chinese")
 	if err != nil || out != "你好" {
 		t.Fatalf("expected translate fallback to primary, got out=%q err=%v", out, err)
+	}
+}
+
+func TestTranslateThreeTierFallbackChain(t *testing.T) {
+	var calls []string
+	var primaryEffort string
+	var primaryTemp float64
+	var trThinkingType string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model           string            `json:"model"`
+			ReasoningEffort string            `json:"reasoning_effort"`
+			Temperature     float64           `json:"temperature"`
+			Thinking        map[string]string `json:"thinking"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		calls = append(calls, req.Model)
+		switch req.Model {
+		case "tr-glm":
+			trThinkingType = req.Thinking["type"]
+			http.Error(w, "translate unavailable", http.StatusBadGateway)
+		case "primary-gemini":
+			primaryEffort = req.ReasoningEffort
+			primaryTemp = req.Temperature
+			http.Error(w, "primary unavailable", http.StatusServiceUnavailable)
+		case "distill-local":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"content": "本地兜底翻译"},
+				}},
+			})
+		default:
+			t.Errorf("unexpected model called: %q", req.Model)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	trEnabled := true
+	primaryTempCfg := 0.80
+	hub := NewHub(config.ModelsConfig{
+		Translate: config.ModelEndpointConfig{
+			Enabled:      &trEnabled,
+			BaseURL:      srv.URL,
+			Model:        "tr-glm",
+			ThinkingType: "disabled",
+			TimeoutSec:   5,
+		},
+		Primary: config.ModelEndpointConfig{
+			BaseURL:         srv.URL,
+			Model:           "primary-gemini",
+			Temperature:     &primaryTempCfg,
+			ReasoningEffort: "high",
+			TimeoutSec:      5,
+		},
+		// Must NOT be hit by Translate even when Primary fails.
+		PrimaryFallback: config.ModelEndpointConfig{
+			BaseURL:    srv.URL,
+			Model:      "pf-should-not-run",
+			TimeoutSec: 5,
+		},
+		Distill: config.ModelEndpointConfig{
+			BaseURL:       srv.URL,
+			Model:         "distill-local",
+			TimeoutSec:    5,
+			MaxConcurrent: 1,
+		},
+	})
+
+	out, err := hub.Translate(context.Background(), "hello world", "Simplified Chinese")
+	if err != nil {
+		t.Fatalf("expected distill fallback success, got err=%v", err)
+	}
+	if out != "本地兜底翻译" {
+		t.Fatalf("unexpected translation output: %q", out)
+	}
+	wantCalls := []string{"tr-glm", "primary-gemini", "distill-local"}
+	if !slices.Equal(calls, wantCalls) {
+		t.Fatalf("unexpected call order: got %v want %v", calls, wantCalls)
+	}
+	if trThinkingType != "disabled" {
+		t.Fatalf("expected translate thinking.type=disabled, got %q", trThinkingType)
+	}
+	if primaryEffort != "low" {
+		t.Fatalf("expected primary fallback reasoning_effort=low, got %q", primaryEffort)
+	}
+	if primaryTemp != 0.15 {
+		t.Fatalf("expected translate temperature=0.15 overriding primary 0.80, got %v", primaryTemp)
 	}
 }
 
