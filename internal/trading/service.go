@@ -59,6 +59,7 @@ type (
 		limitBlockUntil  map[int64]time.Time
 		lastSentinelAt   time.Time
 		lastSentinelSave time.Time
+		pendingProactive []string // summary lines deferred during quiet hours (e.g. winter US session fills)
 		stopCh           chan struct{}
 		stopOnce         sync.Once
 		bgWG             sync.WaitGroup
@@ -256,11 +257,11 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	// 1. Layer 1: Zero-LLM sentinel for open-market holdings & pending limit orders
 	// (throttled to >=2m when no pending limit orders exist to avoid 1,440/day SQLite write & HTTP churn).
 	var sentinelEvents []tradeExecResult
-	var emergencySymbol, emergencyNote string
+	var emergencySymbol, emergencyDayKey, emergencyNote string
 	shouldPollSentinel := len(pendingOrders) > 0 || s.lastSentinelAt.IsZero() || now.Sub(s.lastSentinelAt) >= 2*time.Minute
 	if s.mkt != nil && (len(positions) > 0 || len(pendingOrders) > 0) && shouldPollSentinel {
 		s.lastSentinelAt = now
-		sentinelEvents, emergencySymbol, emergencyNote = s.runSentinelLocked(ctx, acct, positions, pendingOrders, cfg, now)
+		sentinelEvents, emergencySymbol, emergencyDayKey, emergencyNote = s.runSentinelLocked(ctx, acct, positions, pendingOrders, cfg, now)
 		if len(sentinelEvents) > 0 {
 			s.rebuildHoldingKeywords(ctx)
 			positions, _ = s.store.ListTradingPositions(ctx)
@@ -289,8 +290,9 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 				s.log.Info("trading decision completed", "slot", slot, "dry_run", res.DryRun,
 					"executed", len(res.Executed), "blocked", len(res.RiskBlocked), "research_steps", res.ResearchStep)
 			}
-		} else if emergencySymbol != "" && s.canRunEmergency(emergencySymbol, todayKey, acct, cfg, now) {
-			slot := "emergency:" + todayKey + ":" + emergencySymbol
+		} else if emergencySymbol != "" && s.canRunEmergency(emergencySymbol, cmp.Or(emergencyDayKey, todayKey), acct, cfg, now) {
+			edKey := cmp.Or(emergencyDayKey, todayKey)
+			slot := "emergency:" + edKey + ":" + emergencySymbol
 			if s.canAttemptSlot(slot, now) {
 				res, derr := s.runAutonomousDecisionLocked(ctx, acct, cfg, slot, emergencyNote, nil, now)
 				if derr != nil {
@@ -299,7 +301,7 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 				} else {
 					delete(s.slotFailCount, slot)
 					delete(s.slotNextRetry, slot)
-					s.markEmergencyDone(emergencySymbol, todayKey)
+					s.markEmergencyDone(emergencySymbol, edKey)
 					decisionRes = res
 					s.log.Info("trading emergency review completed", "symbol", emergencySymbol, "executed", len(res.Executed))
 				}
@@ -336,6 +338,8 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	}
 	if len(allSig) > 0 {
 		s.maybeDispatchProactiveTrade(ctx, acct, allSig, now)
+	} else if len(s.pendingProactive) > 0 {
+		s.flushDeferredProactiveLocked(ctx, acct, now)
 	}
 
 	// 6. Check rejected member pitches older than 7 days for "missed moonshot / dodged bullet" boomerangs.
@@ -393,8 +397,14 @@ func (s *Service) recordReviewFailure(weekKey string, now time.Time) {
 	s.reviewNextRetry[weekKey] = now.Add(30 * time.Minute)
 }
 
-func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAccount, positions []model.TradingPosition, pending []model.TradingOrder, cfg config.TradingConfig, now time.Time) (events []tradeExecResult, emergSym, emergNote string) {
-	// Expire stale limit orders regardless of market hours.
+func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAccount, positions []model.TradingPosition, pending []model.TradingOrder, cfg config.TradingConfig, now time.Time) (events []tradeExecResult, emergSym, emergDayKey, emergNote string) {
+	posSet := make(map[string]bool, len(positions))
+	for _, p := range positions {
+		if p.Qty > 0 {
+			posSet[p.Symbol] = true
+		}
+	}
+	// Expire stale limit orders and clean up orphaned limit_sell orders whose positions were already closed.
 	var activePending []model.TradingOrder
 	for i := range pending {
 		o := pending[i]
@@ -402,6 +412,14 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 			o.Status = "expired"
 			o.Reason = cmp.Or(o.Reason, "挂单超时自动撤销")
 			_ = s.store.UpdateTradingOrder(ctx, &o)
+			delete(s.limitBlockUntil, o.ID)
+			continue
+		}
+		if o.Side == "sell" && !posSet[o.Symbol] {
+			o.Status = "cancelled"
+			o.Reason = "对应持仓已平，自动撤销残留限价卖单"
+			_ = s.store.UpdateTradingOrder(ctx, &o)
+			delete(s.limitBlockUntil, o.ID)
 			continue
 		}
 		activePending = append(activePending, o)
@@ -426,23 +444,37 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 		addSym(o.Symbol, o.Market)
 	}
 	if len(syms) == 0 {
-		return nil, "", ""
+		return nil, "", "", ""
 	}
 
 	fCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
 	quotes := s.mkt.FetchBatch(fCtx, syms)
+	cancel()
 	if len(quotes) == 0 {
-		return nil, "", ""
+		return nil, "", "", ""
 	}
+
+	// Fetch FX rates using an independent context so a slow quote mirror never starves FX,
+	// and track live vs fallback so we never overwrite valid persisted FX with static fallback estimates.
 	fxRates := map[string]float64{"CNY": 1.0}
-	getFX := func(cur string) float64 {
-		if r, ok := fxRates[cur]; ok && r > 0 {
-			return r
+	fxLive := map[string]bool{"CNY": true}
+	getFX := func(cur string) (float64, bool) {
+		c := strings.ToUpper(strings.TrimSpace(cur))
+		if c == "" || c == "CNY" || c == "CNH" {
+			return 1.0, true
 		}
-		r := s.mkt.RateToCNY(fCtx, cur)
-		fxRates[cur] = r
-		return r
+		if c == "USDT" {
+			c = "USD"
+		}
+		if r, ok := fxRates[c]; ok && r > 0 {
+			return r, fxLive[c]
+		}
+		fxCtx, fxCancel := context.WithTimeout(ctx, 6*time.Second)
+		r, live := s.fetchFXRate(fxCtx, c, positions)
+		fxCancel()
+		fxRates[c] = r
+		fxLive[c] = live
+		return r, live
 	}
 
 	// Match pending limit orders first.
@@ -462,7 +494,11 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 			continue
 		}
 		cur := market.CurrencyForSymbol(o.Symbol)
-		fx := getFX(cur)
+		fx, okFX := getFX(cur)
+		if !okFX {
+			s.limitBlockUntil[o.ID] = now.Add(5 * time.Minute)
+			continue
+		}
 		if o.Side == "buy" {
 			curPos, _ := s.store.ListTradingPositions(ctx)
 			var slPct, tpPct float64
@@ -487,6 +523,14 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 			if err == nil && res != nil {
 				delete(s.limitBlockUntil, o.ID)
 				events = append(events, *res)
+				freshPos, _ := s.store.ListTradingPositions(ctx)
+				_ = s.store.AddTradingJournal(ctx, &model.TradingJournalEntry{
+					Kind:      "limit_match",
+					Symbol:    o.Symbol,
+					Diary:     res.SummaryLine,
+					NavTokens: ComputeValuation(acct, freshPos).NavTokens,
+					CreatedAt: now,
+				})
 			} else if err != nil {
 				s.limitBlockUntil[o.ID] = now.Add(30 * time.Minute)
 			}
@@ -495,13 +539,21 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 			sup.Status = "cancelled"
 			sup.Reason = "限价卖单触价撮合转成交"
 			res, err := s.executeSellLocked(ctx, acct, cfg, sellRequest{
-				Symbol: o.Symbol, Snapshot: q, FXToCNY: fx, SellRatio: 1.0,
+				Symbol: o.Symbol, Snapshot: q, FXToCNY: fx, ExactQty: o.Qty,
 				OrderType: "market", LimitPrice: o.LimitPrice, TriggerSource: "limit_match",
 				Reason: cmp.Or(o.Reason, "限价卖单触价成交"), SupersedeOrder: &sup,
 			}, now)
 			if err == nil && res != nil {
 				delete(s.limitBlockUntil, o.ID)
 				events = append(events, *res)
+				freshPos, _ := s.store.ListTradingPositions(ctx)
+				_ = s.store.AddTradingJournal(ctx, &model.TradingJournalEntry{
+					Kind:      "limit_match",
+					Symbol:    o.Symbol,
+					Diary:     res.SummaryLine,
+					NavTokens: ComputeValuation(acct, freshPos).NavTokens,
+					CreatedAt: now,
+				})
 			} else if err != nil {
 				s.limitBlockUntil[o.ID] = now.Add(30 * time.Minute)
 			}
@@ -516,16 +568,25 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 	anyPersist := len(events) > 0 || periodicSaveDue
 	for i := range positions {
 		p := positions[i]
+		fx, okFX := getFX(p.Currency)
+		fxMoved := okFX && fx > 0 && (p.LastFXToCNY <= 0 || math.Abs(fx-p.LastFXToCNY)/p.LastFXToCNY >= 0.001)
+		if okFX && fx > 0 {
+			p.LastFXToCNY = fx
+		}
 		q := quotes[p.Symbol]
 		if q == nil || !isValidPrice(q.Price) {
+			// Keep closed-market foreign positions' FX synchronized with open-market positions.
+			if fxMoved {
+				positions[i] = p
+				_ = s.store.UpsertTradingPosition(ctx, &p)
+				anyPersist = true
+			}
 			continue
 		}
-		fx := getFX(p.Currency)
 		trigSrc, trigReason, hi, trailActive := checkBracketTrigger(p, q.Price, cfg)
 		priceMoved := p.LastPrice <= 0 || math.Abs(q.Price-p.LastPrice)/p.LastPrice >= 0.005
 		bracketChanged := hi != p.HighWaterPrice || trailActive != p.TrailingActive
 		p.LastPrice = q.Price
-		p.LastFXToCNY = fx
 		p.LastChangePct = q.ChangePct
 		p.HighWaterPrice = hi
 		p.TrailingActive = trailActive
@@ -533,7 +594,7 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 
 		if trigSrc != "" && !cfg.DryRun && !acct.Paused {
 			res, err := s.executeSellLocked(ctx, acct, cfg, sellRequest{
-				Symbol: p.Symbol, Snapshot: q, FXToCNY: fx, SellRatio: 1.0,
+				Symbol: p.Symbol, Snapshot: q, FXToCNY: cmp.Or(p.LastFXToCNY, fx), SellRatio: 1.0,
 				OrderType: "market", TriggerSource: trigSrc, Reason: trigReason,
 			}, now)
 			if err == nil && res != nil {
@@ -550,14 +611,24 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 				continue
 			}
 		}
-		if priceMoved || bracketChanged || periodicSaveDue {
+		if priceMoved || fxMoved || bracketChanged || periodicSaveDue {
 			_ = s.store.UpsertTradingPosition(ctx, &p)
 			anyPersist = true
 		}
 		// Intraday anomaly detection (>= ±6.5%) for event-driven LLM review.
+		// Suppress false triggers on freshly opened positions (<3h) unless position PnL itself moved >= 5%.
 		if emergSym == "" && math.Abs(q.ChangePct) >= 6.5 {
-			emergSym = p.Symbol
-			emergNote = fmt.Sprintf("持仓 %s(%s) 盘中剧烈异动 %+.2f%%（现价 %s），请评估是否需要调整持仓或止损线", p.Name, p.Symbol, q.ChangePct, market.FormatNum(q.Price))
+			recentOpen := !p.OpenedAt.IsZero() && now.Sub(p.OpenedAt) < 3*time.Hour
+			entryMovePct := 0.0
+			if p.AvgCostLocal > 0 {
+				entryMovePct = (q.Price/p.AvgCostLocal - 1.0) * 100.0
+			}
+			if !recentOpen || math.Abs(entryMovePct) >= 5.0 {
+				emergSym = p.Symbol
+				emergDayKey = market.TradingDayKey(p.Market, now)
+				emergNote = fmt.Sprintf("持仓 %s(%s) 盘中剧烈异动 %+.2f%%（现价 %s，相对成本 %+.2f%%），请评估是否需要调整持仓或止损线",
+					p.Name, p.Symbol, q.ChangePct, market.FormatNum(q.Price), entryMovePct)
+			}
 		}
 	}
 
@@ -571,20 +642,20 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 		_ = s.store.SaveTradingAccount(ctx, acct)
 		s.lastSentinelSave = now
 	}
-	return events, emergSym, emergNote
+	return events, emergSym, emergDayKey, emergNote
 }
 
 func (s *Service) recordDailyNavLocked(ctx context.Context, acct *model.TradingAccount, positions []model.TradingPosition, dayKey string, now time.Time) {
 	var benchCN, benchUS, benchBTC float64
 	if s.mkt != nil {
-		bCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		// Also refresh any holding prices + benchmarks in one go.
+		// Keep quote batch and FX fetches on independent timeouts so a slow crypto mirror never expires FX!
+		bCtx, bCancel := context.WithTimeout(ctx, 12*time.Second)
 		syms := []string{"sh000300", "us.INX", "crypto:BTC"}
 		for _, p := range positions {
 			syms = append(syms, p.Symbol)
 		}
 		batch := s.mkt.FetchBatch(bCtx, syms)
+		bCancel()
 		if sn := batch["sh000300"]; sn != nil {
 			benchCN = sn.Price
 		}
@@ -595,17 +666,32 @@ func (s *Service) recordDailyNavLocked(ctx context.Context, acct *model.TradingA
 			benchBTC = sn.Price
 		}
 		fxRates := map[string]float64{"CNY": 1.0}
+		fxLive := map[string]bool{"CNY": true}
 		for i := range positions {
+			dirty := false
 			if sn := batch[positions[i].Symbol]; sn != nil && sn.Price > 0 {
 				positions[i].LastPrice = sn.Price
 				positions[i].LastChangePct = sn.ChangePct
-				if r, ok := fxRates[positions[i].Currency]; ok {
-					positions[i].LastFXToCNY = r
-				} else {
-					r := s.mkt.RateToCNY(bCtx, positions[i].Currency)
-					fxRates[positions[i].Currency] = r
-					positions[i].LastFXToCNY = r
-				}
+				dirty = true
+			}
+			cur := strings.ToUpper(strings.TrimSpace(positions[i].Currency))
+			if cur == "USDT" {
+				cur = "USD"
+			}
+			r, ok := fxRates[cur]
+			live := fxLive[cur]
+			if !ok {
+				fxCtx, fxCancel := context.WithTimeout(ctx, 8*time.Second)
+				r, live = s.fetchFXRate(fxCtx, cur, positions)
+				fxCancel()
+				fxRates[cur] = r
+				fxLive[cur] = live
+			}
+			if live && r > 0 && positions[i].LastFXToCNY != r {
+				positions[i].LastFXToCNY = r
+				dirty = true
+			}
+			if dirty {
 				_ = s.store.UpsertTradingPosition(ctx, &positions[i])
 			}
 		}
@@ -972,6 +1058,7 @@ func (s *Service) Overview(ctx context.Context) (*OverviewData, error) {
 		return nil, err
 	}
 	positions, _ := s.store.ListTradingPositions(ctx)
+	s.refreshPositionsReadOnly(ctx, positions)
 	pending, _ := s.store.ListTradingOrders(ctx, "pending", 20)
 	filled, _ := s.store.ListTradingOrders(ctx, "filled", 25)
 	journal, _ := s.store.ListTradingJournal(ctx, 20)
@@ -1074,15 +1161,6 @@ func (s *Service) maybeDispatchProactiveTrade(ctx context.Context, acct *model.T
 	if !acct.LastProactiveAt.IsZero() && now.Sub(acct.LastProactiveAt) < time.Duration(cfg.ProactiveMinGapHours*float64(time.Hour)) {
 		return
 	}
-	if inQuietHours(now.In(groupLoc).Hour(), cfg.ProactiveQuietStartHour, cfg.ProactiveQuietEndHour) {
-		return
-	}
-	targets := s.resolveProactiveChannels(ctx, cfg.ProactiveChannels, filter, now)
-	if len(targets) == 0 {
-		return
-	}
-	positions, _ := s.store.ListTradingPositions(ctx)
-	val := ComputeValuation(acct, positions)
 	var lines []string
 	for _, ev := range events {
 		if ev.SummaryLine != "" {
@@ -1092,6 +1170,54 @@ func (s *Service) maybeDispatchProactiveTrade(ctx context.Context, acct *model.T
 	if len(lines) == 0 {
 		return
 	}
+	if inQuietHours(now.In(groupLoc).Hour(), cfg.ProactiveQuietStartHour, cfg.ProactiveQuietEndHour) {
+		// Defer overnight (e.g. winter US session) significant fills until quiet hours end.
+		for _, ln := range lines {
+			if !slices.Contains(s.pendingProactive, ln) {
+				s.pendingProactive = append(s.pendingProactive, ln)
+			}
+		}
+		if len(s.pendingProactive) > 4 {
+			s.pendingProactive = s.pendingProactive[len(s.pendingProactive)-4:]
+		}
+		return
+	}
+	if len(s.pendingProactive) > 0 {
+		lines = append(s.pendingProactive, lines...)
+		s.pendingProactive = nil
+	}
+	s.dispatchProactiveLinesLocked(ctx, acct, cfg, disp, filter, lines, now)
+}
+
+func (s *Service) flushDeferredProactiveLocked(ctx context.Context, acct *model.TradingAccount, now time.Time) {
+	if len(s.pendingProactive) == 0 {
+		return
+	}
+	s.mu.RLock()
+	cfg, groupLoc, disp, filter := s.cfg, s.groupLoc, s.dispatcher, s.chanFilter
+	s.mu.RUnlock()
+	if !cfg.ProactiveEnabled || disp == nil || len(cfg.ProactiveChannels) == 0 {
+		s.pendingProactive = nil
+		return
+	}
+	if inQuietHours(now.In(groupLoc).Hour(), cfg.ProactiveQuietStartHour, cfg.ProactiveQuietEndHour) {
+		return
+	}
+	if !acct.LastProactiveAt.IsZero() && now.Sub(acct.LastProactiveAt) < time.Duration(cfg.ProactiveMinGapHours*float64(time.Hour)) {
+		return
+	}
+	lines := s.pendingProactive
+	s.pendingProactive = nil
+	s.dispatchProactiveLinesLocked(ctx, acct, cfg, disp, filter, lines, now)
+}
+
+func (s *Service) dispatchProactiveLinesLocked(ctx context.Context, acct *model.TradingAccount, cfg config.TradingConfig, disp Dispatcher, filter ChannelFilter, lines []string, now time.Time) {
+	targets := s.resolveProactiveChannels(ctx, cfg.ProactiveChannels, filter, now)
+	if len(targets) == 0 {
+		return
+	}
+	positions, _ := s.store.ListTradingPositions(ctx)
+	val := ComputeValuation(acct, positions)
 	basePrompt := fmt.Sprintf("你的自主模拟炒股账户刚发生了值得吐槽/冒泡的大动静：%s。当前总净值 %s（累计 %+.2f%%）。按活人群友口吻发 1~2 条带情绪张力的超短吐槽（赚了可凡尔赛说旅行要消费升级，亏了就破防嘴硬或甩锅量化模型说今晚得住青旅啃大饼，资金只说 Token 绝不说元/美元）；强烈建议顺手调 portfolio(action=\"receipt\") 或 portfolio(action=\"card\") 把图甩出来增加节目效果，绝不写研报或播报腔；觉得此刻不适合打扰群里就直接输出 [[skip]]。",
 		strings.Join(lines, "；"), FormatTokens(val.NavTokens), val.ReturnPct)
 
@@ -1340,24 +1466,37 @@ func (s *Service) resolveProactiveChannels(ctx context.Context, configured []str
 }
 
 func (s *Service) refreshPositionsReadOnly(ctx context.Context, positions []model.TradingPosition) {
+	if s.mkt == nil || len(positions) == 0 {
+		return
+	}
 	syms := make([]string, 0, len(positions))
 	for _, p := range positions {
 		syms = append(syms, p.Symbol)
 	}
-	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
+	qCtx, qCancel := context.WithTimeout(ctx, 8*time.Second)
 	batch := s.mkt.FetchBatch(qCtx, syms)
+	qCancel()
 	fxRates := map[string]float64{"CNY": 1.0}
+	fxLive := map[string]bool{"CNY": true}
 	for i := range positions {
 		if sn := batch[positions[i].Symbol]; sn != nil && sn.Price > 0 {
 			positions[i].LastPrice = sn.Price
 			positions[i].LastChangePct = sn.ChangePct
 		}
-		if r, ok := fxRates[positions[i].Currency]; ok {
-			positions[i].LastFXToCNY = r
-		} else {
-			r := s.mkt.RateToCNY(qCtx, positions[i].Currency)
-			fxRates[positions[i].Currency] = r
+		cur := strings.ToUpper(strings.TrimSpace(positions[i].Currency))
+		if cur == "USDT" {
+			cur = "USD"
+		}
+		r, ok := fxRates[cur]
+		live := fxLive[cur]
+		if !ok {
+			fxCtx, fxCancel := context.WithTimeout(ctx, 5*time.Second)
+			r, live = s.fetchFXRate(fxCtx, cur, positions)
+			fxCancel()
+			fxRates[cur] = r
+			fxLive[cur] = live
+		}
+		if live && r > 0 {
 			positions[i].LastFXToCNY = r
 		}
 	}

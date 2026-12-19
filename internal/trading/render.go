@@ -64,6 +64,7 @@ func (s *Service) RenderPortfolioCardPNG(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	positions, _ := s.store.ListTradingPositions(ctx)
+	s.refreshPositionsReadOnly(ctx, positions)
 	val := ComputeValuation(acct, positions)
 	journals, _ := s.store.ListTradingJournal(ctx, 1)
 	diary := "正在盯盘寻找合适赔率，宁缺毋滥。"
@@ -71,7 +72,8 @@ func (s *Service) RenderPortfolioCardPNG(ctx context.Context) ([]byte, error) {
 	if len(journals) > 0 && journals[0].Diary != "" {
 		diary, jID = journals[0].Diary, journals[0].ID
 	}
-	cacheKey := fmt.Sprintf("card|%.0f|%.0f|%d|%d|%d|%d", val.NavTokens, acct.CashTokens, len(positions), acct.WinTrades+acct.LossTrades, jID, now.Unix()/60)
+	circuitActive := !acct.CircuitUntil.IsZero() && now.Before(acct.CircuitUntil)
+	cacheKey := fmt.Sprintf("card|%.0f|%.0f|%d|%d|%d|%t|%t|%t|%d", val.NavTokens, acct.CashTokens, len(positions), acct.WinTrades+acct.LossTrades, jID, acct.Paused, circuitActive, cfg.DryRun, now.Unix()/60)
 	if cached, ok := s.getRenderCache(cacheKey); ok {
 		return cached, nil
 	}
@@ -220,10 +222,12 @@ func (s *Service) RenderEquityCurvePNG(ctx context.Context) ([]byte, error) {
 	}
 	navs, _ := s.store.ListTradingNavHistory(ctx, 120)
 	positions, _ := s.store.ListTradingPositions(ctx)
+	s.refreshPositionsReadOnly(ctx, positions)
 	curVal := ComputeValuation(acct, positions)
 	todayKey := now.In(market.ShanghaiLocation()).Format("2006-01-02")
 
-	// Append current live point if today isn't yet recorded, and synthesize day-0 baseline if <2 points.
+	// Append or update today's live point so the plotted endpoint always matches the header KPI,
+	// and synthesize day-0 baseline if <2 points.
 	pts := make([]model.TradingNavPoint, 0, len(navs)+2)
 	pts = append(pts, navs...)
 	if len(pts) == 0 {
@@ -236,11 +240,15 @@ func (s *Service) RenderEquityCurvePNG(ctx context.Context) ([]byte, error) {
 			DayKey: todayKey, NavTokens: curVal.NavTokens, ReturnPct: curVal.ReturnPct,
 			BenchCN: pts[len(pts)-1].BenchCN, BenchUS: pts[len(pts)-1].BenchUS, BenchBTC: pts[len(pts)-1].BenchBTC,
 		})
-	} else if len(pts) == 1 {
-		pts = append([]model.TradingNavPoint{{
-			DayKey: "起盘", NavTokens: acct.InitialTokens,
-			BenchCN: pts[0].BenchCN, BenchUS: pts[0].BenchUS, BenchBTC: pts[0].BenchBTC,
-		}}, pts...)
+	} else {
+		pts[len(pts)-1].NavTokens = curVal.NavTokens
+		pts[len(pts)-1].ReturnPct = curVal.ReturnPct
+		if len(pts) == 1 {
+			pts = append([]model.TradingNavPoint{{
+				DayKey: "起盘", NavTokens: acct.InitialTokens,
+				BenchCN: pts[0].BenchCN, BenchUS: pts[0].BenchUS, BenchBTC: pts[0].BenchBTC,
+			}}, pts...)
+		}
 	}
 
 	cacheKey := fmt.Sprintf("curve|%d|%.0f|%s|%d", len(pts), curVal.NavTokens, todayKey, now.Unix()/300)

@@ -365,7 +365,7 @@ func TestSentinelLimitMatchStopLossAndTrailingStop(t *testing.T) {
 	mkt.setQuote("crypto:BTC", "BTC/USDT", 115000.0, 15.0)
 	pos, _ := st.ListTradingPositions(ctx)
 	pend, _ := st.ListTradingOrders(ctx, "pending", 10)
-	evs, _, _ := svc.runSentinelLocked(ctx, acct, pos, pend, cfg, now.Add(10*time.Minute))
+	evs, _, _, _ := svc.runSentinelLocked(ctx, acct, pos, pend, cfg, now.Add(10*time.Minute))
 	if len(evs) != 1 || evs[0].Order.Symbol != "crypto:ETH" || evs[0].Order.Side != "buy" {
 		t.Fatalf("expected ETH limit order to fill, got %+v", evs)
 	}
@@ -379,7 +379,7 @@ func TestSentinelLimitMatchStopLossAndTrailingStop(t *testing.T) {
 	mkt.setQuote("crypto:BTC", "BTC/USDT", 106950.0, -7.0)
 	mkt.setQuote("crypto:ETH", "ETH/USDT", 2470.0, -13.0)
 	pos, _ = st.ListTradingPositions(ctx)
-	evs2, _, _ := svc.runSentinelLocked(ctx, acct, pos, nil, cfg, now.Add(20*time.Minute))
+	evs2, _, _, _ := svc.runSentinelLocked(ctx, acct, pos, nil, cfg, now.Add(20*time.Minute))
 	if len(evs2) != 2 {
 		t.Fatalf("expected 2 automatic protective exits (trailing_stop + stop_loss), got %d", len(evs2))
 	}
@@ -647,5 +647,188 @@ func TestCommitTradingFillAtomicRollback(t *testing.T) {
 	}
 	if pos, _ := st.GetTradingPosition(ctx, "crypto:BTC"); pos != nil {
 		t.Fatalf("expected no leaked position after rollback, got %+v", pos)
+	}
+}
+
+type strictMockMarket struct {
+	*mockMarket
+	fxLive bool
+}
+
+func (m *strictMockMarket) RateToCNYStrict(_ context.Context, currency string) (float64, bool) {
+	cur := strings.ToUpper(strings.TrimSpace(currency))
+	if cur == "" || cur == "CNY" || cur == "CNH" {
+		return 1.0, true
+	}
+	if !m.fxLive {
+		return 7.25, false
+	}
+	return m.mockMarket.RateToCNY(context.Background(), cur), true
+}
+
+func TestPartialLimitSellOrphanCleanupAndDeferredProactive(t *testing.T) {
+	ctx := context.Background()
+	mkt := newMockMarket()
+	mkt.setQuote("crypto:BTC", "BTC/USDT", 100000.0, 1.0)
+	cfg := defaultTestTradingConfig()
+	cfg.MinHoldHours = 24
+	svc, st := newTestService(t, nil, mkt, cfg)
+	disp := &recDispatcher{}
+	svc.SetHooks(disp, nil)
+	chWhite := model.ChannelID("onebot:999:group:10001")
+	_, _ = st.EnsureChannel(ctx, chWhite)
+
+	now := time.Date(2026, 12, 17, 14, 0, 0, 0, market.ShanghaiLocation())
+	acct, _ := svc.EnsureAccount(ctx, now)
+
+	// Buy 10M BTC at 100,000 -> ~0.13875 BTC
+	resBuy, err := svc.executeBuyLocked(ctx, acct, nil, cfg, buyRequest{
+		Symbol: "crypto:BTC", Snapshot: mkt.quotes["crypto:BTC"], FXToCNY: 7.2,
+		TargetTokens: 10_000_000, OrderType: "market", TriggerSource: "llm",
+	}, now)
+	if err != nil {
+		t.Fatalf("buy BTC: %v", err)
+	}
+	origQty := resBuy.Position.Qty
+
+	// Place a take-profit limit_sell for 40% at 112,000 (+12% -> allowed even inside 24h min-hold cooldown!)
+	limRes, err := svc.executeSellLocked(ctx, acct, cfg, sellRequest{
+		Symbol: "crypto:BTC", Snapshot: mkt.quotes["crypto:BTC"], FXToCNY: 7.2,
+		SellRatio: 0.40, OrderType: "limit", LimitPrice: 112000.0, TriggerSource: "llm", Reason: "部分止盈",
+	}, now.Add(time.Hour))
+	if err != nil || limRes.Order.Status != "pending" {
+		t.Fatalf("expected partial limit_sell to succeed during cooldown at +12%% limit, got res=%+v err=%v", limRes, err)
+	}
+	wantSellQty := limRes.Order.Qty
+
+	// Price reaches 112,500 -> sentinel fills ONLY wantSellQty (40%), leaving ~60% open!
+	mkt.setQuote("crypto:BTC", "BTC/USDT", 112500.0, 2.0)
+	pos, _ := st.ListTradingPositions(ctx)
+	pend, _ := st.ListTradingOrders(ctx, "pending", 10)
+	evs, _, _, _ := svc.runSentinelLocked(ctx, acct, pos, pend, cfg, now.Add(2*time.Hour))
+	if len(evs) != 1 || evs[0].Order.Side != "sell" {
+		t.Fatalf("expected 1 limit_sell fill, got %+v", evs)
+	}
+	if math.Abs(evs[0].Order.Qty-wantSellQty) > 1e-5 {
+		t.Fatalf("limit_sell filled qty=%v, want %v (origQty=%v)", evs[0].Order.Qty, wantSellQty, origQty)
+	}
+	remPos, _ := st.GetTradingPosition(ctx, "crypto:BTC")
+	if remPos == nil || math.Abs(remPos.Qty-(origQty-wantSellQty)) > 1e-5 {
+		t.Fatalf("expected remaining 60%% BTC position, got %+v", remPos)
+	}
+	if journals, _ := st.ListTradingJournal(ctx, 5); len(journals) == 0 || journals[0].Kind != "limit_match" {
+		t.Fatalf("expected limit_match journal entry, got %+v", journals)
+	}
+
+	// Adjust stop-loss upward cleanly
+	adjPos, line, err := svc.adjustStopsLocked(ctx, "crypto:BTC", 112500.0, 105000.0, 130000.0, 0, 0, "跌破105k")
+	if err != nil || adjPos.StopLossPrice != 105000.0 || adjPos.TakeProfitPrice != 130000.0 || line == "" {
+		t.Fatalf("adjustStopsLocked failed: pos=%+v line=%q err=%v", adjPos, line, err)
+	}
+
+	// Orphaned limit_sell for closed symbol must be auto-cancelled by sentinel.
+	_ = st.AddTradingOrder(ctx, &model.TradingOrder{
+		Symbol: "crypto:ETH", Name: "ETH/USDT", Market: "crypto", Currency: "USD",
+		Side: "sell", OrderType: "limit", Qty: 1, LimitPrice: 4000, Status: "pending",
+		ExpiresAt: now.Add(48 * time.Hour), CreatedAt: now,
+	})
+	pos, _ = st.ListTradingPositions(ctx)
+	pend, _ = st.ListTradingOrders(ctx, "pending", 10)
+	svc.runSentinelLocked(ctx, acct, pos, pend, cfg, now.Add(3*time.Hour))
+	if stillPend, _ := st.ListTradingOrders(ctx, "pending", 10); len(stillPend) != 0 {
+		t.Fatalf("expected orphaned limit_sell to be cancelled, still pending: %+v", stillPend)
+	}
+
+	// Quiet-hour proactive trade alert (23:15 CST) must be deferred and flushed at 09:05 CST next morning.
+	night := time.Date(2026, 12, 17, 23, 15, 0, 0, market.ShanghaiLocation())
+	svc.maybeDispatchProactiveTrade(ctx, acct, []tradeExecResult{{SummaryLine: "买入 英伟达(usNVDA) 1500万 Token"}}, night)
+	if len(disp.snapshot()) != 0 || len(svc.pendingProactive) != 1 {
+		t.Fatalf("expected quiet-hour alert to defer, events=%d pending=%v", len(disp.snapshot()), svc.pendingProactive)
+	}
+	morning := time.Date(2026, 12, 18, 9, 5, 0, 0, market.ShanghaiLocation())
+	svc.flushDeferredProactiveLocked(ctx, acct, morning)
+	if evs := disp.snapshot(); len(evs) != 1 || !strings.Contains(evs[0].Prompt, "usNVDA") {
+		t.Fatalf("expected morning flush of deferred US trade alert, got %+v", evs)
+	}
+}
+
+func TestTargetWeightDeltaAndFXSafety(t *testing.T) {
+	ctx := context.Background()
+	baseMkt := newMockMarket()
+	baseMkt.fx["USD"] = 6.71
+	baseMkt.setQuote("sh511010", "国债ETF", 142.0, 0.1)
+	baseMkt.setQuote("usNVDA", "英伟达", 140.0, 9.0)
+	baseMkt.setQuote("crypto:BTC", "BTC/USDT", 47000.0, 2.0)
+	mkt := &strictMockMarket{mockMarket: baseMkt, fxLive: true}
+
+	// LLM asks to bring sh511010 to target_weight_pct=17% when already holding ~11.36% -> must ONLY buy ~5.64% delta!
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "mock-trader",
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"market_view":"稳健加仓","mood":"平稳","diary":"把国债加到17%防守","actions":[{"op":"limit_buy","symbol":"sh511010","target_weight_pct":17,"limit_price":142.05,"stop_loss_pct":5,"take_profit_pct":12,"thesis":"加仓至17%"}]}`,
+				},
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: llmSrv.URL, APIKey: "k", Model: "mock-trader", TimeoutSec: 10},
+	})
+	cfg := defaultTestTradingConfig()
+	svc, st := newTestService(t, hub, baseMkt, cfg)
+	svc.mkt = mkt
+
+	now := time.Date(2026, 12, 18, 10, 15, 0, 0, market.ShanghaiLocation())
+	acct, _ := svc.EnsureAccount(ctx, now)
+	// Seed existing 800 shares of sh511010 (~11.36M Token = 11.36%)
+	if _, err := svc.executeBuyLocked(ctx, acct, nil, cfg, buyRequest{
+		Symbol: "sh511010", Snapshot: baseMkt.quotes["sh511010"], FXToCNY: 1.0,
+		TargetTokens: 11_400_000, OrderType: "market", TriggerSource: "llm",
+	}, now); err != nil {
+		t.Fatalf("seed sh511010: %v", err)
+	}
+	// Run decision: should place limit_buy for ONLY ~400 shares (~5.68M), NOT ~900 shares (12.78M)!
+	res, err := svc.runAutonomousDecisionLocked(ctx, acct, cfg, "manual:test", "", nil, now.Add(time.Minute))
+	if err != nil || len(res.Executed) != 1 {
+		t.Fatalf("decision failed: res=%+v err=%v", res, err)
+	}
+	pend, _ := st.ListTradingOrders(ctx, "pending", 5)
+	if len(pend) != 1 || pend[0].Qty < 300 || pend[0].Qty > 500 {
+		t.Fatalf("expected incremental delta buy ~400 shares (not +17%% full weight), got %+v", pend)
+	}
+
+	// Verify normalizePctFrac(1.0) == 0.01 (1%), not 1.0 (100%)
+	if got := normalizePctFrac(1.0, 0.12); math.Abs(got-0.01) > 1e-9 {
+		t.Fatalf("normalizePctFrac(1.0) = %v, want 0.01", got)
+	}
+
+	// Seed USD position with live FX=6.71, then simulate FX outage (fxLive=false returning 7.25):
+	// recordDailyNavLocked MUST NOT overwrite LastFXToCNY with fallback 7.25!
+	if _, err := svc.executeBuyLocked(ctx, acct, nil, cfg, buyRequest{
+		Symbol: "crypto:BTC", Snapshot: baseMkt.quotes["crypto:BTC"], FXToCNY: 6.71,
+		TargetTokens: 10_000_000, OrderType: "market", TriggerSource: "llm",
+	}, now); err != nil {
+		t.Fatalf("seed BTC: %v", err)
+	}
+	mkt.fxLive = false
+	positions, _ := st.ListTradingPositions(ctx)
+	svc.recordDailyNavLocked(ctx, acct, positions, "2026-12-18", now.Add(6*time.Hour))
+	btcAfter, _ := st.GetTradingPosition(ctx, "crypto:BTC")
+	if btcAfter == nil || math.Abs(btcAfter.LastFXToCNY-6.71) > 1e-6 {
+		t.Fatalf("FX outage corrupted persisted LastFXToCNY: got %v, want 6.71", btcAfter.LastFXToCNY)
+	}
+
+	// Recently opened position (<3h) with high daily ChangePct (+9%) but 0% entry PnL must NOT trigger emergency review.
+	baseMkt.setQuote("crypto:BTC", "BTC/USDT", 47050.0, 9.0)
+	positions, _ = st.ListTradingPositions(ctx)
+	_, emergSym, _, _ := svc.runSentinelLocked(ctx, acct, positions, nil, cfg, now.Add(30*time.Minute))
+	if emergSym != "" {
+		t.Fatalf("expected no false emergency review right after opening, got emergSym=%q", emergSym)
 	}
 }

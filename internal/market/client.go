@@ -156,7 +156,7 @@ var (
 		"RUB": "俄罗斯卢布", "AED": "阿联酋迪拉姆", "MOP": "澳门元", "TRY": "土耳其里拉",
 	}
 	fallbackFXToCNY = map[string]float64{
-		"CNY": 1.0, "CNH": 1.0, "USD": 7.25, "USDT": 7.25, "HKD": 0.93, "EUR": 7.85, "GBP": 9.20, "JPY": 0.048,
+		"CNY": 1.0, "CNH": 1.0, "USD": 6.80, "USDT": 6.80, "HKD": 0.87, "EUR": 7.40, "GBP": 8.70, "JPY": 0.045,
 	}
 	gateKlineCols       = klineCols{o: 5, h: 3, l: 4, c: 2, v: 6, tsInSec: true}
 	symbolSplitReplacer = strings.NewReplacer("，", ",", "、", ",", ";", ",", "；", ",")
@@ -1372,12 +1372,13 @@ func (c *Client) FetchFXQuote(ctx context.Context, pair string) (*Snapshot, erro
 	}, nil
 }
 
-// RateToCNY returns how many CNY correspond to 1 unit of currency (e.g. USD->~7.25, HKD->~0.93, CNY->1.0),
-// falling back to reasonable static estimates only if live FX is temporarily unreachable.
-func (c *Client) RateToCNY(ctx context.Context, currency string) float64 {
+// RateToCNYStrict returns how many CNY correspond to 1 unit of currency together with live=true
+// when backed by a live or previously cached FX quote (or domestic Eastmoney USDCNY/USDCNH fallback),
+// and live=false when falling back to static estimates so callers can avoid corrupting persisted ledgers.
+func (c *Client) RateToCNYStrict(ctx context.Context, currency string) (float64, bool) {
 	cur := strings.ToUpper(strings.TrimSpace(currency))
 	if cur == "" || cur == "CNY" || cur == "CNH" {
-		return 1.0
+		return 1.0, true
 	}
 	if cur == "USDT" {
 		cur = "USD"
@@ -1386,13 +1387,52 @@ func (c *Client) RateToCNY(ctx context.Context, currency string) float64 {
 		fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		if sn, err := c.FetchFXQuote(fCtx, cur+"CNY"); err == nil && sn != nil && sn.Price > 0 {
-			return sn.Price
+			return sn.Price, true
+		}
+		// Domestic Eastmoney fallback for USD/HKD when open.er-api.com is transiently unreachable.
+		c.fxMu.Lock()
+		customFX := c.fxBaseURL != "" && !strings.Contains(c.fxBaseURL, "open.er-api.com")
+		c.fxMu.Unlock()
+		if !customFX && (cur == "USD" || cur == "HKD") {
+			for _, secid := range []string{"120.USDCNY", "133.USDCNH"} {
+				raw, err := c.fetchOK(fCtx, "https://push2.eastmoney.com/api/qt/stock/get?fltt=2&invt=2&secid="+secid+"&fields=f43,f60", 64<<10, emHeaders)
+				if err != nil {
+					continue
+				}
+				d := gjson.GetBytes(raw, "data")
+				usdCNY := cmp.Or(gf(d, "f43"), gf(d, "f60"))
+				if usdCNY > 4.0 && usdCNY < 12.0 {
+					c.fxMu.Lock()
+					if c.fxCache == nil {
+						c.fxCache = make(map[string]fxCacheEntry)
+					}
+					if _, exists := c.fxCache["USD"]; !exists {
+						c.fxCache["USD"] = fxCacheEntry{
+							rates:     map[string]float64{"CNY": usdCNY, "HKD": 7.80},
+							updatedAt: time.Now().UTC().Format("Mon, 02 Jan 2006 15:04:05"),
+							expiresAt: time.Now().Add(5 * time.Minute),
+						}
+					}
+					c.fxMu.Unlock()
+					if cur == "HKD" {
+						return usdCNY / 7.80, true
+					}
+					return usdCNY, true
+				}
+			}
 		}
 	}
 	if fb, ok := fallbackFXToCNY[cur]; ok {
-		return fb
+		return fb, false
 	}
-	return 1.0
+	return 1.0, false
+}
+
+// RateToCNY returns how many CNY correspond to 1 unit of currency (e.g. USD->~6.80, HKD->~0.87, CNY->1.0),
+// falling back to reasonable static estimates only if live FX is temporarily unreachable.
+func (c *Client) RateToCNY(ctx context.Context, currency string) float64 {
+	rate, _ := c.RateToCNYStrict(ctx, currency)
+	return rate
 }
 
 // --- Helpers ---

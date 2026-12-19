@@ -48,6 +48,9 @@ func (s *Service) riskCheckBuy(ctx context.Context, acct *model.TradingAccount, 
 	}
 
 	isLimit := strings.EqualFold(req.OrderType, "limit")
+	if isLimit && req.LimitPrice <= 0 {
+		return 0, errors.New("risk: limit_buy requires positive limit_price")
+	}
 	if !isLimit && req.TriggerSource != "admin" && !market.IsMarketOpen(mkt, now) {
 		return 0, fmt.Errorf("risk: %s market is currently closed for market buy (%s); submit limit_buy instead", MarketLabelZH(mkt), sym)
 	}
@@ -155,11 +158,14 @@ func (s *Service) riskCheckBuy(ctx context.Context, acct *model.TradingAccount, 
 
 // riskCheckSell enforces T+1, limit-down, market hours, and minimum hold cooldown (bypassed for protective stops).
 func (s *Service) riskCheckSell(ctx context.Context, pos *model.TradingPosition, cfg config.TradingConfig, req sellRequest, now time.Time) error {
-	if pos.SellableQty <= 1e-9 {
-		return fmt.Errorf("risk: %s shares are T+1 locked until next trading day", pos.Symbol)
-	}
 	isProtective := slices.Contains([]string{"stop_loss", "take_profit", "trailing_stop", "admin", "limit_match"}, req.TriggerSource)
 	isLimit := strings.EqualFold(req.OrderType, "limit")
+	if isLimit && req.LimitPrice <= 0 {
+		return errors.New("risk: limit_sell requires positive limit_price")
+	}
+	if !isLimit && pos.SellableQty <= 1e-9 {
+		return fmt.Errorf("risk: %s shares are T+1 locked until next trading day", pos.Symbol)
+	}
 	if !isLimit && req.TriggerSource != "admin" && !market.IsMarketOpen(pos.Market, now) {
 		return fmt.Errorf("risk: %s market is currently closed for market sell (%s)", MarketLabelZH(pos.Market), pos.Symbol)
 	}
@@ -175,10 +181,15 @@ func (s *Service) riskCheckSell(ctx context.Context, pos *model.TradingPosition,
 			return fmt.Errorf("risk: daily trade cap reached (%d/%d)", cnt, cfg.MaxDailyTrades)
 		}
 		if cfg.MinHoldHours > 0 && !pos.OpenedAt.IsZero() && now.Sub(pos.OpenedAt) < time.Duration(cfg.MinHoldHours*float64(time.Hour)) {
-			// Allow early discretionary exit only if profit/loss has moved materially (>=5% loss or >=10% gain).
+			// Allow early discretionary exit if profit/loss has moved materially (>=5% loss or >=10% gain).
+			// For limit_sell, evaluate at LimitPrice so take-profit limit orders are not blocked during cooldown.
+			evalPrice := req.Snapshot.Price
+			if isLimit && req.LimitPrice > 0 {
+				evalPrice = req.LimitPrice
+			}
 			pnlPct := 0.0
-			if pos.AvgCostLocal > 0 && req.Snapshot.Price > 0 {
-				pnlPct = (req.Snapshot.Price/pos.AvgCostLocal - 1) * 100.0
+			if pos.AvgCostLocal > 0 && evalPrice > 0 {
+				pnlPct = (evalPrice/pos.AvgCostLocal - 1) * 100.0
 			}
 			if pnlPct > -5.0 && pnlPct < 10.0 {
 				return fmt.Errorf("risk: %s still within %.0fh min-hold cooldown (PnL %+.1f%%)", pos.Symbol, cfg.MinHoldHours, pnlPct)

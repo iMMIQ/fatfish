@@ -273,11 +273,54 @@ type buyRequest struct {
 	SupersedeOrder  *model.TradingOrder
 }
 
+type strictFXProvider interface {
+	RateToCNYStrict(ctx context.Context, currency string) (float64, bool)
+}
+
+// fetchFXRate retrieves the CNY conversion rate for currency together with live=true when
+// backed by a live or cached FX quote. When live FX is unavailable, it reuses any existing
+// position's recorded FX rate for the same currency (with live=false) so closed/open positions
+// never split across inconsistent static fallback rates.
+func (s *Service) fetchFXRate(ctx context.Context, currency string, positions []model.TradingPosition) (float64, bool) {
+	cur := strings.ToUpper(strings.TrimSpace(currency))
+	if cur == "" || cur == "CNY" || cur == "CNH" {
+		return 1.0, true
+	}
+	if cur == "USDT" {
+		cur = "USD"
+	}
+	if s.mkt != nil {
+		if sp, ok := s.mkt.(strictFXProvider); ok {
+			if r, live := sp.RateToCNYStrict(ctx, cur); live && r > 0 {
+				return r, true
+			}
+			for _, p := range positions {
+				pCur := strings.ToUpper(strings.TrimSpace(p.Currency))
+				if pCur == "USDT" {
+					pCur = "USD"
+				}
+				if pCur == cur {
+					if r := cmp.Or(p.LastFXToCNY, p.AvgFXToCNY); r > 0 {
+						return r, false
+					}
+				}
+			}
+			r, live := sp.RateToCNYStrict(ctx, cur)
+			return cmp.Or(r, 1.0), live
+		}
+		if r := s.mkt.RateToCNY(ctx, cur); r > 0 {
+			return r, true
+		}
+	}
+	return 1.0, false
+}
+
 type sellRequest struct {
 	Symbol         string
 	Snapshot       *market.Snapshot
 	FXToCNY        float64
-	SellRatio      float64 // 0..1 (1.0 = full close of sellable qty)
+	SellRatio      float64 // 0..1 (1.0 = full close of sellable qty; ignored when ExactQty > 0)
+	ExactQty       float64 // >0 sells up to this exact share/coin quantity (used by limit_sell fills)
 	OrderType      string  // "market" | "limit"
 	LimitPrice     float64
 	TriggerSource  string
@@ -391,10 +434,16 @@ func (s *Service) executeBuyLocked(ctx context.Context, acct *model.TradingAccou
 		totalQty := existing.Qty + qty
 		oldCostTok := existing.Qty * existing.AvgCostTokens
 		newCostTok := notional + fee
+		oldLocalNotional := existing.Qty * existing.AvgCostLocal
+		newLocalNotional := qty * fillPrice
 		pos = existing
 		pos.Name = cmp.Or(req.Snapshot.Name, pos.Name)
-		pos.AvgCostLocal = (existing.Qty*existing.AvgCostLocal + qty*fillPrice) / totalQty
-		pos.AvgFXToCNY = (existing.Qty*existing.AvgFXToCNY + qty*fx) / totalQty
+		pos.AvgCostLocal = (oldLocalNotional + newLocalNotional) / totalQty
+		if denom := oldLocalNotional + newLocalNotional; denom > 0 {
+			pos.AvgFXToCNY = (oldLocalNotional*existing.AvgFXToCNY + newLocalNotional*fx) / denom
+		} else {
+			pos.AvgFXToCNY = fx
+		}
 		pos.AvgCostTokens = (oldCostTok + newCostTok) / totalQty
 		pos.Qty = totalQty
 		if rule.tPlusOne {
@@ -449,10 +498,14 @@ func (s *Service) executeBuyLocked(ctx context.Context, acct *model.TradingAccou
 			OpenedAt: now, UpdatedAt: now,
 		}
 	}
+	appliedSlipBps := rule.slipBps
+	if req.TriggerSource == "limit_match" && req.LimitPrice > 0 {
+		appliedSlipBps = 0
+	}
 	ord := &model.TradingOrder{
 		Symbol: sym, Name: pos.Name, Market: mkt, Currency: cur,
 		Side: "buy", OrderType: "market", Qty: qty, FillPrice: fillPrice, FXToCNY: fx,
-		NotionalTokens: notional, FeeTokens: fee, SlippageBps: rule.slipBps,
+		NotionalTokens: notional, FeeTokens: fee, SlippageBps: appliedSlipBps,
 		StopLossPrice: pos.StopLossPrice, TakeProfitPrice: pos.TakeProfitPrice, TrailingStopPct: pos.TrailingStopPct,
 		Status: "filled", TriggerSource: cmp.Or(req.TriggerSource, "llm"),
 		Thesis: req.Thesis, Invalidation: req.Invalidation, Reason: req.Thesis,
@@ -507,25 +560,49 @@ func (s *Service) executeSellLocked(ctx context.Context, acct *model.TradingAcco
 	tpCNY := cmp.Or(acct.TokensPerCNY, cfg.TokensPerCNY, 100.0)
 	rule := microRuleFor(pos.Symbol, mkt)
 
-	ratio := req.SellRatio
-	if ratio <= 0 || ratio >= 0.98 {
-		ratio = 1.0
+	orderType := cmp.Or(strings.ToLower(strings.TrimSpace(req.OrderType)), "market")
+	availQty := pos.SellableQty
+	if orderType == "limit" && availQty <= 1e-9 {
+		// Allow placing a limit_sell on T+0 (e.g. A-share bought today) for next-day execution.
+		availQty = pos.Qty
 	}
-	fullClose := ratio >= 1.0 && math.Abs(pos.SellableQty-pos.Qty) < 1e-9
-	qty := pos.SellableQty
-	if !fullClose {
-		qty = roundQty(pos.SellableQty*ratio, rule, false)
-		if qty <= 0 {
-			if ratio >= 0.9 {
-				qty = pos.SellableQty
-				fullClose = math.Abs(qty-pos.Qty) < 1e-9
-			} else {
-				return nil, fmt.Errorf("broker: sell ratio %.0f%% below minimum lot for %s", ratio*100, pos.Symbol)
+
+	var qty float64
+	var fullClose bool
+	if req.ExactQty > 0 {
+		qty = min(req.ExactQty, availQty)
+		fullClose = math.Abs(qty-pos.Qty) < 1e-8
+		if !fullClose {
+			qty = roundQty(qty, rule, false)
+			if qty <= 0 {
+				if req.ExactQty >= availQty*0.9 {
+					qty = availQty
+					fullClose = math.Abs(qty-pos.Qty) < 1e-8
+				} else {
+					return nil, fmt.Errorf("broker: sell quantity %.4g below minimum lot for %s", req.ExactQty, pos.Symbol)
+				}
+			}
+		}
+	} else {
+		ratio := req.SellRatio
+		if ratio <= 0 || ratio >= 0.98 {
+			ratio = 1.0
+		}
+		fullClose = ratio >= 1.0 && math.Abs(availQty-pos.Qty) < 1e-9
+		qty = availQty
+		if !fullClose {
+			qty = roundQty(availQty*ratio, rule, false)
+			if qty <= 0 {
+				if ratio >= 0.9 {
+					qty = availQty
+					fullClose = math.Abs(qty-pos.Qty) < 1e-9
+				} else {
+					return nil, fmt.Errorf("broker: sell ratio %.0f%% below minimum lot for %s", ratio*100, pos.Symbol)
+				}
 			}
 		}
 	}
 
-	orderType := cmp.Or(strings.ToLower(strings.TrimSpace(req.OrderType)), "market")
 	if orderType == "limit" {
 		if req.LimitPrice <= 0 {
 			return nil, errors.New("broker: limit_sell requires positive limit_price")
@@ -606,10 +683,14 @@ func (s *Service) executeSellLocked(ctx context.Context, acct *model.TradingAcco
 		upsertPos = pos
 	}
 
+	appliedSlipBps := rule.slipBps
+	if req.TriggerSource == "limit_match" && req.LimitPrice > 0 {
+		appliedSlipBps = 0
+	}
 	ord := &model.TradingOrder{
 		Symbol: req.Symbol, Name: cmp.Or(req.Snapshot.Name, req.Symbol), Market: mkt, Currency: cur,
 		Side: "sell", OrderType: "market", Qty: qty, FillPrice: fillPrice, FXToCNY: fx,
-		NotionalTokens: notional, FeeTokens: fee, SlippageBps: rule.slipBps,
+		NotionalTokens: notional, FeeTokens: fee, SlippageBps: appliedSlipBps,
 		RealizedPnL: realizedPnL, RealizedPnLPct: realizedPct,
 		Status: "filled", TriggerSource: cmp.Or(req.TriggerSource, "llm"),
 		Reason: req.Reason, CreatedAt: now, FilledAt: now,
@@ -642,6 +723,53 @@ func (s *Service) executeSellLocked(ctx context.Context, acct *model.TradingAcco
 		SummaryLine: fmt.Sprintf("%s 卖出 %s(%s) %s @ %s %s，实现盈亏 %s (%+.2f%%)",
 			TriggerSourceZH(ord.TriggerSource), ord.Name, ord.Symbol, FormatQty(qty, mkt), market.FormatNum(fillPrice), cur, FormatSignedTokens(realizedPnL), realizedPct),
 	}, nil
+}
+
+// adjustStopsLocked updates stop-loss / take-profit / invalidation brackets on an existing holding safely.
+func (s *Service) adjustStopsLocked(ctx context.Context, sym string, curPrice, stopLossPrice, takeProfitPrice, stopLossPct, takeProfitPct float64, invalidation string) (*model.TradingPosition, string, error) {
+	pos, err := s.store.GetTradingPosition(ctx, sym)
+	if err != nil || pos == nil || pos.Qty <= 0 {
+		return nil, "", fmt.Errorf("broker: no open position for %s", sym)
+	}
+	refPrice := cmp.Or(curPrice, pos.LastPrice, pos.AvgCostLocal)
+	if refPrice <= 0 {
+		return nil, "", fmt.Errorf("broker: missing reference price for %s", sym)
+	}
+	changed := false
+	if stopLossPrice > 0 {
+		if stopLossPrice >= refPrice*0.99 {
+			return nil, "", fmt.Errorf("risk: stop_loss_price %s must be below current price %s", market.FormatNum(stopLossPrice), market.FormatNum(refPrice))
+		}
+		pos.StopLossPrice = stopLossPrice
+		changed = true
+	} else if stopLossPct > 0 {
+		slPct := clampFloat(stopLossPct, 0.03, 0.25, 0.08)
+		pos.StopLossPrice = refPrice * (1 - slPct)
+		changed = true
+	}
+	if takeProfitPrice > 0 {
+		if takeProfitPrice <= refPrice*1.01 {
+			return nil, "", fmt.Errorf("risk: take_profit_price %s must be above current price %s", market.FormatNum(takeProfitPrice), market.FormatNum(refPrice))
+		}
+		pos.TakeProfitPrice = takeProfitPrice
+		changed = true
+	} else if takeProfitPct > 0 {
+		tpPct := clampFloat(takeProfitPct, 0.06, 0.80, 0.18)
+		pos.TakeProfitPrice = refPrice * (1 + tpPct)
+		changed = true
+	}
+	if strings.TrimSpace(invalidation) != "" {
+		pos.Invalidation = strings.TrimSpace(invalidation)
+		changed = true
+	}
+	if !changed {
+		return pos, "", errors.New("broker: adjust_stops requires stop_loss_price/pct or take_profit_price/pct")
+	}
+	if err := s.store.UpsertTradingPosition(ctx, pos); err != nil {
+		return nil, "", err
+	}
+	line := fmt.Sprintf("调整 %s(%s) 风控线: 止损 %s / 止盈 %s", pos.Name, pos.Symbol, market.FormatNum(pos.StopLossPrice), market.FormatNum(pos.TakeProfitPrice))
+	return pos, line, nil
 }
 
 func clampFloat(v, lo, hi, def float64) float64 {

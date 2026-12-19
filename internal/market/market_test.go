@@ -140,6 +140,24 @@ func TestFXCacheAndStaleWhileRevalidate(t *testing.T) {
 	if err != nil || sn3 == nil || math.Abs(sn3.Price-7.25) > 1e-6 {
 		t.Fatalf("expected stale-while-revalidate FX fallback, got sn=%+v err=%v", sn3, err)
 	}
+	if r, live := cli.RateToCNYStrict(context.Background(), "USD"); !live || math.Abs(r-7.25) > 1e-6 {
+		t.Fatalf("expected stale cached rate to remain live=true, got rate=%v live=%v", r, live)
+	}
+	// Fresh client with failing upstream must report live=false so callers never corrupt persisted FX.
+	coldCli := NewClient([]string{"127.0.0.1"})
+	coldCli.SetFXBaseURL(srv.URL)
+	if r, live := coldCli.RateToCNYStrict(context.Background(), "USD"); live || r <= 0 {
+		t.Fatalf("expected cold outage fallback to return live=false, got rate=%v live=%v", r, live)
+	}
+	// US pre-market (09:15 ET) must be treated as closed; regular hours (09:35 ET) open.
+	usPre := time.Date(2026, 12, 17, 9, 15, 0, 0, NewYorkLocation())
+	usReg := time.Date(2026, 12, 17, 9, 35, 0, 0, NewYorkLocation())
+	if IsMarketOpen("us", usPre) {
+		t.Fatalf("expected US pre-market 09:15 ET to be closed")
+	}
+	if !IsMarketOpen("us", usReg) {
+		t.Fatalf("expected US regular hours 09:35 ET to be open")
+	}
 }
 
 func FuzzNormalizeTicker(f *testing.F) {

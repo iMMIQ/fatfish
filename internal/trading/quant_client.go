@@ -22,12 +22,15 @@ import (
 // QuantClient talks over authenticated HTTP JSON to an optional external sandboxed quantitative
 // signal, backtest, and coding-agent research service. Always degrades gracefully when unset or offline.
 type QuantClient struct {
-	baseURL    string
-	token      string
-	http       *http.Client
-	cbMu       sync.Mutex
-	failStreak int
-	openUntil  time.Time
+	baseURL       string
+	token         string
+	http          *http.Client
+	cbMu          sync.Mutex
+	failStreak    int
+	openUntil     time.Time
+	ovMu          sync.Mutex
+	ovCache       *QuantOverviewResp
+	ovCacheExpiry time.Time
 }
 
 type (
@@ -247,10 +250,36 @@ func (q *QuantClient) FetchSignals(ctx context.Context, navTokens, cashRatio, dr
 	return &out, nil
 }
 
+func (q *QuantClient) invalidateOverviewCache() {
+	if q == nil {
+		return
+	}
+	q.ovMu.Lock()
+	q.ovCache = nil
+	q.ovCacheExpiry = time.Time{}
+	q.ovMu.Unlock()
+}
+
 func (q *QuantClient) FetchOverview(ctx context.Context) (*QuantOverviewResp, error) {
+	if q != nil {
+		q.ovMu.Lock()
+		if q.ovCache != nil && time.Now().Before(q.ovCacheExpiry) {
+			cached := *q.ovCache
+			q.ovMu.Unlock()
+			return &cached, nil
+		}
+		q.ovMu.Unlock()
+	}
 	var out QuantOverviewResp
 	if err := q.doJSON(ctx, http.MethodGet, "/v1/overview", nil, &out); err != nil {
 		return nil, err
+	}
+	if q != nil {
+		cp := out
+		q.ovMu.Lock()
+		q.ovCache = &cp
+		q.ovCacheExpiry = time.Now().Add(10 * time.Second)
+		q.ovMu.Unlock()
 	}
 	return &out, nil
 }
@@ -271,6 +300,7 @@ func (q *QuantClient) PushHealthTelemetry(ctx context.Context, telemetry map[str
 func (q *QuantClient) TriggerSync(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
 	err := q.doJSON(ctx, http.MethodPost, "/v1/sync", map[string]any{}, &out)
+	q.invalidateOverviewCache()
 	return out, err
 }
 
@@ -282,11 +312,14 @@ func (q *QuantClient) TriggerAgentJob(ctx context.Context, trigger, ownerGoal st
 		"live_telemetry": telemetry,
 		"async":          true,
 	}, &out)
+	q.invalidateOverviewCache()
 	return out, err
 }
 
 func (q *QuantClient) SetStrategyStatus(ctx context.Context, slug, status string) error {
-	return q.doJSON(ctx, http.MethodPost, "/v1/strategies/"+url.PathEscape(strings.TrimSpace(slug))+"/status", map[string]any{"status": status}, nil)
+	err := q.doJSON(ctx, http.MethodPost, "/v1/strategies/"+url.PathEscape(strings.TrimSpace(slug))+"/status", map[string]any{"status": status}, nil)
+	q.invalidateOverviewCache()
+	return err
 }
 
 // --- Service-Level Quant Integration Methods ---
