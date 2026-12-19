@@ -34,7 +34,7 @@ type Store struct {
 	notesCache       sync.Map // model.ChannelID -> []model.Note (all notes for channel)
 }
 
-const currentSchemaVersion = 5
+const currentSchemaVersion = 6
 
 // Open initializes SQLite WAL databases, runs schema migrations, and initializes BlobStore.
 func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {

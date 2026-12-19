@@ -95,6 +95,36 @@ func TestOpenMigratesLegacyV0Schema(t *testing.T) {
 	}
 }
 
+func TestMigrateV5ToV6CreatesSteamTables(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fatfish.db")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open v5 db: %v", err)
+	}
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		t.Fatalf("init schema: %v", err)
+	}
+	if _, err := db.Exec(`DROP TABLE steam_games; DROP TABLE steam_watches; DROP TABLE steam_deal_dispatches; PRAGMA user_version = 5;`); err != nil {
+		_ = db.Close()
+		t.Fatalf("simulate v5: %v", err)
+	}
+	_ = db.Close()
+
+	st, err := Open(dir, 1024, 5)
+	if err != nil {
+		t.Fatalf("Open v5 db failed: %v", err)
+	}
+	defer st.Close()
+
+	watches, err := st.AllEnabledSteamWatches(context.Background())
+	if err != nil || len(watches) != 0 {
+		t.Fatalf("expected empty steam_watches after v5->v6 migration, got %v err=%v", watches, err)
+	}
+}
+
 func TestMigrateV2ToV3IndexesAndQueryPlans(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "fatfish.db")
