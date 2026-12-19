@@ -187,18 +187,35 @@ def _opener(url: str, proxy: str, follow: bool = True) -> ur.OpenerDirector:
         op = ur.build_opener(*handlers)
         _OPENERS[key] = op
         return op
-def _is_blocked_ip(ip_str: str) -> bool:
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_LOCAL_DOMAIN_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".arpa", ".lzcapp")
+
+def _is_public_domain_for_fake_ip(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or "." not in h or h in LOOPBACK:
+        return False
+    if any(h.endswith(suf) for suf in _LOCAL_DOMAIN_SUFFIXES):
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return False
+    except ValueError:
+        return True
+
+def _is_blocked_ip(ip_str: str, allow_fake_ip: bool = False) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
+    if allow_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET:
+        return False
     return (
         ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
         or ip.is_reserved or ip.is_unspecified
         or (isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"))
-        or (isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("198.18.0.0/15"))
+        or (isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET)
         or (isinstance(ip, ipaddress.IPv6Address) and (ip in ipaddress.ip_network("64:ff9b::/96") or ip in ipaddress.ip_network("2002::/16")))
     )
 
@@ -227,7 +244,7 @@ def validate_public_url(raw_url: str, via_proxy: bool = False) -> None:
         raise UnsupportedError(f"blocked private host: {host}")
     try:
         ipaddress.ip_address(host)
-        if _is_blocked_ip(host):
+        if _is_blocked_ip(host, allow_fake_ip=False):
             raise UnsupportedError(f"blocked private IP: {host}")
         return
     except ValueError:
@@ -240,8 +257,9 @@ def validate_public_url(raw_url: str, via_proxy: bool = False) -> None:
         raise UpstreamError(f"dns resolve failed for {host}: {exc}") from exc
     if not infos:
         raise UnsupportedError(f"unresolved host: {host}")
+    allow_fake = _is_public_domain_for_fake_ip(host)
     for _, _, _, _, sockaddr in infos:
-        if _is_blocked_ip(sockaddr[0]):
+        if _is_blocked_ip(sockaddr[0], allow_fake_ip=allow_fake):
             raise UnsupportedError(f"blocked private destination IP for {host}")
 
 def _bounded_decompress(data: bytes, enc: str, max_bytes: int) -> bytes:

@@ -503,6 +503,14 @@ func (s *Service) runAutonomousDecisionLocked(ctx context.Context, acct *model.T
 			diary = "盘面扫了一圈没看到特别舒服的赔率，继续拿好手里仓位按兵不动。"
 		}
 	}
+	if len(res.RiskBlocked) > 0 {
+		blockedNote := util.ClipRunes(strings.Join(res.RiskBlocked, "；"), 80)
+		if len(res.Executed) == 0 {
+			diary = fmt.Sprintf("%s（注：本次拟操作被风控拦截未成交：%s）", diary, blockedNote)
+		} else {
+			diary = fmt.Sprintf("%s（注：部分操作被风控拦截：%s）", diary, blockedNote)
+		}
+	}
 	if dryRun {
 		diary = "[试跑] " + diary
 	}
@@ -714,6 +722,10 @@ func (s *Service) assembleDecisionBrief(
 			t1Note := ""
 			if p.SellableQty <= 1e-9 {
 				t1Note = " [T+1今日不可卖]"
+			} else if cfg.MinHoldHours > 0 && !p.OpenedAt.IsZero() {
+				if rem := time.Duration(cfg.MinHoldHours*float64(time.Hour)) - now.Sub(p.OpenedAt); rem > 0 && pnlPct > -5.0 && pnlPct < 10.0 {
+					t1Note = fmt.Sprintf(" [最小持仓冷却剩%.1fh，非大幅盈亏禁卖]", rem.Hours())
+				}
 			}
 			fmt.Fprintf(&b, "- %s (%s, %s): 仓位%.1f%% (%s) | 成本%s 现价%s (%s, 当日%+.2f%%) | 浮盈 %s (%+.2f%%) | 持仓%d天%s | 止损%s 止盈%s\n",
 				p.Name, p.Symbol, MarketLabelZH(p.Market), weightPct, FormatTokens(mktVal),

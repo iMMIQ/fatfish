@@ -376,8 +376,9 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			turnIn.ReasoningEffort = routedEffort
 		}
 		if r.mgr.Hub != nil && r.mgr.Hub.HasPrimaryFallback() {
-			// Cap casual-chat primary latency so upstream tail stalls fail over promptly to primary_fallback.
-			turnIn.PrimaryTimeout = 35 * time.Second
+			// Cap casual-chat primary latency so upstream tail stalls fail over promptly to primary_fallback,
+			// while leaving sufficient headroom for cold-cache / multimodal TTFT.
+			turnIn.PrimaryTimeout = 45 * time.Second
 		}
 	}
 	var (
@@ -571,6 +572,8 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		ForwardLead: forwardLead, ForwardNodes: forwardNodeTexts, DirectMedia: out.DirectMedia,
 		StickerIntent: out.StickerIntent, ReactEmoji: reactEmoji, StealMediaID: out.StealMediaID,
 		ReplyToMsgID: replyTo, MentionUserID: mentionUser, PokeAfterReply: pokeAfter,
+		ModelUsed: out.Stats.ModelUsed, FallbackUsed: out.Stats.FallbackUsed,
+		ToolsUsed: out.Stats.ToolNames, LatencyMs: out.Stats.TotalLatencyMs,
 	}
 	if !r.turnPhase.CompareAndSwap(turnPhaseGenerating, turnPhaseDelivering) || ctx.Err() != nil {
 		commitEarlyOnly("phase_cas_or_canceled")

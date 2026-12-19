@@ -73,6 +73,22 @@ func marshalChatRequest(req ChatRequest, streaming bool) ([]byte, error) {
 	return json.Marshal(w)
 }
 
+func requestHasImageContent(msgs []ChatMessage) bool {
+	for _, m := range msgs {
+		if len(m.PreencodedJSON) > 0 && bytes.Contains(m.PreencodedJSON, []byte(`"image_url"`)) {
+			return true
+		}
+		if parts, ok := m.Content.([]ContentPart); ok {
+			for _, p := range parts {
+				if p.Type == "image_url" || p.ImageURL != nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (h *Hub) doChatStream(
 	ctx context.Context,
 	ep config.ModelEndpointConfig,
@@ -108,13 +124,18 @@ func (h *Hub) doChatStream(
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// TTFT + idle-chunk watchdog cuts silent upstream hangs to ~12-15s instead of waiting out the full request timeout.
+	// TTFT + idle-chunk watchdog cuts silent upstream hangs while avoiding false-positive kills on
+	// cold-cache or multimodal turns (e.g. 12-18k prompt + images often take 12-20s to first token).
 	ttftBudget := req.TTFTTimeout
 	if ttftBudget <= 0 {
+		hasImg := requestHasImageContent(req.Messages)
 		if timeout <= 45*time.Second {
-			ttftBudget = min(timeout, 15*time.Second)
+			ttftBudget = min(timeout, 22*time.Second)
+			if hasImg {
+				ttftBudget = min(timeout, 28*time.Second)
+			}
 		} else {
-			ttftBudget = min(timeout, 30*time.Second)
+			ttftBudget = min(timeout, 32*time.Second)
 		}
 	}
 	idleBudget := req.IdleTimeout

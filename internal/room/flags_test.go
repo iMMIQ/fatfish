@@ -34,6 +34,19 @@ func TestFlagDetectAndRedHandedBust(t *testing.T) {
 	if !ok || detQuit.category != "quit" || detQuit.keyword != "奶茶" {
 		t.Fatalf("expected quit flag with keyword=奶茶, got ok=%v det=%+v", ok, detQuit)
 	}
+	for _, tc := range []struct {
+		txt, cat string
+	}{
+		{"今晚准备不熬夜了 11点前睡", "sleep"},
+		{"涨到200我就清仓止盈", "trade"},
+		{"这月绝不乱买东西了 发誓不再买", "spend"},
+		{"从明天起不喝可乐了", "quit"},
+		{"明天必须开始减肥跑步", "goal"},
+	} {
+		if d, ok := detectMemberFlag(tc.txt, t0); !ok || d.category != tc.cat {
+			t.Fatalf("detectMemberFlag(%q): expected cat=%s, got ok=%v det=%+v", tc.txt, tc.cat, ok, d)
+		}
+	}
 	quitFlag := model.MemberFlag{Category: "quit", Keyword: "奶茶", Status: "active", CreatedAt: t0}
 	if !isFlagBustedByMessage(quitFlag, "刚点了一杯奶茶 真香", t0.Add(5*time.Hour), shLoc) {
 		t.Fatalf("expected milk tea purchase to bust quit flag")

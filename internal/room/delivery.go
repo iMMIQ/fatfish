@@ -267,7 +267,12 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 
 	commitCtx, commitCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer commitCancel()
-	_ = r.mgr.Store.UpdateDelivery(commitCtx, delID, status, sent)
+	if deliveryErr != nil {
+		plan.Error = util.ClipRunes(deliveryErr.Error(), 240)
+		_ = r.mgr.Store.UpdateDeliveryWithPlan(commitCtx, delID, status, plan, sent)
+	} else {
+		_ = r.mgr.Store.UpdateDelivery(commitCtx, delID, status, sent)
+	}
 	if status == model.DeliverySent && r.consecRiskHits.Load() > 0 && r.lastRiskAtNano.Load() > 0 && time.Since(time.Unix(0, r.lastRiskAtNano.Load())) > 5*time.Minute {
 		r.consecRiskHits.Store(0)
 	}

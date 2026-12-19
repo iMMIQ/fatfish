@@ -887,6 +887,20 @@ func (s *Store) UpdateDelivery(ctx context.Context, id int64, status model.Deliv
 	}
 	return s.exec(ctx, `UPDATE deliveries SET status = ?, sent_json = ? WHERE id = ?`, string(status), string(b), id)
 }
+func (s *Store) UpdateDeliveryWithPlan(ctx context.Context, id int64, status model.DeliveryStatus, plan model.TurnPlan, sent []model.SentItem) error {
+	pb, err := json.Marshal(plan)
+	if err != nil {
+		return err
+	}
+	sb, err := json.Marshal(sent)
+	if err != nil {
+		return err
+	}
+	return s.exec(ctx, `UPDATE deliveries SET status = ?, plan_json = ?, sent_json = ? WHERE id = ?`, string(status), string(pb), string(sb), id)
+}
+func (s *Store) MaxMessageSeq(ctx context.Context, ch model.ChannelID) (int64, error) {
+	return queryScalar[int64](ctx, s.readDB, `SELECT COALESCE(MAX(seq), 0) FROM messages WHERE channel_id = ?`, string(ch))
+}
 func (s *Store) RecordKVMetric(ctx context.Context, m model.KVMetric) error {
 	return s.exec(ctx, `INSERT INTO kv_metrics (channel_id, segment_id, model_id, attempt, prompt_tokens, cached_tokens, completion_tokens, prefix_hash, miss_reason, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		string(m.ChannelID), m.SegmentID, m.ModelID, m.Attempt, m.PromptTokens, m.CachedTokens, m.CompletionTokens, m.PrefixHash, m.MissReason, m.LatencyMs, tsOrNow(m.CreatedAt))

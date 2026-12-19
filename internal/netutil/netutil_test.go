@@ -169,3 +169,40 @@ func TestIsOverseasHostAndSelectiveProxyRouting(t *testing.T) {
 		t.Fatalf("expected overseas fetch via proxy, got body=%q proxyHits=%d err=%v", string(b2), proxyHits, err)
 	}
 }
+
+func TestFakeIPTransparentProxyPolicy(t *testing.T) {
+	fakeIP := netip.MustParseAddr("198.18.0.64")
+	// Raw IP literal in 198.18.0.0/15 must remain blocked.
+	if !IsBlockedAddr(fakeIP) {
+		t.Fatalf("expected raw 198.18.0.64 to be blocked by IsBlockedAddr")
+	}
+	if err := ValidatePublicURL(context.Background(), "https://198.18.0.64/v1", nil); !errors.Is(err, ErrBlockedIP) {
+		t.Fatalf("expected raw fake-IP URL to be rejected, got %v", err)
+	}
+	// Public FQDNs may resolve to transparent-proxy Fake-IPs, while private/local names must not.
+	for _, host := range []string{"api.open-meteo.com", "api.fxtwitter.com", "example.com"} {
+		if !isPublicDomainForFakeIP(host) {
+			t.Fatalf("expected %q to allow transparent Fake-IP", host)
+		}
+	}
+	for _, host := range []string{"198.18.0.64", "localhost", "router.local", "svc.internal", "app.lzcapp", "intranet"} {
+		if isPublicDomainForFakeIP(host) {
+			t.Fatalf("expected %q NOT to allow transparent Fake-IP", host)
+		}
+	}
+	if isBlockedAddrForHost(fakeIP, true) {
+		t.Fatalf("expected fake-IP to be permitted when allowFakeIP=true")
+	}
+	// Private / loopback / link-local IPs remain blocked even when allowFakeIP=true.
+	for _, priv := range []netip.Addr{
+		netip.MustParseAddr("127.0.0.1"),
+		netip.MustParseAddr("10.0.0.1"),
+		netip.MustParseAddr("169.254.169.254"),
+		netip.MustParseAddr("100.64.0.1"),
+		netip.AddrFrom4([4]byte{192, 168, 0, 1}),
+	} {
+		if !isBlockedAddrForHost(priv, true) {
+			t.Fatalf("expected %s to remain blocked even with allowFakeIP=true", priv)
+		}
+	}
+}

@@ -68,6 +68,8 @@ type (
 		cachedCityKeywords                                  atomic.Pointer[[]string]          // precomputed lock-free combined city keywords
 		weatherFailStreak                                   int
 		lastWeatherAttemptAt                                time.Time
+		lastBudgetHintAt                                    time.Time
+		lastBudgetTier                                      string
 		stopCh                                              chan struct{}
 		stopOnce                                            sync.Once
 		bgWG                                                sync.WaitGroup
@@ -149,6 +151,27 @@ func (s *Service) currentBudgetHint(ctx context.Context) string {
 		return ""
 	}
 	return strings.TrimSpace(p.TravelBudgetHint(ctx))
+}
+
+// journalBudgetHint throttles trading-linked budget cues to tier transitions or at most once per 24h
+// so consecutive travel diaries don't mechanically repeat "手头宽裕/偏紧" boilerplate.
+func (s *Service) journalBudgetHint(ctx context.Context, now time.Time) string {
+	bh := s.currentBudgetHint(ctx)
+	if bh == "" {
+		return ""
+	}
+	tier := bh
+	if idx := strings.IndexAny(bh, "（("); idx > 0 {
+		tier = strings.TrimSpace(bh[:idx])
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tier == s.lastBudgetTier && !s.lastBudgetHintAt.IsZero() && now.Sub(s.lastBudgetHintAt) < 24*time.Hour {
+		return ""
+	}
+	s.lastBudgetTier = tier
+	s.lastBudgetHintAt = now
+	return bh
 }
 
 // GazetteTravelBill returns a compact channel-safe 1-line summary of the bot's travel footprint for weekly gazettes.
@@ -1508,8 +1531,8 @@ func (s *Service) writeJournal(ctx context.Context, st *model.TravelState, city 
 				wLine += "（变化：" + deltaHint + "）"
 			}
 			fmt.Fprintf(&ub, "天气：%s\n停留进度：第%d/%d天", wLine, stayDay, totalDays)
-			if bh := s.currentBudgetHint(ctx); bh != "" {
-				ub.WriteString("\n旅费体感（与模拟炒股联动，可顺手带半句消费升级/降级吐槽）：" + bh)
+			if bh := s.journalBudgetHint(ctx, now); bh != "" {
+				ub.WriteString("\n旅费参考（仅作偶尔的背景底色，贴合本条主题时才自然带过，严禁每篇复读“手头宽裕”等套话）：" + bh)
 			}
 			if preDepart {
 				nextNote := "去下一站"

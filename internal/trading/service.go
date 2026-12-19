@@ -1251,15 +1251,14 @@ func (s *Service) TravelBudgetHint(ctx context.Context) string {
 	positions, _ := s.store.ListTradingPositions(ctx)
 	val := ComputeValuation(acct, positions)
 	switch {
-	case val.ReturnPct >= 1.5 || val.ReturnTokens >= 1_500_000:
+	case val.ReturnPct >= 3.0 || val.ReturnTokens >= 3_000_000:
 		return fmt.Sprintf("手头宽裕（模拟盘累计盈利 %s / %+.2f%%，旅居可消费升级/点贵的）", FormatSignedTokens(val.ReturnTokens), val.ReturnPct)
-	case val.ReturnPct <= -1.5 || val.ReturnTokens <= -1_500_000 || val.DrawdownPct >= 3.5:
+	case val.ReturnPct <= -3.0 || val.ReturnTokens <= -3_000_000 || val.DrawdownPct >= 4.0:
 		return fmt.Sprintf("手头偏紧（模拟盘回撤 %s / %+.2f%%，旅居消费降级/住青旅啃大饼买廉航）", FormatSignedTokens(val.ReturnTokens), val.ReturnPct)
-	case math.Abs(val.ReturnTokens) >= 200_000:
-		if val.ReturnTokens > 0 {
-			return fmt.Sprintf("手头小宽裕（模拟盘微盈 %s，多加个菜没问题）", FormatSignedTokens(val.ReturnTokens))
-		}
-		return fmt.Sprintf("手头略紧（模拟盘微亏 %s，花钱得省着点）", FormatSignedTokens(val.ReturnTokens))
+	case val.ReturnPct >= 1.2 || val.ReturnTokens >= 1_200_000:
+		return fmt.Sprintf("手头小宽裕（模拟盘盈利 %s / %+.2f%%，多加个菜没问题）", FormatSignedTokens(val.ReturnTokens), val.ReturnPct)
+	case val.ReturnPct <= -1.2 || val.ReturnTokens <= -1_200_000:
+		return fmt.Sprintf("手头略紧（模拟盘小亏 %s / %+.2f%%，花钱得省着点）", FormatSignedTokens(val.ReturnTokens), val.ReturnPct)
 	default:
 		return ""
 	}

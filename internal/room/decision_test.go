@@ -265,11 +265,11 @@ func TestDecisionSafetyStickerAndLinkGates(t *testing.T) {
 	}
 
 	route.Store(2)
-	if allow, _ := r.checkAutoCollectStickerDecision(ctx, cfg, []byte{1, 2, 3}, "image/jpeg"); allow {
+	if allow, _, _ := r.checkAutoCollectStickerDecision(ctx, cfg, []byte{1, 2, 3}, "image/jpeg"); allow {
 		t.Fatalf("expected screenshot rejected by sticker gate")
 	}
 	route.Store(3)
-	if allow, mood := r.checkAutoCollectStickerDecision(ctx, cfg, []byte{1, 2, 3}, "image/jpeg"); !allow || mood != "laugh" {
+	if allow, _, mood := r.checkAutoCollectStickerDecision(ctx, cfg, []byte{1, 2, 3}, "image/jpeg"); !allow || mood != "laugh" {
 		t.Fatalf("expected meme approved with mood=laugh, got allow=%v mood=%q", allow, mood)
 	}
 
@@ -308,7 +308,7 @@ func TestDecisionSafetyAndStickerFailClosedWhenCircuitsOpen(t *testing.T) {
 	if r.checkPlusOneSafe(ctx, "unscreened phrase") {
 		t.Fatalf("expected checkPlusOneSafe to fail closed when decision circuit is open")
 	}
-	if allow, _ := r.checkAutoCollectStickerDecision(ctx, cfg, []byte{1, 2, 3}, "image/jpeg"); allow {
+	if allow, _, _ := r.checkAutoCollectStickerDecision(ctx, cfg, []byte{1, 2, 3}, "image/jpeg"); allow {
 		t.Fatalf("expected checkAutoCollectStickerDecision to fail closed when decision circuit is open")
 	}
 	cfg.Sticker.PackDir = t.TempDir()

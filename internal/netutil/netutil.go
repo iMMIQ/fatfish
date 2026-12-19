@@ -28,11 +28,12 @@ var (
 	ErrBlockedIP         = errors.New("netutil: destination IP is blocked by SSRF policy")
 	ErrInvalidScheme     = errors.New("netutil: only http and https schemes are allowed")
 	ErrResponseTooLarge  = errors.New("netutil: response body exceeds maximum size")
+	fakeIPPrefix         = netip.MustParsePrefix("198.18.0.0/15")
 	extraBlockedPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
 		netip.MustParsePrefix("100.64.0.0/10"),
 		netip.MustParsePrefix("192.0.0.0/24"),
-		netip.MustParsePrefix("198.18.0.0/15"),
+		fakeIPPrefix,
 		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("100::/64"),
 		netip.MustParsePrefix("64:ff9b::/96"),
@@ -109,6 +110,35 @@ func IsBlockedAddr(addr netip.Addr) bool {
 	return u.IsPrivate() || u.IsLoopback() || u.IsLinkLocalUnicast() || u.IsLinkLocalMulticast() || u.IsMulticast() || u.IsUnspecified() ||
 		slices.ContainsFunc(extraBlockedPrefixes, func(p netip.Prefix) bool { return p.Contains(u) })
 }
+
+// isPublicDomainForFakeIP reports whether host is a public FQDN (not a raw IP literal or local suffix)
+// that may legitimately resolve to RFC 2544 Clash/Mihomo TUN Fake-IPs (198.18.0.0/15) on transparent-proxy hosts.
+func isPublicDomainForFakeIP(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" || !strings.Contains(h, ".") {
+		return false
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return false
+	}
+	for _, suf := range []string{".local", ".localhost", ".internal", ".lan", ".home", ".arpa", ".lzcapp"} {
+		if strings.HasSuffix(h, suf) {
+			return false
+		}
+	}
+	return true
+}
+
+func isBlockedAddrForHost(addr netip.Addr, allowFakeIP bool) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	u := addr.Unmap()
+	if allowFakeIP && fakeIPPrefix.Contains(u) {
+		return false
+	}
+	return IsBlockedAddr(u)
+}
 func parseAllowlist(entries []string) *hostAllowlist {
 	al := &hostAllowlist{addrs: make(map[netip.Addr]struct{}), hosts: make(map[string]struct{})}
 	for _, raw := range entries {
@@ -130,6 +160,9 @@ func (a *hostAllowlist) allowsAddr(addr netip.Addr) bool {
 	return ok || slices.ContainsFunc(a.prefixes, func(p netip.Prefix) bool { return p.Contains(u) })
 }
 func safeDialer(timeout time.Duration, al *hostAllowlist) *net.Dialer {
+	return safeDialerOpts(timeout, al, false)
+}
+func safeDialerOpts(timeout time.Duration, al *hostAllowlist, allowFakeIP bool) *net.Dialer {
 	return &net.Dialer{Timeout: cmp.Or(max(timeout, 0), 15*time.Second), KeepAlive: 30 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
@@ -137,7 +170,7 @@ func safeDialer(timeout time.Duration, al *hostAllowlist) *net.Dialer {
 		}
 		if addr, err := netip.ParseAddr(host); err != nil {
 			return fmt.Errorf("%w: unparseable IP %q", ErrBlockedIP, host)
-		} else if IsBlockedAddr(addr) && !al.allowsAddr(addr) {
+		} else if isBlockedAddrForHost(addr, allowFakeIP) && !al.allowsAddr(addr) {
 			return fmt.Errorf("%w: %s", ErrBlockedIP, addr)
 		}
 		return nil
@@ -151,11 +184,15 @@ func baseTransport(dial func(context.Context, string, string) (net.Conn, error))
 }
 func newSafeTransport(dialTimeout time.Duration, allowHosts []string) *http.Transport {
 	al := parseAllowlist(allowHosts)
-	sd, pd := safeDialer(dialTimeout, al), &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+	sd, fsd, pd := safeDialerOpts(dialTimeout, al, false), safeDialerOpts(dialTimeout, al, true), &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
 	return baseTransport(func(ctx context.Context, network, address string) (net.Conn, error) {
 		if host, _, err := net.SplitHostPort(address); err == nil {
-			if _, ok := al.hosts[strings.ToLower(strings.TrimSpace(host))]; ok {
+			nh := strings.ToLower(strings.TrimSpace(host))
+			if _, ok := al.hosts[nh]; ok {
 				return pd.DialContext(ctx, network, address)
+			}
+			if isPublicDomainForFakeIP(nh) {
+				return fsd.DialContext(ctx, network, address)
 			}
 		}
 		return sd.DialContext(ctx, network, address)
@@ -196,8 +233,9 @@ func ValidatePublicURL(ctx context.Context, rawURL string, allowHosts []string) 
 	if derr != nil || len(ips) == 0 {
 		return fmt.Errorf("%w: resolve %q: %v", ErrBlockedIP, host, derr)
 	}
+	allowFakeIP := isPublicDomainForFakeIP(host)
 	for _, ip := range ips {
-		if IsBlockedAddr(ip) && !al.allowsAddr(ip) {
+		if isBlockedAddrForHost(ip, allowFakeIP) && !al.allowsAddr(ip) {
 			return fmt.Errorf("%w: %s -> %s", ErrBlockedIP, host, ip)
 		}
 	}

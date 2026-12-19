@@ -427,6 +427,8 @@ func (s *Scheduler) runIncrementalDistillWithMode(ctx context.Context, isRetry b
 			}
 		}
 	}
+	localHour := time.Now().In(s.location()).Hour()
+	offPeak := localHour >= 2 && localHour < 6
 	var total int
 	for _, chID := range s.allowedChannels(ctx) {
 		if ctx.Err() != nil {
@@ -439,7 +441,21 @@ func (s *Scheduler) runIncrementalDistillWithMode(ctx context.Context, isRetry b
 		if useFast {
 			n, err = fastHooks.DistillIncrementalWithRole(ctx, chID, "fast", 2)
 		} else {
-			n, err = s.memHooks.DistillIncremental(ctx, chID)
+			catchup := false
+			if offPeak && hasFastHooks && s.store != nil {
+				if maxSeq, merr := s.store.MaxMessageSeq(ctx, chID); merr == nil && maxSeq > 0 {
+					var cp int64
+					if rawCP, _ := s.store.GetMeta(ctx, "distill_seq:"+string(chID)); rawCP != "" {
+						cp, _ = strconv.ParseInt(strings.TrimSpace(rawCP), 10, 64)
+					}
+					catchup = (maxSeq - cp) >= 500
+				}
+			}
+			if catchup {
+				n, err = fastHooks.DistillIncrementalWithRole(ctx, chID, "distill", 15)
+			} else {
+				n, err = s.memHooks.DistillIncremental(ctx, chID)
+			}
 			if (errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable)) && canFastFallback && !s.circuitOpen("fast") {
 				s.log.Info("hourly distill unavailable, switching remaining channels to fast fallback", "channel", chID, "err", err)
 				useFast = true
@@ -563,7 +579,7 @@ func (s *Scheduler) runMaintenance(ctx context.Context, now time.Time) {
 		s.log.Info("pruned orphan blob files", "count", n)
 	}
 	if packDir := rlockGet(&s.mu, &s.stickerPackDir); packDir != "" {
-		if paths, err := s.store.PruneStaleStickers(ctx, now, 7, 30); err == nil && len(paths) > 0 {
+		if paths, err := s.store.PruneStaleStickers(ctx, now, 7, 14); err == nil && len(paths) > 0 {
 			removed := 0
 			for _, rp := range paths {
 				if sticker.DeleteStickerFile(packDir, rp) {

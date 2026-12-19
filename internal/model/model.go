@@ -287,6 +287,11 @@ type TurnPlan struct {
 	ReplyToMsgID   string        `json:"reply_to_msg_id,omitempty"`
 	MentionUserID  string        `json:"mention_user_id,omitempty"`
 	PokeAfterReply bool          `json:"poke_after_reply,omitempty"`
+	ModelUsed      string        `json:"model_used,omitempty"`
+	FallbackUsed   bool          `json:"fallback_used,omitempty"`
+	ToolsUsed      []string      `json:"tools_used,omitempty"`
+	LatencyMs      int64         `json:"latency_ms,omitempty"`
+	Error          string        `json:"error,omitempty"`
 }
 
 // SentItem records an individual delivered bubble or media item in the ledger.

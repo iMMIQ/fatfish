@@ -536,18 +536,20 @@ func (r *Room) checkPlusOneSafe(ctx context.Context, phrase string) bool {
 }
 
 // checkAutoCollectStickerDecision filters out screenshots, photos, QR codes, and unsafe images
-// before saving an inbound group image into the sticker review queue.
+// before saving an inbound group image into the sticker library.
+// Ultra-high-confidence clean meme stickers (pSticker>=0.92 && pSafe>=0.96) are auto-promoted to ready
+// so the pending review queue doesn't clog at 200; moderate-confidence ones go to needs_review.
 // Fails closed when decision gating is configured but temporarily unavailable/circuit-open.
-func (r *Room) checkAutoCollectStickerDecision(ctx context.Context, cfg *config.Config, imgBytes []byte, imgMime string) (allow bool, mood string) {
+func (r *Room) checkAutoCollectStickerDecision(ctx context.Context, cfg *config.Config, imgBytes []byte, imgMime string) (allow, autoPromote bool, mood string) {
 	if !r.decisionConfigured(cfg) {
-		return true, ""
+		return true, false, ""
 	}
 	if !r.mgr.Hub.CanDecide() {
 		r.mgr.Logger.Debug("sticker auto-collect decision unavailable (circuits open), skipping image", "channel", r.ch)
-		return false, ""
+		return false, false, ""
 	}
 	if len(imgBytes) == 0 || len(imgBytes) > maxDecisionImageBytes {
-		return false, ""
+		return false, false, ""
 	}
 	imgBytes, imgMime = downscaleDecisionImage(imgBytes, imgMime)
 	resp, err := r.mgr.Hub.Decide(ctx, infer.DecisionRequest{
@@ -567,7 +569,7 @@ func (r *Room) checkAutoCollectStickerDecision(ctx context.Context, cfg *config.
 	})
 	if err != nil {
 		r.mgr.Logger.Debug("sticker auto-collect decision failed, skipping image", "channel", r.ch, "err", err)
-		return false, ""
+		return false, false, ""
 	}
 	pSticker, _, _ := resp.Noul("is_meme_sticker")
 	pSafe, _, _ := resp.Noul("is_safe")
@@ -576,12 +578,14 @@ func (r *Room) checkAutoCollectStickerDecision(ctx context.Context, cfg *config.
 		r.mgr.Logger.Debug("sticker auto-collect rejected by decision gate",
 			"channel", r.ch, "model", resp.ModelUsed, "fallback_used", resp.FallbackUsed,
 			"p_sticker", fmt.Sprintf("%.2f", pSticker), "p_safe", fmt.Sprintf("%.2f", pSafe), "latency_ms", resp.LatencyMs)
-		return false, ""
+		return false, false, ""
 	}
+	promote := pSticker >= 0.92 && pSafe >= 0.96 && strings.TrimSpace(moodChoice) != ""
 	r.mgr.Logger.Info("sticker auto-collect approved by decision gate",
 		"channel", r.ch, "model", resp.ModelUsed, "fallback_used", resp.FallbackUsed,
-		"p_sticker", fmt.Sprintf("%.2f", pSticker), "p_safe", fmt.Sprintf("%.2f", pSafe), "mood", moodChoice, "latency_ms", resp.LatencyMs)
-	return true, moodChoice
+		"p_sticker", fmt.Sprintf("%.2f", pSticker), "p_safe", fmt.Sprintf("%.2f", pSafe),
+		"mood", moodChoice, "auto_promote", promote, "latency_ms", resp.LatencyMs)
+	return true, promote, moodChoice
 }
 
 // checkLinkPreviewDecision evaluates moderation risk and expansion value before proactively

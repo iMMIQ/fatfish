@@ -862,6 +862,7 @@ func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw [
 	}
 
 	var draftIntent string
+	var autoPromote bool
 	if r.decisionConfigured(cfg) {
 		var checkBytes []byte
 		var checkMime string
@@ -882,12 +883,13 @@ func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw [
 				r.mgr.putDecisionThumb(canonicalSHA, checkBytes, checkMime)
 			}
 		}
-		allow, mood := r.checkAutoCollectStickerDecision(ctx, cfg, checkBytes, checkMime)
+		allow, promote, mood := r.checkAutoCollectStickerDecision(ctx, cfg, checkBytes, checkMime)
 		if !allow {
 			return
 		}
 		if desc := strings.TrimSpace(stickerMoodChoiceCriteria[mood]); desc != "" {
 			draftIntent = desc
+			autoPromote = promote
 		}
 	}
 
@@ -904,8 +906,25 @@ func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw [
 		_ = os.WriteFile(dst, writeBytes, 0o644)
 	}
 	if r.mgr.Store != nil {
-		if err := r.mgr.Store.UpsertSticker(ctx, model.Sticker{StickerID: "stk_" + hash[:12], PackID: pack, SHA256: hash, RelPath: filepath.Join(pack, name), Status: "needs_review", IntentText: draftIntent, CreatedAt: time.Now()}, nil, nil); err == nil {
+		status := "needs_review"
+		contentText := ""
+		if autoPromote && draftIntent != "" {
+			status = "ready"
+			contentText = draftIntent
+		}
+		stkID := "stk_" + hash[:12]
+		if err := r.mgr.Store.UpsertSticker(ctx, model.Sticker{
+			StickerID: stkID, PackID: pack, SHA256: hash, RelPath: filepath.Join(pack, name),
+			Status: status, IntentText: draftIntent, ContentText: contentText, CreatedAt: time.Now(),
+		}, nil, nil); err == nil {
 			r.mgr.statStickerAutoCollected.Add(1)
+			if status == "ready" && r.mgr.Stickers != nil {
+				r.mgr.wg.Go(func() {
+					rctx, cancel := context.WithTimeout(r.mgr.shutdownCtx, 15*time.Second)
+					defer cancel()
+					_ = r.mgr.Stickers.ReindexOne(rctx, stkID)
+				})
+			}
 		}
 	}
 }
