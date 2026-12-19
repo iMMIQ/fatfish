@@ -687,3 +687,57 @@ func TestCircuitBreakerExponentialBackoffAndErrorSink(t *testing.T) {
 		t.Fatalf("unexpected error sink events: %+v", got)
 	}
 }
+
+func TestEmbedQueryPrefixAndMultimodal(t *testing.T) {
+	var seenInputs []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		in, _ := body["input"].([]any)
+		seenInputs = append(seenInputs, in...)
+		data := make([]map[string]any, len(in))
+		for i := range in {
+			// Intentionally omit "index" on 2nd+ items to verify positional fallback too.
+			if i == 0 {
+				data[i] = map[string]any{"index": 0, "embedding": []float32{1, float32(i)}}
+			} else {
+				data[i] = map[string]any{"embedding": []float32{1, float32(i)}}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer srv.Close()
+
+	hub := NewHub(config.ModelsConfig{
+		Embed: config.ModelEndpointConfig{
+			BaseURL:     srv.URL,
+			Model:       "mm-embed",
+			Multimodal:  true,
+			QueryPrefix: "Query: ",
+			MaxBatch:    16,
+		},
+	})
+	if !hub.IsEmbedMultimodal() {
+		t.Fatalf("expected IsEmbedMultimodal() == true")
+	}
+
+	qVecs, err := hub.EmbedQuery(context.Background(), []string{"hello", "world"})
+	if err != nil || len(qVecs) != 2 || qVecs[1][1] != 1 {
+		t.Fatalf("EmbedQuery failed: vecs=%+v err=%v", qVecs, err)
+	}
+	if s, ok := seenInputs[0].(string); !ok || s != "Query: hello" {
+		t.Fatalf("expected query_prefix applied, got %#v", seenInputs[0])
+	}
+
+	mmVecs, err := hub.EmbedMultimodal(context.Background(), []EmbedInput{
+		{Text: "happy cat", Images: []string{"data:image/jpeg;base64,AAAA"}},
+		{Text: "text fallback"},
+	})
+	if err != nil || len(mmVecs) != 2 || mmVecs[1][1] != 1 {
+		t.Fatalf("EmbedMultimodal failed: vecs=%+v err=%v", mmVecs, err)
+	}
+	m0, ok := seenInputs[2].(map[string]any)
+	if !ok || m0["text"] != "happy cat" {
+		t.Fatalf("expected multimodal object input, got %#v", seenInputs[2])
+	}
+}

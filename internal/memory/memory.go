@@ -785,7 +785,7 @@ func (s *Service) QuickRecallWithMeta(ctx context.Context, ch model.ChannelID, q
 			}
 			ectx, ecancel := context.WithTimeout(qctx, 700*time.Millisecond)
 			defer ecancel()
-			embs, err := s.hub.Embed(ectx, []string{q})
+			embs, err := s.hub.EmbedQuery(ectx, []string{q})
 			if err != nil {
 				if errors.Is(err, context.DeadlineExceeded) || ectx.Err() == context.DeadlineExceeded {
 					embedTimedOut = true
@@ -966,7 +966,7 @@ func (s *Service) recallHybridMemory(ctx context.Context, opts RecallOptions) (R
 			if s.hub == nil || qTrim == "" || (!hasEpVecs && !hasDgVecs) {
 				return
 			}
-			embs, err := s.hub.Embed(ctx, []string{qTrim})
+			embs, err := s.hub.EmbedQuery(ctx, []string{qTrim})
 			if err != nil || len(embs) != 1 || len(embs[0]) != s.dim {
 				return
 			}
@@ -2225,13 +2225,72 @@ func (s *Service) AddProfileEvent(ctx context.Context, ch model.ChannelID, membe
 	})
 }
 func (s *Service) ReindexEmbeddings(ctx context.Context) (int, error) {
+	return s.ReindexEmbeddingsWithForce(ctx, false)
+}
+
+func (s *Service) ReindexEmbeddingsWithForce(ctx context.Context, force bool) (int, error) {
 	if s.hub == nil {
 		return 0, fmt.Errorf("memory: inference hub not configured")
 	}
-	for n := 1; n > 0; {
-		var err error
-		if n, err = s.BackfillMissingEmbeddings(ctx, 128); err != nil {
+	if !force {
+		for n := 1; n > 0; {
+			var err error
+			if n, err = s.BackfillMissingEmbeddings(ctx, 128); err != nil {
+				return 0, err
+			}
+		}
+		return s.LoadIndex(ctx)
+	}
+	eps, _, err := s.store.AllEpisodesWithEmbeds(ctx)
+	if err != nil {
+		return 0, err
+	}
+	namesByCh := make(map[model.ChannelID]map[string]string)
+	for chunk := range slices.Chunk(eps, 32) {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		texts := make([]string, len(chunk))
+		for i, ep := range chunk {
+			nm, ok := namesByCh[ep.ChannelID]
+			if !ok {
+				nm, _ = s.store.GetMemberNames(ctx, ep.ChannelID)
+				namesByCh[ep.ChannelID] = nm
+			}
+			texts[i] = buildEpisodeEmbedText(&ep, nm)
+		}
+		embs, eerr := s.hub.Embed(ctx, texts)
+		if eerr != nil {
+			return 0, eerr
+		}
+		dbUpdates := make(map[int64][]byte, len(chunk))
+		for i, ep := range chunk {
+			if i < len(embs) && len(embs[i]) == s.dim {
+				vec.NormalizeInPlace(embs[i])
+				dbUpdates[ep.ID] = vec.EncodeFloat16(embs[i])
+			}
+		}
+		if err := s.store.BatchUpdateEpisodeEmbeds(ctx, dbUpdates); err != nil {
 			return 0, err
+		}
+	}
+	if digests, derr := s.store.ListAllDailyDigests(ctx); derr == nil && len(digests) > 0 {
+		for chunk := range slices.Chunk(digests, 16) {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			embs, eerr := s.hub.Embed(ctx, fmtLines(chunk, func(d model.DailyDigest) string { return d.DayKey + " " + d.Report }))
+			if eerr != nil {
+				return 0, eerr
+			}
+			for i, d := range chunk {
+				if i < len(embs) && len(embs[i]) == s.dim {
+					vec.NormalizeInPlace(embs[i])
+					if err := s.store.UpdateDailyDigestEmbed(ctx, d.ChannelID, d.DayKey, vec.EncodeFloat16(embs[i])); err != nil {
+						return 0, err
+					}
+				}
+			}
 		}
 	}
 	return s.LoadIndex(ctx)

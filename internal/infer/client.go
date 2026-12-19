@@ -950,6 +950,103 @@ func (h *Hub) yieldForForeground(ctx context.Context) error {
 	return nil
 }
 
+// EmbedInput represents a text and/or multimodal image item sent to POST /v1/embeddings.
+type EmbedInput struct {
+	Text   string   `json:"text,omitempty"`
+	Images []string `json:"images,omitempty"` // data:image/jpeg;base64,... URLs
+}
+
+// IsEmbedMultimodal reports whether models.embed is enabled and configured for multimodal inputs.
+func (h *Hub) IsEmbedMultimodal() bool {
+	if h == nil {
+		return false
+	}
+	ep, _, err := h.endpoint("embed")
+	return err == nil && ep.Multimodal
+}
+
+// EmbedQuery embeds retrieval queries, prepending models.embed.query_prefix when configured.
+func (h *Hub) EmbedQuery(ctx context.Context, queries []string) ([][]float32, error) {
+	if len(queries) == 0 {
+		return nil, nil
+	}
+	ep, _, err := h.endpoint("embed")
+	if err != nil {
+		return nil, err
+	}
+	if ep.QueryPrefix == "" {
+		return h.Embed(ctx, queries)
+	}
+	prefixed := make([]string, len(queries))
+	for i, q := range queries {
+		prefixed[i] = ep.QueryPrefix + q
+	}
+	return h.Embed(ctx, prefixed)
+}
+
+// EmbedMultimodal embeds multimodal (text + optional image data URLs) items via POST /v1/embeddings.
+// Items with no images fall back cleanly to plain string inputs when all items in the batch are text-only.
+func (h *Hub) EmbedMultimodal(ctx context.Context, items []EmbedInput) ([][]float32, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	hasImage := false
+	for _, it := range items {
+		if len(it.Images) > 0 {
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage {
+		texts := make([]string, len(items))
+		for i, it := range items {
+			texts[i] = it.Text
+		}
+		return h.Embed(ctx, texts)
+	}
+	ep, cb, err := h.endpoint("embed")
+	if err != nil {
+		return nil, err
+	}
+	type wireResp struct {
+		Data []struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	batchSize := min(clampBatch(ep.MaxBatch), 8)
+	results := make([][]float32, len(items))
+	offset := 0
+	for batch := range slices.Chunk(items, batchSize) {
+		parsed, err := doJSON[wireResp](ctx, h, ep, cb, true, "embed", "/embeddings", map[string]any{"model": ep.Model, "input": batch}, endpointTimeout(ep, 30*time.Second), 32<<20, nil)
+		if err != nil {
+			return nil, err
+		}
+		chunk, filled := make([][]float32, len(batch)), 0
+		for pos, d := range parsed.Data {
+			idx := d.Index
+			if idx == 0 && pos > 0 && chunk[0] != nil && pos < len(chunk) && chunk[pos] == nil {
+				idx = pos
+			}
+			if idx >= 0 && idx < len(chunk) && len(d.Embedding) > 0 {
+				if chunk[idx] == nil {
+					filled++
+				}
+				chunk[idx] = d.Embedding
+			}
+		}
+		if filled != len(batch) {
+			err := fmt.Errorf("infer: multimodal embed returned %d/%d embeddings", filled, len(batch))
+			cb.Record(err)
+			return nil, err
+		}
+		cb.Record(nil)
+		copy(results[offset:], chunk)
+		offset += len(batch)
+	}
+	return results, nil
+}
+
 // Embed embeds texts via POST /v1/embeddings with max_batch chunking and a bounded LRU cache.
 func (h *Hub) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
@@ -988,12 +1085,16 @@ func (h *Hub) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 			return nil, err
 		}
 		chunk, filled := make([][]float32, len(batch)), 0
-		for _, d := range parsed.Data {
-			if d.Index >= 0 && d.Index < len(chunk) && len(d.Embedding) > 0 {
-				if chunk[d.Index] == nil {
+		for pos, d := range parsed.Data {
+			idx := d.Index
+			if idx == 0 && pos > 0 && chunk[0] != nil && pos < len(chunk) && chunk[pos] == nil {
+				idx = pos
+			}
+			if idx >= 0 && idx < len(chunk) && len(d.Embedding) > 0 {
+				if chunk[idx] == nil {
 					filled++
 				}
-				chunk[d.Index] = d.Embedding
+				chunk[idx] = d.Embedding
 			}
 		}
 		if filled != len(batch) {

@@ -563,6 +563,27 @@ func (e *Engine) EnrichAndTag(ctx context.Context, tagUntagged bool) (int, int, 
 	_ = g.Wait()
 	return int(enrichedCnt.Load()), int(taggedCnt.Load()), nil
 }
+func (e *Engine) stickerEmbedDataURL(st model.Sticker) string {
+	raw, err := e.ReadStickerFile(st)
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	jb, err := store.RenderEmbedJPEG(raw, 384)
+	if err != nil || len(jb) == 0 {
+		return ""
+	}
+	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jb)
+}
+func (e *Engine) stickerEmbedInputs(st model.Sticker) (infer.EmbedInput, infer.EmbedInput) {
+	it, ct := stickerTexts(st)
+	if e.hub != nil && e.hub.IsEmbedMultimodal() {
+		if dataURL := e.stickerEmbedDataURL(st); dataURL != "" {
+			imgs := []string{dataURL}
+			return infer.EmbedInput{Text: it, Images: imgs}, infer.EmbedInput{Text: ct, Images: imgs}
+		}
+	}
+	return infer.EmbedInput{Text: it}, infer.EmbedInput{Text: ct}
+}
 func (e *Engine) ReindexOne(ctx context.Context, stickerID string) error {
 	row, err := e.store.GetStickerByID(ctx, stickerID)
 	if err != nil || row.Sticker.Status != "ready" {
@@ -579,8 +600,9 @@ func (e *Engine) ReindexOne(ctx context.Context, stickerID string) error {
 	var means [2][]float32
 	alpha := float32(e.getConfig().DocCenteringAlpha)
 	if e.hub != nil {
-		if it, ct := stickerTexts(row.Sticker); it != "" {
-			if embs, err := e.hub.Embed(ctx, []string{it, ct}); err == nil && len(embs) == 2 && len(embs[0]) == e.dim && len(embs[1]) == e.dim {
+		in0, in1 := e.stickerEmbedInputs(row.Sticker)
+		if in0.Text != "" || len(in0.Images) > 0 {
+			if embs, err := e.hub.EmbedMultimodal(ctx, []infer.EmbedInput{in0, in1}); err == nil && len(embs) == 2 && len(embs[0]) == e.dim && len(embs[1]) == e.dim {
 				fresh, means = embs, [2][]float32{e.loadMeanMeta(ctx, meanMetaKeys[0]), e.loadMeanMeta(ctx, meanMetaKeys[1])}
 			}
 		}
@@ -617,18 +639,43 @@ func (e *Engine) Reindex(ctx context.Context, alpha float64) (int, error) {
 	if err != nil || len(rows) == 0 {
 		return 0, err
 	}
-	texts := [2][]string{make([]string, len(rows)), make([]string, len(rows))}
-	for i, r := range rows {
-		texts[0][i], texts[1][i] = stickerTexts(r.Sticker)
-	}
 	var embs [2][][]float32
 	var idxs [2]*vec.FlatF16Index
-	eg, ectx := errgroup.WithContext(ctx)
-	for i := range 2 {
-		eg.Go(func() (eerr error) { embs[i], eerr = e.hub.Embed(ectx, texts[i]); return eerr })
-	}
-	if err := eg.Wait(); err != nil {
-		return 0, fmt.Errorf("sticker: embed: %w", err)
+	if e.hub.IsEmbedMultimodal() {
+		// Stream multimodal embedding in bounded chunks to avoid holding thousands of base64 images in RAM.
+		for k := range 2 {
+			embs[k] = make([][]float32, len(rows))
+		}
+		const mmChunk = 16
+		for start := 0; start < len(rows); start += mmChunk {
+			end := min(start+mmChunk, len(rows))
+			in0 := make([]infer.EmbedInput, end-start)
+			in1 := make([]infer.EmbedInput, end-start)
+			for j, r := range rows[start:end] {
+				in0[j], in1[j] = e.stickerEmbedInputs(r.Sticker)
+			}
+			var part [2][][]float32
+			eg, ectx := errgroup.WithContext(ctx)
+			eg.Go(func() (eerr error) { part[0], eerr = e.hub.EmbedMultimodal(ectx, in0); return eerr })
+			eg.Go(func() (eerr error) { part[1], eerr = e.hub.EmbedMultimodal(ectx, in1); return eerr })
+			if err := eg.Wait(); err != nil {
+				return 0, fmt.Errorf("sticker: multimodal embed [%d:%d]: %w", start, end, err)
+			}
+			copy(embs[0][start:end], part[0])
+			copy(embs[1][start:end], part[1])
+		}
+	} else {
+		texts := [2][]string{make([]string, len(rows)), make([]string, len(rows))}
+		for i, r := range rows {
+			texts[0][i], texts[1][i] = stickerTexts(r.Sticker)
+		}
+		eg, ectx := errgroup.WithContext(ctx)
+		for i := range 2 {
+			eg.Go(func() (eerr error) { embs[i], eerr = e.hub.Embed(ectx, texts[i]); return eerr })
+		}
+		if err := eg.Wait(); err != nil {
+			return 0, fmt.Errorf("sticker: embed: %w", err)
+		}
 	}
 	for k := range 2 {
 		raw := make(map[string][]float32, len(rows))

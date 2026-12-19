@@ -462,12 +462,13 @@ func cmdProfiles(args []string) error {
 
 func cmdReindex(args []string) error {
 	var evalFile string
-	var enrich, tag, ftsOnly bool
+	var enrich, tag, ftsOnly, force bool
 	return withApp("reindex", args, false, func(fs *flag.FlagSet) {
 		fs.StringVar(&evalFile, "eval", "", "optional YAML file of sticker eval queries to tune alpha")
 		fs.BoolVar(&enrich, "enrich", false, "enrich missing sticker intent_text via LLM")
 		fs.BoolVar(&tag, "tag", false, "vision-tag untagged needs_review stickers via primary multimodal model")
 		fs.BoolVar(&ftsOnly, "fts-only", false, "rebuild all SQLite FTS5 tables only (skip sticker/episode re-embedding)")
+		fs.BoolVar(&force, "force", false, "force re-embedding all existing episodes and daily digests even if vector dimension matches")
 	}, func(a *app.App, ctx context.Context) error {
 		logStep := func(warn, okFmt string, err error, args ...any) {
 			if err != nil {
@@ -487,7 +488,7 @@ func cmdReindex(args []string) error {
 		if ftsOnly {
 			return nil
 		}
-		n, err := a.Memory.ReindexEmbeddings(ctx)
+		n, err := a.Memory.ReindexEmbeddingsWithForce(ctx, force)
 		logStep("episode embedding reindex", "Episode vector index rebuilt (%d vectors)", err, n)
 		if evalFile != "" {
 			raw, err := os.ReadFile(evalFile)

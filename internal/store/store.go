@@ -2046,6 +2046,9 @@ func (s *Store) ListDailyDigests(ctx context.Context, ch model.ChannelID, limit 
 func (s *Store) DailyDigestsMissingEmbed(ctx context.Context, expectedBytes, limit int) ([]model.DailyDigest, error) {
 	return selectAll[model.DailyDigest](ctx, s.readDB, `SELECT channel_id, day_key, report, stats_json, created_at FROM daily_digests WHERE COALESCE(length(embed_f16), 0) < ? OR COALESCE(length(embed_f16), 0) > ? ORDER BY day_key DESC LIMIT ?`, expectedBytes, expectedBytes, defaultLimit(limit, 20))
 }
+func (s *Store) ListAllDailyDigests(ctx context.Context) ([]model.DailyDigest, error) {
+	return selectAll[model.DailyDigest](ctx, s.readDB, `SELECT channel_id, day_key, report, stats_json, created_at FROM daily_digests ORDER BY day_key ASC`)
+}
 func (s *Store) UpdateDailyDigestEmbed(ctx context.Context, ch model.ChannelID, dayKey string, embedF16 []byte) error {
 	return s.exec(ctx, `UPDATE daily_digests SET embed_f16 = ? WHERE channel_id = ? AND day_key = ?`, embedF16, string(ch), dayKey)
 }

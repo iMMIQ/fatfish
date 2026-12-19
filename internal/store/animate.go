@@ -103,6 +103,41 @@ func RenderAnimatedStoryboard(raw []byte, maxFrames, maxDim int) (jpegBytes []by
 	return buf.Bytes(), b.Dx(), b.Dy(), frameCount, dec.totalMs, isAnim, nil
 }
 
+// RenderEmbedJPEG normalizes a static or animated image (GIF/WebP/APNG/PNG/JPEG) into a compact
+// opaque RGB JPEG (bounded to maxDim) suitable for multimodal embedding models.
+// Multi-frame animations are composited into a 2x2 storyboard grid; oversized or corrupt images fail safely.
+func RenderEmbedJPEG(raw []byte, maxDim int) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("store: empty image bytes")
+	}
+	if maxDim <= 0 {
+		maxDim = 384
+	}
+	if _, _, isAnim := DetectAnimatedKind(raw); isAnim {
+		if jb, _, _, _, _, _, err := RenderAnimatedStoryboard(raw, 4, maxDim); err == nil && len(jb) > 0 {
+			return jb, nil
+		}
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxAnimCanvasPixels*4 {
+		return nil, fmt.Errorf("store: image dimensions %dx%d out of bounds", cfg.Width, cfg.Height)
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	fitted := fitImage(img, maxDim)
+	flat := flattenOnLight(fitted)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, flat, &jpeg.Options{Quality: 85}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // --- Format Detectors ---
 
 // scanGIFMeta scans GIF block headers with zero allocations to count frames and validate dimensions

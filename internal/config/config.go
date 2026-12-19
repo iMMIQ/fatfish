@@ -84,6 +84,7 @@ type (
 		APIKey              string   `yaml:"api_key"`
 		Model               string   `yaml:"model"`
 		Multimodal          bool     `yaml:"multimodal"`
+		QueryPrefix         string   `yaml:"query_prefix,omitempty"` // Optional query-only instruction prefix for asymmetric embed models
 		Temperature         *float64 `yaml:"temperature,omitempty"`
 		TopP                *float64 `yaml:"top_p,omitempty"`
 		PresencePenalty     *float64 `yaml:"presence_penalty,omitempty"`
