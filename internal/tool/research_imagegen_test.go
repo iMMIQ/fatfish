@@ -136,4 +136,19 @@ func TestImageGenToolAndCooldown(t *testing.T) {
 	if _, err := tool.Execute(context.Background(), tcAdmin, GenerateImageArgs{Prompt: "admin fish"}); err != nil {
 		t.Fatalf("expected admin call to bypass cooldown, got %v", err)
 	}
+
+	// M15: Proactive turn rejected by chan/user cooldown must NOT poison 4h proactive cooldown.
+	ch2 := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "501")
+	t0 := time.Now()
+	if err := tool.checkAndReserveCooldown(ToolContext{ChannelID: ch2, SenderID: "u1", TriggerKind: "mention"}, t0); err != nil {
+		t.Fatalf("explicit mention turn should succeed: %v", err)
+	}
+	// 5s later: still within 15s chanCooldown -> proactive turn is rejected by chanCooldown.
+	if err := tool.checkAndReserveCooldown(ToolContext{ChannelID: ch2, SenderID: "u2", TriggerKind: "proactive"}, t0.Add(5*time.Second)); err == nil || !strings.Contains(err.Error(), "频道生图冷却") {
+		t.Fatalf("expected chanCooldown rejection, got %v", err)
+	}
+	// 20s later: chanCooldown expired; proactive turn MUST succeed (4h proactive cooldown was NOT poisoned!).
+	if err := tool.checkAndReserveCooldown(ToolContext{ChannelID: ch2, SenderID: "u2", TriggerKind: "proactive"}, t0.Add(20*time.Second)); err != nil {
+		t.Fatalf("proactive cooldown was poisoned by earlier chanCooldown rejection: %v", err)
+	}
 }

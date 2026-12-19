@@ -59,6 +59,8 @@ type (
 		limitBlockUntil  map[int64]time.Time
 		lastSentinelAt   time.Time
 		lastSentinelSave time.Time
+		dryRunLastSlot   string
+		dryRunLastAt     time.Time
 		pendingProactive []string // summary lines deferred during quiet hours (e.g. winter US session fills)
 		stopCh           chan struct{}
 		stopOnce         sync.Once
@@ -230,10 +232,7 @@ func (s *Service) EnsureAccount(ctx context.Context, now time.Time) (*model.Trad
 		StartedAt:     now,
 		UpdatedAt:     now,
 	}
-	if err := s.store.SaveTradingAccount(ctx, acct); err != nil {
-		return nil, err
-	}
-	return acct, nil
+	return s.store.EnsureTradingAccount(ctx, acct)
 }
 
 // Tick advances the zero-LLM sentinel, daily NAV settlement, scheduled autonomous decisions, weekly reflection, and boomerangs.
@@ -278,7 +277,10 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	// 3. Layer 2: Scheduled autonomous decision windows or intraday emergency review (with per-slot failure backoff).
 	var decisionRes *DecisionRunResult
 	if !acct.Paused && s.hub != nil && s.mkt != nil {
-		if slot := dueDecisionSlot(cfg, acct, now); slot != "" && s.canAttemptSlot(slot, now) {
+		s.mu.RLock()
+		drSlot, drAt := s.dryRunLastSlot, s.dryRunLastAt
+		s.mu.RUnlock()
+		if slot := dueDecisionSlotWithDryRun(cfg, acct, drSlot, drAt, now); slot != "" && s.canAttemptSlot(slot, now) {
 			res, derr := s.runAutonomousDecisionLocked(ctx, acct, cfg, slot, "", nil, now)
 			if derr != nil {
 				s.recordSlotFailure(slot, now)
@@ -513,8 +515,11 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 			sup := o
 			sup.Status = "cancelled"
 			sup.Reason = "限价买单触价撮合转成交"
+			tpCNY := cmp.Or(acct.TokensPerCNY, cfg.TokensPerCNY, 100.0)
+			fillEstTok := o.Qty * min(o.LimitPrice, q.Price) * fx * tpCNY
 			res, err := s.executeBuyLocked(ctx, acct, curPos, cfg, buyRequest{
-				Symbol: o.Symbol, Snapshot: q, FXToCNY: fx, TargetTokens: o.NotionalTokens,
+				Symbol: o.Symbol, Snapshot: q, FXToCNY: fx,
+				TargetTokens: max(o.NotionalTokens, fillEstTok), ExactQty: o.Qty,
 				OrderType: "market", LimitPrice: o.LimitPrice, StopLossPct: slPct, TakeProfitPct: tpPct,
 				TrailingStopPct: o.TrailingStopPct, TriggerSource: "limit_match",
 				Thesis: o.Thesis, Invalidation: o.Invalidation, PitchID: o.PitchID,
@@ -616,18 +621,22 @@ func (s *Service) runSentinelLocked(ctx context.Context, acct *model.TradingAcco
 			anyPersist = true
 		}
 		// Intraday anomaly detection (>= ±6.5%) for event-driven LLM review.
-		// Suppress false triggers on freshly opened positions (<3h) unless position PnL itself moved >= 5%.
+		// Suppress false triggers on freshly opened positions (<3h) unless position PnL itself moved >= 5%,
+		// and skip symbols that already ran emergency review today so they don't mask other holdings.
 		if emergSym == "" && math.Abs(q.ChangePct) >= 6.5 {
-			recentOpen := !p.OpenedAt.IsZero() && now.Sub(p.OpenedAt) < 3*time.Hour
-			entryMovePct := 0.0
-			if p.AvgCostLocal > 0 {
-				entryMovePct = (q.Price/p.AvgCostLocal - 1.0) * 100.0
-			}
-			if !recentOpen || math.Abs(entryMovePct) >= 5.0 {
-				emergSym = p.Symbol
-				emergDayKey = market.TradingDayKey(p.Market, now)
-				emergNote = fmt.Sprintf("持仓 %s(%s) 盘中剧烈异动 %+.2f%%（现价 %s，相对成本 %+.2f%%），请评估是否需要调整持仓或止损线",
-					p.Name, p.Symbol, q.ChangePct, market.FormatNum(q.Price), entryMovePct)
+			edKey := market.TradingDayKey(p.Market, now)
+			if s.canRunEmergency(p.Symbol, edKey, acct, cfg, now) {
+				recentOpen := !p.OpenedAt.IsZero() && now.Sub(p.OpenedAt) < 3*time.Hour
+				entryMovePct := 0.0
+				if p.AvgCostLocal > 0 {
+					entryMovePct = (q.Price/p.AvgCostLocal - 1.0) * 100.0
+				}
+				if !recentOpen || math.Abs(entryMovePct) >= 5.0 {
+					emergSym = p.Symbol
+					emergDayKey = edKey
+					emergNote = fmt.Sprintf("持仓 %s(%s) 盘中剧烈异动 %+.2f%%（现价 %s，相对成本 %+.2f%%），请评估是否需要调整持仓或止损线",
+						p.Name, p.Symbol, q.ChangePct, market.FormatNum(q.Price), entryMovePct)
+				}
 			}
 		}
 	}
@@ -734,6 +743,10 @@ func (s *Service) recordDailyNavLocked(ctx context.Context, acct *model.TradingA
 }
 
 func dueDecisionSlot(cfg config.TradingConfig, acct *model.TradingAccount, now time.Time) string {
+	return dueDecisionSlotWithDryRun(cfg, acct, "", time.Time{}, now)
+}
+
+func dueDecisionSlotWithDryRun(cfg config.TradingConfig, acct *model.TradingAccount, dryRunSlot string, dryRunAt time.Time, now time.Time) string {
 	sh := now.In(market.ShanghaiLocation())
 	ny := now.In(market.NewYorkLocation())
 	shDay, nyDay := sh.Format("2006-01-02"), ny.Format("2006-01-02")
@@ -741,7 +754,7 @@ func dueDecisionSlot(cfg config.TradingConfig, acct *model.TradingAccount, now t
 
 	var cand string
 	switch {
-	case (marketAllowed(cfg, "cn") || marketAllowed(cfg, "hk")) && (market.IsTradingDay("cn", now) || market.IsTradingDay("hk", now)) && shMin >= 10*60 && shMin <= 10*60+40:
+	case ((marketAllowed(cfg, "cn") && market.IsTradingDay("cn", now)) || (marketAllowed(cfg, "hk") && market.IsTradingDay("hk", now))) && shMin >= 10*60 && shMin <= 10*60+40:
 		cand = shDay + ":cn_am"
 	case marketAllowed(cfg, "cn") && market.IsTradingDay("cn", now) && shMin >= 14*60+25 && shMin <= 14*60+55:
 		cand = shDay + ":cn_pm"
@@ -750,11 +763,14 @@ func dueDecisionSlot(cfg config.TradingConfig, acct *model.TradingAccount, now t
 	case marketAllowed(cfg, "crypto") && (sh.Weekday() == time.Saturday || sh.Weekday() == time.Sunday) && shMin >= 15*60 && shMin <= 15*60+45:
 		cand = shDay + ":wknd"
 	}
-	if cand == "" || acct.LastDecisionSlot == cand {
+	if cand == "" || acct.LastDecisionSlot == cand || (cfg.DryRun && dryRunSlot == cand) {
 		return ""
 	}
 	minGap := max(2*time.Hour, time.Duration(cfg.DecisionCooldownHours*float64(time.Hour))/2)
 	if !acct.LastDecisionAt.IsZero() && now.Sub(acct.LastDecisionAt) < minGap {
+		return ""
+	}
+	if cfg.DryRun && !dryRunAt.IsZero() && now.Sub(dryRunAt) < minGap {
 		return ""
 	}
 	return cand
@@ -763,11 +779,16 @@ func dueDecisionSlot(cfg config.TradingConfig, acct *model.TradingAccount, now t
 func (s *Service) canRunEmergency(sym, dayKey string, acct *model.TradingAccount, cfg config.TradingConfig, now time.Time) bool {
 	s.mu.RLock()
 	doneDay := s.lastEmergencyDay[sym]
+	drAt := s.dryRunLastAt
 	s.mu.RUnlock()
 	if doneDay == dayKey {
 		return false
 	}
-	return acct.LastDecisionAt.IsZero() || now.Sub(acct.LastDecisionAt) >= max(90*time.Minute, time.Duration(cfg.DecisionCooldownHours*float64(time.Hour))/2)
+	lastAt := acct.LastDecisionAt
+	if cfg.DryRun && drAt.After(lastAt) {
+		lastAt = drAt
+	}
+	return lastAt.IsZero() || now.Sub(lastAt) >= max(90*time.Minute, time.Duration(cfg.DecisionCooldownHours*float64(time.Hour))/2)
 }
 
 func (s *Service) markEmergencyDone(sym, dayKey string) {
@@ -998,10 +1019,10 @@ func (s *Service) RecordPitch(ctx context.Context, ch model.ChannelID, memberID,
 	if market.IsPureIndex(sn.Symbol) {
 		return nil, fmt.Errorf("%s (%s) 是大盘指数没法直接买，可以推荐对应的宽基 ETF", sn.Name, sn.Symbol)
 	}
-	if market.IsSTName(sn.Name) {
+	mkt := market.TradeMarket(sn.Symbol)
+	if mkt == "cn" && market.IsSTName(sn.Name) {
 		return nil, fmt.Errorf("%s (%s) 是 ST/退市风险股，风控规则直接拉黑不碰", sn.Name, sn.Symbol)
 	}
-	mkt := market.TradeMarket(sn.Symbol)
 	if mkt == "fx" {
 		return nil, fmt.Errorf("%s 是参考汇率对，不在交易标的范围内", sn.Symbol)
 	}
@@ -1123,7 +1144,8 @@ func (s *Service) TriggerDecisionNow(ctx context.Context, dryRun bool) (*Decisio
 func (s *Service) SetPaused(ctx context.Context, paused bool) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	acct, err := s.EnsureAccount(ctx, time.Now())
+	now := time.Now()
+	acct, err := s.EnsureAccount(ctx, now)
 	if err != nil {
 		return err
 	}
@@ -1131,6 +1153,12 @@ func (s *Service) SetPaused(ctx context.Context, paused bool) error {
 	if !paused {
 		acct.CircuitUntil = time.Time{}
 		acct.CircuitReason = ""
+		positions, _ := s.store.ListTradingPositions(ctx)
+		curNav := ComputeValuation(acct, positions).NavTokens
+		if curNav <= 0 {
+			curNav = cmp.Or(acct.LastNavTokens, acct.InitialTokens)
+		}
+		s.resetCircuitWatermark(ctx, curNav, now)
 	}
 	return s.store.SaveTradingAccount(ctx, acct)
 }
@@ -1141,6 +1169,22 @@ func (s *Service) ResetAccount(ctx context.Context) (*model.TradingAccount, erro
 	cfg, _, _, _ := s.snapshotMeta()
 	acct, err := s.store.ResetTradingLedger(ctx, cmp.Or(cfg.InitialTokens, 100_000_000.0), cmp.Or(cfg.TokensPerCNY, 100.0))
 	if err == nil {
+		s.pendingProactive = nil
+		clear(s.limitBlockUntil)
+		clear(s.slotFailCount)
+		clear(s.slotNextRetry)
+		clear(s.reviewFailCount)
+		clear(s.reviewNextRetry)
+		s.lastSentinelAt = time.Time{}
+		s.lastSentinelSave = time.Time{}
+		s.lastPitchChkDay = ""
+		s.lastBoardWeek = ""
+		s.mu.Lock()
+		clear(s.lastEmergencyDay)
+		s.dryRunLastSlot = ""
+		s.dryRunLastAt = time.Time{}
+		s.mu.Unlock()
+		s.clearCircuitMeta(ctx)
 		s.rebuildHoldingKeywords(ctx)
 		s.renderCacheMu.Lock()
 		clear(s.renderCache)
@@ -1296,7 +1340,7 @@ func (s *Service) dispatchPitchBoomerang(ctx context.Context, acct *model.Tradin
 }
 
 func (s *Service) checkRejectedPitchBoomerangsLocked(ctx context.Context, acct *model.TradingAccount, now time.Time) {
-	pitches, err := s.store.ListTradingPitches(ctx, "rejected", 12)
+	pitches, err := s.store.ListUnnotifiedRejectedPitches(ctx, 12)
 	if err != nil || len(pitches) == 0 {
 		return
 	}

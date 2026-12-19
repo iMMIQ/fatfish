@@ -172,7 +172,6 @@ CREATE TABLE IF NOT EXISTS profiles (
     updated_at           INTEGER NOT NULL,
     PRIMARY KEY (channel_id, member_id)
 );
-CREATE INDEX IF NOT EXISTS idx_profiles_chan_pending ON profiles(channel_id, pending_obs DESC, updated_at DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS profiles_fts USING fts5(
     tokens, ch_key, channel_id UNINDEXED, member_id UNINDEXED, content='', contentless_delete=1, tokenize='unicode61'

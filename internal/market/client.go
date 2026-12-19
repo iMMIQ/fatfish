@@ -32,6 +32,7 @@ type (
 	fxCacheEntry struct {
 		rates     map[string]float64
 		updatedAt string
+		fetchedAt time.Time
 		expiresAt time.Time
 	}
 	quoteCacheEntry struct {
@@ -42,6 +43,7 @@ type (
 	Client struct {
 		httpBox        *netutil.ClientBox
 		fxBaseURL      string
+		emFXBaseURL    string // optional override for tests; defaults to Eastmoney quote endpoint
 		fxMu           sync.Mutex
 		fxCache        map[string]fxCacheEntry
 		fxSF           singleflight.Group
@@ -1283,6 +1285,8 @@ func (c *Client) fetchSingleFundamentals(ctx context.Context, sym string, preSna
 	return strings.TrimSpace(b.String()), nil
 }
 
+const fxMaxStaleAge = 24 * time.Hour
+
 func (c *Client) fetchFXTable(ctx context.Context, base string) (fxCacheEntry, error) {
 	now := time.Now()
 	c.fxMu.Lock()
@@ -1292,8 +1296,9 @@ func (c *Client) fetchFXTable(ctx context.Context, base string) (fxCacheEntry, e
 	if ok && now.Before(ent.expiresAt) && len(ent.rates) > 0 {
 		return ent, nil
 	}
-	// Use detached bounded context inside singleflight so one canceled caller never poisons waiters,
-	// and fall back to stale cached rates when live FX upstream fails transiently.
+	// Use detached bounded context inside singleflight so one canceled caller never poisons waiters.
+	// Return errors on upstream failure rather than silently serving expired cache so callers (e.g.
+	// RateToCNYStrict) can try live secondary FX sources before falling back to bounded stale cache.
 	ch := c.fxSF.DoChan(base, func() (any, error) {
 		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 		defer cancel()
@@ -1306,7 +1311,13 @@ func (c *Client) fetchFXTable(ctx context.Context, base string) (fxCacheEntry, e
 			return fxCacheEntry{}, fmt.Errorf("fx: fetch failed for %s: %v", base, err)
 		}
 		upd := strings.TrimSpace(parsed.U)
-		fresh := fxCacheEntry{parsed.R, upd[:min(len(upd), 25)], time.Now().Add(15 * time.Minute)}
+		fetched := time.Now()
+		fresh := fxCacheEntry{
+			rates:     parsed.R,
+			updatedAt: upd[:min(len(upd), 25)],
+			fetchedAt: fetched,
+			expiresAt: fetched.Add(15 * time.Minute),
+		}
 		c.fxMu.Lock()
 		if c.fxCache == nil {
 			c.fxCache = make(map[string]fxCacheEntry)
@@ -1317,30 +1328,17 @@ func (c *Client) fetchFXTable(ctx context.Context, base string) (fxCacheEntry, e
 	})
 	select {
 	case <-ctx.Done():
-		if ok && len(ent.rates) > 0 {
-			return ent, nil
-		}
 		return fxCacheEntry{}, ctx.Err()
 	case r := <-ch:
 		if r.Err != nil {
-			if ok && len(ent.rates) > 0 {
-				return ent, nil
-			}
 			return fxCacheEntry{}, r.Err
 		}
 		return r.Val.(fxCacheEntry), nil
 	}
 }
 
-// FetchFXQuote returns a reference FX pair snapshot (e.g. "USDCNY", "JPYCNY").
-func (c *Client) FetchFXQuote(ctx context.Context, pair string) (*Snapshot, error) {
-	clean := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(pair), "/", ""))
-	if len(clean) != 6 || !isASCIIPred(clean, isASCIIAlpha) || clean[:3] == clean[3:] {
-		return nil, fmt.Errorf("fx: invalid currency pair %q", pair)
-	}
-	base, quote, now := clean[:3], clean[3:], time.Now()
-	var rate float64
-	var updatedAt string
+func (c *Client) fetchFXRateLive(ctx context.Context, base, quote string) (float64, string, error) {
+	var firstErr error
 	if usdEnt, err := c.fetchFXTable(ctx, "USD"); err == nil {
 		rb, rq := usdEnt.rates[base], usdEnt.rates[quote]
 		if base == "USD" {
@@ -1350,18 +1348,70 @@ func (c *Client) FetchFXQuote(ctx context.Context, pair string) (*Snapshot, erro
 			rq = 1.0
 		}
 		if rb > 0 && rq > 0 {
-			rate, updatedAt = rq/rb, usdEnt.updatedAt
+			return rq / rb, usdEnt.updatedAt, nil
+		}
+	} else {
+		firstErr = err
+	}
+	ent, err := c.fetchFXTable(ctx, base)
+	if err != nil {
+		return 0, "", cmp.Or(err, firstErr)
+	}
+	rate := ent.rates[quote]
+	if rate <= 0 {
+		return 0, "", fmt.Errorf("fx: currency %s not available against %s", quote, base)
+	}
+	return rate, ent.updatedAt, nil
+}
+
+func (c *Client) staleFXRate(base, quote string, maxAge time.Duration) (float64, string, bool) {
+	now := time.Now()
+	withinAge := func(ent fxCacheEntry) bool {
+		if len(ent.rates) == 0 {
+			return false
+		}
+		ref := ent.fetchedAt
+		if ref.IsZero() {
+			ref = ent.expiresAt
+		}
+		return !ref.IsZero() && now.Sub(ref) <= maxAge
+	}
+	c.fxMu.Lock()
+	defer c.fxMu.Unlock()
+	if usdEnt, ok := c.fxCache["USD"]; ok && withinAge(usdEnt) {
+		rb, rq := usdEnt.rates[base], usdEnt.rates[quote]
+		if base == "USD" {
+			rb = 1.0
+		}
+		if quote == "USD" {
+			rq = 1.0
+		}
+		if rb > 0 && rq > 0 {
+			return rq / rb, usdEnt.updatedAt, true
 		}
 	}
-	if rate <= 0 {
-		ent, err := c.fetchFXTable(ctx, base)
-		if err != nil {
-			return nil, err
+	if ent, ok := c.fxCache[base]; ok && withinAge(ent) {
+		if r := ent.rates[quote]; r > 0 {
+			return r, ent.updatedAt, true
 		}
-		rate, updatedAt = ent.rates[quote], ent.updatedAt
 	}
-	if rate <= 0 {
-		return nil, fmt.Errorf("fx: currency %s not available against %s", quote, base)
+	return 0, "", false
+}
+
+// FetchFXQuote returns a reference FX pair snapshot (e.g. "USDCNY", "JPYCNY").
+func (c *Client) FetchFXQuote(ctx context.Context, pair string) (*Snapshot, error) {
+	clean := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(pair), "/", ""))
+	if len(clean) != 6 || !isASCIIPred(clean, isASCIIAlpha) || clean[:3] == clean[3:] {
+		return nil, fmt.Errorf("fx: invalid currency pair %q", pair)
+	}
+	base, quote, now := clean[:3], clean[3:], time.Now()
+	rate, updatedAt, err := c.fetchFXRateLive(ctx, base, quote)
+	if err != nil || rate <= 0 {
+		if sRate, sUpd, ok := c.staleFXRate(base, quote, fxMaxStaleAge); ok && sRate > 0 {
+			rate, updatedAt = sRate, sUpd
+		} else {
+			return nil, cmp.Or(err, fmt.Errorf("fx: currency %s not available against %s", quote, base))
+		}
 	}
 	mult, prec := pick(rate < 0.01, 1000.0, pick(rate < 0.2, 100.0, 1.0)), pick(rate < 0.2, "%.2f", "%.4f")
 	return &Snapshot{
@@ -1373,8 +1423,9 @@ func (c *Client) FetchFXQuote(ctx context.Context, pair string) (*Snapshot, erro
 }
 
 // RateToCNYStrict returns how many CNY correspond to 1 unit of currency together with live=true
-// when backed by a live or previously cached FX quote (or domestic Eastmoney USDCNY/USDCNH fallback),
-// and live=false when falling back to static estimates so callers can avoid corrupting persisted ledgers.
+// when backed by a fresh live FX quote (open.er-api.com or domestic Eastmoney USDCNY/USDCNH fallback),
+// and live=false when falling back to bounded stale cache or static estimates so callers can avoid
+// corrupting persisted ledgers.
 func (c *Client) RateToCNYStrict(ctx context.Context, currency string) (float64, bool) {
 	cur := strings.ToUpper(strings.TrimSpace(currency))
 	if cur == "" || cur == "CNY" || cur == "CNH" {
@@ -1386,31 +1437,35 @@ func (c *Client) RateToCNYStrict(ctx context.Context, currency string) (float64,
 	if c != nil {
 		fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		if sn, err := c.FetchFXQuote(fCtx, cur+"CNY"); err == nil && sn != nil && sn.Price > 0 {
-			return sn.Price, true
+		if rate, _, err := c.fetchFXRateLive(fCtx, cur, "CNY"); err == nil && rate > 0 {
+			return rate, true
 		}
 		// Domestic Eastmoney fallback for USD/HKD when open.er-api.com is transiently unreachable.
 		c.fxMu.Lock()
 		customFX := c.fxBaseURL != "" && !strings.Contains(c.fxBaseURL, "open.er-api.com")
+		emFXBaseURL := c.emFXBaseURL
 		c.fxMu.Unlock()
-		if !customFX && (cur == "USD" || cur == "HKD") {
+		if (!customFX || emFXBaseURL != "") && (cur == "USD" || cur == "HKD") {
+			baseEM := cmp.Or(emFXBaseURL, "https://push2.eastmoney.com/api/qt/stock/get")
 			for _, secid := range []string{"120.USDCNY", "133.USDCNH"} {
-				raw, err := c.fetchOK(fCtx, "https://push2.eastmoney.com/api/qt/stock/get?fltt=2&invt=2&secid="+secid+"&fields=f43,f60", 64<<10, emHeaders)
+				raw, err := c.fetchOK(fCtx, baseEM+"?fltt=2&invt=2&secid="+secid+"&fields=f43,f60", 64<<10, emHeaders)
 				if err != nil {
 					continue
 				}
 				d := gjson.GetBytes(raw, "data")
 				usdCNY := cmp.Or(gf(d, "f43"), gf(d, "f60"))
 				if usdCNY > 4.0 && usdCNY < 12.0 {
+					fetched := time.Now()
 					c.fxMu.Lock()
 					if c.fxCache == nil {
 						c.fxCache = make(map[string]fxCacheEntry)
 					}
-					if _, exists := c.fxCache["USD"]; !exists {
+					if existing, exists := c.fxCache["USD"]; !exists || !fetched.Before(existing.expiresAt) {
 						c.fxCache["USD"] = fxCacheEntry{
 							rates:     map[string]float64{"CNY": usdCNY, "HKD": 7.80},
-							updatedAt: time.Now().UTC().Format("Mon, 02 Jan 2006 15:04:05"),
-							expiresAt: time.Now().Add(5 * time.Minute),
+							updatedAt: fetched.UTC().Format("Mon, 02 Jan 2006 15:04:05"),
+							fetchedAt: fetched,
+							expiresAt: fetched.Add(5 * time.Minute),
 						}
 					}
 					c.fxMu.Unlock()
@@ -1420,6 +1475,10 @@ func (c *Client) RateToCNYStrict(ctx context.Context, currency string) (float64,
 					return usdCNY, true
 				}
 			}
+		}
+		// Bounded stale cache fallback ONLY after all live FX sources fail; mark live=false.
+		if sRate, _, ok := c.staleFXRate(cur, "CNY", fxMaxStaleAge); ok && sRate > 0 {
+			return sRate, false
 		}
 	}
 	if fb, ok := fallbackFXToCNY[cur]; ok {

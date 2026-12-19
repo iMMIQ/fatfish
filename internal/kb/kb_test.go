@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -157,4 +158,45 @@ func TestKBSearchEntityScopingPriorityAndHotReload(t *testing.T) {
 	if err != nil || len(hits2) == 0 || !strings.Contains(hits2[0].Content, "沙坡尾") {
 		t.Fatalf("expected hot-reopened厦门 hit, got %+v err=%v", hits2, err)
 	}
+}
+
+func TestKBConcurrentSearchHotReloadAndClose(t *testing.T) {
+	dir := t.TempDir()
+	dbPath1 := filepath.Join(dir, "kb1.db")
+	dbPath2 := filepath.Join(dir, "kb2.db")
+	seedTestKB(t, dbPath1, []Chunk{
+		{Source: "travel_guide", BookID: "b1", BookTitle: "京都指南", Entity: "京都", Breadcrumb: "京都 > 路线", Category: "itinerary", Priority: 80, Content: "清水寺早起步行路线"},
+	})
+	seedTestKB(t, dbPath2, []Chunk{
+		{Source: "travel_guide", BookID: "b2", BookTitle: "大阪指南", Entity: "大阪", Breadcrumb: "大阪 > 美食", Category: "food", Priority: 80, Content: "道顿堀章鱼小丸子"},
+	})
+
+	svc := NewService(dbPath1, nil, nil)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				_, _ = svc.Meta(ctx)
+				_, _ = svc.Search(ctx, SearchOptions{Query: "京都 清水寺"})
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			if i%2 == 0 {
+				svc.UpdatePath(dbPath2)
+			} else {
+				svc.UpdatePath(dbPath1)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		_ = svc.Close()
+	}()
+	wg.Wait()
 }

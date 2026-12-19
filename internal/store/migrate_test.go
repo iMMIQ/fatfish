@@ -222,3 +222,92 @@ func TestMigrateV2ToV3IndexesAndQueryPlans(t *testing.T) {
 		t.Fatal("expected stale disabled sticker deleted")
 	}
 }
+
+func TestMigratePreV5ProfilesLackingPendingObs(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fatfish.db")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open pre-v5 db: %v", err)
+	}
+	preV5DDL := `
+	CREATE TABLE profiles (
+		channel_id TEXT NOT NULL,
+		member_id  TEXT NOT NULL,
+		facts_json TEXT NOT NULL,
+		jokes_json TEXT NOT NULL,
+		updated_at INTEGER NOT NULL,
+		PRIMARY KEY (channel_id, member_id)
+	);
+	INSERT INTO profiles (channel_id, member_id, facts_json, jokes_json, updated_at)
+	VALUES ('onebot:1:group:100', 'u1', '[]', '[]', 1700000000000);
+	PRAGMA user_version = 4;
+	`
+	if _, err := db.Exec(preV5DDL); err != nil {
+		_ = db.Close()
+		t.Fatalf("exec pre-v5 ddl: %v", err)
+	}
+	_ = db.Close()
+
+	st, err := Open(dir, 1024, 5)
+	if err != nil {
+		t.Fatalf("Open pre-v5 db without pending_obs failed: %v", err)
+	}
+	defer st.Close()
+
+	var idxCnt int
+	if err := st.readDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_profiles_chan_pending'`).Scan(&idxCnt); err != nil || idxCnt != 1 {
+		t.Fatalf("expected idx_profiles_chan_pending created post-ALTER, count=%d err=%v", idxCnt, err)
+	}
+	p, err := st.GetProfile(context.Background(), model.ChannelID("onebot:1:group:100"), "u1")
+	if err != nil || p.MemberID != "u1" {
+		t.Fatalf("expected migrated profile readable, got %+v err=%v", p, err)
+	}
+}
+
+func TestMigrateMessagesFTSRespectsPrunedCursor(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fatfish.db")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		t.Fatalf("init schema: %v", err)
+	}
+	// Replace messages_fts with a legacy table lacking ch_key, insert out-of-order backfilled timestamps,
+	// and set fts_pruned_cursor so only messages strictly after (created_at=2000, id=1) should be reindexed.
+	setup := `
+	DROP TABLE messages_fts;
+	CREATE VIRTUAL TABLE messages_fts USING fts5(tokens, channel_id UNINDEXED, sender_id UNINDEXED, created_at UNINDEXED, content='', contentless_delete=1, tokenize='unicode61');
+	INSERT INTO messages (id, channel_id, seq, sender_id, sender_name, from_bot, parts_json, plain_text, dedup_hash, created_at) VALUES
+		(1, 'onebot:1:group:100', 1, 'u1', 'Alice', 0, '[{"kind":"text","text":"旧消息阿尔法"}]', '旧消息阿尔法', 'h1', 2000),
+		(2, 'onebot:1:group:100', 2, 'u1', 'Alice', 0, '[{"kind":"text","text":"更早回填贝塔"}]', '更早回填贝塔', 'h2', 1000),
+		(3, 'onebot:1:group:100', 3, 'u1', 'Alice', 0, '[{"kind":"text","text":"新消息伽马"}]', '新消息伽马', 'h3', 3000);
+	INSERT INTO kv_meta (key, value) VALUES ('fts_pruned_cursor', '2000:1'), ('fts_pruned_max_msg_id', '1');
+	PRAGMA user_version = 5;
+	`
+	if _, err := db.Exec(setup); err != nil {
+		_ = db.Close()
+		t.Fatalf("setup cursor test: %v", err)
+	}
+	_ = db.Close()
+
+	st, err := Open(dir, 1024, 5)
+	if err != nil {
+		t.Fatalf("Open cursor migration failed: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	ch := model.ChannelID("onebot:1:group:100")
+	if hits, err := st.SearchMessagesFTS(ctx, ch, "伽马", nil, 0, 0, 5); err != nil || len(hits) != 1 {
+		t.Fatalf("expected post-cursor message indexed, got %+v err=%v", hits, err)
+	}
+	if hits, err := st.SearchMessagesFTS(ctx, ch, "贝塔", nil, 0, 0, 5); err != nil || len(hits) != 0 {
+		t.Fatalf("expected older backfilled message before cursor NOT reindexed, got %+v err=%v", hits, err)
+	}
+}

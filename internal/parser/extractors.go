@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -32,9 +33,15 @@ import (
 )
 
 var (
-	pdfSem          = make(chan struct{}, 2)
-	detectPDFToText = sync.OnceValues(func() (string, error) { return exec.LookPath("pdftotext") })
+	pdfSem             = make(chan struct{}, 2)
+	detectPDFToText    = sync.OnceValues(func() (string, error) { return exec.LookPath("pdftotext") })
+	validRepoSegRe     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	errInvalidRepoPath = errors.New("parser: invalid repository path")
 )
+
+func isValidRepoSegment(s string) bool {
+	return s != "" && s != "." && s != ".." && validRepoSegRe.MatchString(s)
+}
 
 const defaultBrowserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -84,7 +91,7 @@ func (s *Service) extractGitHub(ctx context.Context, cli *http.Client, u *url.UR
 		return s.extractGenericHTML(ctx, cli, u.String(), deep)
 	}
 	res, err := s.fetchGitHub(ctx, cli, parts[0], parts[1], parts, deep, token)
-	if err != nil {
+	if err != nil && !errors.Is(err, errInvalidRepoPath) {
 		if fb, ferr := s.extractGenericHTML(ctx, cli, u.String(), deep); ferr == nil {
 			fb.Platform = "github"
 			return fb, nil
@@ -94,6 +101,9 @@ func (s *Service) extractGitHub(ctx context.Context, cli *http.Client, u *url.UR
 }
 
 func (s *Service) fetchGitHub(ctx context.Context, cli *http.Client, owner, repo string, parts []string, deep bool, token string) (*Result, error) {
+	if !isValidRepoSegment(owner) || !isValidRepoSegment(repo) {
+		return nil, errInvalidRepoPath
+	}
 	apiBase, webBase := fmt.Sprintf("%s/repos/%s/%s", s.endpoint("github"), url.PathEscape(owner), url.PathEscape(repo)), fmt.Sprintf("https://github.com/%s/%s", owner, repo)
 	hdrs := map[string]string{"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
 	if tok := strings.TrimSpace(token); tok != "" {
@@ -132,6 +142,11 @@ func (s *Service) fetchGitHub(ctx context.Context, cli *http.Client, owner, repo
 		return mk(fmt.Sprintf("%s/%s/%s", webBase, parts[2], num), fmt.Sprintf("%s/%s#%s: %s", owner, repo, num, j.Get("title").String()), j.Get("user.login").String(), j.Get("created_at").String(), stats, body, body), nil
 
 	case len(parts) >= 5 && parts[2] == "releases" && parts[3] == "tag":
+		for _, seg := range parts[4:] {
+			if seg == "" || seg == "." || seg == ".." {
+				return nil, errInvalidRepoPath
+			}
+		}
 		tag := strings.Join(parts[4:], "/")
 		j, err := getJSON("/releases/tags/"+url.PathEscape(tag), "")
 		tn, body := j.Get("tag_name").String(), j.Get("body").String()
@@ -143,6 +158,9 @@ func (s *Service) fetchGitHub(ctx context.Context, cli *http.Client, owner, repo
 
 	case len(parts) >= 4 && parts[2] == "commit":
 		sha := parts[3]
+		if !isValidRepoSegment(sha) {
+			return nil, errInvalidRepoPath
+		}
 		j, err := getJSON("/commits/"+url.PathEscape(sha), "commit.message")
 		if err != nil {
 			return nil, err
@@ -153,12 +171,25 @@ func (s *Service) fetchGitHub(ctx context.Context, cli *http.Client, owner, repo
 		return mk(webBase+"/commit/"+sha, fmt.Sprintf("%s/%s: %s", owner, repo, first), cmp.Or(j.Get("author.login").String(), j.Get("commit.author.name").String()), j.Get("commit.author.date").String(), stats, msg, msg), nil
 
 	case len(parts) >= 5 && parts[2] == "blob":
-		ref, fp := parts[3], strings.Join(parts[4:], "/")
-		txt, err := getRaw(fmt.Sprintf("/contents/%s?ref=%s", fp, url.QueryEscape(ref)), 1<<20)
+		ref := parts[3]
+		if ref == "" || ref == "." || ref == ".." {
+			return nil, errInvalidRepoPath
+		}
+		segs := parts[4:]
+		escapedSegs := make([]string, len(segs))
+		for i, seg := range segs {
+			if seg == "" || seg == "." || seg == ".." {
+				return nil, errInvalidRepoPath
+			}
+			escapedSegs[i] = url.PathEscape(seg)
+		}
+		fp := strings.Join(segs, "/")
+		escapedFP := strings.Join(escapedSegs, "/")
+		txt, err := getRaw(fmt.Sprintf("/contents/%s?ref=%s", escapedFP, url.QueryEscape(ref)), 1<<20)
 		if err != nil || txt == "" {
 			return nil, cmp.Or(err, ErrEmptyContent)
 		}
-		return mk(fmt.Sprintf("%s/blob/%s/%s", webBase, ref, fp), fmt.Sprintf("%s/%s: %s", owner, repo, fp), "", "", "ref "+ref, txt, txt), nil
+		return mk(fmt.Sprintf("%s/blob/%s/%s", webBase, url.PathEscape(ref), escapedFP), fmt.Sprintf("%s/%s: %s", owner, repo, fp), "", "", "ref "+ref, txt, txt), nil
 	}
 	var (
 		j      gjson.Result
@@ -326,9 +357,19 @@ func (s *Service) extractHuggingFace(ctx context.Context, cli *http.Client, u *u
 	if len(parts) < 2 {
 		return s.extractGenericHTML(ctx, cli, u.String(), deep)
 	}
-	kind, repoID, rawPrefix := "models", parts[0]+"/"+parts[1], parts[0]+"/"+parts[1]
+	kind, owner, repo := "models", parts[0], parts[1]
 	if (parts[0] == "datasets" || parts[0] == "spaces") && len(parts) >= 3 {
-		kind, repoID, rawPrefix = parts[0], parts[1]+"/"+parts[2], parts[0]+"/"+parts[1]+"/"+parts[2]
+		kind, owner, repo = parts[0], parts[1], parts[2]
+	}
+	if !isValidRepoSegment(owner) || !isValidRepoSegment(repo) {
+		return nil, errInvalidRepoPath
+	}
+	repoID := owner + "/" + repo
+	escRepoID := url.PathEscape(owner) + "/" + url.PathEscape(repo)
+	rawPrefix, escRawPrefix := repoID, escRepoID
+	if kind != "models" {
+		rawPrefix = kind + "/" + repoID
+		escRawPrefix = kind + "/" + escRepoID
 	}
 	var metaBody, readmeBody []byte
 	var usedBase string
@@ -337,14 +378,14 @@ func (s *Service) extractHuggingFace(ctx context.Context, cli *http.Client, u *u
 	if firstBase != "" {
 		util.RunParallel(
 			func() {
-				if b, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/api/%s/%s", firstBase, kind, repoID), 2<<20, nil); err == nil {
+				if b, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/api/%s/%s", firstBase, kind, escRepoID), 2<<20, nil); err == nil {
 					metaBody, usedBase = b, firstBase
 				} else {
 					lastErr = err
 				}
 			},
 			func() {
-				if rb, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/%s/raw/main/README.md", firstBase, rawPrefix), 2<<20, nil); err == nil {
+				if rb, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/%s/raw/main/README.md", firstBase, escRawPrefix), 2<<20, nil); err == nil {
 					readmeBody = rb
 				}
 			},
@@ -354,7 +395,7 @@ func (s *Service) extractHuggingFace(ctx context.Context, cli *http.Client, u *u
 		if fb := s.endpoint("hfOrigin"); fb != "" && fb != firstBase {
 			util.RunParallel(
 				func() {
-					if b, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/api/%s/%s", fb, kind, repoID), 2<<20, nil); err == nil {
+					if b, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/api/%s/%s", fb, kind, escRepoID), 2<<20, nil); err == nil {
 						metaBody, usedBase = b, fb
 					} else {
 						lastErr = err
@@ -362,7 +403,7 @@ func (s *Service) extractHuggingFace(ctx context.Context, cli *http.Client, u *u
 				},
 				func() {
 					if len(readmeBody) == 0 {
-						if rb, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/%s/raw/main/README.md", fb, rawPrefix), 2<<20, nil); err == nil {
+						if rb, _, err := fetchOK(ctx, cli, fmt.Sprintf("%s/%s/raw/main/README.md", fb, escRawPrefix), 2<<20, nil); err == nil {
 							readmeBody = rb
 						}
 					}

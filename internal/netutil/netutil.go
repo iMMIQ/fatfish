@@ -111,11 +111,36 @@ func IsBlockedAddr(addr netip.Addr) bool {
 		slices.ContainsFunc(extraBlockedPrefixes, func(p netip.Prefix) bool { return p.Contains(u) })
 }
 
-// isPublicDomainForFakeIP reports whether host is a public FQDN (not a raw IP literal or local suffix)
+// isValidPublicTLD reports whether tld is a valid alphabetic or punycode public top-level domain label.
+func isValidPublicTLD(tld string) bool {
+	if strings.HasPrefix(tld, "xn--") {
+		if len(tld) <= 4 {
+			return false
+		}
+		for i := 4; i < len(tld); i++ {
+			c := tld[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	if len(tld) < 2 {
+		return false
+	}
+	for i := 0; i < len(tld); i++ {
+		if tld[i] < 'a' || tld[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+// isPublicDomainForFakeIP reports whether host is a public FQDN (not a raw IP literal, non-canonical IPv4, or local suffix)
 // that may legitimately resolve to RFC 2544 Clash/Mihomo TUN Fake-IPs (198.18.0.0/15) on transparent-proxy hosts.
 func isPublicDomainForFakeIP(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" || !strings.Contains(h, ".") {
+	if h == "" || !strings.Contains(h, ".") || strings.Contains(h, "..") || strings.HasPrefix(h, ".") {
 		return false
 	}
 	if _, err := netip.ParseAddr(h); err == nil {
@@ -126,7 +151,11 @@ func isPublicDomainForFakeIP(host string) bool {
 			return false
 		}
 	}
-	return true
+	dot := strings.LastIndexByte(h, '.')
+	if dot <= 0 {
+		return false
+	}
+	return isValidPublicTLD(h[dot+1:])
 }
 
 func isBlockedAddrForHost(addr netip.Addr, allowFakeIP bool) bool {
@@ -518,7 +547,7 @@ func ReadLimited(r io.Reader, maxBytes, contentLength int64) ([]byte, error) {
 	}
 	var buf bytes.Buffer
 	if contentLength > 0 {
-		buf.Grow(int(min(contentLength, maxBytes)) + 1)
+		buf.Grow(int(min(contentLength, maxBytes, 256<<10)) + 1)
 	}
 	if _, err := io.Copy(&buf, io.LimitReader(r, maxBytes+1)); err != nil {
 		return nil, err

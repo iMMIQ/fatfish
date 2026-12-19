@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,7 +44,7 @@ func (s *Service) riskCheckBuy(ctx context.Context, acct *model.TradingAccount, 
 	if market.IsPureIndex(sym) {
 		return 0, fmt.Errorf("risk: pure index %s is not directly tradable (use a tracking ETF such as sh510300 / usSPY / usQQQ / hk02800)", sym)
 	}
-	if market.IsSTName(req.Snapshot.Name) {
+	if mkt == "cn" && market.IsSTName(req.Snapshot.Name) {
 		return 0, fmt.Errorf("risk: blocked ST/delisting-risk stock %s (%s)", sym, req.Snapshot.Name)
 	}
 
@@ -199,7 +200,30 @@ func (s *Service) riskCheckSell(ctx context.Context, pos *model.TradingPosition,
 	return nil
 }
 
-// evaluateCircuitBreakerLocked engages a 48h defensive buy freeze if total drawdown or 7-day drop exceeds thresholds.
+const (
+	metaCircuitPeakNav   = "trading_circuit_peak_nav"
+	metaCircuitClearedAt = "trading_circuit_cleared_at"
+)
+
+func (s *Service) resetCircuitWatermark(ctx context.Context, navTokens float64, now time.Time) {
+	if s.store == nil {
+		return
+	}
+	if navTokens > 0 {
+		_ = s.store.SetMeta(ctx, metaCircuitPeakNav, strconv.FormatFloat(navTokens, 'f', 6, 64))
+	}
+	_ = s.store.SetMeta(ctx, metaCircuitClearedAt, strconv.FormatInt(now.UnixMilli(), 10))
+}
+
+func (s *Service) clearCircuitMeta(ctx context.Context) {
+	if s.store == nil {
+		return
+	}
+	_ = s.store.SetMeta(ctx, metaCircuitPeakNav, "")
+	_ = s.store.SetMeta(ctx, metaCircuitClearedAt, "")
+}
+
+// evaluateCircuitBreakerLocked engages a 48h defensive buy freeze if post-cooldown drawdown or 7-day drop exceeds thresholds.
 func (s *Service) evaluateCircuitBreakerLocked(ctx context.Context, acct *model.TradingAccount, positions []model.TradingPosition, cfg config.TradingConfig, now time.Time) bool {
 	val := ComputeValuation(acct, positions)
 	if val.NavTokens <= 0 {
@@ -215,16 +239,68 @@ func (s *Service) evaluateCircuitBreakerLocked(ctx context.Context, acct *model.
 	if !acct.CircuitUntil.IsZero() && now.Before(acct.CircuitUntil) {
 		return false
 	}
+
+	var circuitPeak float64
+	if !acct.CircuitUntil.IsZero() {
+		// Cooldown expired: clear circuit state and reset watermark to current NAV
+		// so the account starts fresh post-cooldown instead of immediately re-tripping.
+		acct.CircuitUntil = time.Time{}
+		acct.CircuitReason = ""
+		circuitPeak = val.NavTokens
+		s.resetCircuitWatermark(ctx, circuitPeak, now)
+	} else {
+		var persistedPeak float64
+		if s.store != nil {
+			if raw, err := s.store.GetMeta(ctx, metaCircuitPeakNav); err == nil && raw != "" {
+				if v, perr := strconv.ParseFloat(raw, 64); perr == nil && v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+					persistedPeak = v
+				}
+			}
+		}
+		circuitPeak = persistedPeak
+		if circuitPeak <= 0 {
+			circuitPeak = max(acct.PeakNavTokens, val.NavTokens)
+		}
+		if val.NavTokens > circuitPeak {
+			circuitPeak = val.NavTokens
+		}
+		if s.store != nil && circuitPeak > 0 && circuitPeak != persistedPeak {
+			_ = s.store.SetMeta(ctx, metaCircuitPeakNav, strconv.FormatFloat(circuitPeak, 'f', 6, 64))
+		}
+	}
+
+	circuitDDPct := 0.0
+	if circuitPeak > 0 && val.NavTokens < circuitPeak {
+		circuitDDPct = (circuitPeak - val.NavTokens) / circuitPeak * 100.0
+	}
+
 	var triggerReason string
-	if cfg.MaxDrawdownCircuitPct > 0 && val.DrawdownPct >= cfg.MaxDrawdownCircuitPct*100.0 {
-		triggerReason = fmt.Sprintf("历史峰值回撤达 %.1f%% (阈值 %.0f%%)", val.DrawdownPct, cfg.MaxDrawdownCircuitPct*100)
-	} else if cfg.WeeklyLossCircuitPct > 0 {
+	if cfg.MaxDrawdownCircuitPct > 0 && circuitDDPct >= cfg.MaxDrawdownCircuitPct*100.0 {
+		triggerReason = fmt.Sprintf("阶段峰值回撤达 %.1f%% (阈值 %.0f%%)", circuitDDPct, cfg.MaxDrawdownCircuitPct*100)
+	} else if cfg.WeeklyLossCircuitPct > 0 && s.store != nil {
+		var clearedAtMs int64
+		if raw, err := s.store.GetMeta(ctx, metaCircuitClearedAt); err == nil && raw != "" {
+			if ms, perr := strconv.ParseInt(raw, 10, 64); perr == nil && ms > 0 {
+				clearedAtMs = ms
+			}
+		}
 		if navs, err := s.store.ListTradingNavHistory(ctx, 8); err == nil && len(navs) >= 2 {
-			ref := navs[0].NavTokens
-			if ref > 0 {
-				wkDrop := (ref - val.NavTokens) / ref * 100.0
-				if wkDrop >= cfg.WeeklyLossCircuitPct*100.0 {
-					triggerReason = fmt.Sprintf("近7日回撤达 %.1f%% (阈值 %.0f%%)", wkDrop, cfg.WeeklyLossCircuitPct*100)
+			eligible := navs
+			if clearedAtMs > 0 {
+				eligible = make([]model.TradingNavPoint, 0, len(navs))
+				for _, pt := range navs {
+					if pt.CreatedAt.UnixMilli() > clearedAtMs {
+						eligible = append(eligible, pt)
+					}
+				}
+			}
+			if len(eligible) >= 2 {
+				ref := eligible[0].NavTokens
+				if ref > 0 {
+					wkDrop := (ref - val.NavTokens) / ref * 100.0
+					if wkDrop >= cfg.WeeklyLossCircuitPct*100.0 {
+						triggerReason = fmt.Sprintf("近7日回撤达 %.1f%% (阈值 %.0f%%)", wkDrop, cfg.WeeklyLossCircuitPct*100)
+					}
 				}
 			}
 		}

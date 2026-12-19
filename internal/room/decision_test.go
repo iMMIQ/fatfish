@@ -380,3 +380,18 @@ func TestAutoCollectStickerDedupBeforeDecisionAndCalibratedGate(t *testing.T) {
 		t.Fatalf("expected p_react=0.77 > p_reply=0.67 to choose react:271, got dec=%q ok=%v", dec, ok)
 	}
 }
+
+func TestDownscaleDecisionImagePreservesSmallPNGMime(t *testing.T) {
+	rawPNG := tinyPNGBytes()
+	out, mime := downscaleDecisionImage(rawPNG, "image/jpeg")
+	if string(out) != string(rawPNG) {
+		t.Fatalf("expected small PNG bytes to be returned unmodified")
+	}
+	if mime != "image/png" {
+		t.Fatalf("expected detected MIME image/png for small PNG, got %q", mime)
+	}
+	out2, mime2 := downscaleDecisionImage(rawPNG, "")
+	if string(out2) != string(rawPNG) || mime2 != "image/png" {
+		t.Fatalf("expected image/png with empty fallback mime, got %q", mime2)
+	}
+}

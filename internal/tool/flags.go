@@ -64,13 +64,27 @@ func (t *FlagTool) Execute(ctx context.Context, tc ToolContext, args FlagArgs) (
 		}
 		memberID, memberName := tc.SenderID, cmp.Or(tc.SenderName, tc.SenderID)
 		if raw := strings.TrimSpace(args.Member); raw != "" && raw != tc.SenderID && raw != tc.SenderName {
-			if ids, err := t.store.ResolveMembersByAlias(ctx, tc.ChannelID, raw); err == nil && len(ids) == 1 {
-				memberID = ids[0]
-				if n, nerr := t.store.GetMemberName(ctx, tc.ChannelID, memberID); nerr == nil && n != "" {
-					memberName = n
-				} else {
-					memberName = raw
+			ids, err := t.store.ResolveMembersByAlias(ctx, tc.ChannelID, raw)
+			if err != nil {
+				return ToolResult{}, err
+			}
+			if len(ids) == 0 {
+				return ToolResult{}, fmt.Errorf("flag.record: 本群未找到成员 %q，请提供准确的群昵称或成员 ID", raw)
+			}
+			if len(ids) > 1 {
+				names := make([]string, 0, min(len(ids), 5))
+				for _, id := range ids[:min(len(ids), 5)] {
+					if n, nerr := t.store.GetMemberName(ctx, tc.ChannelID, id); nerr == nil && n != "" {
+						names = append(names, fmt.Sprintf("%s(%s)", n, id))
+					} else {
+						names = append(names, id)
+					}
 				}
+				return ToolResult{}, fmt.Errorf("flag.record: 成员 %q 匹配到多位群友（%s），请指定更精确的昵称或 ID", raw, strings.Join(names, "、"))
+			}
+			memberID = ids[0]
+			if n, nerr := t.store.GetMemberName(ctx, tc.ChannelID, memberID); nerr == nil && n != "" {
+				memberName = n
 			} else {
 				memberName = raw
 			}

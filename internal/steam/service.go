@@ -53,13 +53,14 @@ type (
 
 	// EvaluatedGame combines a SteamGame record with derived historical-low classification.
 	EvaluatedGame struct {
-		Game        model.SteamGame
-		Status      string // new_low | match_low | near_low | on_sale | normal | free | no_price
-		StatusLabel string // 新史低 | 平史低 | 近史低 | 打折中 | 原价 | 免费 | 暂无国区售价
-		EffLowFen   int64  // Effective historical low (external hist_low_fen or observed_low_fen)
-		EffLowSrc   string // "ITAD" | "GG.deals" | "Augmented Steam" | "本地观测"
-		EffLowAt    time.Time
-		DealScore   float64
+		Game           model.SteamGame
+		Status         string // new_low | match_low | near_low | on_sale | normal | free | no_price
+		StatusLabel    string // 新史低 | 平史低 | 近史低 | 打折中 | 原价 | 免费 | 暂无国区售价
+		EffLowFen      int64  // Effective historical low (prior external hist_low_fen or observed_low_fen)
+		EffLowSrc      string // "ITAD 史低" | "GG.deals 史低" | "ITAD/AS 史低" | "本地观测低价"
+		EffLowAt       time.Time
+		PrevHistLowFen int64 // Prior external historical low for delta comparison on StatusNewLow
+		DealScore      float64
 	}
 
 	// WatchHit pairs a triggered watchlist rule with its latest evaluated game snapshot.
@@ -182,12 +183,15 @@ func Evaluate(g model.SteamGame, now time.Time) EvaluatedGame {
 		return ev
 	}
 	if g.HistLowFen > 0 {
+		ev.PrevHistLowFen = g.HistLowFen
 		ev.EffLowFen = g.HistLowFen
 		ev.EffLowSrc = SourceDisplayName(g.HistLowSource)
 		ev.EffLowAt = g.HistLowAt
-		// If live Steam price beats cached external low, live price IS the new lowest!
-		if g.ObservedLowFen > 0 && g.ObservedLowFen < ev.EffLowFen {
+		// Only replace EffLowFen with a strictly lower local observation when it is distinct
+		// from the current live price (so a live StatusNewLow stays anchored to prior external low).
+		if g.ObservedLowFen > 0 && g.ObservedLowFen < ev.EffLowFen && g.ObservedLowFen < g.FinalFen {
 			ev.EffLowFen = g.ObservedLowFen
+			ev.EffLowSrc = SourceDisplayName("observed")
 			ev.EffLowAt = g.ObservedLowAt
 		}
 	} else if g.ObservedLowFen > 0 {
@@ -211,7 +215,7 @@ func Evaluate(g model.SteamGame, now time.Time) EvaluatedGame {
 	// - NEAR_LOW: within 10% above historical low.
 	externalKnown := g.HistLowFen > 0
 	switch {
-	case externalKnown && g.FinalFen < g.HistLowFen:
+	case externalKnown && g.FinalFen < g.HistLowFen && (g.ObservedLowFen <= 0 || g.FinalFen <= g.ObservedLowFen):
 		ev.Status, ev.StatusLabel = StatusNewLow, "新史低"
 	case externalKnown && g.FinalFen <= g.HistLowFen+matchLowTolFen && !g.HistLowAt.IsZero() && now.Sub(g.HistLowAt) <= newLowWindow && g.FinalFen <= g.HistLowFen:
 		ev.Status, ev.StatusLabel = StatusNewLow, "新史低"
@@ -293,7 +297,7 @@ func (s *Service) LookupByAppID(ctx context.Context, appID int64, forceRefresh b
 	if s.store != nil {
 		cached, _ = s.store.GetSteamGame(ctx, appID)
 	}
-	g := model.SteamGame{AppID: appID, Currency: "CNY"}
+	g := model.SteamGame{AppID: appID, Currency: cmp.Or(expectedCurrencyForCountry(cfg.Country), "CNY")}
 	if cached != nil {
 		g = *cached
 	}
@@ -354,7 +358,7 @@ func (s *Service) LookupByAppID(ctx context.Context, appID int64, forceRefresh b
 		g.ReviewPct = rev.Pct
 		g.ReviewTotal = rev.Total
 	}
-	if h, ok := histMap[appID]; ok && h.LowFen > 0 {
+	if h, ok := histMap[appID]; ok && h.LowFen > 0 && currencyMatches(h.Currency, cmp.Or(g.Currency, expectedCurrencyForCountry(cfg.Country))) {
 		if h.ITADID != "" {
 			g.ITADID = h.ITADID
 		}
@@ -601,7 +605,7 @@ func (s *Service) FetchPopularDeals(ctx context.Context, limit int, minReviews, 
 			NameCN:      c.Name,
 			AppType:     "game",
 			HeaderURL:   c.HeaderURL,
-			Currency:    "CNY",
+			Currency:    cmp.Or(expectedCurrencyForCountry(cfg.Country), "CNY"),
 			InitialFen:  c.InitialFen,
 			FinalFen:    c.FinalFen,
 			DiscountPct: c.DiscountPct,
@@ -636,7 +640,7 @@ func (s *Service) FetchPopularDeals(ctx context.Context, limit int, minReviews, 
 		if g.ReviewScoreDesc == "" && g.ReviewTotal > 0 {
 			g.ReviewScoreDesc = localizeReviewDesc("", g.ReviewPct, g.ReviewTotal)
 		}
-		if h, ok := histMap[c.AppID]; ok && h.LowFen > 0 {
+		if h, ok := histMap[c.AppID]; ok && h.LowFen > 0 && currencyMatches(h.Currency, cmp.Or(g.Currency, expectedCurrencyForCountry(cfg.Country))) {
 			if h.ITADID != "" {
 				g.ITADID = h.ITADID
 			}
@@ -800,15 +804,18 @@ func (s *Service) pollWatchlists(ctx context.Context, now time.Time, cfg config.
 		if !ok || !snap.HasPrice {
 			continue
 		}
-		g := model.SteamGame{AppID: id, Currency: cmp.Or(snap.Currency, "CNY")}
+		g := model.SteamGame{AppID: id, Currency: cmp.Or(snap.Currency, expectedCurrencyForCountry(cfg.Country), "CNY")}
 		if cg := cachedGames[id]; cg != nil {
 			g = *cg
+			if snap.Currency != "" {
+				g.Currency = snap.Currency
+			}
 		}
 		g.InitialFen = snap.InitialFen
 		g.FinalFen = snap.FinalFen
 		g.DiscountPct = snap.DiscountPct
 		g.UpdatedAt = now
-		if h, hok := histMap[id]; hok && h.LowFen > 0 {
+		if h, hok := histMap[id]; hok && h.LowFen > 0 && currencyMatches(h.Currency, cmp.Or(g.Currency, expectedCurrencyForCountry(cfg.Country))) {
 			if h.ITADID != "" {
 				g.ITADID = h.ITADID
 			}
@@ -1005,8 +1012,8 @@ func (s *Service) maybeDispatchDailyDeals(ctx context.Context, now, localNow tim
 	if len(events) > 1 {
 		rest := events[1:]
 		go func() {
-			for i, ev := range rest {
-				t := time.NewTimer(time.Duration(i+1) * 15 * time.Second)
+			for _, ev := range rest {
+				t := time.NewTimer(15 * time.Second)
 				select {
 				case <-s.bgCtx.Done():
 					t.Stop()

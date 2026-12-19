@@ -66,10 +66,19 @@ func (idx *FlatF16Index) Reserve(n int) {
 		})
 	}
 }
+func isFiniteSlice(v []float32) bool {
+	for _, x := range v {
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return false
+		}
+	}
+	return true
+}
+
 func (idx *FlatF16Index) SetMean(mean []float32, alpha float32) {
 	idx.withLock(func() {
 		idx.alpha, idx.mean = alpha, nil
-		if len(mean) == idx.dim {
+		if len(mean) == idx.dim && isFiniteSlice(mean) {
 			idx.mean = slices.Clone(mean)
 		}
 	})
@@ -205,14 +214,33 @@ func (idx *FlatF16Index) putSlot(id string) []uint16 {
 	}
 	return idx.slot(s)
 }
+func (idx *FlatF16Index) deleteLocked(id string) {
+	if s, ok := idx.pos[id]; ok {
+		last := len(idx.ids) - 1
+		if s != last {
+			idx.ids[s], idx.pos[idx.ids[last]] = idx.ids[last], s
+			copy(idx.slot(s), idx.slot(last))
+		}
+		delete(idx.pos, id)
+		idx.ids[last] = ""
+		idx.ids, idx.data = idx.ids[:last], idx.data[:last*idx.dim]
+	}
+}
 func (idx *FlatF16Index) putF32(id string, v, buf []float32) {
+	if !isFiniteSlice(v) {
+		idx.deleteLocked(id)
+		return
+	}
 	copy(buf, v)
 	if idx.alpha > 0 && len(idx.mean) == idx.dim {
 		for i, m := range idx.mean {
 			buf[i] -= idx.alpha * m
 		}
 	}
-	NormalizeInPlace(buf)
+	if !NormalizeInPlace(buf) {
+		idx.deleteLocked(id)
+		return
+	}
 	dst := idx.putSlot(id)
 	for i, x := range buf {
 		dst[i] = float16.Fromfloat32(x).Bits()
@@ -227,7 +255,7 @@ func (idx *FlatF16Index) RebuildCentering(raw map[string][]float32, alpha float3
 	idx.ids, idx.data, idx.pos = idx.ids[:0], idx.data[:0], make(map[string]int, len(raw))
 	mean, ids := make([]float32, idx.dim), make([]string, 0, len(raw))
 	for id, v := range raw {
-		if len(v) == idx.dim {
+		if len(v) == idx.dim && isFiniteSlice(v) {
 			for i, x := range v {
 				mean[i] += x
 			}
@@ -276,18 +304,7 @@ func (idx *FlatF16Index) UpsertPreencoded(id string, blob []byte) bool {
 	return true
 }
 func (idx *FlatF16Index) Delete(id string) {
-	idx.withLock(func() {
-		if s, ok := idx.pos[id]; ok {
-			last := len(idx.ids) - 1
-			if s != last {
-				idx.ids[s], idx.pos[idx.ids[last]] = idx.ids[last], s
-				copy(idx.slot(s), idx.slot(last))
-			}
-			delete(idx.pos, id)
-			idx.ids[last] = ""
-			idx.ids, idx.data = idx.ids[:last], idx.data[:last*idx.dim]
-		}
-	})
+	idx.withLock(func() { idx.deleteLocked(id) })
 }
 func readSlot[T any](idx *FlatF16Index, id string, fn func([]uint16) T) (out T, ok bool) {
 	idx.mu.RLock()
@@ -358,6 +375,9 @@ func DotF16(a, b []uint16) float32 {
 func hitBetter(a, b Hit) bool { return a.Score > b.Score || (a.Score == b.Score && a.ID < b.ID) }
 func cmpHitDesc(a, b Hit) int { return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.ID, b.ID)) }
 func pushTopK(h []Hit, cand Hit, k int) []Hit {
+	if math.IsNaN(float64(cand.Score)) {
+		return h
+	}
 	if len(h) < k {
 		h = append(h, cand)
 		for i := len(h) - 1; i > 0 && hitBetter(h[(i-1)/2], h[i]); i = (i - 1) / 2 {

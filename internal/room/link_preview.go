@@ -317,7 +317,9 @@ func (r *Room) deliverLinkMedia(
 		return
 	}
 	metric := pick(kind == "video", "size_kb", "count")
-	pid, serr := r.sendOutbound(r.mgr.shutdownCtx, cfg, sendTimeout, send)
+	sctx, scancel := context.WithTimeout(r.mgr.shutdownCtx, sendTimeout)
+	pid, serr := send(sctx)
+	scancel()
 	if serr != nil {
 		if !errors.Is(serr, transport.ErrRiskMuted) {
 			r.mgr.Logger.Warn("link "+kind+" send failed", "channel", r.ch, "platform", platform, metric, val, "err", serr)
@@ -420,7 +422,9 @@ func (r *Room) downloadAndSendLinkVideo(it parsedLink, expEpoch int64, cfg *conf
 		}
 		check := func() bool { return mediaAllowed == nil || mediaAllowed.Load() }
 		return check, func(c context.Context) (string, error) {
-				return r.mgr.Transport.SendVideo(c, r.ch, videoBytes, transport.SendOptions{})
+				return r.sendOutbound(c, cfg, 0, func(sc context.Context) (string, error) {
+					return r.mgr.Transport.SendVideo(sc, r.ch, videoBytes, transport.SendOptions{})
+				})
 			},
 			finalizePart, len(videoBytes) / 1024
 	})
@@ -511,7 +515,7 @@ func (r *Room) downloadAndSendLinkGallery(it parsedLink, expEpoch int64, cfg *co
 		}
 		send := func(c context.Context) (string, error) {
 			if len(imgs) == 1 {
-				return r.mgr.Transport.SendImage(c, r.ch, imgs[0], "image/jpeg", transport.SendOptions{})
+				return r.sendImage(c, cfg, 0, imgs[0], "image/jpeg", transport.SendOptions{})
 			}
 			selfID, nodes := r.mgr.Transport.SelfID(), make([]transport.ForwardNode, 0, len(imgs)+1)
 			if hdr := strings.TrimSpace(res.FormatForGroupText()); hdr != "" {
@@ -522,7 +526,9 @@ func (r *Room) downloadAndSendLinkGallery(it parsedLink, expEpoch int64, cfg *co
 			}
 			// Give SendForward its own 25s sub-timeout so fallback individual image sends still have ~30s budget left on c.
 			fwdCtx, fwdCancel := context.WithTimeout(c, 25*time.Second)
-			pid, err := r.mgr.Transport.SendForward(fwdCtx, r.ch, nodes, cmp.Or(res.Title, fmt.Sprintf("图集 (%d张)", len(imgs))))
+			pid, err := r.sendOutbound(fwdCtx, cfg, 0, func(sc context.Context) (string, error) {
+				return r.mgr.Transport.SendForward(sc, r.ch, nodes, cmp.Or(res.Title, fmt.Sprintf("图集 (%d张)", len(imgs))))
+			})
 			fwdCancel()
 			if err == nil || errors.Is(err, transport.ErrRiskMuted) || c.Err() != nil {
 				return pid, err
@@ -531,11 +537,16 @@ func (r *Room) downloadAndSendLinkGallery(it parsedLink, expEpoch int64, cfg *co
 			r.mgr.Logger.Info("link gallery forward failed, falling back to individual images", "channel", r.ch, "platform", res.Platform, "count", len(imgs), "err", err)
 			var lastPID string
 			sentCnt := 0
-			for _, b := range imgs[:min(len(imgs), 4)] {
+			for idx, b := range imgs[:min(len(imgs), 4)] {
 				if c.Err() != nil {
 					break
 				}
-				p, ierr := r.mgr.Transport.SendImage(c, r.ch, b, "image/jpeg", transport.SendOptions{})
+				if idx > 0 {
+					if !sleepOrCtx(c, 500*time.Millisecond) || !r.ensureSlot(c, cfg) {
+						break
+					}
+				}
+				p, ierr := r.sendImage(c, cfg, 0, b, "image/jpeg", transport.SendOptions{})
 				if errors.Is(ierr, transport.ErrRiskMuted) {
 					return lastPID, ierr
 				}

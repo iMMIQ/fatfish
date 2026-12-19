@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -362,5 +363,57 @@ func TestParseOutboundFaceSegments(t *testing.T) {
 	}
 	if strings.Contains(textJoined.String(), "[face:") {
 		t.Fatalf("raw [face:...] tag leaked into text segments: %q", textJoined.String())
+	}
+}
+
+func TestReverseServerListenErrorReturnedSynchronously(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen occupied port: %v", err)
+	}
+	defer ln.Close()
+
+	cli := New(config.OneBotConfig{WSListen: ln.Addr().String(), SelfID: "10001"}, nil)
+	if err := cli.Start(context.Background(), nil); err == nil {
+		_ = cli.Stop()
+		t.Fatal("expected Start to synchronously return error when ws_listen port is already in use")
+	}
+}
+
+func TestParsePrivateMessageSentUsesTargetID(t *testing.T) {
+	raw := []byte(`{
+		"post_type": "message_sent",
+		"message_type": "private",
+		"self_id": 10001,
+		"user_id": 10001,
+		"target_id": 20002,
+		"message_id": 555,
+		"time": 1760000000,
+		"message": [{"type": "text", "data": {"text": "hello dm"}}]
+	}`)
+	msg := ParseEvent(raw, "10001")
+	if msg == nil {
+		t.Fatal("expected parsed private message_sent")
+	}
+	wantCh := model.MakeChannelID("onebot", "10001", model.ChannelDM, "20002")
+	if msg.ChannelID != wantCh {
+		t.Fatalf("expected ChannelID %q using target_id, got %q", wantCh, msg.ChannelID)
+	}
+	if !msg.FromBot || msg.SenderID != "10001" {
+		t.Fatalf("expected FromBot=true SenderID=10001, got FromBot=%v SenderID=%q", msg.FromBot, msg.SenderID)
+	}
+
+	rawNoTarget := []byte(`{
+		"post_type": "message_sent",
+		"message_type": "private",
+		"self_id": 10001,
+		"user_id": 30003,
+		"target_id": 0,
+		"message_id": 556,
+		"message": [{"type": "text", "data": {"text": "fallback"}}]
+	}`)
+	msg2 := ParseEvent(rawNoTarget, "10001")
+	if msg2 == nil || msg2.ChannelID != model.MakeChannelID("onebot", "10001", model.ChannelDM, "30003") {
+		t.Fatalf("expected fallback to user_id when target_id==0, got %+v", msg2)
 	}
 }

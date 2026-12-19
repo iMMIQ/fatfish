@@ -473,10 +473,7 @@ func (s *Service) renderTransitTicketPNG(ctx context.Context, now time.Time, st 
 	_, _, legDist := EstimateTransit(from, to)
 	fromLoc, toLoc := loadCityLocation(from.Timezone), loadCityLocation(to.Timezone)
 	depLocal, arrLocal := st.DepartAt.In(fromLoc), st.TransitETA.In(toLoc)
-	arrDayTag := ""
-	if arrLocal.YearDay() != depLocal.YearDay() || arrLocal.Year() != depLocal.Year() {
-		arrDayTag = " +1d"
-	}
+	arrDayTag := formatArrivalDayTag(depLocal, arrLocal)
 
 	headerBg, accent, title, modeBadge := "#B45309", "#F59E0B", "BOARDING PASS · 环球登机牌", "FLIGHT"
 	fromBig, toBig := from.AirportCode, to.AirportCode
@@ -591,8 +588,12 @@ func (s *Service) renderPostcardPNG(ctx context.Context, now time.Time, st *mode
 	}
 
 	b.Line(52, 194, 524, 194, "#E7DFD1", 1.0, "")
+	var thumbRaw []byte
+	var thumbMime string
 	if photoRaw, photoMime, _ := s.CachedStayPhotoBytesForState(ctx, st); len(photoRaw) > 0 {
-		thumbRaw, thumbMime := downscalePostcardPhoto(photoRaw, photoMime)
+		thumbRaw, thumbMime = downscalePostcardPhoto(photoRaw, photoMime)
+	}
+	if len(thumbRaw) > 0 {
 		// Scenic Polaroid-style photo inset + compact editorial note alongside it.
 		b.Rect(52, 206, 204, 152, "#FFFFFF", "#D6CBB8", 1.2, 6)
 		b.Image(58, 212, 192, 140, thumbMime, thumbRaw, 4)
@@ -779,6 +780,16 @@ func drawBarcode(b *svgrender.Builder, x, y, w, h float64, seed string) {
 		b.Rect(curX, y, bw, h, "#CBD5E1", "", 0, 0)
 		curX += bw + gap
 	}
+}
+
+func formatArrivalDayTag(depLocal, arrLocal time.Time) string {
+	depDate := time.Date(depLocal.Year(), depLocal.Month(), depLocal.Day(), 0, 0, 0, 0, time.UTC)
+	arrDate := time.Date(arrLocal.Year(), arrLocal.Month(), arrLocal.Day(), 0, 0, 0, 0, time.UTC)
+	dayDiff := int(arrDate.Sub(depDate) / (24 * time.Hour))
+	if dayDiff == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" %+dd", dayDiff)
 }
 
 func stampColorFor(region string) string {

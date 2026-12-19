@@ -598,3 +598,20 @@ func TestNormalizeGemini4ReasoningEffort(t *testing.T) {
 		t.Fatalf("gemini-3.8 minimal should normalize to none, got %q", req3.ReasoningEffort)
 	}
 }
+
+func TestCircuitBreakerTripCooldownNotShortenedByConcurrentRecord(t *testing.T) {
+	cb := NewCircuitBreaker("distill", 3, 30*time.Second)
+	cb.Trip(errors.New("503 unified memory"), 3*time.Minute)
+	remBefore := cb.RemainingCooldown()
+	if remBefore < 2*time.Minute+50*time.Second {
+		t.Fatalf("expected ~3m cooldown after Trip, got %v", remBefore)
+	}
+	// Simulate concurrent in-flight calls failing afterwards with normal 30s openDuration.
+	for range 3 {
+		cb.Record(errors.New("concurrent failure"))
+	}
+	remAfter := cb.RemainingCooldown()
+	if remAfter < 2*time.Minute+50*time.Second {
+		t.Fatalf("expected concurrent Record() not to shorten active 3m Trip() cooldown, got %v", remAfter)
+	}
+}

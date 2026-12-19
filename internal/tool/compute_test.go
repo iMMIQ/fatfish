@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"image/png"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,6 +30,13 @@ func TestStarlarkOOMBlocked(t *testing.T) {
 		"while len([0] * 100000000):\n    break",
 		"x = ([0] * 10000) * 10000",
 		"a = [0] * 10000\nb = a * 10000",
+		"s = \"a\" * 10000\nx = s.join([\"x\"] * 10000)",
+		"s = \"a\" * 50\nb = s.join([\"x\"] * 50)\nc = b.join([\"x\"] * 50)",
+		"s = \"a\"\nfor i in range(30):\n    s = s.join([\"x\", \"y\"])",
+		"s = \"a\"\nfor i in range(30):\n    t = \"\".join([s, s])\n    s = t",
+		"s = \"a\" * 10000\nx = s.join([\"x\" for _ in range(10000)])",
+		"a = -(1 << 62)\nb = 1 << 62\nx = range(a, b)",
+		"a = 1\nb = -(1 << 63)\ns = -1\nx = range(a, b, s)",
 	}
 	for _, code := range attacks {
 		_, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{Code: code})
@@ -40,19 +48,37 @@ func TestStarlarkOOMBlocked(t *testing.T) {
 		}
 	}
 
-	// Legitimate calculation with stats & finance must succeed cleanly.
+	// Legitimate calculation with stats, finance, and normal str.join must succeed cleanly.
 	res, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
 		Code: `
 m = stats.mean([10, 20, 30])
 c = finance.cagr(100, 144, 2)
-print("mean=", m, "cagr=", round(c, 4))
+joined = ",".join(["a", "b", "c"])
+rows = [["x", "1"], ["y", "2"]]
+for row in rows:
+    print(":".join(row))
+print("mean=", m, "cagr=", round(c, 4), "joined=", joined)
 `,
 	})
 	if err != nil {
 		t.Fatalf("legitimate compute failed: %v", err)
 	}
-	if !strings.Contains(res.TextForLLM, "mean= 20") || !strings.Contains(res.TextForLLM, "cagr= 0.2") {
+	if !strings.Contains(res.TextForLLM, "mean= 20") || !strings.Contains(res.TextForLLM, "cagr= 0.2") || !strings.Contains(res.TextForLLM, "joined= a,b,c") {
 		t.Fatalf("unexpected compute output: %q", res.TextForLLM)
+	}
+
+	// safeRangeLen must handle int64 boundaries without signed overflow.
+	if got := safeRangeLen(-(1 << 62), 1<<62, 1); got != uint64(1)<<63 {
+		t.Fatalf("safeRangeLen(-(1<<62), 1<<62, 1) = %d, want %d", got, uint64(1)<<63)
+	}
+	if got := safeRangeLen(0, math.MinInt64, math.MinInt64); got != 1 {
+		t.Fatalf("safeRangeLen(0, MinInt64, MinInt64) = %d, want 1", got)
+	}
+	if got := safeRangeLen(math.MaxInt64, math.MinInt64, math.MinInt64); got != 2 {
+		t.Fatalf("safeRangeLen(MaxInt64, MinInt64, MinInt64) = %d, want 2", got)
+	}
+	if got := safeRangeLen(math.MinInt64, math.MaxInt64, 1); got != math.MaxUint64 {
+		t.Fatalf("safeRangeLen(MinInt64, MaxInt64, 1) = %d, want MaxUint64", got)
 	}
 }
 
@@ -299,6 +325,10 @@ func TestSanitizeEmojiAndMissingGlyphs(t *testing.T) {
 	}
 	if !strings.Contains(got, "布丁家") || !strings.Contains(got, "[!]注意") {
 		t.Fatalf("unexpected sanitized output: %q", got)
+	}
+	ctrl := r.sanitizeText("A\x00B\x07C\x0bD\x1fE\x7f\tF\nG")
+	if ctrl != "ABCDE F\nG" {
+		t.Fatalf("expected XML 1.0 illegal control chars stripped and tab->space, got %q", ctrl)
 	}
 }
 

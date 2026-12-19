@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -68,6 +69,11 @@ type (
 		stickerPackDir                                                                                         string
 		priceFetcher                                                                                           PriceFetcher
 		lastDigestDayKey                                                                                       string
+		digestDoneDayKey                                                                                       string
+		digestDoneChannels                                                                                     map[model.ChannelID]bool
+		digestRetryDayKey                                                                                      string
+		nextDigestRetryAt                                                                                      time.Time
+		digestRetryCount                                                                                       int
 		nextSchedWake, nextSchedChecked, alertsCheckedAt, lastFlagExpireAt                                     time.Time
 		alertsKnownEmpty                                                                                       bool
 		bgGPUSem                                                                                               chan struct{}
@@ -200,6 +206,20 @@ func (s *Scheduler) CreateScheduleWithMarket(ctx context.Context, ch model.Chann
 	return sc, nil
 }
 
+func (s *Scheduler) spawn(wg *sync.WaitGroup, busy *atomic.Bool, fn func()) {
+	if busy.CompareAndSwap(false, true) {
+		wg.Go(func() {
+			defer busy.Store(false)
+			defer func() {
+				if r := recover(); r != nil {
+					s.log.Error("cron background job panicked", "panic", r, "stack", string(debug.Stack()))
+				}
+			}()
+			fn()
+		})
+	}
+}
+
 // Start runs the background scheduler loop until ctx is cancelled, waiting for active jobs before returning.
 func (s *Scheduler) Start(ctx context.Context) {
 	ticker, alertTicker, travelTicker := time.NewTicker(10*time.Second), time.NewTicker(time.Minute), time.NewTicker(5*time.Minute)
@@ -241,11 +261,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}()
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	spawn := func(busy *atomic.Bool, fn func()) {
-		if busy.CompareAndSwap(false, true) {
-			wg.Go(func() { defer busy.Store(false); fn() })
-		}
-	}
+	spawn := func(busy *atomic.Bool, fn func()) { s.spawn(&wg, busy, fn) }
 	runTravel := func(ts time.Time) {
 		if th := rlockGet(&s.mu, &s.travelHooks); th != nil {
 			spawn(&s.travelBusy, func() {
@@ -487,7 +503,18 @@ func (s *Scheduler) digestTargetDay(now time.Time) (time.Time, string, bool) {
 	}
 	yesterday := local.AddDate(0, 0, -1)
 	dayKey := yesterday.Format("2006-01-02")
-	return yesterday, dayKey, rlockGet(&s.mu, &s.lastDigestDayKey) != dayKey
+	s.mu.RLock()
+	lastDay := s.lastDigestDayKey
+	retryDay := s.digestRetryDayKey
+	nextRetry := s.nextDigestRetryAt
+	s.mu.RUnlock()
+	if lastDay == dayKey {
+		return yesterday, dayKey, false
+	}
+	if retryDay == dayKey && !nextRetry.IsZero() && now.Before(nextRetry) {
+		return yesterday, dayKey, false
+	}
+	return yesterday, dayKey, true
 }
 func (s *Scheduler) maybeRunDailyDigests(ctx context.Context, now time.Time) {
 	yesterday, dayKey, pending := s.digestTargetDay(now)
@@ -496,7 +523,14 @@ func (s *Scheduler) maybeRunDailyDigests(ctx context.Context, now time.Time) {
 	}
 	metaKey := "daily_digest_done:" + dayKey
 	if done, err := s.store.GetMeta(ctx, metaKey); err == nil && done == "1" {
-		s.withLock(func() { s.lastDigestDayKey = dayKey })
+		s.withLock(func() {
+			s.lastDigestDayKey = dayKey
+			s.digestDoneDayKey = ""
+			s.digestDoneChannels = nil
+			s.digestRetryDayKey = ""
+			s.digestRetryCount = 0
+			s.nextDigestRetryAt = time.Time{}
+		})
 		return
 	}
 	release, ok := s.acquireBGGPU(ctx)
@@ -504,11 +538,27 @@ func (s *Scheduler) maybeRunDailyDigests(ctx context.Context, now time.Time) {
 		return
 	}
 	defer release()
+	doneSnapshot := make(map[model.ChannelID]bool)
+	s.withLock(func() {
+		if s.digestDoneDayKey != dayKey {
+			s.digestDoneDayKey = dayKey
+			s.digestDoneChannels = make(map[model.ChannelID]bool)
+			s.digestRetryDayKey = ""
+			s.digestRetryCount = 0
+			s.nextDigestRetryAt = time.Time{}
+		}
+		for chID := range s.digestDoneChannels {
+			doneSnapshot[chID] = true
+		}
+	})
 	var generated atomic.Int64
 	var anyFallback atomic.Bool
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(3)
 	for _, chID := range s.allowedChannels(ctx) {
+		if doneSnapshot[chID] {
+			continue
+		}
 		g.Go(func() error {
 			d, llmOK, err := s.generateDailyDigestInternal(gctx, chID, yesterday)
 			if err != nil {
@@ -519,15 +569,45 @@ func (s *Scheduler) maybeRunDailyDigests(ctx context.Context, now time.Time) {
 				generated.Add(1)
 				if !llmOK {
 					anyFallback.Store(true)
+					return nil
 				}
 			}
+			s.withLock(func() {
+				if s.digestDoneDayKey == dayKey {
+					if s.digestDoneChannels == nil {
+						s.digestDoneChannels = make(map[model.ChannelID]bool)
+					}
+					s.digestDoneChannels[chID] = true
+				}
+			})
 			return nil
 		})
 	}
 	_ = g.Wait()
 	if ctx.Err() == nil && !anyFallback.Load() {
 		_ = s.store.SetMeta(ctx, metaKey, "1")
-		s.withLock(func() { s.lastDigestDayKey = dayKey })
+		s.withLock(func() {
+			s.lastDigestDayKey = dayKey
+			s.digestDoneDayKey = ""
+			s.digestDoneChannels = nil
+			s.digestRetryDayKey = ""
+			s.digestRetryCount = 0
+			s.nextDigestRetryAt = time.Time{}
+		})
+	} else if ctx.Err() == nil && anyFallback.Load() {
+		var backoff time.Duration
+		var attempt int
+		s.withLock(func() {
+			if s.digestRetryDayKey != dayKey {
+				s.digestRetryDayKey = dayKey
+				s.digestRetryCount = 0
+			}
+			backoff = min(15*time.Minute<<min(s.digestRetryCount, 2), time.Hour)
+			s.digestRetryCount++
+			attempt = s.digestRetryCount
+			s.nextDigestRetryAt = now.Add(backoff)
+		})
+		s.log.Warn("daily digest partial/fallback run; backing off retry", "day", dayKey, "attempt", attempt, "retry_in", backoff.String())
 	}
 	if n := generated.Load(); n > 0 {
 		s.log.Info("generated daily digests", "day", dayKey, "channels", n)
@@ -550,13 +630,18 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 		nextRun, enabled := sc.NextRunAt, false
 		if sc.Kind != "once" {
 			if sched, err := cronParser.Parse(sc.CronExpr); err != nil {
-				_ = s.store.UpdateScheduleNextRun(ctx, sc.ID, nextRun, false)
+				if uerr := s.store.UpdateScheduleNextRun(ctx, sc.ID, nextRun, false); uerr != nil {
+					s.log.Warn("disable invalid cron schedule failed", "schedule_id", sc.ID, "err", uerr)
+				}
 				continue
 			} else {
 				nextRun, enabled = sched.Next(now.In(loc)), true
 			}
 		}
-		_ = s.store.UpdateScheduleNextRun(ctx, sc.ID, nextRun, enabled)
+		if err := s.store.UpdateScheduleNextRun(ctx, sc.ID, nextRun, enabled); err != nil {
+			s.log.Warn("cron update schedule next_run failed; skipping dispatch", "schedule_id", sc.ID, "err", err)
+			continue
+		}
 		if s.dispatcher != nil && s.channelAllowed(sc.ChannelID) && (sc.MarketDaysOnly == "" || IsTradingDay(sc.MarketDaysOnly, now)) {
 			s.dispatcher.DispatchSystem(model.SystemTriggerEvent{ChannelID: sc.ChannelID, ScheduleID: sc.ID, Kind: "schedule", Prompt: sc.Prompt, CreatorID: sc.CreatorID, CreatedAt: now})
 		}
@@ -700,7 +785,7 @@ func (s *Scheduler) generateDailyDigestInternal(ctx context.Context, ch model.Ch
 	d := day.In(loc)
 	start := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, loc)
 	dayKey := start.Format("2006-01-02")
-	msgs, err := s.store.MessagesPlainInRange(ctx, ch, start, start.Add(24*time.Hour-time.Nanosecond), 20000)
+	msgs, err := s.store.MessagesPlainInRange(ctx, ch, start, start.AddDate(0, 0, 1).Add(-time.Nanosecond), 20000)
 	if err != nil || len(msgs) == 0 {
 		return nil, true, err
 	}
@@ -836,7 +921,10 @@ func (s *Scheduler) checkDueFlags(ctx context.Context, now time.Time) {
 		daysAgo := max(int(now.Sub(f.CreatedAt).Hours()/24), 1)
 		prompt := fmt.Sprintf("%d 天前本群的 %s 立了个 Flag：「%s」。现在正好到了验收时间，按活人群友口吻轻松回旋镖问一句进度或调侃一句（1~2条极短口语，绝不说教、绝不泄露别群内容）；觉得此刻不适合打扰就直接输出 [[skip]]。",
 			daysAgo, cmp.Or(f.MemberName, f.MemberID), f.Quote)
-		_ = s.store.MarkFlagStatus(ctx, f.ID, "checked", now)
+		if err := s.store.MarkFlagStatus(ctx, f.ID, "checked", now); err != nil {
+			s.log.Warn("mark flag status failed; skipping dispatch", "flag_id", f.ID, "err", err)
+			continue
+		}
 		s.dispatcher.DispatchSystem(model.SystemTriggerEvent{
 			ChannelID: f.ChannelID, Kind: "flag", CreatorID: "flag", CreatedAt: now, Prompt: prompt,
 		})

@@ -28,6 +28,33 @@ func (s *Store) GetTradingAccount(ctx context.Context) (*model.TradingAccount, e
 	return acct, err
 }
 
+// EnsureTradingAccount inserts the initial trading account row if missing (never overwriting an existing row)
+// and returns the authoritative persisted account.
+func (s *Store) EnsureTradingAccount(ctx context.Context, a *model.TradingAccount) (*model.TradingAccount, error) {
+	if existing, err := s.GetTradingAccount(ctx); err != nil || existing != nil {
+		return existing, err
+	}
+	if a == nil {
+		return nil, nil
+	}
+	now := time.Now()
+	if a.StartedAt.IsZero() {
+		a.StartedAt = now
+	}
+	a.UpdatedAt = now
+	if err := s.exec(ctx, `
+		INSERT OR IGNORE INTO trading_account(id, `+tradingAccountCols+`)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.InitialTokens, a.CashTokens, a.TokensPerCNY, a.RealizedPnL, a.TotalFees,
+		a.PeakNavTokens, a.LastNavTokens, a.MaxDrawdownPct, a.WinTrades, a.LossTrades, a.WinStreak,
+		a.Paused, toUnixMs(a.CircuitUntil), a.CircuitReason, a.MoodText, cmp.Or(a.LessonsJSON, "[]"),
+		a.LastDecisionSlot, toUnixMs(a.LastDecisionAt), a.LastReviewWeek, a.LastNavDay, toUnixMs(a.LastProactiveAt),
+		toUnixMs(a.StartedAt), toUnixMs(a.UpdatedAt)); err != nil {
+		return nil, err
+	}
+	return s.GetTradingAccount(ctx)
+}
+
 func (s *Store) SaveTradingAccount(ctx context.Context, a *model.TradingAccount) error {
 	if a == nil {
 		return nil
@@ -381,6 +408,12 @@ func (s *Store) ListTradingPitches(ctx context.Context, status string, limit int
 	}
 	return selectAll[model.TradingPitch](ctx, s.readDB,
 		`SELECT `+tradingPitchCols+` FROM trading_pitches ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+}
+
+func (s *Store) ListUnnotifiedRejectedPitches(ctx context.Context, limit int) ([]model.TradingPitch, error) {
+	return selectAll[model.TradingPitch](ctx, s.readDB,
+		`SELECT `+tradingPitchCols+` FROM trading_pitches WHERE status = 'rejected' AND outcome_notified = 0 ORDER BY created_at ASC, id ASC LIMIT ?`,
+		defaultLimit(limit, 12))
 }
 
 // ListChannelTradingPitches returns strictly channel-scoped member pitches (never leaking across channels).

@@ -1023,3 +1023,226 @@ func TestTravelConcurrentTicksRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestJetLagInternationalDateLineWrap(t *testing.T) {
+	tokyoLoc := loadCityLocation("Asia/Tokyo")
+	honoluluLoc := loadCityLocation("Pacific/Honolulu")
+	aucklandLoc := loadCityLocation("Pacific/Auckland")
+	sfLoc := loadCityLocation("America/Los_Angeles")
+
+	cases := []struct {
+		name    string
+		fromLoc *time.Location
+		toLoc   *time.Location
+		now     time.Time
+		want    int
+	}{
+		{
+			name:    "Tokyo to Honolulu (+5h across Date Line)",
+			fromLoc: tokyoLoc,
+			toLoc:   honoluluLoc,
+			now:     time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC),
+			want:    5,
+		},
+		{
+			name:    "Auckland NZDT to Honolulu (+1h across Date Line)",
+			fromLoc: aucklandLoc,
+			toLoc:   honoluluLoc,
+			now:     time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC),
+			want:    1,
+		},
+		{
+			name:    "Tokyo to San Francisco PDT (+8h across Date Line)",
+			fromLoc: tokyoLoc,
+			toLoc:   sfLoc,
+			now:     time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC),
+			want:    8,
+		},
+		{
+			name:    "Honolulu to Tokyo (-5h across Date Line)",
+			fromLoc: honoluluLoc,
+			toLoc:   tokyoLoc,
+			now:     time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC),
+			want:    -5,
+		},
+	}
+
+	for _, tc := range cases {
+		st := &model.TravelState{
+			Status:          "staying",
+			LegCount:        2,
+			ArrivedAt:       tc.now.Add(-2 * time.Hour),
+			PrevTZOffsetSec: tzOffset(tc.now, tc.fromLoc),
+		}
+		got := jetLagDeltaHoursWithLoc(st, tc.toLoc, tc.now)
+		if got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestServiceCloseNoRaceWithProactiveStagger(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	chA := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "901")
+	chB := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "902")
+	_, _ = st.EnsureChannel(ctx, chA)
+	_, _ = st.EnsureChannel(ctx, chB)
+
+	svc := NewService(st, nil, config.TravelConfig{
+		Enabled:                 true,
+		HomeCity:                "hangzhou",
+		ProactiveEnabled:        true,
+		ProactiveChannels:       []string{"901", "902"},
+		ProactiveQuietStartHour: 23,
+		ProactiveQuietEndHour:   9,
+		ProactiveMinGapHours:    0,
+	}, time.UTC, "", "", nil, nil)
+	svc.proactiveStagger = 10 * time.Millisecond
+	svc.SetHooks(&captureDispatcher{}, allowAllFilter{})
+
+	city, _ := CityByID("lisbon")
+	now := time.Date(2026, 7, 15, 14, 0, 0, 0, time.UTC)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			localSt := &model.TravelState{Status: "staying", CurrentCityID: "lisbon", ArrivedAt: now}
+			svc.maybeDispatchProactive(ctx, localSt, city, "arrival", "", now)
+		}()
+	}
+	svc.Close()
+	wg.Wait()
+	// Calling Close again must be safe and idempotent.
+	svc.Close()
+}
+
+func TestDetailedStatusInTransitUsesNowAndDestinationHint(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	chA := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "910")
+	_, _ = st.EnsureChannel(ctx, chA)
+	shLoc, _ := time.LoadLocation("Asia/Shanghai")
+	svc := NewService(st, nil, config.TravelConfig{
+		Enabled: true, HomeCity: "hangzhou", AllowSuggestions: true,
+	}, shLoc, "", "", nil, nil)
+	defer svc.Close()
+
+	baseNow := time.Date(2026, 6, 10, 12, 0, 0, 0, shLoc)
+	ts, err := svc.EnsureState(ctx, baseNow)
+	if err != nil {
+		t.Fatalf("EnsureState: %v", err)
+	}
+	// Seed a channel suggestion for destination (lisbon) and a different one for origin (hangzhou).
+	_ = st.AddTravelSuggestion(ctx, &model.TravelSuggestion{
+		ChannelID: chA, MemberID: "u1", MemberName: "DestAlice", CityID: "lisbon", CityName: "里斯本",
+		Kind: "next_city", Note: "看电车", Status: "selected", CreatedAt: baseNow,
+	})
+	_ = st.AddTravelSuggestion(ctx, &model.TravelSuggestion{
+		ChannelID: chA, MemberID: "u2", MemberName: "OriginBob", CityID: "hangzhou", CityName: "杭州",
+		Kind: "next_city", Note: "西湖", Status: "visited", CreatedAt: baseNow,
+	})
+
+	ts.Status = "in_transit"
+	ts.NextCityID = "lisbon"
+	ts.TransportMode = "flight"
+	ts.DepartAt = baseNow
+	ts.TransitETA = baseNow.Add(3 * time.Hour)
+	if err := svc.saveState(ctx, ts); err != nil {
+		t.Fatalf("saveState: %v", err)
+	}
+
+	// Pass synthetic now = 2h before ETA (far in the past relative to wall clock).
+	queryNow := baseNow.Add(1 * time.Hour)
+	out, err := svc.DetailedStatus(ctx, chA, queryNow)
+	if err != nil {
+		t.Fatalf("DetailedStatus: %v", err)
+	}
+	if !strings.Contains(out, "剩余约 2小时") {
+		t.Fatalf("expected DetailedStatus to compute remaining duration from passed now (2小时), got:\n%s", out)
+	}
+	if !strings.Contains(out, "DestAlice") || strings.Contains(out, "OriginBob") {
+		t.Fatalf("expected DetailedStatus in transit to show destination hint DestAlice (not OriginBob), got:\n%s", out)
+	}
+}
+
+func TestFormatArrivalDayTagDateLineAndMultiDay(t *testing.T) {
+	tokyoLoc := loadCityLocation("Asia/Tokyo")
+	honoluluLoc := loadCityLocation("Pacific/Honolulu")
+	nyLoc := loadCityLocation("America/New_York")
+
+	// Same calendar day -> ""
+	depSame := time.Date(2026, 7, 10, 21, 0, 0, 0, tokyoLoc)
+	arrSame := depSame.Add(8 * time.Hour).In(honoluluLoc) // 2026-07-10 10:00 HST
+	if got := formatArrivalDayTag(depSame, arrSame); got != "" {
+		t.Fatalf("same-day arrival got %q, want empty", got)
+	}
+
+	// Westbound Date Line arrival on previous local calendar day -> " -1d"
+	depWest := time.Date(2026, 7, 10, 10, 0, 0, 0, tokyoLoc)
+	arrWest := depWest.Add(7 * time.Hour).In(honoluluLoc) // 2026-07-09 22:00 HST
+	if got := formatArrivalDayTag(depWest, arrWest); got != " -1d" {
+		t.Fatalf("westbound Date Line arrival got %q, want %q", got, " -1d")
+	}
+
+	// Eastbound multi-day arrival (+2 calendar days) -> " +2d"
+	depEast := time.Date(2026, 7, 10, 23, 0, 0, 0, nyLoc)
+	arrEast := depEast.Add(16 * time.Hour).In(tokyoLoc) // 2026-07-12 04:00 JST
+	if got := formatArrivalDayTag(depEast, arrEast); got != " +2d" {
+		t.Fatalf("multi-day arrival got %q, want %q", got, " +2d")
+	}
+
+	// Cross-year westbound (-1d)
+	depNewYear := time.Date(2027, 1, 1, 10, 0, 0, 0, tokyoLoc)
+	arrNewYear := depNewYear.Add(7 * time.Hour).In(honoluluLoc) // 2026-12-31 22:00 HST
+	if got := formatArrivalDayTag(depNewYear, arrNewYear); got != " -1d" {
+		t.Fatalf("cross-year westbound arrival got %q, want %q", got, " -1d")
+	}
+}
+
+func TestForceTravelSameCityRejected(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	svc := NewService(st, nil, config.TravelConfig{
+		Enabled: true, HomeCity: "hangzhou",
+	}, time.UTC, "", "", nil, nil)
+	defer svc.Close()
+
+	if _, err := svc.EnsureState(ctx, time.Now()); err != nil {
+		t.Fatalf("EnsureState: %v", err)
+	}
+	beforeVisits, _ := st.ListTravelVisits(ctx, 10, false)
+
+	if _, _, err := svc.ForceTravel(ctx, "hangzhou", true); err == nil {
+		t.Fatal("expected ForceTravel(hangzhou, instant=true) to fail when already in hangzhou")
+	}
+	if _, _, err := svc.ForceTravel(ctx, "hangzhou", false); err == nil {
+		t.Fatal("expected ForceTravel(hangzhou, instant=false) to fail when already in hangzhou")
+	}
+
+	afterVisits, _ := st.ListTravelVisits(ctx, 10, false)
+	if len(afterVisits) != len(beforeVisits) {
+		t.Fatalf("same-city ForceTravel should not insert duplicate visits: before=%d after=%d", len(beforeVisits), len(afterVisits))
+	}
+	curSt, _ := st.GetTravelState(ctx)
+	if curSt.Status != "staying" || curSt.CurrentCityID != "hangzhou" {
+		t.Fatalf("same-city ForceTravel mutated state unexpectedly: %+v", curSt)
+	}
+}

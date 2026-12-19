@@ -2,6 +2,8 @@ package console
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -14,12 +16,14 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/model"
 	"github.com/iMMIQ/fatfish/internal/policy"
 	"github.com/iMMIQ/fatfish/internal/room"
+	"github.com/iMMIQ/fatfish/internal/sticker"
 	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/trading"
 )
@@ -464,5 +468,453 @@ func TestConsoleModernPagesPartialAssetsAndLogout(t *testing.T) {
 	}
 	if got := clampPct(150, 100); got != 100 {
 		t.Fatalf("clampPct cap: got %d", got)
+	}
+}
+
+func TestConsoleLoginInputHardeningAndContentType(t *testing.T) {
+	const testTok = "unit-login-hardening-tok"
+	srv, err := NewServer(Dependencies{Listen: "127.0.0.1:0", Token: testTok})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// 1. Multipart form-data is rejected with 415 without calling ParseMultipartForm.
+	mpReq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("--b\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\n"+testTok+"\r\n--b--\r\n"))
+	mpReq.RemoteAddr = "198.51.100.1:1234"
+	mpReq.Header.Set("Content-Type", "multipart/form-data; boundary=b")
+	mpRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(mpRec, mpReq)
+	if mpRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("multipart POST /login: got %d, want 415", mpRec.Code)
+	}
+	if ct := mpRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("multipart POST /login Content-Type = %q, want text/html", ct)
+	}
+
+	// 2. Oversized (>8 KiB) urlencoded login body is rejected with 413.
+	bigBody := "token=" + strings.Repeat("a", 16<<10)
+	bigReq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(bigBody))
+	bigReq.RemoteAddr = "198.51.100.2:1234"
+	bigReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	bigRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized POST /login: got %d, want 413", bigRec.Code)
+	}
+
+	// 3. URL query ?token=... must NOT be accepted on POST /login.
+	qReq := httptest.NewRequest(http.MethodPost, "/login?token="+testTok, strings.NewReader(""))
+	qReq.RemoteAddr = "198.51.100.3:1234"
+	qReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	qRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(qRec, qReq)
+	if qRec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /login?token= must fail with 401, got %d", qRec.Code)
+	}
+	if ct := qRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("401 POST /login Content-Type = %q, want text/html", ct)
+	}
+
+	// 4. 429 lockout preserves Content-Type: text/html; charset=utf-8 and Retry-After.
+	for i := range 6 {
+		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("token=wrong"))
+		req.RemoteAddr = "198.51.100.4:1234"
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if i == 5 {
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("expected 429 on 6th failure, got %d", rec.Code)
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+				t.Fatalf("429 Content-Type = %q, want text/html", ct)
+			}
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatal("expected Retry-After header on 429")
+			}
+		}
+	}
+}
+
+func TestConsoleAuthRateLimitConcurrentAndBearerCookie(t *testing.T) {
+	const testTok = "unit-ratelimit-secret"
+	srv, err := NewServer(Dependencies{Listen: "127.0.0.1:0", Token: testTok})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// 1. Concurrent recordAuthFail calls must not lose increments (no TOCTOU race).
+	now := time.Now()
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			srv.recordAuthFail("198.51.100.50", now)
+		}()
+	}
+	wg.Wait()
+	srv.loginMu.Lock()
+	gotCount := srv.loginFails["198.51.100.50"].count
+	srv.loginMu.Unlock()
+	if gotCount != 12 {
+		t.Fatalf("concurrent recordAuthFail count = %d, want 12", gotCount)
+	}
+	if locked, retrySec := srv.checkRateLimit("198.51.100.50", now); !locked || retrySec < 1 {
+		t.Fatalf("expected locked after 12 fails, got locked=%v retrySec=%d", locked, retrySec)
+	}
+
+	// 2. Unauthenticated requests with NO credentials never trigger lockout.
+	for range 8 {
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboard/partial", nil)
+		req.RemoteAddr = "198.51.100.51:1111"
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated request without creds got %d, want 401", rec.Code)
+		}
+	}
+
+	// 3. Invalid Bearer token failures trigger 429 lockout on the 6th attempt.
+	for i := range 6 {
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboard/partial", nil)
+		req.RemoteAddr = "198.51.100.52:1111"
+		req.Header.Set("Authorization", "Bearer bad-token")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		want := http.StatusUnauthorized
+		if i == 5 {
+			want = http.StatusTooManyRequests
+		}
+		if rec.Code != want {
+			t.Fatalf("invalid bearer attempt %d: got %d, want %d", i+1, rec.Code, want)
+		}
+	}
+
+	// 4. Invalid cookie failures trigger 429 lockout, and valid Bearer clears prior failures.
+	for range 3 {
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboard/partial", nil)
+		req.RemoteAddr = "198.51.100.53:1111"
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "forged"})
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("invalid cookie got %d, want 401", rec.Code)
+		}
+	}
+	okReq := httptest.NewRequest(http.MethodGet, "/api/dashboard/partial", nil)
+	okReq.RemoteAddr = "198.51.100.53:1111"
+	okReq.Header.Set("Authorization", "Bearer "+testTok)
+	okRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid bearer after 3 fails got %d, want 200", okRec.Code)
+	}
+	// After clear, 3 more failures still do not lock out.
+	for range 3 {
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboard/partial", nil)
+		req.RemoteAddr = "198.51.100.53:1111"
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "forged"})
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("post-clear invalid cookie got %d, want 401", rec.Code)
+		}
+	}
+}
+
+func TestSetHTMXToastASCIIEscapingAndTruncation(t *testing.T) {
+	msg := "已保存配置：东京·羽田 ✈️🎉🚀 (OK)"
+	rec := httptest.NewRecorder()
+	setHTMXToast(rec, "ok", msg, true)
+	hdr := rec.Header().Get("HX-Trigger")
+	if hdr == "" {
+		t.Fatal("expected non-empty HX-Trigger header")
+	}
+	for i := 0; i < len(hdr); i++ {
+		if hdr[i] > 0x7f {
+			t.Fatalf("HX-Trigger contains non-ASCII byte 0x%02x at %d: %q", hdr[i], i, hdr)
+		}
+	}
+	var parsed struct {
+		ConsoleToast struct {
+			Message string `json:"message"`
+			Level   string `json:"level"`
+		} `json:"consoleToast"`
+		RefreshPage struct {
+			Delay int `json:"delay"`
+		} `json:"refreshPage"`
+	}
+	if err := json.Unmarshal([]byte(hdr), &parsed); err != nil {
+		t.Fatalf("json.Unmarshal HX-Trigger failed: %v (raw=%q)", err, hdr)
+	}
+	if parsed.ConsoleToast.Message != msg || parsed.ConsoleToast.Level != "ok" || parsed.RefreshPage.Delay != 650 {
+		t.Fatalf("decoded toast mismatch: got %+v, want msg=%q", parsed, msg)
+	}
+
+	// Long message (>240 runes) must be truncated to <=240 runes and remain pure ASCII JSON.
+	longMsg := strings.Repeat("猫🚀", 200)
+	rec2 := httptest.NewRecorder()
+	setHTMXToast(rec2, "warn", longMsg, false)
+	hdr2 := rec2.Header().Get("HX-Trigger")
+	for i := 0; i < len(hdr2); i++ {
+		if hdr2[i] > 0x7f {
+			t.Fatalf("truncated HX-Trigger contains non-ASCII byte 0x%02x", hdr2[i])
+		}
+	}
+	var parsed2 struct {
+		ConsoleToast struct {
+			Message string `json:"message"`
+		} `json:"consoleToast"`
+	}
+	if err := json.Unmarshal([]byte(hdr2), &parsed2); err != nil {
+		t.Fatalf("json.Unmarshal truncated HX-Trigger: %v", err)
+	}
+	if rc := utf8.RuneCountInString(parsed2.ConsoleToast.Message); rc > 240 || !strings.HasSuffix(parsed2.ConsoleToast.Message, "...") {
+		t.Fatalf("expected <=240 runes with ellipsis, got %d runes (%q)", rc, parsed2.ConsoleToast.Message)
+	}
+}
+
+func TestConsoleTrustedProxiesCIDRAllowlist(t *testing.T) {
+	// Invalid CIDR must fail NewServer.
+	if _, err := NewServer(Dependencies{
+		Listen:         "127.0.0.1:0",
+		Token:          "tok",
+		TrustedProxies: []string{"not-a-valid-cidr"},
+	}); err == nil {
+		t.Fatal("expected NewServer error for invalid trusted_proxies entry")
+	}
+
+	srv, err := NewServer(Dependencies{
+		Listen:          "127.0.0.1:0",
+		Token:           "tok",
+		TrustAuthHeader: "X-Auth-User",
+		TrustRoleHeader: "X-Auth-Role",
+		TrustRoleValue:  "ADMIN",
+		TrustedProxies:  []string{"127.0.0.1", "10.20.0.0/16"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	cases := []struct {
+		remote string
+		want   int
+	}{
+		{"127.0.0.1:40001", http.StatusOK},
+		{"10.20.5.9:40002", http.StatusOK},
+		{"172.18.0.5:40003", http.StatusSeeOther}, // other private IP must be rejected
+		{"10.21.0.1:40004", http.StatusSeeOther},  // outside 10.20.0.0/16
+		{"198.51.100.9:40005", http.StatusSeeOther},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = tc.remote
+		req.Header.Set("X-Auth-User", "alice")
+		req.Header.Set("X-Auth-Role", "ADMIN")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("remote=%s: got %d, want %d", tc.remote, rec.Code, tc.want)
+		}
+	}
+}
+
+func TestConsoleSessionCookieHMACAndSecureFlag(t *testing.T) {
+	const testTok = "unit-cookie-hmac-secret"
+	srv, err := NewServer(Dependencies{
+		Listen:         "127.0.0.1:0",
+		Token:          testTok,
+		TrustedProxies: []string{"127.0.0.1"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// 1. Login over plain HTTP from untrusted peer (spoofed X-Forwarded-Proto: https ignored).
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"token": {testTok}}.Encode()))
+	req.RemoteAddr = "198.51.100.10:5555"
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("login failed: got %d", rec.Code)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != sessionCookieName {
+		t.Fatalf("expected 1 session cookie, got %+v", cookies)
+	}
+	ck := cookies[0]
+	if ck.Value == testTok || len(ck.Value) != 64 {
+		t.Fatalf("expected 64-char HMAC cookie value distinct from raw token, got %q", ck.Value)
+	}
+	if ck.Secure {
+		t.Fatal("spoofed X-Forwarded-Proto from untrusted peer must not set Secure flag")
+	}
+
+	// 2. Derived cookie authenticates; raw static token in cookie is rejected.
+	authReq := httptest.NewRequest(http.MethodGet, "/api/dashboard/partial", nil)
+	authReq.RemoteAddr = "198.51.100.11:5555"
+	authReq.AddCookie(ck)
+	authRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("HMAC session cookie auth failed: got %d", authRec.Code)
+	}
+
+	rawReq := httptest.NewRequest(http.MethodGet, "/api/dashboard/partial", nil)
+	rawReq.RemoteAddr = "198.51.100.12:5555"
+	rawReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: testTok})
+	rawRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rawRec, rawReq)
+	if rawRec.Code != http.StatusUnauthorized {
+		t.Fatalf("raw static token in session cookie must be rejected, got %d", rawRec.Code)
+	}
+
+	// 3. Login from trusted proxy with X-Forwarded-Proto: https sets Secure flag.
+	httpsProxyReq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"token": {testTok}}.Encode()))
+	httpsProxyReq.RemoteAddr = "127.0.0.1:5555"
+	httpsProxyReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	httpsProxyReq.Header.Set("X-Forwarded-Proto", "https")
+	httpsProxyRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(httpsProxyRec, httpsProxyReq)
+	if !httpsProxyRec.Result().Cookies()[0].Secure {
+		t.Fatal("expected Secure cookie for trusted proxy X-Forwarded-Proto: https")
+	}
+
+	// 4. Logout over direct TLS sets Secure flag on clearing cookie.
+	logoutReq := httptest.NewRequest(http.MethodPost, "/logout", nil)
+	logoutReq.TLS = &tls.ConnectionState{}
+	logoutReq.Header.Set("Authorization", "Bearer "+testTok)
+	logoutRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(logoutRec, logoutReq)
+	if !logoutRec.Result().Cookies()[0].Secure {
+		t.Fatal("expected Secure flag on logout clearing cookie over TLS")
+	}
+}
+
+func TestConsoleLogsStreamHeadersAndInitialFlush(t *testing.T) {
+	lb := NewLogBroadcaster(io.Discard, slog.LevelInfo, 16)
+	const testTok = "unit-sse-tok"
+	srv, err := NewServer(Dependencies{Listen: "127.0.0.1:0", Token: testTok, Logs: lb})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/api/logs/stream", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+testTok)
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.Handler().ServeHTTP(rec, req)
+	}()
+	// Wait briefly for initial flush then cancel context.
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	<-done
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("SSE stream got %d, want 200", rec.Code)
+	}
+	if rec.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("X-Accel-Buffering = %q, want no", rec.Header().Get("X-Accel-Buffering"))
+	}
+	if !rec.Flushed {
+		t.Fatal("expected initial Flusher.Flush() on SSE stream")
+	}
+	if !strings.HasPrefix(rec.Body.String(), ": connected\n\n") {
+		t.Fatalf("expected initial ': connected\\n\\n' comment, got %q", rec.Body.String())
+	}
+}
+
+func TestConsoleNoteDeleteStickerApproveValidationAndPprofCap(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, 1024, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Closed separate store triggers ReindexOne failure deterministically.
+	closedDir := t.TempDir()
+	closedSt, err := store.Open(closedDir, 1024, 5)
+	if err != nil {
+		t.Fatalf("store.Open closed: %v", err)
+	}
+	_ = closedSt.Close()
+	brokenStickers := sticker.NewEngine(closedSt, nil, config.StickerConfig{}, 16, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if err := st.SaveNote(context.Background(), model.Note{
+		ChannelID: "g:test", Key: "rule1", Content: "be nice", AuthorID: "console", Pinned: true,
+	}, 50); err != nil {
+		t.Fatalf("SaveNote: %v", err)
+	}
+	if err := st.UpsertSticker(context.Background(), model.Sticker{
+		StickerID: "stk_approve_1", PackID: "default", SHA256: "sha_app_1",
+		RelPath: "default/a.png", Status: "needs_review", CreatedAt: time.Now(),
+	}, nil, nil); err != nil {
+		t.Fatalf("UpsertSticker: %v", err)
+	}
+
+	const testTok = "unit-m8-tok"
+	srv, err := NewServer(Dependencies{
+		Listen:   "127.0.0.1:0",
+		Token:    testTok,
+		Store:    st,
+		Stickers: brokenStickers,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	postForm := func(path string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(vals.Encode()))
+		req.Header.Set("Authorization", "Bearer "+testTok)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Note delete: missing fields -> 400, not found -> 404, existing -> 200.
+	if rec := postForm("/api/memory/note/delete", url.Values{"channel": {"g:test"}}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("note delete missing key: got %d, want 400", rec.Code)
+	}
+	if rec := postForm("/api/memory/note/delete", url.Values{"channel": {"g:test"}, "key": {"missing"}}); rec.Code != http.StatusNotFound {
+		t.Fatalf("note delete nonexistent: got %d, want 404", rec.Code)
+	}
+	if rec := postForm("/api/memory/note/delete", url.Values{"channel": {"g:test"}, "key": {"rule1"}}); rec.Code != http.StatusOK {
+		t.Fatalf("note delete existing: got %d, want 200", rec.Code)
+	}
+
+	// Sticker approve/reject: missing id -> 400.
+	if rec := postForm("/api/stickers/approve", url.Values{}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("sticker approve missing id: got %d, want 400", rec.Code)
+	}
+	if rec := postForm("/api/stickers/reject", url.Values{}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("sticker reject missing id: got %d, want 400", rec.Code)
+	}
+
+	// Sticker approve when ReindexOne fails -> 200 with warn toast mentioning reindex failure.
+	appRec := postForm("/api/stickers/approve", url.Values{"id": {"stk_approve_1"}, "intent": {"happy"}})
+	if appRec.Code != http.StatusOK {
+		t.Fatalf("sticker approve reindex failure: got %d, want 200", appRec.Code)
+	}
+	trig := appRec.Header().Get("HX-Trigger")
+	if !strings.Contains(trig, `"level":"warn"`) || !strings.Contains(trig, "Approved (reindex failed:") {
+		t.Fatalf("expected warning toast on reindex failure, got HX-Trigger=%q", trig)
+	}
+
+	// pprof.Index seconds query must be capped at 60.
+	pReq := httptest.NewRequest(http.MethodGet, "/debug/pprof/goroutine?seconds=999", nil)
+	pReq.Header.Set("Authorization", "Bearer "+testTok)
+	pRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusBadRequest {
+		t.Fatalf("pprof index seconds=999: got %d, want 400", pRec.Code)
 	}
 }

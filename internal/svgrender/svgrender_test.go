@@ -84,3 +84,23 @@ func TestRenderSVGBackendBehavior(t *testing.T) {
 		t.Fatalf("expected PNG header from %q, got %d bytes", kind, len(png))
 	}
 }
+
+func TestBuilderNestedSVGClosingAndPNG(t *testing.T) {
+	b := New(200, 120, "#FFFFFF")
+	// Embed an inner <svg> whose markup already ends with </svg> (as RenderDOTWithHeader does).
+	b.Raw(`<svg x="10" y="10" width="100" height="50" viewBox="0 0 100 50"><rect width="100" height="50" fill="#2563EB"/></svg>`)
+	out := b.String()
+	if strings.Count(out, "<svg") != 2 || strings.Count(out, "</svg>") != 2 {
+		t.Fatalf("expected balanced 2 open and 2 close svg tags, got:\n%s", out)
+	}
+	kind, _ := detectBackend()
+	if kind != "" {
+		png, err := b.PNG(context.Background(), "")
+		if err != nil {
+			t.Fatalf("Builder.PNG failed on nested </svg>: %v", err)
+		}
+		if len(png) < 8 || string(png[:4]) != "\x89PNG" {
+			t.Fatalf("expected valid PNG for nested svg, got %d bytes", len(png))
+		}
+	}
+}

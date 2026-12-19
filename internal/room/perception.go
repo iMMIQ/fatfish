@@ -96,14 +96,21 @@ func (r *Room) applyQuoteMessage(msg, prev *model.Message, curID string, depth i
 		return
 	}
 	blobs := r.blobs()
-	if blobs == nil {
-		return
-	}
 	var attachedImg, attachedVid, attachedLink bool
 	for _, pp := range prev.Parts {
-		if !attachedImg && pp.Kind == model.PartImage && pp.SHA256 != "" && pp.MimeType != "" &&
-			!slices.ContainsFunc(msg.Parts, func(ep model.Part) bool { return ep.Kind == model.PartImage && ep.SHA256 == pp.SHA256 }) {
-			if _, serr := os.Stat(blobs.PathFor(pp.SHA256, pp.MimeType)); serr == nil {
+		if !attachedImg && pp.Kind == model.PartImage &&
+			!slices.ContainsFunc(msg.Parts, func(ep model.Part) bool {
+				return ep.Kind == model.PartImage && ((pp.SHA256 != "" && ep.SHA256 == pp.SHA256) || (pp.URL != "" && ep.URL == pp.URL) || (pp.FileID != "" && ep.FileID == pp.FileID))
+			}) {
+			if pp.SHA256 != "" && pp.MimeType != "" && blobs != nil {
+				if _, serr := os.Stat(blobs.PathFor(pp.SHA256, pp.MimeType)); serr == nil {
+					qImg := pp
+					t := strings.TrimSpace(pp.Text)
+					qImg.RefMsgID = cmp.Or(prev.PlatformMsgID, curID)
+					qImg.Text = pick(t != "" && !strings.HasPrefix(t, "[sticker:"), t+", 原发送者: "+prevSender, "原发送者: "+prevSender)
+					msg.Parts, attachedImg = append(msg.Parts, qImg), true
+				}
+			} else if pp.URL != "" || pp.FileID != "" {
 				qImg := pp
 				t := strings.TrimSpace(pp.Text)
 				qImg.RefMsgID = cmp.Or(prev.PlatformMsgID, curID)
@@ -114,7 +121,7 @@ func (r *Room) applyQuoteMessage(msg, prev *model.Message, curID string, depth i
 			!slices.ContainsFunc(msg.Parts, func(ep model.Part) bool {
 				return ep.Kind == model.PartVideo && ((pp.SHA256 != "" && ep.SHA256 == pp.SHA256) || (pp.FileID != "" && ep.FileID == pp.FileID))
 			}) {
-			if pp.SHA256 != "" && pp.MimeType != "" {
+			if pp.SHA256 != "" && pp.MimeType != "" && blobs != nil {
 				if _, serr := os.Stat(blobs.PathFor(pp.SHA256, pp.MimeType)); serr == nil {
 					qVid := pp
 					qVid.RefMsgID = cmp.Or(prev.PlatformMsgID, curID)

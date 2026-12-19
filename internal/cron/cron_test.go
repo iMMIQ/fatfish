@@ -3,10 +3,13 @@ package cron
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -474,5 +477,178 @@ func TestRunIncrementalDistillFallsBackToFastWhenDistillOpen(t *testing.T) {
 	}
 	if hooks.fastCalls != 1 || hooks.lastRole != "fast" || hooks.lastMax != 2 {
 		t.Fatalf("expected fast fallback with role=fast max=2, got %+v", hooks)
+	}
+}
+
+func TestDailyDigestRetryBackoffAndPerChannelSkip(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	ch1 := model.MakeChannelID("onebot", "1", model.ChannelGroup, "801")
+	ch2 := model.MakeChannelID("onebot", "1", model.ChannelGroup, "802")
+	_, _ = st.EnsureChannel(ctx, ch1)
+	_, _ = st.EnsureChannel(ctx, ch2)
+
+	now := time.Date(2026, 11, 28, 0, 20, 0, 0, time.UTC)
+	for i := range 12 {
+		ts := now.Add(-6*time.Hour + time.Duration(i)*time.Minute)
+		_ = st.AppendMessage(ctx, &model.Message{
+			ChannelID: ch1, SenderID: "u1", SenderName: "Alice",
+			Parts: []model.Part{{Kind: model.PartText, Text: fmt.Sprintf("alpha-topic-%d", i)}}, CreatedAt: ts,
+		})
+		_ = st.AppendMessage(ctx, &model.Message{
+			ChannelID: ch2, SenderID: "u2", SenderName: "Bob",
+			Parts: []model.Part{{Kind: model.PartText, Text: fmt.Sprintf("beta-topic-%d", i)}}, CreatedAt: ts,
+		})
+	}
+
+	var (
+		mu          sync.Mutex
+		alphaCalls  int
+		betaCalls   int
+		failBeta    = true
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req infer.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		prompt := ""
+		if len(req.Messages) >= 2 {
+			prompt, _ = req.Messages[1].Content.(string)
+		}
+		mu.Lock()
+		isAlpha := strings.Contains(prompt, "alpha-topic-")
+		if isAlpha {
+			alphaCalls++
+		} else {
+			betaCalls++
+		}
+		shouldFail := !isAlpha && failBeta
+		mu.Unlock()
+		if shouldFail {
+			http.Error(w, "upstream overloaded", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "今日讨论要点总结"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Fast: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "fast-model", TimeoutSec: 5},
+	})
+	sc := NewScheduler(st, hub, &captureDisp{}, time.UTC, 10, 5, 4, nil)
+
+	// Attempt 1: ch1 succeeds, ch2 fails -> backoff set to 15m; 10s later must NOT retry.
+	sc.maybeRunDailyDigests(ctx, now)
+	if _, _, pending := sc.digestTargetDay(now.Add(10 * time.Second)); pending {
+		t.Fatal("expected daily digest retry to be backed off 10s after fallback")
+	}
+	sc.maybeRunDailyDigests(ctx, now.Add(10*time.Second))
+	mu.Lock()
+	a1, b1 := alphaCalls, betaCalls
+	mu.Unlock()
+	if a1 != 1 || b1 != 1 {
+		t.Fatalf("expected 1 call each after attempt 1 + blocked 10s tick, got alpha=%d beta=%d", a1, b1)
+	}
+
+	// Attempt 2 at +15m: ch1 must be SKIPPED (already succeeded), ch2 retried & fails -> backoff grows to 30m.
+	t2 := now.Add(15 * time.Minute)
+	if _, _, pending := sc.digestTargetDay(t2); !pending {
+		t.Fatal("expected daily digest retry allowed after 15m backoff")
+	}
+	sc.maybeRunDailyDigests(ctx, t2)
+	mu.Lock()
+	a2, b2 := alphaCalls, betaCalls
+	mu.Unlock()
+	if a2 != 1 || b2 != 2 {
+		t.Fatalf("expected ch1 skipped and ch2 retried on attempt 2, got alpha=%d beta=%d", a2, b2)
+	}
+	if _, _, pending := sc.digestTargetDay(t2.Add(20 * time.Minute)); pending {
+		t.Fatal("expected 30m backoff after 2nd failure (20m should still be blocked)")
+	}
+
+	// Attempt 3 at +30m from attempt 2: ch2 succeeds -> day marked complete, ch1 still called only once.
+	mu.Lock()
+	failBeta = false
+	mu.Unlock()
+	t3 := t2.Add(30 * time.Minute)
+	sc.maybeRunDailyDigests(ctx, t3)
+	mu.Lock()
+	a3, b3 := alphaCalls, betaCalls
+	mu.Unlock()
+	if a3 != 1 || b3 != 3 {
+		t.Fatalf("expected ch1=1 ch2=3 after recovery, got alpha=%d beta=%d", a3, b3)
+	}
+	if _, _, pending := sc.digestTargetDay(t3.Add(2 * time.Hour)); pending {
+		t.Fatal("expected day to be marked done after all channels succeeded")
+	}
+
+	// Next day resets retry/done state cleanly.
+	nextDay := now.Add(24 * time.Hour)
+	if _, _, pending := sc.digestTargetDay(nextDay); !pending {
+		t.Fatal("expected next day digest to be pending")
+	}
+}
+
+type failingResolveFetcher struct {
+	err error
+	sym string
+}
+
+func (f failingResolveFetcher) FetchLivePrices(context.Context, []string) map[string]PriceQuote {
+	return nil
+}
+func (f failingResolveFetcher) ResolveAlertSymbol(context.Context, string) (string, string, string, error) {
+	return f.sym, "", "", f.err
+}
+
+func TestCreatePriceAlertRejectsResolveError(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	sc := NewScheduler(st, nil, &captureDisp{}, time.UTC, 10, 5, 4, nil)
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "810")
+
+	sc.SetPriceFetcher(failingResolveFetcher{err: errors.New("unknown ticker")})
+	if _, err := sc.CreatePriceAlert(ctx, ch, "u1", "NOT_A_TICKER", "above", 100, 0, ""); err == nil {
+		t.Fatal("expected CreatePriceAlert to return error when ResolveAlertSymbol fails")
+	}
+
+	sc.SetPriceFetcher(failingResolveFetcher{sym: ""})
+	if _, err := sc.CreatePriceAlert(ctx, ch, "u1", "EMPTY", "above", 100, 0, ""); err == nil {
+		t.Fatal("expected CreatePriceAlert to return error when ResolveAlertSymbol returns empty symbol")
+	}
+
+	alerts, err := st.AllEnabledPriceAlerts(ctx)
+	if err != nil || len(alerts) != 0 {
+		t.Fatalf("expected 0 alerts saved after resolve failures, got %+v err=%v", alerts, err)
+	}
+}
+
+func TestSpawnRecoversPanicAndResetsBusy(t *testing.T) {
+	sc := NewScheduler(nil, nil, nil, time.UTC, 10, 5, 4, nil)
+	var wg sync.WaitGroup
+	var busy atomic.Bool
+
+	sc.spawn(&wg, &busy, func() {
+		panic("simulated background hook panic")
+	})
+	wg.Wait()
+
+	if busy.Load() {
+		t.Fatal("expected busy flag reset to false after recovered panic")
 	}
 }

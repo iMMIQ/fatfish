@@ -718,7 +718,7 @@ func (s *Service) ConsolidateProfile(ctx context.Context, ch model.ChannelID, me
 	if s.hub == nil || s.store == nil {
 		return nil, fmt.Errorf("memory: hub or store unavailable")
 	}
-	if !isPlausibleMemberID(memberID) || s.ignoredBotsSet()[memberID] {
+	if !isPlausibleMemberID(memberID) || s.isExcludedBot(ch, memberID) {
 		return nil, nil
 	}
 	p, err := s.store.GetProfile(ctx, ch, memberID)
@@ -998,7 +998,7 @@ func (s *Service) ConsolidateChannelProfiles(ctx context.Context, opts Consolida
 				return cmp.Or(cmp.Compare(sb, sa), cmp.Compare(b.UpdatedAt.UnixMilli(), a.UpdatedAt.UnixMilli()))
 			})
 			targets = slices.DeleteFunc(targets, func(p model.MemberProfile) bool {
-				return !isPlausibleMemberID(p.MemberID) || s.ignoredBotsSet()[p.MemberID] || (len(p.Facts) == 0 && len(p.Jokes) == 0 && len(p.StyleHistory) == 0)
+				return !isPlausibleMemberID(p.MemberID) || s.isExcludedBot(ch, p.MemberID) || (len(p.Facts) == 0 && len(p.Jokes) == 0 && len(p.StyleHistory) == 0)
 			})
 		}
 	} else {
@@ -1087,6 +1087,9 @@ func (s *Service) ClearMemberBoundary(ctx context.Context, ch model.ChannelID, m
 
 // CorrectProfileFact explicitly sets or replaces a confirmed fact in a member's profile (user self-correction or admin edit).
 func (s *Service) CorrectProfileFact(ctx context.Context, ch model.ChannelID, memberID, slot, factText string) (string, error) {
+	if !isPlausibleMemberID(memberID) || s.isExcludedBot(ch, memberID) {
+		return "", fmt.Errorf("member_id %q is excluded or invalid for profile edits", memberID)
+	}
 	trimmed := strings.TrimSpace(factText)
 	if !isValidProfileFact(trimmed) {
 		return "", fmt.Errorf("fact rejected by profile quality/privacy rules (must be concise, durable, and non-sensitive)")
@@ -1236,7 +1239,6 @@ func (s *Service) SearchProfiles(ctx context.Context, ch model.ChannelID, query 
 	if err != nil || len(profs) == 0 {
 		return nil
 	}
-	ignored := s.ignoredBotsSet()
 
 	qLow := strings.ToLower(q)
 	qToks := slices.DeleteFunc(strings.Fields(store.TokenizeCJK(qLow)), func(t string) bool {
@@ -1251,7 +1253,7 @@ func (s *Service) SearchProfiles(ctx context.Context, ch model.ChannelID, query 
 	}
 	var hits []scoredProf
 	for _, p := range profs {
-		if ignored[p.MemberID] || !isPlausibleMemberID(p.MemberID) {
+		if s.isExcludedBot(ch, p.MemberID) || !isPlausibleMemberID(p.MemberID) {
 			continue
 		}
 		score := 0.0
@@ -1314,9 +1316,10 @@ func (s *Service) SearchProfiles(ctx context.Context, ch model.ChannelID, query 
 	slices.SortFunc(hits, func(a, b scoredProf) int {
 		return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(a.prof.MemberID, b.prof.MemberID))
 	})
+	loc := s.location()
 	out := make([]string, 0, min(len(hits), limit))
 	for _, h := range hits {
-		if card := FormatMemberCard(h.prof, names[h.prof.MemberID]); card != "" {
+		if card := FormatMemberCardWithOptions(h.prof, names[h.prof.MemberID], "", loc); card != "" {
 			out = append(out, card)
 			if len(out) >= limit {
 				break

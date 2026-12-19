@@ -98,12 +98,88 @@ type SpecialsCandidate struct {
 
 // HistLowResult holds historical-low pricing retrieved from an upstream price-history provider.
 type HistLowResult struct {
-	AppID  int64
-	ITADID string
-	LowFen int64
-	LowCut int
-	LowAt  time.Time
-	Source string // "itad" | "ggdeals" | "augmented_steam"
+	AppID    int64
+	ITADID   string
+	Currency string
+	LowFen   int64
+	LowCut   int
+	LowAt    time.Time
+	Source   string // "itad" | "ggdeals" | "augmented_steam"
+}
+
+func expectedCurrencyForCountry(cc string) string {
+	switch strings.ToUpper(strings.TrimSpace(cc)) {
+	case "CN":
+		return "CNY"
+	case "US":
+		return "USD"
+	case "HK":
+		return "HKD"
+	case "TW":
+		return "TWD"
+	case "JP":
+		return "JPY"
+	case "KR":
+		return "KRW"
+	case "SG":
+		return "SGD"
+	case "AU":
+		return "AUD"
+	case "CA":
+		return "CAD"
+	case "GB", "UK":
+		return "GBP"
+	case "EU", "DE", "FR", "IT", "ES", "NL", "BE", "AT", "PT", "IE", "FI", "GR":
+		return "EUR"
+	case "CH":
+		return "CHF"
+	case "RU":
+		return "RUB"
+	case "BR":
+		return "BRL"
+	case "IN":
+		return "INR"
+	case "MX":
+		return "MXN"
+	case "NZ":
+		return "NZD"
+	case "NO":
+		return "NOK"
+	case "PL":
+		return "PLN"
+	case "SE":
+		return "SEK"
+	case "TH":
+		return "THB"
+	case "MY":
+		return "MYR"
+	case "ID":
+		return "IDR"
+	case "PH":
+		return "PHP"
+	case "VN":
+		return "VND"
+	default:
+		return ""
+	}
+}
+
+func currencyMatches(got, want string) bool {
+	got = strings.ToUpper(strings.TrimSpace(got))
+	want = strings.ToUpper(strings.TrimSpace(want))
+	if got == "" || want == "" {
+		return true
+	}
+	return got == want
+}
+
+func ggDealsSupportsCountry(cc string) bool {
+	switch strings.ToUpper(strings.TrimSpace(cc)) {
+	case "US", "EU", "GB", "UK", "AU", "BE", "BR", "CA", "CH", "DE", "DK", "ES", "FI", "FR", "IE", "IT", "NL", "NO", "PL", "SE":
+		return true
+	default:
+		return false
+	}
 }
 
 // Client talks to Steam Store API and pluggable historical-low providers using SSRF-safe pooled HTTP.
@@ -276,11 +352,11 @@ func (c *Client) FetchAppDetails(ctx context.Context, appID int64, country, lang
 		ShortDesc:   util.ClipRunes(strings.TrimSpace(d.Get("short_description").String()), 240),
 		HeaderURL:   strings.TrimSpace(d.Get("header_image").String()),
 		ReleaseDate: strings.TrimSpace(d.Get("release_date.date").String()),
-		Currency:    "CNY",
+		Currency:    cmp.Or(expectedCurrencyForCountry(cc), "CNY"),
 	}
 	if po := d.Get("price_overview"); po.Exists() && po.IsObject() {
 		out.HasPrice = true
-		out.Currency = cmp.Or(strings.ToUpper(strings.TrimSpace(po.Get("currency").String())), "CNY")
+		out.Currency = cmp.Or(strings.ToUpper(strings.TrimSpace(po.Get("currency").String())), out.Currency)
 		out.InitialFen = po.Get("initial").Int()
 		out.FinalFen = po.Get("final").Int()
 		out.DiscountPct = int(po.Get("discount_percent").Int())
@@ -323,7 +399,7 @@ func (c *Client) FetchBatchPrices(ctx context.Context, appIDs []int64, country s
 			snap := PriceSnapshot{AppID: id}
 			if po.Exists() && po.IsObject() {
 				snap.HasPrice = true
-				snap.Currency = cmp.Or(strings.ToUpper(strings.TrimSpace(po.Get("currency").String())), "CNY")
+				snap.Currency = cmp.Or(strings.ToUpper(strings.TrimSpace(po.Get("currency").String())), expectedCurrencyForCountry(cc), "CNY")
 				snap.InitialFen = po.Get("initial").Int()
 				snap.FinalFen = po.Get("final").Int()
 				snap.DiscountPct = int(po.Get("discount_percent").Int())
@@ -413,6 +489,12 @@ func (c *Client) FetchSpecialsCandidates(ctx context.Context, country, lang stri
 	u := fmt.Sprintf("%s/search/results/?query=&specials=1&filter=topsellers&category1=998&cc=%s&l=%s&json=1&start=0&count=%d",
 		storeBase, url.QueryEscape(cc), url.QueryEscape(l), limit)
 	b, code, err := c.get(ctx, u, map[string]string{"Accept": "application/json", "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
+	var firstErr error
+	if err != nil {
+		firstErr = err
+	} else if code >= 400 {
+		firstErr = fmt.Errorf("steam specials search HTTP %d", code)
+	}
 	var out []SpecialsCandidate
 	seen := make(map[int64]bool, limit)
 	if err == nil && code < 400 {
@@ -501,7 +583,8 @@ func (c *Client) FetchSpecialsCandidates(ctx context.Context, country, lang stri
 	// Fallback: featuredcategories specials + top_sellers
 	if len(out) < 5 {
 		fu := fmt.Sprintf("%s/api/featuredcategories?cc=%s&l=%s", storeBase, url.QueryEscape(cc), url.QueryEscape(l))
-		if fb, fcode, ferr := c.get(ctx, fu, map[string]string{"Accept": "application/json"}); ferr == nil && fcode < 400 {
+		fb, fcode, ferr := c.get(ctx, fu, map[string]string{"Accept": "application/json"})
+		if ferr == nil && fcode < 400 {
 			for _, section := range []string{"specials.items", "top_sellers.items"} {
 				for _, it := range gjson.GetBytes(fb, section).Array() {
 					if len(out) >= limit {
@@ -524,9 +607,16 @@ func (c *Client) FetchSpecialsCandidates(ctx context.Context, country, lang stri
 					})
 				}
 			}
-		} else if len(out) == 0 && err != nil {
-			return nil, err
+		} else {
+			if ferr != nil && firstErr == nil {
+				firstErr = ferr
+			} else if fcode >= 400 && firstErr == nil {
+				firstErr = fmt.Errorf("steam featuredcategories HTTP %d", fcode)
+			}
 		}
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }
@@ -558,8 +648,8 @@ func (c *Client) FetchHistoricalLows(ctx context.Context, appIDs []int64, countr
 		}
 	}
 
-	// Provider 2: Official GG.deals API (if key configured)
-	if key := strings.TrimSpace(ggKey); key != "" {
+	// Provider 2: Official GG.deals API (if key configured and region supported by GG.deals)
+	if key := strings.TrimSpace(ggKey); key != "" && ggDealsSupportsCountry(cc) {
 		if rem := missing(); len(rem) > 0 {
 			if res := c.fetchGGDealsHistoryLow(ctx, rem, strings.ToLower(cc), key); len(res) > 0 {
 				for id, v := range res {
@@ -627,6 +717,7 @@ func (c *Client) fetchITADHistoryLow(ctx context.Context, appIDs []int64, cc, ap
 	if err != nil || code >= 400 {
 		return out
 	}
+	expectedCurr := expectedCurrencyForCountry(cc)
 	for _, item := range gjson.ParseBytes(b).Array() {
 		uid := strings.TrimSpace(item.Get("id").String())
 		aid := revMap[uid]
@@ -634,17 +725,22 @@ func (c *Client) fetchITADHistoryLow(ctx context.Context, appIDs []int64, cc, ap
 			continue
 		}
 		low := item.Get("low")
+		curr := strings.ToUpper(strings.TrimSpace(low.Get("price.currency").String()))
+		if !currencyMatches(curr, expectedCurr) {
+			continue
+		}
 		fen := extractMoneyFen(low.Get("price"))
 		if fen <= 0 {
 			continue
 		}
 		out[aid] = HistLowResult{
-			AppID:  aid,
-			ITADID: uid,
-			LowFen: fen,
-			LowCut: int(low.Get("cut").Int()),
-			LowAt:  parseFlexibleTimestamp(low.Get("timestamp")),
-			Source: "itad",
+			AppID:    aid,
+			ITADID:   uid,
+			Currency: curr,
+			LowFen:   fen,
+			LowCut:   int(low.Get("cut").Int()),
+			LowAt:    parseFlexibleTimestamp(low.Get("timestamp")),
+			Source:   "itad",
 		}
 	}
 	return out
@@ -652,7 +748,7 @@ func (c *Client) fetchITADHistoryLow(ctx context.Context, appIDs []int64, cc, ap
 
 func (c *Client) fetchGGDealsHistoryLow(ctx context.Context, appIDs []int64, cc, apiKey string) map[int64]HistLowResult {
 	out := make(map[int64]HistLowResult)
-	if len(appIDs) == 0 {
+	if len(appIDs) == 0 || !ggDealsSupportsCountry(cc) {
 		return out
 	}
 	_, _, _, ggBase := c.bases()
@@ -670,9 +766,14 @@ func (c *Client) fetchGGDealsHistoryLow(ctx context.Context, appIDs []int64, cc,
 	if !data.Exists() {
 		return out
 	}
+	expectedCurr := expectedCurrencyForCountry(cc)
 	for _, id := range appIDs {
 		entry := data.Get(strconv.FormatInt(id, 10))
 		if !entry.Exists() || !entry.IsObject() {
+			continue
+		}
+		curr := strings.ToUpper(strings.TrimSpace(entry.Get("prices.currency").String()))
+		if !currencyMatches(curr, expectedCurr) {
 			continue
 		}
 		rawLow := strings.TrimSpace(entry.Get("prices.historicalRetail").String())
@@ -684,9 +785,10 @@ func (c *Client) fetchGGDealsHistoryLow(ctx context.Context, appIDs []int64, cc,
 			continue
 		}
 		out[id] = HistLowResult{
-			AppID:  id,
-			LowFen: int64(math.Round(val * 100)),
-			Source: "ggdeals",
+			AppID:    id,
+			Currency: curr,
+			LowFen:   int64(math.Round(val * 100)),
+			Source:   "ggdeals",
 		}
 	}
 	return out
@@ -737,6 +839,7 @@ func (c *Client) fetchAugmentedSteamHistoryLow(ctx context.Context, appIDs []int
 		if !pricesObj.Exists() {
 			pricesObj = root
 		}
+		expectedCurr := expectedCurrencyForCountry(cc)
 		for _, id := range chunk {
 			key := fmt.Sprintf("app/%d", id)
 			node := pricesObj.Get(key)
@@ -756,6 +859,10 @@ func (c *Client) fetchAugmentedSteamHistoryLow(ctx context.Context, appIDs []int
 			if !low.Exists() {
 				continue
 			}
+			curr := strings.ToUpper(strings.TrimSpace(cmp.Or(low.Get("price.currency").String(), low.Get("currency").String())))
+			if !currencyMatches(curr, expectedCurr) {
+				continue
+			}
 			fen := extractMoneyFen(low.Get("price"))
 			if fen <= 0 {
 				fen = extractMoneyFen(low)
@@ -764,11 +871,12 @@ func (c *Client) fetchAugmentedSteamHistoryLow(ctx context.Context, appIDs []int
 				continue
 			}
 			out[id] = HistLowResult{
-				AppID:  id,
-				LowFen: fen,
-				LowCut: int(low.Get("cut").Int()),
-				LowAt:  parseFlexibleTimestamp(low.Get("timestamp")),
-				Source: "augmented_steam",
+				AppID:    id,
+				Currency: curr,
+				LowFen:   fen,
+				LowCut:   int(low.Get("cut").Int()),
+				LowAt:    parseFlexibleTimestamp(low.Get("timestamp")),
+				Source:   "augmented_steam",
 			}
 		}
 	}

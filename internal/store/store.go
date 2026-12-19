@@ -31,7 +31,15 @@ type Store struct {
 	blobs            *BlobStore
 	calSampleCnt     atomic.Int64
 	profilesFTSReady sync.Map // model.ChannelID -> struct{}
-	notesCache       sync.Map // model.ChannelID -> []model.Note (all notes for channel)
+	notesMu          sync.RWMutex
+	notesCache       map[model.ChannelID][]model.Note
+	notesGen         map[model.ChannelID]uint64
+}
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func escapeLike(s string) string {
+	return likeEscaper.Replace(s)
 }
 
 const currentSchemaVersion = 6
@@ -166,7 +174,13 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 		_ = writeDB.Close()
 		return nil, err
 	}
-	st := &Store{writeDB: writeDB, readDB: readDB, blobs: blobs}
+	st := &Store{
+		writeDB:    writeDB,
+		readDB:     readDB,
+		blobs:      blobs,
+		notesCache: make(map[model.ChannelID][]model.Note),
+		notesGen:   make(map[model.ChannelID]uint64),
+	}
 	if userVer < currentSchemaVersion {
 		if err := st.migrateScopedFTSTables(context.Background()); err != nil {
 			_ = st.Close()
@@ -213,6 +227,18 @@ func (s *Store) migrateScopedFTSTables(ctx context.Context) error {
 	if needsUpgrade("messages_fts") {
 		if _, err := s.writeDB.ExecContext(ctx, `DROP TABLE IF EXISTS messages_fts; CREATE VIRTUAL TABLE messages_fts USING fts5(tokens, ch_key, channel_id UNINDEXED, sender_id UNINDEXED, created_at UNINDEXED, content='', contentless_delete=1, tokenize='unicode61')`); err != nil {
 			return err
+		}
+		if raw, merr := s.GetMeta(ctx, "fts_pruned_cursor"); merr == nil && raw != "" {
+			if tsStr, idStr, ok := strings.Cut(raw, ":"); ok {
+				lastTS, err1 := strconv.ParseInt(tsStr, 10, 64)
+				lastID, err2 := strconv.ParseInt(idStr, 10, 64)
+				if err1 == nil && err2 == nil {
+					if err := s.rebuildMessagesFTSSinceCursor(ctx, lastTS, lastID); err != nil {
+						return err
+					}
+					return nil
+				}
+			}
 		}
 		var startID int64
 		if raw, merr := s.GetMeta(ctx, "fts_pruned_max_msg_id"); merr == nil && raw != "" {
@@ -330,8 +356,8 @@ func (s *Store) UpsertMember(ctx context.Context, m model.Member) error {
 
 func (s *Store) ResolveMembersByAlias(ctx context.Context, ch model.ChannelID, aliasLike string) ([]string, error) {
 	trimmed := strings.TrimSpace(aliasLike)
-	pat := "%" + trimmed + "%"
-	return queryCol[string](ctx, s.readDB, `SELECT DISTINCT member_id FROM member_aliases WHERE channel_id = ? AND alias LIKE ? UNION SELECT DISTINCT member_id FROM members WHERE channel_id = ? AND (display_name LIKE ? OR member_id = ?)`, string(ch), pat, string(ch), pat, trimmed)
+	pat := "%" + escapeLike(trimmed) + "%"
+	return queryCol[string](ctx, s.readDB, `SELECT DISTINCT member_id FROM member_aliases WHERE channel_id = ? AND alias LIKE ? ESCAPE '\' UNION SELECT DISTINCT member_id FROM members WHERE channel_id = ? AND (display_name LIKE ? ESCAPE '\' OR member_id = ?)`, string(ch), pat, string(ch), pat, trimmed)
 }
 func (s *Store) GetMemberNames(ctx context.Context, ch model.ChannelID) (map[string]string, error) {
 	return queryMap[string, string](ctx, s.readDB, `SELECT member_id AS k, display_name AS v FROM members WHERE channel_id = ?`, string(ch))
@@ -634,6 +660,44 @@ func (s *Store) GetMediaAsset(ctx context.Context, ch model.ChannelID, mediaID s
 	return selectOne[model.MediaAsset](ctx, s.readDB, `SELECT channel_id, media_id, sha256, mime_type, byte_size, width, height, sender_id, created_at, expires_at FROM media_assets WHERE channel_id = ? AND media_id = ?`, string(ch), mediaID)
 }
 
+func (s *Store) collectReferencedBlobSHAs(ctx context.Context) (map[string]struct{}, error) {
+	refs := make(map[string]struct{})
+	shas, err := queryCol[string](ctx, s.readDB, `SELECT DISTINCT sha256 FROM media_assets WHERE sha256 != ''`)
+	if err != nil {
+		return nil, err
+	}
+	for _, sha := range shas {
+		refs[sha] = struct{}{}
+	}
+	travelSHAs, err := queryCol[string](ctx, s.readDB, `SELECT DISTINCT sha256 FROM travel_photos WHERE sha256 != ''`)
+	if err != nil {
+		return nil, err
+	}
+	for _, sha := range travelSHAs {
+		refs[sha] = struct{}{}
+	}
+	payloads, err := queryCol[string](ctx, s.readDB, `SELECT f.payload_json FROM frames f JOIN segments s ON f.segment_id = s.id WHERE s.closed_at = 0`)
+	if err != nil {
+		return nil, err
+	}
+	var fp struct {
+		Images []struct {
+			SHA256 string `json:"sha256"`
+		} `json:"images"`
+	}
+	for _, raw := range payloads {
+		fp.Images = nil
+		if json.Unmarshal([]byte(raw), &fp) == nil {
+			for _, img := range fp.Images {
+				if img.SHA256 != "" {
+					refs[img.SHA256] = struct{}{}
+				}
+			}
+		}
+	}
+	return refs, nil
+}
+
 func (s *Store) deleteMediaByQuery(ctx context.Context, query string, args ...any) (int, error) {
 	type item struct {
 		ChannelID string `db:"channel_id"`
@@ -660,22 +724,12 @@ func (s *Store) deleteMediaByQuery(ctx context.Context, query string, args ...an
 		return 0, err
 	}
 	if len(shaMime) > 0 {
-		shas := make([]string, 0, len(shaMime))
-		for sha := range shaMime {
-			shas = append(shas, sha)
-		}
-		stillRef := make(map[string]bool, len(shas))
-		for chunk := range slices.Chunk(shas, 200) {
-			if q, qArgs, qerr := sqlx.In(`SELECT DISTINCT sha256 FROM media_assets WHERE sha256 IN (?)`, chunk); qerr == nil {
-				if refs, rerr := queryCol[string](ctx, s.readDB, q, qArgs...); rerr == nil {
-					for _, r := range refs {
-						stillRef[r] = true
-					}
-				}
-			}
+		refs, rerr := s.collectReferencedBlobSHAs(ctx)
+		if rerr != nil {
+			return deleted, rerr
 		}
 		for sha, mime := range shaMime {
-			if !stillRef[sha] {
+			if _, ok := refs[sha]; !ok {
 				_ = s.blobs.Delete(sha, mime)
 			}
 		}
@@ -696,7 +750,7 @@ func (s *Store) EnforceMediaQuotas(ctx context.Context, roomMaxBytes, totalMaxBy
 		 SELECT channel_id, media_id, sha256, mime_type FROM per_chan WHERE chan_cum > ? UNION ALL SELECT channel_id, media_id, sha256, mime_type FROM surviving WHERE global_cum > ?`, rm, rm, tm)
 }
 
-// PruneOrphanBlobs removes on-disk blob files older than minAge that are unreferenced by media_assets or open frames.
+// PruneOrphanBlobs removes on-disk blob files older than minAge that are unreferenced by media_assets, travel_photos, or open frames.
 func (s *Store) PruneOrphanBlobs(ctx context.Context, minAge time.Duration) (int, error) {
 	if s.blobs == nil || s.blobs.Dir() == "" {
 		return 0, nil
@@ -704,38 +758,12 @@ func (s *Store) PruneOrphanBlobs(ctx context.Context, minAge time.Duration) (int
 	if minAge <= 0 {
 		minAge = 48 * time.Hour
 	}
-	refs := make(map[string]bool)
-	if shas, err := queryCol[string](ctx, s.readDB, `SELECT DISTINCT sha256 FROM media_assets WHERE sha256 != ''`); err == nil {
-		for _, sha := range shas {
-			refs[sha] = true
-		}
-	} else {
+	refs, err := s.collectReferencedBlobSHAs(ctx)
+	if err != nil {
 		return 0, err
 	}
-	if shas, err := queryCol[string](ctx, s.readDB, `SELECT DISTINCT sha256 FROM travel_photos WHERE sha256 != ''`); err == nil {
-		for _, sha := range shas {
-			refs[sha] = true
-		}
-	}
-	if payloads, err := queryCol[string](ctx, s.readDB, `SELECT f.payload_json FROM frames f JOIN segments s ON f.segment_id = s.id WHERE s.closed_at = 0`); err == nil {
-		var fp struct {
-			Images []struct {
-				SHA256 string `json:"sha256"`
-			} `json:"images"`
-		}
-		for _, raw := range payloads {
-			fp.Images = nil
-			if json.Unmarshal([]byte(raw), &fp) == nil {
-				for _, img := range fp.Images {
-					if img.SHA256 != "" {
-						refs[img.SHA256] = true
-					}
-				}
-			}
-		}
-	}
 	cutoff, removed := time.Now().Add(-minAge), 0
-	err := filepath.WalkDir(s.blobs.Dir(), func(path string, d fs.DirEntry, werr error) error {
+	err = filepath.WalkDir(s.blobs.Dir(), func(path string, d fs.DirEntry, werr error) error {
 		if werr != nil || d.IsDir() || ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -744,7 +772,7 @@ func (s *Store) PruneOrphanBlobs(ctx context.Context, minAge time.Duration) (int
 			return nil
 		}
 		sha, _, _ := strings.Cut(d.Name(), ".")
-		if sha != "" && !refs[sha] && os.Remove(path) == nil {
+		if _, referenced := refs[sha]; sha != "" && !referenced && os.Remove(path) == nil {
 			s.blobs.EvictCache(sha)
 			removed++
 		}
@@ -1090,8 +1118,8 @@ func (s *Store) SearchEpisodesFTSFiltered(ctx context.Context, ch model.ChannelI
 		mConds := make([]string, 0, min(len(memberIDs), 5))
 		for _, mid := range memberIDs[:min(len(memberIDs), 5)] {
 			if t := strings.TrimSpace(mid); t != "" {
-				mConds = append(mConds, `e.participants_json LIKE ?`)
-				args = append(args, `%"id":"`+t+`"%`)
+				mConds = append(mConds, `e.participants_json LIKE ? ESCAPE '\'`)
+				args = append(args, `%"id":"`+escapeLike(t)+`"%`)
 			}
 		}
 		if len(mConds) > 0 {
@@ -1315,8 +1343,8 @@ func (s *Store) ListEpisodesForMember(ctx context.Context, ch model.ChannelID, m
 	if strings.TrimSpace(memberID) == "" {
 		return nil, nil
 	}
-	pat := `%"id":"` + strings.TrimSpace(memberID) + `"%`
-	return selectAll[model.Episode](ctx, s.readDB, episodeSelect+` WHERE channel_id = ? AND participants_json LIKE ? ORDER BY end_ts DESC LIMIT ?`, string(ch), pat, defaultLimit(limit, 8))
+	pat := `%"id":"` + escapeLike(strings.TrimSpace(memberID)) + `"%`
+	return selectAll[model.Episode](ctx, s.readDB, episodeSelect+` WHERE channel_id = ? AND participants_json LIKE ? ESCAPE '\' ORDER BY end_ts DESC LIMIT ?`, string(ch), pat, defaultLimit(limit, 8))
 }
 
 func (s *Store) GetProfilesByIDs(ctx context.Context, ch model.ChannelID, memberIDs []string) ([]model.MemberProfile, error) {
@@ -1603,6 +1631,16 @@ func (s *Store) checkChannelLimit(ctx context.Context, query string, ch model.Ch
 	return nil
 }
 
+func (s *Store) invalidateNotesCache(ch model.ChannelID) {
+	s.notesMu.Lock()
+	if s.notesGen == nil {
+		s.notesGen = make(map[model.ChannelID]uint64)
+	}
+	s.notesGen[ch]++
+	delete(s.notesCache, ch)
+	s.notesMu.Unlock()
+}
+
 func (s *Store) SaveNote(ctx context.Context, note model.Note, maxPerChannel int) error {
 	if _, err := queryScalar[int](ctx, s.readDB, `SELECT 1 FROM notes WHERE channel_id = ? AND key = ?`, string(note.ChannelID), note.Key); errors.Is(err, sql.ErrNoRows) {
 		if err := s.checkChannelLimit(ctx, `SELECT COUNT(*) FROM notes WHERE channel_id = ?`, note.ChannelID, defaultLimit(maxPerChannel, 50), "note"); err != nil {
@@ -1613,21 +1651,33 @@ func (s *Store) SaveNote(ctx context.Context, note model.Note, maxPerChannel int
 	err := s.exec(ctx, `INSERT INTO notes (channel_id, key, content, author_id, pinned, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(channel_id, key) DO UPDATE SET content = excluded.content, author_id = excluded.author_id, pinned = excluded.pinned, updated_at = excluded.updated_at`,
 		string(note.ChannelID), note.Key, note.Content, note.AuthorID, note.Pinned, now, now)
 	if err == nil {
-		s.notesCache.Delete(note.ChannelID)
+		s.invalidateNotesCache(note.ChannelID)
 	}
 	return err
 }
 func (s *Store) ListNotes(ctx context.Context, ch model.ChannelID, pinnedOnly bool) ([]model.Note, error) {
+	s.notesMu.RLock()
+	cached, ok := s.notesCache[ch]
+	gen := s.notesGen[ch]
+	s.notesMu.RUnlock()
+
 	var all []model.Note
-	if cached, ok := s.notesCache.Load(ch); ok {
-		all = cached.([]model.Note)
+	if ok {
+		all = cached
 	} else {
 		var err error
 		all, err = selectAll[model.Note](ctx, s.readDB, `SELECT id, channel_id, key, content, author_id, pinned, created_at, updated_at FROM notes WHERE channel_id = ? ORDER BY pinned DESC, updated_at DESC`, string(ch))
 		if err != nil {
 			return nil, err
 		}
-		s.notesCache.Store(ch, slices.Clone(all))
+		s.notesMu.Lock()
+		if s.notesGen[ch] == gen {
+			if s.notesCache == nil {
+				s.notesCache = make(map[model.ChannelID][]model.Note)
+			}
+			s.notesCache[ch] = slices.Clone(all)
+		}
+		s.notesMu.Unlock()
 	}
 	if !pinnedOnly {
 		return slices.Clone(all), nil
@@ -1643,7 +1693,7 @@ func (s *Store) ListNotes(ctx context.Context, ch model.ChannelID, pinnedOnly bo
 func (s *Store) DeleteNote(ctx context.Context, ch model.ChannelID, key string) (bool, error) {
 	n, err := execRowsAffected(ctx, s.writeDB, `DELETE FROM notes WHERE channel_id = ? AND key = ?`, string(ch), key)
 	if err == nil && n > 0 {
-		s.notesCache.Delete(ch)
+		s.invalidateNotesCache(ch)
 	}
 	return n > 0, err
 }
@@ -1668,13 +1718,30 @@ func reindexStickerFTS(ctx context.Context, tx *sqlx.Tx, rowid int64, packID, oc
 func (s *Store) UpsertSticker(ctx context.Context, st model.Sticker, intentF16, contentF16 []byte) error {
 	st.Status = cmp.Or(st.Status, "ready")
 	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
-		rowid, err := queryScalar[int64](ctx, tx,
-			`INSERT INTO stickers (sticker_id, pack_id, sha256, rel_path, status, ocr_text, intent_text, content_text, intent_f16, content_f16, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(sha256) DO UPDATE SET pack_id = excluded.pack_id, rel_path = excluded.rel_path, status = excluded.status, ocr_text = CASE WHEN excluded.ocr_text != '' THEN excluded.ocr_text ELSE stickers.ocr_text END, intent_text = CASE WHEN excluded.intent_text != '' THEN excluded.intent_text ELSE stickers.intent_text END, content_text = CASE WHEN excluded.content_text != '' THEN excluded.content_text ELSE stickers.content_text END, intent_f16 = COALESCE(excluded.intent_f16, stickers.intent_f16), content_f16 = COALESCE(excluded.content_f16, stickers.content_f16) RETURNING rowid`,
-			st.StickerID, st.PackID, st.SHA256, st.RelPath, st.Status, st.OCRText, st.IntentText, st.ContentText, intentF16, contentF16, tsOrNow(st.CreatedAt))
-		if err != nil {
+		var (
+			rowid       int64
+			packID      string
+			ocrText     string
+			intentText  string
+			contentText string
+		)
+		if err := tx.QueryRowContext(ctx,
+			`INSERT INTO stickers (sticker_id, pack_id, sha256, rel_path, status, ocr_text, intent_text, content_text, intent_f16, content_f16, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(sha256) DO UPDATE SET
+			   pack_id = excluded.pack_id,
+			   rel_path = excluded.rel_path,
+			   status = CASE WHEN excluded.status = 'needs_review' AND stickers.status IN ('ready', 'disabled') THEN stickers.status ELSE excluded.status END,
+			   ocr_text = CASE WHEN excluded.ocr_text != '' THEN excluded.ocr_text ELSE stickers.ocr_text END,
+			   intent_text = CASE WHEN excluded.intent_text != '' THEN excluded.intent_text ELSE stickers.intent_text END,
+			   content_text = CASE WHEN excluded.content_text != '' THEN excluded.content_text ELSE stickers.content_text END,
+			   intent_f16 = COALESCE(excluded.intent_f16, stickers.intent_f16),
+			   content_f16 = COALESCE(excluded.content_f16, stickers.content_f16)
+			 RETURNING rowid, pack_id, ocr_text, intent_text, content_text`,
+			st.StickerID, st.PackID, st.SHA256, st.RelPath, st.Status, st.OCRText, st.IntentText, st.ContentText, intentF16, contentF16, tsOrNow(st.CreatedAt),
+		).Scan(&rowid, &packID, &ocrText, &intentText, &contentText); err != nil {
 			return err
 		}
-		return reindexStickerFTS(ctx, tx, rowid, st.PackID, st.OCRText, st.IntentText, st.ContentText)
+		return reindexStickerFTS(ctx, tx, rowid, packID, ocrText, intentText, contentText)
 	})
 }
 
@@ -2348,6 +2415,44 @@ func (s *Store) rebuildProfilesFTS(ctx context.Context) error {
 			}
 		}
 		if len(batch) < 500 {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *Store) rebuildMessagesFTSSinceCursor(ctx context.Context, startTS, startID int64) error {
+	const batchSize = 2000
+	for lastTS, lastID := startTS, startID; ; {
+		batch, err := selectAll[ftsRebuildRow](ctx, s.readDB,
+			`SELECT id, sender_name || ' ' || plain_text AS text, channel_id AS a, sender_id AS b, created_at AS ts FROM messages WHERE created_at > ? OR (created_at = ? AND id > ?) ORDER BY created_at ASC, id ASC LIMIT ?`,
+			lastTS, lastTS, lastID, batchSize)
+		if err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		tail := batch[len(batch)-1]
+		lastTS, lastID = tail.TS, tail.ID
+		if err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+			stmt, err := tx.PrepareContext(ctx, insertMsgFTSSQL)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			for _, r := range batch {
+				if toks := TokenizeCJK(r.Text); toks != "" {
+					if _, err := stmt.ExecContext(ctx, r.ID, toks, FTSChannelKey(r.A), r.A, r.B, r.TS); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(batch) < batchSize {
 			break
 		}
 	}

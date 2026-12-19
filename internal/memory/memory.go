@@ -124,6 +124,20 @@ func (s *Service) ignoredBotsSet() map[string]bool {
 	}
 	return nil
 }
+
+func (s *Service) isExcludedBot(ch model.ChannelID, memberID string) bool {
+	id := strings.TrimSpace(memberID)
+	if id == "" {
+		return false
+	}
+	if s.ignoredBotsSet()[id] {
+		return true
+	}
+	if _, selfBotID, _, _, ok := model.ParseChannelID(ch); ok && selfBotID != "" && id == selfBotID {
+		return true
+	}
+	return false
+}
 func getOrNewIndex(m map[model.ChannelID]*vec.FlatF16Index, ch model.ChannelID, dim int) *vec.FlatF16Index {
 	if idx := m[ch]; idx != nil {
 		return idx
@@ -286,9 +300,9 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 		now = time.Now()
 	}
 	now = now.In(cmp.Or(loc, time.UTC))
-	ignored, memberSet, activeFiltered := s.ignoredBotsSet(), make(map[string]bool, len(activeMemberIDs)), make([]string, 0, len(activeMemberIDs))
+	memberSet, activeFiltered := make(map[string]bool, len(activeMemberIDs)), make([]string, 0, len(activeMemberIDs))
 	for _, raw := range activeMemberIDs {
-		if id := strings.TrimSpace(raw); id != "" && !ignored[id] && !memberSet[id] {
+		if id := strings.TrimSpace(raw); id != "" && !s.isExcludedBot(ch, id) && !memberSet[id] {
 			memberSet[id], activeFiltered = true, append(activeFiltered, id)
 		}
 	}
@@ -339,13 +353,16 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 		if !isValidLoreTerm(l.Term) || isLowQualityLoreMeaning(l.Meaning) || l.Confidence < 0.45 {
 			continue
 		}
-		if (l.Confidence < 0.60 && (len(lore) >= 5 || (len(lore) >= 3 && lore[2].Confidence >= 0.60))) || len(lore) == 15 {
+		if len(lore) == 15 {
 			break
+		}
+		if l.Confidence < 0.60 && (len(lore) >= 5 || (len(lore) >= 3 && lore[2].Confidence >= 0.60)) {
+			continue
 		}
 		lore = append(lore, l)
 	}
 	profiles = slices.DeleteFunc(profiles, func(p model.MemberProfile) bool {
-		return ignored[p.MemberID] || (len(memberSet) > 0 && !memberSet[p.MemberID])
+		return s.isExcludedBot(ch, p.MemberID) || (len(memberSet) > 0 && !memberSet[p.MemberID])
 	})
 	// Preserve caller priority order (trigger sender(s) -> mentioned/replied -> recent speakers) so budget truncation never drops the trigger sender.
 	if len(activeFiltered) > 0 && len(profiles) > 1 {
@@ -596,13 +613,12 @@ func (s *Service) MemberCardDeltas(ctx context.Context, ch model.ChannelID, memb
 	if len(members) == 0 || s == nil || s.store == nil {
 		return nil
 	}
-	ignored := s.ignoredBotsSet()
 	valid := make([]MemberDeltaInput, 0, len(members))
 	ids := make([]string, 0, len(members))
 	seen := make(map[string]bool, len(members))
 	for _, m := range members {
 		id := strings.TrimSpace(m.MemberID)
-		if id == "" || ignored[id] || seen[id] {
+		if id == "" || s.isExcludedBot(ch, id) || seen[id] {
 			continue
 		}
 		seen[id] = true
@@ -627,13 +643,14 @@ func (s *Service) MemberCardDeltas(ctx context.Context, ch model.ChannelID, memb
 	for _, p := range profs {
 		profMap[p.MemberID] = p
 	}
+	loc := s.location()
 	out := make([]string, 0, len(valid))
 	for _, m := range valid {
 		p, ok := profMap[m.MemberID]
 		if !ok {
 			p = model.MemberProfile{ChannelID: ch, MemberID: m.MemberID}
 		}
-		if card := FormatMemberCardWithFamiliarity(p, m.DisplayName, familiarityLabelWithBot(counts[m.MemberID], botCounts[m.MemberID])); card != "" {
+		if card := FormatMemberCardWithOptions(p, m.DisplayName, familiarityLabelWithBot(counts[m.MemberID], botCounts[m.MemberID]), loc); card != "" {
 			out = append(out, card)
 		}
 	}
@@ -1841,7 +1858,7 @@ func applyCandidateFactToProfile(p *model.MemberProfile, slot, factText string, 
 // MergeCandidateFactWithSlot enforces typed-slot, entity-conflict-safe corroboration without fragile embedding over-merging.
 func (s *Service) MergeCandidateFactWithSlot(ctx context.Context, ch model.ChannelID, memberID, slot, factText string, episodeID int64, serious bool) error {
 	trimmed := strings.TrimSpace(factText)
-	if !isValidProfileFact(trimmed) || !isPlausibleMemberID(memberID) || s.ignoredBotsSet()[memberID] {
+	if !isValidProfileFact(trimmed) || !isPlausibleMemberID(memberID) || s.isExcludedBot(ch, memberID) {
 		return nil
 	}
 	return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
@@ -2084,7 +2101,7 @@ func applyProfileJoke(p *model.MemberProfile, jokeText string, episodeID, nowMs 
 	p.PendingObs++
 }
 func (s *Service) AddProfileJoke(ctx context.Context, ch model.ChannelID, memberID, jokeText string, episodeID int64) error {
-	if trimmed := strings.TrimSpace(jokeText); !isBadJokeOrStyle(trimmed) && !isSensitiveOrMedicalNoise(trimmed) && isPlausibleMemberID(memberID) && !s.ignoredBotsSet()[memberID] {
+	if trimmed := strings.TrimSpace(jokeText); !isBadJokeOrStyle(trimmed) && !isSensitiveOrMedicalNoise(trimmed) && isPlausibleMemberID(memberID) && !s.isExcludedBot(ch, memberID) {
 		return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
 			applyProfileJoke(p, trimmed, episodeID, time.Now().UnixMilli())
 		})
@@ -2119,7 +2136,7 @@ func applyProfileStyle(p *model.MemberProfile, style string) {
 	p.PendingObs++
 }
 func (s *Service) UpdateProfileStyle(ctx context.Context, ch model.ChannelID, memberID, style string) error {
-	if trimmed := util.ClipRunes(strings.TrimSpace(style), 24); !isBadJokeOrStyle(trimmed) && !isSensitiveOrMedicalNoise(trimmed) && isPlausibleMemberID(memberID) && !s.ignoredBotsSet()[memberID] {
+	if trimmed := util.ClipRunes(strings.TrimSpace(style), 24); !isBadJokeOrStyle(trimmed) && !isSensitiveOrMedicalNoise(trimmed) && isPlausibleMemberID(memberID) && !s.isExcludedBot(ch, memberID) {
 		return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
 			applyProfileStyle(p, trimmed)
 		})
@@ -2139,7 +2156,7 @@ func applyProfileRelation(p *model.MemberProfile, relation string) {
 	p.PendingObs++
 }
 func (s *Service) UpdateProfileRelation(ctx context.Context, ch model.ChannelID, memberID, relation string) error {
-	if trimmed := util.ClipRunes(strings.TrimSpace(relation), 20); !isBadJokeOrStyle(trimmed) && !isSensitiveOrMedicalNoise(trimmed) && isPlausibleMemberID(memberID) && !s.ignoredBotsSet()[memberID] {
+	if trimmed := util.ClipRunes(strings.TrimSpace(relation), 20); !isBadJokeOrStyle(trimmed) && !isSensitiveOrMedicalNoise(trimmed) && isPlausibleMemberID(memberID) && !s.isExcludedBot(ch, memberID) {
 		return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
 			applyProfileRelation(p, trimmed)
 		})
@@ -2147,7 +2164,7 @@ func (s *Service) UpdateProfileRelation(ctx context.Context, ch model.ChannelID,
 	return nil
 }
 func (s *Service) RecordMemberDismissal(ctx context.Context, ch model.ChannelID, memberID string) error {
-	if strings.TrimSpace(memberID) == "" || !isPlausibleMemberID(memberID) || s.ignoredBotsSet()[memberID] {
+	if strings.TrimSpace(memberID) == "" || !isPlausibleMemberID(memberID) || s.isExcludedBot(ch, memberID) {
 		return nil
 	}
 	return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {
@@ -2196,7 +2213,7 @@ func applyProfileEvent(p *model.MemberProfile, eventText string, episodeID int64
 }
 func (s *Service) AddProfileEvent(ctx context.Context, ch model.ChannelID, memberID, eventText string, episodeID int64, ttlDays int) error {
 	trimmed := strings.TrimSpace(eventText)
-	if n := len([]rune(trimmed)); n < 2 || n > 28 || isBadJokeOrStyle(trimmed) || isSensitiveOrMedicalNoise(trimmed) || !isPlausibleMemberID(memberID) || s.ignoredBotsSet()[memberID] {
+	if n := len([]rune(trimmed)); n < 2 || n > 28 || isBadJokeOrStyle(trimmed) || isSensitiveOrMedicalNoise(trimmed) || !isPlausibleMemberID(memberID) || s.isExcludedBot(ch, memberID) {
 		return nil
 	}
 	return s.mutateProfile(ctx, ch, memberID, func(p *model.MemberProfile) {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -179,13 +180,17 @@ func TestFakeIPTransparentProxyPolicy(t *testing.T) {
 	if err := ValidatePublicURL(context.Background(), "https://198.18.0.64/v1", nil); !errors.Is(err, ErrBlockedIP) {
 		t.Fatalf("expected raw fake-IP URL to be rejected, got %v", err)
 	}
-	// Public FQDNs may resolve to transparent-proxy Fake-IPs, while private/local names must not.
-	for _, host := range []string{"api.open-meteo.com", "api.fxtwitter.com", "example.com"} {
+	// Public FQDNs may resolve to transparent-proxy Fake-IPs, while private/local names and non-canonical IPv4s must not.
+	for _, host := range []string{"api.open-meteo.com", "api.fxtwitter.com", "example.com", "sub.xn--fiqs8s"} {
 		if !isPublicDomainForFakeIP(host) {
 			t.Fatalf("expected %q to allow transparent Fake-IP", host)
 		}
 	}
-	for _, host := range []string{"198.18.0.64", "localhost", "router.local", "svc.internal", "app.lzcapp", "intranet"} {
+	for _, host := range []string{
+		"198.18.0.64", "0306.022.0.1", "0xc6.0x12.0x00.0x01", "198.18.1", "198.1179649",
+		"0177.0.0.1", "localhost", "router.local", "svc.internal", "app.lzcapp", "intranet",
+		"a..com", ".com", "foo.123", "foo.xn--",
+	} {
 		if isPublicDomainForFakeIP(host) {
 			t.Fatalf("expected %q NOT to allow transparent Fake-IP", host)
 		}
@@ -204,5 +209,19 @@ func TestFakeIPTransparentProxyPolicy(t *testing.T) {
 		if !isBlockedAddrForHost(priv, true) {
 			t.Fatalf("expected %s to remain blocked even with allowFakeIP=true", priv)
 		}
+	}
+}
+
+func TestReadLimitedCapsUpfrontGrow(t *testing.T) {
+	// Malicious huge Content-Length (40 MiB) on a tiny 10-byte body must not pre-allocate 40 MiB.
+	data, err := ReadLimited(strings.NewReader("0123456789"), 50<<20, 40<<20)
+	if err != nil {
+		t.Fatalf("ReadLimited failed: %v", err)
+	}
+	if string(data) != "0123456789" {
+		t.Fatalf("unexpected data: %q", string(data))
+	}
+	if cap(data) > 512<<10 {
+		t.Fatalf("expected capped upfront buffer allocation (<=512 KiB), got cap=%d", cap(data))
 	}
 }

@@ -659,7 +659,11 @@ func (s *Service) parseUncached(ctx context.Context, rawURL, normOrig string, po
 	case i < 0 || slices.ContainsFunc(st.opts.DisabledPlatforms, func(d string) bool { return strings.EqualFold(strings.TrimSpace(d), platformSpecs[i].name) }):
 		res, err = s.extractGenericHTML(ctx, cli, targetURL, popts.Deep)
 	case platformSpecs[i].sidecar && strings.TrimSpace(st.opts.SidecarURL) != "":
-		res, err = s.extractViaSidecar(ctx, st.opts, platformSpecs[i].name, targetURL, popts.Deep)
+		sidecarURL := targetURL
+		if platformSpecs[i].name == "bilibili" {
+			sidecarURL = stripBilibiliTimestampParams(targetURL)
+		}
+		res, err = s.extractViaSidecar(ctx, st.opts, platformSpecs[i].name, sidecarURL, popts.Deep)
 	case platformSpecs[i].name == "twitter":
 		res, err = s.extractTwitterFallback(ctx, cmp.Or(st.overseasClient, cli), u)
 	case platformSpecs[i].sidecar:
@@ -871,6 +875,27 @@ func CanonicalizeURL(raw string) string {
 	return u.String()
 }
 
+func stripBilibiliTimestampParams(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.RawQuery == "" {
+		return rawURL
+	}
+	q := u.Query()
+	changed := false
+	for k := range q {
+		kl := strings.ToLower(k)
+		if kl == "t" || kl == "start_progress" {
+			q.Del(k)
+			changed = true
+		}
+	}
+	if !changed {
+		return rawURL
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 func parseStartTimeSeconds(rawURL string) int {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -878,7 +903,7 @@ func parseStartTimeSeconds(rawURL string) int {
 	}
 	q := u.Query()
 	if t := strings.TrimSpace(q.Get("t")); t != "" {
-		if f, err := strconv.ParseFloat(t, 64); err == nil && f > 0 {
+		if f, err := strconv.ParseFloat(t, 64); err == nil && f > 0 && f < 1e8 {
 			return int(f)
 		}
 		if m := biliHMSTimeRe.FindStringSubmatch(t); len(m) == 4 && cmp.Or(m[1], m[2], m[3]) != "" {
@@ -896,6 +921,10 @@ func applyBilibiliTimestampFocus(res *Result, startSec int) {
 		return
 	}
 	tsTag, excerpt := formatDuration(startSec), ""
+	note := fmt.Sprintf("[空降定位 %s]", tsTag)
+	if strings.Contains(res.Summary, note) || strings.Contains(res.RawText, fmt.Sprintf("Requested Timestamp Focus (%s):", tsTag)) {
+		return
+	}
 	if idx := strings.Index(res.RawText, "\nSubtitles"); idx >= 0 {
 		lo, hi, closest, closestDiff := max(startSec-20, 0), startSec+90, "", 1<<30
 		var matched []string
@@ -923,9 +952,9 @@ func applyBilibiliTimestampFocus(res *Result, startSec int) {
 		}
 	}
 	if excerpt != "" {
-		res.Summary = joinNonEmpty(" | ", fmt.Sprintf("[空降定位 %s] %s", tsTag, util.ClipRunes(excerpt, 240)), res.Summary)
+		res.Summary = joinNonEmpty(" | ", fmt.Sprintf("%s %s", note, util.ClipRunes(excerpt, 240)), res.Summary)
 		res.RawText = fmt.Sprintf("Requested Timestamp Focus (%s):\n  %s\n\n%s", tsTag, util.ClipRunes(excerpt, 900), res.RawText)
-	} else if note := fmt.Sprintf("[空降定位 %s]", tsTag); res.Summary != "" && !strings.Contains(res.Summary, note) {
+	} else if res.Summary != "" {
 		res.Summary = note + " " + res.Summary
 	}
 }

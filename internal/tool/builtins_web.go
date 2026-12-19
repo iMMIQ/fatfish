@@ -98,9 +98,12 @@ func (t *WebSearchTool) Execute(ctx context.Context, _ ToolContext, args WebSear
 	} else {
 		reqURL = fmt.Sprintf(spec.urlTpl, url.QueryEscape(q))
 	}
-	body, _, _, err := netutil.FetchLimited(ctx, t.httpBox.Get(), reqURL, 2<<20, spec.headers)
+	body, _, code, err := netutil.FetchLimited(ctx, t.httpBox.Get(), reqURL, 2<<20, spec.headers)
 	if err != nil {
 		return ToolResult{}, err
+	}
+	if code < 200 || code >= 300 {
+		return ToolResult{}, fmt.Errorf("web_search(%s): HTTP %d", eng, code)
 	}
 	var lines []string
 	switch eng {

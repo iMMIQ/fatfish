@@ -72,9 +72,14 @@ func (s *Scheduler) CreatePriceAlert(ctx context.Context, ch model.ChannelID, cr
 
 	sym, name, market := rawSymbol, rawSymbol, "us"
 	if pf := s.getPriceFetcher(); pf != nil {
-		if rSym, rName, rMkt, err := pf.ResolveAlertSymbol(ctx, rawSymbol); err == nil && rSym != "" {
-			sym, name, market = rSym, rName, rMkt
+		rSym, rName, rMkt, err := pf.ResolveAlertSymbol(ctx, rawSymbol)
+		if err != nil {
+			return nil, fmt.Errorf("price_alert: resolve symbol %q: %w", rawSymbol, err)
 		}
+		if strings.TrimSpace(rSym) == "" {
+			return nil, fmt.Errorf("price_alert: could not resolve symbol %q", rawSymbol)
+		}
+		sym, name, market = rSym, cmp.Or(rName, rSym), cmp.Or(rMkt, "us")
 	}
 	alert := &model.PriceAlert{
 		ChannelID: ch, CreatorID: creatorID, Symbol: sym, DisplayName: name, Market: market,

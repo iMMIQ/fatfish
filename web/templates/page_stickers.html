@@ -52,7 +52,7 @@
           <button type="submit" class="btn-sm">Approve &amp; Index</button>
           <button type="button" class="danger btn-sm"
                   hx-post="/api/stickers/reject"
-                  hx-include="closest .sticker-card input[name='id']"
+                  hx-params="id"
                   hx-target="closest .sticker-card"
                   hx-swap="delete">Reject</button>
         </div>

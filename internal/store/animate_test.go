@@ -234,3 +234,166 @@ func TestPutStoryboardAndVideoCompanionLifecycle(t *testing.T) {
 		t.Fatal("expected companion mp4 to be deleted with storyboard")
 	}
 }
+
+func makeSyntheticAPNGWithFrames(w, h, numFrames int, corruptFCTLIdx int, badW, badH uint32) []byte {
+	makeFrameIDAT := func(c color.NRGBA) ([]byte, []byte) {
+		im := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			for x := range w {
+				im.SetNRGBA(x, y, c)
+			}
+		}
+		var b bytes.Buffer
+		_ = png.Encode(&b, im)
+		raw := b.Bytes()
+		var ihdr, idat []byte
+		for off := 8; off+12 <= len(raw); {
+			clen := int(binary.BigEndian.Uint32(raw[off : off+4]))
+			ct := string(raw[off+4 : off+8])
+			cd := raw[off+8 : off+8+clen]
+			off += 12 + clen
+			switch ct {
+			case "IHDR":
+				ihdr = append([]byte(nil), cd...)
+			case "IDAT":
+				idat = append(idat, cd...)
+			}
+		}
+		return ihdr, idat
+	}
+	ihdr, idA := makeFrameIDAT(color.NRGBA{220, 40, 40, 255})
+	_, idB := makeFrameIDAT(color.NRGBA{40, 80, 220, 255})
+
+	var out bytes.Buffer
+	out.WriteString("\x89PNG\r\n\x1a\n")
+	writePNGChunk(&out, "IHDR", ihdr)
+
+	var actl [8]byte
+	binary.BigEndian.PutUint32(actl[0:4], uint32(numFrames))
+	writePNGChunk(&out, "acTL", actl[:])
+
+	seq := uint32(0)
+	for i := range numFrames {
+		var fc [26]byte
+		binary.BigEndian.PutUint32(fc[0:4], seq)
+		seq++
+		fw, fh := uint32(w), uint32(h)
+		if i == corruptFCTLIdx {
+			fw, fh = badW, badH
+		}
+		binary.BigEndian.PutUint32(fc[4:8], fw)
+		binary.BigEndian.PutUint32(fc[8:12], fh)
+		binary.BigEndian.PutUint16(fc[20:22], 10)
+		binary.BigEndian.PutUint16(fc[22:24], 100)
+		writePNGChunk(&out, "fcTL", fc[:])
+
+		id := idA
+		if i%2 == 1 {
+			id = idB
+		}
+		if i == 0 {
+			writePNGChunk(&out, "IDAT", id)
+		} else {
+			fd := make([]byte, 4+len(id))
+			binary.BigEndian.PutUint32(fd[0:4], seq)
+			seq++
+			copy(fd[4:], id)
+			writePNGChunk(&out, "fdAT", fd)
+		}
+	}
+	writePNGChunk(&out, "IEND", nil)
+	return out.Bytes()
+}
+
+func makeSyntheticAnimatedWebPHeader(canvasW, canvasH, subW, subH int) []byte {
+	var body bytes.Buffer
+	// VP8X chunk (10 bytes): flags=0x02 (animation)
+	body.WriteString("VP8X")
+	var u32 [4]byte
+	binary.LittleEndian.PutUint32(u32[:], 10)
+	body.Write(u32[:])
+	var vp8x [10]byte
+	vp8x[0] = 0x02
+	putU24le(vp8x[4:7], uint32(canvasW-1))
+	putU24le(vp8x[7:10], uint32(canvasH-1))
+	body.Write(vp8x[:])
+
+	// ANMF chunk (16 byte header + 8 byte dummy payload)
+	body.WriteString("ANMF")
+	binary.LittleEndian.PutUint32(u32[:], 24)
+	body.Write(u32[:])
+	var anmf [24]byte
+	putU24le(anmf[6:9], uint32(subW-1))
+	putU24le(anmf[9:12], uint32(subH-1))
+	putU24le(anmf[12:15], 100)
+	copy(anmf[16:], []byte("VP8 \x00\x00\x00\x00"))
+	body.Write(anmf[:])
+
+	var out bytes.Buffer
+	out.WriteString("RIFF")
+	binary.LittleEndian.PutUint32(u32[:], uint32(4+body.Len()))
+	out.Write(u32[:])
+	out.WriteString("WEBP")
+	out.Write(body.Bytes())
+	return out.Bytes()
+}
+
+func makeMinimalHighFrameGIF(w, h, frames int) []byte {
+	var out bytes.Buffer
+	out.WriteString("GIF89a")
+	var hdr [7]byte
+	binary.LittleEndian.PutUint16(hdr[0:2], uint16(w))
+	binary.LittleEndian.PutUint16(hdr[2:4], uint16(h))
+	hdr[4] = 0x80 // GCT flag, size = 2 entries (6 bytes)
+	out.Write(hdr[:])
+	out.Write([]byte{0, 0, 0, 255, 255, 255}) // 2-color GCT
+	// Minimal image descriptor + 1-byte LZW block per frame.
+	var imgDesc [10]byte
+	imgDesc[0] = 0x2C
+	binary.LittleEndian.PutUint16(imgDesc[5:7], uint16(w))
+	binary.LittleEndian.PutUint16(imgDesc[7:9], uint16(h))
+	for range frames {
+		out.Write(imgDesc[:])
+		out.Write([]byte{0x02, 0x02, 0x44, 0x01, 0x00}) // LZW min code size + 2-byte sub-block + terminator
+	}
+	out.WriteByte(0x3B)
+	return out.Bytes()
+}
+
+func TestAnimatedDecompressionBombGuardsAndAPNGFrameCap(t *testing.T) {
+	// 1. APNG past maxAnimScanFrames (365 frames) must drop trailing fdAT cleanly without corrupting frame 359.
+	apng365 := makeSyntheticAPNGWithFrames(16, 16, maxAnimScanFrames+5, -1, 0, 0)
+	dec, err := decodeAnimatedPNG(apng365, 6, 640)
+	if err != nil {
+		t.Fatalf("expected 365-frame APNG to decode cleanly up to cap, got err: %v", err)
+	}
+	if dec.frameCount != maxAnimScanFrames || len(dec.frames) == 0 {
+		t.Fatalf("expected frameCount=%d and non-empty keyframes, got %+v", maxAnimScanFrames, dec)
+	}
+
+	// 2. APNG with oversized fcTL subframe (exceeding canvas / maxAnimCanvasPixels) must be rejected.
+	apngBomb := makeSyntheticAPNGWithFrames(32, 32, 2, 1, 3000, 3000)
+	if _, err := decodeAnimatedPNG(apngBomb, 6, 640); err == nil {
+		t.Fatal("expected APNG with oversized fcTL subframe to be rejected")
+	}
+	apngExceedCanvas := makeSyntheticAPNGWithFrames(32, 32, 2, 1, 64, 32)
+	if _, err := decodeAnimatedPNG(apngExceedCanvas, 6, 640); err == nil {
+		t.Fatal("expected APNG with fcTL subframe wider than canvas to be rejected")
+	}
+
+	// 3. WebP with oversized ANMF subframe (exceeding canvas / maxAnimCanvasPixels) must be rejected.
+	webpBomb := makeSyntheticAnimatedWebPHeader(64, 64, 3000, 3000)
+	if _, err := decodeAnimatedWebP(webpBomb, 6, 640); err == nil {
+		t.Fatal("expected animated WebP with oversized ANMF subframe to be rejected")
+	}
+	webpExceedCanvas := makeSyntheticAnimatedWebPHeader(64, 64, 128, 64)
+	if _, err := decodeAnimatedWebP(webpExceedCanvas, 6, 640); err == nil {
+		t.Fatal("expected animated WebP with ANMF subframe wider than canvas to be rejected")
+	}
+
+	// 4. GIF with 400x400 canvas and 405 frames (> maxAnimTotalPixels = 64M) must be rejected before gif.DecodeAll.
+	gifBomb := makeMinimalHighFrameGIF(400, 400, 405)
+	if _, err := decodeAnimatedGIF(gifBomb, 6, 640); err == nil {
+		t.Fatal("expected 400x400 x 405-frame GIF to be rejected by maxAnimTotalPixels guard")
+	}
+}

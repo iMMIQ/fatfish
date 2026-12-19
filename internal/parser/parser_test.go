@@ -345,3 +345,65 @@ func TestExtractWeixinImagesTwitterArticleAndGenericClean(t *testing.T) {
 		t.Fatalf("expected cleaned markdown in github preview, got %q", ghTxt)
 	}
 }
+
+func TestGitHubAndHuggingFacePathTraversalAndQueryInjection(t *testing.T) {
+	var seenReqURIs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenReqURIs = append(seenReqURIs, r.RequestURI)
+		if r.URL.Path == "/repos/org/repo/contents/dir/file?x=1" || strings.HasPrefix(r.RequestURI, "/repos/org/repo/contents/dir/file%3Fx=1?ref=main") || strings.HasPrefix(r.RequestURI, "/repos/org/repo/contents/dir/file%23frag?ref=main") {
+			_, _ = w.Write([]byte("safe file contents"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	svc := NewService(Options{AllowHosts: []string{"127.0.0.1"}, Timeout: 5 * time.Second, GitHubToken: "secret-tok"})
+	svc.SetEndpointForTest("github", srv.URL)
+	svc.SetEndpointForTest("hfMirror", srv.URL)
+	svc.SetEndpointForTest("hfOrigin", srv.URL)
+	ctx := context.Background()
+
+	// Traversal attempts on GitHub owner/repo/blob/commit must be rejected without sending authenticated requests.
+	badGitHub := []string{
+		"https://github.com/..%2Fuser/repo",
+		"https://github.com/org/..%2Fsecret",
+		"https://github.com/org%3Ffoo=1/repo",
+		"https://github.com/org/repo%23frag",
+		"https://github.com/org/repo/blob/main/..%2F..%2F..%2Fuser",
+		"https://github.com/org/repo/blob/../README.md",
+		"https://github.com/org/repo/commit/..%2Fuser",
+	}
+	for _, raw := range badGitHub {
+		if _, err := svc.Parse(ctx, raw, ParseOptions{}); err == nil {
+			t.Fatalf("expected error for malicious GitHub URL %q, got nil", raw)
+		}
+	}
+	// Traversal/query injection on HuggingFace owner/repo must also be rejected with zero API requests.
+	badHF := []string{
+		"https://huggingface.co/..%2Fadmin/model",
+		"https://huggingface.co/org/model%3Ftoken=1",
+		"https://huggingface.co/datasets/org/ds%23frag",
+	}
+	for _, raw := range badHF {
+		if _, err := svc.Parse(ctx, raw, ParseOptions{}); err == nil {
+			t.Fatalf("expected error for malicious HF URL %q, got nil", raw)
+		}
+	}
+	if len(seenReqURIs) != 0 {
+		t.Fatalf("expected 0 API requests for invalid traversal/injection URLs, got %v", seenReqURIs)
+	}
+
+	// Blob segments containing %3F or %23 must be percent-escaped inside /contents/ so query/fragment cannot be injected.
+	if _, err := svc.Parse(ctx, "https://github.com/org/repo/blob/main/dir/file%3Fx=1", ParseOptions{}); err != nil {
+		t.Fatalf("expected escaped blob ? segment to succeed, got %v", err)
+	}
+	if _, err := svc.Parse(ctx, "https://github.com/org/repo/blob/main/dir/file%23frag", ParseOptions{}); err != nil {
+		t.Fatalf("expected escaped blob # segment to succeed, got %v", err)
+	}
+	if len(seenReqURIs) != 2 ||
+		seenReqURIs[0] != "/repos/org/repo/contents/dir/file%3Fx=1?ref=main" ||
+		seenReqURIs[1] != "/repos/org/repo/contents/dir/file%23frag?ref=main" {
+		t.Fatalf("expected properly escaped GitHub contents request URIs, got %v", seenReqURIs)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"image/gif"
 	"image/png"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -318,5 +319,184 @@ func TestRefactoredStoreInvariants(t *testing.T) {
 	}
 	if raw, err := st.MessagesInSeqRange(ctx, ch1, oldMsg.Seq, oldMsg.Seq, 5); err != nil || len(raw) != 1 {
 		t.Fatalf("expected raw L0 message preserved after FTS trim, got %+v err=%v", raw, err)
+	}
+}
+
+func TestUpsertStickerPreservesStatusAndFTSOnEmptyConflict(t *testing.T) {
+	st, err := Open(t.TempDir(), 256, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Insert a ready sticker with searchable text.
+	if err := st.UpsertSticker(ctx, model.Sticker{
+		StickerID:   "stk_ready",
+		PackID:      "p1",
+		SHA256:      "sha_ready_1",
+		RelPath:     "p1/ready.png",
+		Status:      "ready",
+		OCRText:     "摸鱼开心",
+		IntentText:  "下班庆祝",
+		ContentText: "猫咪鼓掌",
+	}, nil, nil); err != nil {
+		t.Fatalf("UpsertSticker initial: %v", err)
+	}
+
+	// Re-upsert same sha256 with empty text and status='needs_review'.
+	if err := st.UpsertSticker(ctx, model.Sticker{
+		StickerID: "stk_dup",
+		PackID:    "p1",
+		SHA256:    "sha_ready_1",
+		RelPath:   "p1/ready.png",
+		Status:    "needs_review",
+	}, nil, nil); err != nil {
+		t.Fatalf("UpsertSticker conflict: %v", err)
+	}
+
+	row, err := st.GetStickerByID(ctx, "stk_ready")
+	if err != nil {
+		t.Fatalf("GetStickerByID: %v", err)
+	}
+	if row.Sticker.Status != "ready" {
+		t.Fatalf("expected status preserved as 'ready', got %q", row.Sticker.Status)
+	}
+	if hits, err := st.SearchStickersFTS(ctx, "下班庆祝", "p1", 5); err != nil || len(hits) != 1 || hits[0] != "stk_ready" {
+		t.Fatalf("expected stickers_fts preserved and searchable after empty-text conflict, got hits=%v err=%v", hits, err)
+	}
+
+	// Disabled sticker must also stay disabled on needs_review conflict.
+	if err := st.UpsertSticker(ctx, model.Sticker{
+		StickerID: "stk_dis", PackID: "p1", SHA256: "sha_dis_1", RelPath: "p1/dis.png", Status: "disabled",
+	}, nil, nil); err != nil {
+		t.Fatalf("UpsertSticker disabled: %v", err)
+	}
+	if err := st.UpsertSticker(ctx, model.Sticker{
+		StickerID: "stk_dis_dup", PackID: "p1", SHA256: "sha_dis_1", RelPath: "p1/dis.png", Status: "needs_review",
+	}, nil, nil); err != nil {
+		t.Fatalf("UpsertSticker disabled conflict: %v", err)
+	}
+	disRow, err := st.GetStickerByID(ctx, "stk_dis")
+	if err != nil || disRow.Sticker.Status != "disabled" {
+		t.Fatalf("expected disabled status preserved, got %+v err=%v", disRow, err)
+	}
+}
+
+func TestDeleteMediaPreservesOpenFrameAndTravelPhotoBlobs(t *testing.T) {
+	st, err := Open(t.TempDir(), 256, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "300")
+
+	mkPNG := func(c color.RGBA) CanonicalBlob {
+		img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+		img.Set(0, 0, c)
+		var buf bytes.Buffer
+		_ = png.Encode(&buf, img)
+		cb, err := st.Blobs().PutImage(buf.Bytes())
+		if err != nil {
+			t.Fatalf("PutImage: %v", err)
+		}
+		return cb
+	}
+	cbFrame := mkPNG(color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	cbTravel := mkPNG(color.RGBA{R: 40, G: 50, B: 60, A: 255})
+	cbUnref := mkPNG(color.RGBA{R: 70, G: 80, B: 90, A: 255})
+
+	// Register all three as already expired in media_assets.
+	for _, cb := range []CanonicalBlob{cbFrame, cbTravel, cbUnref} {
+		if _, err := st.RegisterMediaAsset(ctx, ch, "u1", cb, time.Millisecond); err != nil {
+			t.Fatalf("RegisterMediaAsset: %v", err)
+		}
+	}
+	// Reference cbFrame in an open segment's frame.
+	seg := &SegmentRecord{ChannelID: ch, Epoch: 1, ScopeHash: "s1", PinnedSnapshot: "snap"}
+	if err := st.CreateSegment(ctx, seg); err != nil {
+		t.Fatalf("CreateSegment: %v", err)
+	}
+	if err := st.CommitTurnFrames(ctx, seg.ID, -1, []FrameRecord{{
+		ChannelID:   ch,
+		Role:        "user",
+		PayloadJSON: `{"images":[{"sha256":"` + cbFrame.SHA256 + `"}]}`,
+		EstTokens:   10,
+	}}, time.Now()); err != nil {
+		t.Fatalf("CommitTurnFrames: %v", err)
+	}
+	// Reference cbTravel in travel_photos.
+	if _, err := st.writeDB.ExecContext(ctx,
+		`INSERT INTO travel_photos (city_id, city_name, scene_key, sha256, mime_type, created_at) VALUES ('tokyo', '东京', 'morning', ?, ?, ?)`,
+		cbTravel.SHA256, cbTravel.MimeType, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("insert travel_photo: %v", err)
+	}
+
+	deleted, err := st.PruneExpiredMedia(ctx, time.Now().Add(time.Hour))
+	if err != nil || deleted != 3 {
+		t.Fatalf("PruneExpiredMedia expected 3 rows deleted, got %d err=%v", deleted, err)
+	}
+	if _, err := os.Stat(cbFrame.Path); err != nil {
+		t.Fatalf("expected blob referenced by open frame to survive PruneExpiredMedia: %v", err)
+	}
+	if _, err := os.Stat(cbTravel.Path); err != nil {
+		t.Fatalf("expected blob referenced by travel_photos to survive PruneExpiredMedia: %v", err)
+	}
+	if _, err := os.Stat(cbUnref.Path); !os.IsNotExist(err) {
+		t.Fatalf("expected unreferenced blob to be deleted, stat err=%v", err)
+	}
+}
+
+func TestBlobPathValidationEscapeLikeAndNotesCacheConcurrency(t *testing.T) {
+	st, err := Open(t.TempDir(), 256, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "400")
+
+	// 1. Strict 64-hex lowercase sha256 validation in blobPath.
+	for _, bad := range []string{"", "ab", "../../etc/passwd", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"} {
+		if p := st.Blobs().PathFor(bad, "image/jpeg"); p != "" {
+			t.Fatalf("expected invalid sha256 %q rejected, got path %q", bad, p)
+		}
+	}
+	validSHA := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if p := st.Blobs().PathFor(validSHA, "image/jpeg"); p == "" {
+		t.Fatal("expected valid 64-hex sha256 accepted")
+	}
+
+	// 2. LIKE wildcard escaping in ResolveMembersByAlias.
+	_ = st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: "u1", DisplayName: "alice_100%", Role: "member"})
+	_ = st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: "u2", DisplayName: "aliceX1000", Role: "member"})
+	ids, err := st.ResolveMembersByAlias(ctx, ch, "alice_100%")
+	if err != nil || len(ids) != 1 || ids[0] != "u1" {
+		t.Fatalf("expected escaped LIKE to match only u1, got %v err=%v", ids, err)
+	}
+
+	// 3. Concurrent notesCache reads/writes must not race or retain stale entries.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 30 {
+			_, _ = st.ListNotes(ctx, ch, false)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 30 {
+			_ = st.SaveNote(ctx, model.Note{ChannelID: ch, Key: "k1", Content: "v" + string(rune('0'+i%10)), AuthorID: "u1", Pinned: true}, 50)
+		}
+	}()
+	wg.Wait()
+	if err := st.SaveNote(ctx, model.Note{ChannelID: ch, Key: "k1", Content: "final-val", AuthorID: "u1", Pinned: true}, 50); err != nil {
+		t.Fatalf("SaveNote final: %v", err)
+	}
+	notes, err := st.ListNotes(ctx, ch, false)
+	if err != nil || len(notes) != 1 || notes[0].Content != "final-val" {
+		t.Fatalf("expected latest note 'final-val', got %+v err=%v", notes, err)
 	}
 }

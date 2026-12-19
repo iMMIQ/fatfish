@@ -384,12 +384,13 @@ type (
 		MaxOutputRunes int               `yaml:"max_output_runes,omitempty"`
 	}
 	ConsoleConfig struct {
-		Enabled         bool   `yaml:"enabled" default:"true"`
-		Listen          string `yaml:"listen" default:"127.0.0.1:6185" pos:"1"`
-		Token           string `yaml:"token"`
-		TrustAuthHeader string `yaml:"trust_auth_header"`
-		TrustRoleHeader string `yaml:"trust_role_header"`
-		TrustRoleValue  string `yaml:"trust_role_value"`
+		Enabled         bool     `yaml:"enabled" default:"true"`
+		Listen          string   `yaml:"listen" default:"127.0.0.1:6185" pos:"1"`
+		Token           string   `yaml:"token"`
+		TrustAuthHeader string   `yaml:"trust_auth_header"`
+		TrustRoleHeader string   `yaml:"trust_role_header"`
+		TrustRoleValue  string   `yaml:"trust_role_value"`
+		TrustedProxies  []string `yaml:"trusted_proxies,omitempty"`
 	}
 	Validator func(*Config) error
 	// Manager provides lock-free atomic reads and safe hot-reloading via fsnotify.
@@ -453,6 +454,10 @@ func Load(path string) (*Config, error) {
 
 // ParseBytes parses YAML configuration bytes using baseDir to resolve relative paths.
 func ParseBytes(raw []byte, baseDir string) (*Config, error) {
+	return parseBytes(raw, baseDir, nil, "")
+}
+
+func parseBytes(raw []byte, baseDir string, personaOverride *string, personaPath string) (*Config, error) {
 	cfg := &Config{}
 	rv := reflect.ValueOf(cfg).Elem()
 	applyStructDefaults(rv, false)
@@ -461,7 +466,12 @@ func ParseBytes(raw []byte, baseDir string) (*Config, error) {
 	}
 	applyStructDefaults(rv, true)
 	applyCustomDefaults(cfg)
-	if err := loadPersona(cfg, baseDir); err != nil {
+	if personaOverride != nil {
+		cfg.PersonaPath = personaPath
+		cfg.PersonaText = strings.TrimSpace(*personaOverride)
+		sum := sha256.Sum256([]byte(cfg.PersonaText))
+		cfg.PersonaHash = hex.EncodeToString(sum[:])
+	} else if err := loadPersona(cfg, baseDir); err != nil {
 		return nil, err
 	}
 	if err := validateBasic(cfg); err != nil {
@@ -815,18 +825,21 @@ func (m *Manager) SavePersona(text string) (*Config, error) {
 	if len(text) > 256<<10 {
 		return nil, errors.New("config: persona text exceeds 256 KiB limit")
 	}
-	if err := util.WriteFileAtomic(cur.PersonaPath, []byte(text), 0o600); err != nil {
-		return nil, fmt.Errorf("config: write persona: %w", err)
-	}
 	raw, err := os.ReadFile(m.path)
 	if err != nil {
 		return nil, fmt.Errorf("config: read %s: %w", m.path, err)
 	}
-	cfg, err := ParseBytes(raw, filepath.Dir(m.path))
+	personaPath := cur.PersonaPath
+	cfg, err := parseBytes(raw, filepath.Dir(m.path), &text, personaPath)
 	if err == nil {
 		cfg.ConfigPath = absOrSelf(m.path)
 	}
-	return m.commitLocked(cfg, err, raw, nil)
+	return m.commitLocked(cfg, err, raw, func() error {
+		if werr := util.WriteFileAtomic(personaPath, []byte(text), 0o600); werr != nil {
+			return fmt.Errorf("config: write persona: %w", werr)
+		}
+		return nil
+	})
 }
 
 // Watch monitors the config (and persona) directories via fsnotify and reloads on edits.
@@ -841,13 +854,29 @@ func (m *Manager) Watch(ctx context.Context, onErr func(error)) error {
 		_ = watcher.Close()
 		return err
 	}
-	watched := map[string]bool{filepath.Base(absPath): true}
-	if cur := m.cur.Load(); cur != nil && cur.PersonaPath != "" {
-		if pDir := filepath.Dir(cur.PersonaPath); pDir != dir {
-			_ = watcher.Add(pDir)
+	watchedDirs := map[string]bool{dir: true}
+	var watched map[string]bool
+	var personaPath string
+	syncPersonaWatch := func() {
+		newPath := ""
+		if cur := m.cur.Load(); cur != nil {
+			newPath = cur.PersonaPath
 		}
-		watched[filepath.Base(cur.PersonaPath)] = true
+		if watched != nil && newPath == personaPath {
+			return
+		}
+		personaPath = newPath
+		watched = map[string]bool{filepath.Base(absPath): true}
+		if newPath != "" {
+			if pDir := filepath.Dir(newPath); !watchedDirs[pDir] {
+				if aerr := watcher.Add(pDir); aerr == nil {
+					watchedDirs[pDir] = true
+				}
+			}
+			watched[filepath.Base(newPath)] = true
+		}
 	}
+	syncPersonaWatch()
 	go func() {
 		defer watcher.Close()
 		debounce := time.NewTimer(time.Hour)
@@ -864,12 +893,17 @@ func (m *Manager) Watch(ctx context.Context, onErr func(error)) error {
 				return
 			case <-debounce.C:
 				_, err := m.reloadIfChanged()
+				if err == nil {
+					syncPersonaWatch()
+				}
 				report(err)
 			case ev, ok := <-watcher.Events:
 				if !ok {
 					return
 				}
-				if watched[filepath.Base(ev.Name)] && ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) != 0 {
+				evAbs := absOrSelf(ev.Name)
+				matchesTarget := evAbs == absPath || (personaPath != "" && evAbs == personaPath) || watched[filepath.Base(ev.Name)]
+				if matchesTarget && ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) != 0 {
 					debounce.Reset(200 * time.Millisecond)
 				}
 			case err, ok := <-watcher.Errors:

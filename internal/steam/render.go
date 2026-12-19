@@ -33,8 +33,8 @@ func statusTheme(status string) (bg, fg string) {
 func (s *Service) RenderGameCardPNG(ctx context.Context, ev EvaluatedGame) ([]byte, error) {
 	_, _, fontPath := s.snapshotCfg()
 	g := ev.Game
-	cacheKey := fmt.Sprintf("game|%d|%d|%d|%d|%s|%d|%d",
-		g.AppID, g.FinalFen, g.InitialFen, g.DiscountPct, ev.Status, ev.EffLowFen, g.ReviewTotal)
+	cacheKey := fmt.Sprintf("game|%d|%d|%d|%d|%s|%d|%d|%d",
+		g.AppID, g.FinalFen, g.InitialFen, g.DiscountPct, ev.Status, ev.EffLowFen, ev.PrevHistLowFen, g.ReviewTotal)
 	if cached, ok := s.renderCache.Get(cacheKey); ok {
 		return cached, nil
 	}
@@ -99,7 +99,11 @@ func (s *Service) RenderGameCardPNG(ctx context.Context, ev EvaluatedGame) ([]by
 
 	// Box 2: Historical Low
 	b.Rect(386, boxY, 260, boxH, "#1E2D3E", "#2A475E", 1.0, 8)
-	b.Text(404, boxY+28, 12, "#8F98A0", "", "600", "历史最低价")
+	lowTitle := "历史最低价"
+	if ev.Status == StatusNewLow && g.FinalFen > 0 && ev.EffLowFen > g.FinalFen {
+		lowTitle = "前历史最低价"
+	}
+	b.Text(404, boxY+28, 12, "#8F98A0", "", "600", lowTitle)
 	if ev.EffLowFen > 0 {
 		b.Text(404, boxY+76, 30, "#66C0F4", "", "700", FormatYuan(ev.EffLowFen))
 		lowSub := ev.EffLowSrc
@@ -115,25 +119,7 @@ func (s *Service) RenderGameCardPNG(ctx context.Context, ev EvaluatedGame) ([]by
 	// Box 3: Delta vs Historical Low
 	b.Rect(662, boxY, 198, boxH, "#1E2D3E", "#2A475E", 1.0, 8)
 	b.Text(680, boxY+28, 12, "#8F98A0", "", "600", "与史低价差")
-	deltaMain, deltaSub, deltaCol := "—", "等待更多价格样本", "#94A3B8"
-	if !g.IsFree && g.FinalFen > 0 && ev.EffLowFen > 0 {
-		diff := g.FinalFen - ev.EffLowFen
-		switch {
-		case diff < 0:
-			deltaMain = "-" + FormatYuan(-diff)
-			deltaSub = "低于前史低，值得冲"
-			deltaCol = "#F87171"
-		case diff <= matchLowTolFen:
-			deltaMain = "¥0"
-			deltaSub = "已追平历史最低价"
-			deltaCol = "#BEEE11"
-		default:
-			pctMore := float64(diff) * 100.0 / float64(ev.EffLowFen)
-			deltaMain = "+" + FormatYuan(diff)
-			deltaSub = fmt.Sprintf("比史低贵 %.0f%%", pctMore)
-			deltaCol = "#FBBF24"
-		}
-	}
+	deltaMain, deltaSub, deltaCol := gameCardDelta(ev)
 	b.Text(680, boxY+76, 26, deltaCol, "", "700", deltaMain)
 	b.Text(680, boxY+102, 12, "#8F98A0", "", "", svgrender.FirstLine(deltaSub, 164, 12))
 
@@ -327,6 +313,31 @@ func (s *Service) RenderWatchlistPNG(ctx context.Context, watches []model.SteamW
 
 	b.Text(float64(W)/2, float64(H-24), 11, "#64748B", "middle", "", "后台纯 Go 静默轮询 · 命中条件自动提醒（同一促销周期不重复刷屏）")
 	return b.PNG(ctx, fontPath)
+}
+
+func gameCardDelta(ev EvaluatedGame) (main, sub, col string) {
+	main, sub, col = "—", "等待更多价格样本", "#94A3B8"
+	g := ev.Game
+	compareLow := ev.EffLowFen
+	if ev.Status == StatusNewLow && ev.PrevHistLowFen > 0 && g.FinalFen < ev.PrevHistLowFen {
+		compareLow = ev.PrevHistLowFen
+	}
+	if !g.IsFree && g.FinalFen > 0 && compareLow > 0 {
+		diff := g.FinalFen - compareLow
+		switch {
+		case diff < 0:
+			return "-" + FormatYuan(-diff), "低于前史低，值得冲", "#F87171"
+		case diff <= matchLowTolFen:
+			if ev.Status == StatusNewLow {
+				return "¥0", "刚刷新历史最低价", "#F87171"
+			}
+			return "¥0", "已追平历史最低价", "#BEEE11"
+		default:
+			pctMore := float64(diff) * 100.0 / float64(compareLow)
+			return "+" + FormatYuan(diff), fmt.Sprintf("比史低贵 %.0f%%", pctMore), "#FBBF24"
+		}
+	}
+	return main, sub, col
 }
 
 func watchConditionLabel(w model.SteamWatch) string {

@@ -27,6 +27,7 @@ import (
 
 const (
 	maxPendingMsgs            = 60
+	maxPendingSysTriggers     = 8
 	turnPhaseGenerating int32 = 0
 	turnPhaseCancelling int32 = 1
 	turnPhaseDelivering int32 = 2
@@ -73,6 +74,7 @@ type Room struct {
 	plusOneUsers                                                                            map[string]struct{}
 	pendingMsgs                                                                             []model.Message
 	pendingTrigger                                                                          *triggerState
+	pendingSysTriggers                                                                      []model.SystemTriggerEvent
 	debounceTimer                                                                           *time.Timer
 	debounceCh                                                                              <-chan time.Time
 	turnCancel                                                                              context.CancelFunc
@@ -122,7 +124,7 @@ type turnOutcome struct {
 	advisoryDomain                            AdvisoryDomain
 	proactiveReactEmoji, proactiveReactTarget string
 	uncommittedBatch                          []model.Message
-	seenMembers, botPhrases                   []string
+	seenMembers, pinnedMembers, botPhrases    []string
 	tailEmoji                                 string
 }
 
@@ -321,9 +323,13 @@ func (r *Room) sendStickerImage(ctx context.Context, cfg *config.Config, st mode
 	return pid, nil
 }
 
-func (r *Room) dispatchStickerAsync(expEpoch int64, intent, ctxQ string, cfg *config.Config, preSend func(context.Context) (bool, error)) {
+func (r *Room) dispatchStickerAsync(expEpoch int64, intent, ctxQ string, cfg *config.Config, preSend func(context.Context) (bool, error)) bool {
 	botName := r.botDisplayName(cfg)
-	r.mgr.Stickers.DispatchAsync(r.mgr.shutdownCtx, r.ch, expEpoch, intent, ctxQ, r.epoch.Load,
+	sCtx := r.mgr.stickerCtx
+	if sCtx == nil {
+		sCtx = r.mgr.shutdownCtx
+	}
+	return r.mgr.Stickers.DispatchAsync(sCtx, r.ch, expEpoch, intent, ctxQ, r.epoch.Load,
 		func(sctx context.Context, st model.Sticker, imgBytes []byte) error {
 			if preSend != nil {
 				if ok, err := preSend(sctx); err != nil || !ok {
@@ -457,7 +463,7 @@ func (r *Room) onAdminCommand(cmd model.AdminCommand) {
 		if r.turnCancel != nil {
 			r.turnCancel()
 		}
-		r.pendingMsgs, r.pendingTrigger, r.recentLinks = nil, nil, nil
+		r.pendingMsgs, r.pendingTrigger, r.pendingSysTriggers, r.recentLinks = nil, nil, nil, nil
 		r.inflightPerc, r.seenInSegment = make(map[int64]*inflightPerception), make(map[string]bool)
 		r.resetThread()
 		reply(fmt.Sprintf("已重置当前频道上下文 (epoch=%d)", r.epoch.Load()))
@@ -787,6 +793,14 @@ func (r *Room) onSystemTrigger(ev model.SystemTriggerEvent) bool {
 	}
 	if (ev.Kind == "travel" || ev.Kind == "trading" || ev.Kind == "flag" || ev.Kind == "gazette" || ev.Kind == "steam_deals") && r.isMentionOnly() {
 		r.mgr.Logger.Info("skipping proactive system trigger in mention-only channel", "channel", r.ch, "kind", ev.Kind)
+		return false
+	}
+	if r.pendingTrigger != nil && isExplicitTriggerKind(r.pendingTrigger.kind) {
+		if len(r.pendingSysTriggers) < maxPendingSysTriggers {
+			r.pendingSysTriggers = append(r.pendingSysTriggers, ev)
+		} else {
+			r.mgr.Logger.Warn("pending system trigger queue full, dropping trigger", "channel", r.ch, "kind", ev.Kind, "schedule_id", ev.ScheduleID)
+		}
 		return false
 	}
 	prefix := "[Scheduled Trigger] "

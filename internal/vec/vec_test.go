@@ -202,3 +202,50 @@ func TestApplyCenteringInPlaceAndPercentiles(t *testing.T) {
 		t.Fatalf("expected strong centered retrieval for axis-2 query, got %+v", hits)
 	}
 }
+
+func TestFlatF16IndexRejectsNonFiniteAndZeroVectors(t *testing.T) {
+	nan := float32(math.NaN())
+	posInf := float32(math.Inf(1))
+	negInf := float32(math.Inf(-1))
+
+	idx := NewFlatF16Index(4, 0)
+	idx.Upsert("good", []float32{1, 0, 0, 0})
+	idx.Upsert("nan_id", []float32{nan, 1, 0, 0})
+	idx.Upsert("inf_id", []float32{posInf, 0, 1, 0})
+	idx.Upsert("ninf_id", []float32{negInf, 0, 0, 1})
+	idx.Upsert("zero_id", []float32{0, 0, 0, 0})
+	if idx.Len() != 1 || !idx.Has("good") {
+		t.Fatalf("expected only valid finite non-zero vector stored, got len=%d", idx.Len())
+	}
+
+	// Overwriting an existing valid ID with zero or NaN must remove it instead of storing garbage.
+	idx.Upsert("good", []float32{0, 0, 0, 0})
+	if idx.Len() != 0 || idx.Has("good") {
+		t.Fatalf("expected overwriting valid vector with zero vector to delete entry, got len=%d", idx.Len())
+	}
+
+	// RebuildCentering must skip NaN/Inf vectors so mu_doc and remaining vectors stay finite.
+	raw := map[string][]float32{
+		"a":    {10, 1, 0, 0},
+		"b":    {10, 0, 1, 0},
+		"bad1": {nan, 1, 0, 0},
+		"bad2": {posInf, 0, 1, 0},
+	}
+	mean := idx.RebuildCentering(raw, 0.8)
+	if !isFiniteSlice(mean) || idx.Len() != 2 {
+		t.Fatalf("expected finite mean and 2 valid vectors after RebuildCentering, len=%d mean=%v", idx.Len(), mean)
+	}
+	hits := idx.Search([]float32{0, 1, 0, 0}, 2, nil)
+	if len(hits) != 2 || hits[0].ID != "a" || math.IsNaN(float64(hits[0].Score)) {
+		t.Fatalf("expected clean search hits after RebuildCentering, got %+v", hits)
+	}
+
+	// pushTopK must ignore NaN scores without corrupting the heap.
+	hp := pushTopK(nil, Hit{ID: "nan_cand", Score: nan}, 2)
+	hp = pushTopK(hp, Hit{ID: "ok1", Score: 0.5}, 2)
+	hp = pushTopK(hp, Hit{ID: "nan_cand2", Score: nan}, 2)
+	hp = pushTopK(hp, Hit{ID: "ok2", Score: 0.8}, 2)
+	if len(hp) != 2 || hp[0].ID != "ok1" || hp[1].ID != "ok2" {
+		t.Fatalf("expected pushTopK to ignore NaN candidates, got %+v", hp)
+	}
+}

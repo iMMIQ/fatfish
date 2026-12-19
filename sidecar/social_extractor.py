@@ -2,7 +2,7 @@
 """Lightweight HTTP sidecar for social media extraction and bounded media fetch."""
 from __future__ import annotations
 
-import base64, concurrent.futures as cf, hashlib, html, http.server, io, ipaddress, json, os, re, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time, zlib
+import base64, concurrent.futures as cf, hashlib, html, http.client, http.server, io, ipaddress, json, math, os, re, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time, zlib
 import urllib.error, urllib.parse as up, urllib.request as ur
 from datetime import datetime
 from html.parser import HTMLParser
@@ -65,6 +65,7 @@ _RESULT_DEFAULTS: dict[str, Any] = {
 }
 
 class UnsupportedError(Exception): pass
+class SSRFBlockedError(UnsupportedError): pass
 class UpstreamError(Exception): pass
 class MediaTooLargeError(Exception): pass
 class _NoRedirect(ur.HTTPRedirectHandler):
@@ -147,60 +148,51 @@ def make_result(platform: str, url: str, **kw: Any) -> dict[str, Any]:
     res = _RESULT_DEFAULTS | {"platform": platform, "url": url, "canonical_url": url, "cover_headers": {}, "images": []} | {k: v for k, v in kw.items() if k in _RESULT_DEFAULTS and v is not None}
     res["canonical_url"], res["duration_sec"], res["cid"], res["has_subtitles"] = res["canonical_url"] or url, int(res["duration_sec"] or 0), int(res["cid"] or 0), bool(res["has_subtitles"])
     return res
-def _get_pool(url: str, proxy: str) -> Any:
-    if urllib3 is None:
-        return None
-    eff_proxy = proxy if proxy and (up.urlparse(url).hostname or "").lower() not in LOOPBACK else ""
-    if eff_proxy and eff_proxy.lower().startswith("socks"):
-        return None
-    with _POOL_LOCK:
-        pool = _HTTP_POOLS.get(eff_proxy)
-        if pool is not None:
-            return pool
-        if len(_HTTP_POOLS) >= 8:
-            for old in _HTTP_POOLS.values():
-                try: old.clear()
-                except Exception: pass
-            _HTTP_POOLS.clear()
-        pool = (
-            urllib3.ProxyManager(eff_proxy, num_pools=16, maxsize=8, ssl_context=_SSL_CTX)
-            if eff_proxy
-            else urllib3.PoolManager(num_pools=16, maxsize=8, ssl_context=_SSL_CTX)
-        )
-        _HTTP_POOLS[eff_proxy] = pool
-        return pool
-def _opener(url: str, proxy: str, follow: bool = True) -> ur.OpenerDirector:
-    eff_proxy = proxy if proxy and (up.urlparse(url).hostname or "").lower() not in LOOPBACK else ""
-    key = (eff_proxy, follow)
-    with _POOL_LOCK:
-        op = _OPENERS.get(key)
-        if op is not None:
-            return op
-        if len(_OPENERS) >= 16:
-            _OPENERS.clear()
-        handlers: list[Any] = [
-            ur.ProxyHandler({"http": eff_proxy, "https": eff_proxy} if eff_proxy else {}),
-            ur.HTTPSHandler(context=_SSL_CTX),
-        ]
-        if not follow:
-            handlers.append(_NoRedirect())
-        op = ur.build_opener(*handlers)
-        _OPENERS[key] = op
-        return op
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _LOCAL_DOMAIN_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".arpa", ".lzcapp")
+_RE_PUBLIC_TLD = re.compile(r"^(?:[a-z]{2,}|xn--[a-z0-9-]+)$")
+_SENSITIVE_REDIRECT_HDRS = {"cookie", "authorization", "proxy-authorization"}
+_NON_MEDIA_CT_PREFIXES = ("text/", "application/xhtml", "application/json", "application/xml")
+
+def _is_non_media_ct(ct: str) -> bool:
+    low = (ct or "").split(";", 1)[0].strip().lower()
+    return any(low.startswith(p) for p in _NON_MEDIA_CT_PREFIXES)
+
+def _url_origin(raw_url: str) -> tuple[str, str, int]:
+    u = up.urlparse(raw_url)
+    scheme = (u.scheme or "").lower()
+    host = (u.hostname or "").lower()
+    port = u.port or (443 if scheme == "https" else 80 if scheme == "http" else 0)
+    return scheme, host, port
+
+def _redirect_headers(hdrs: dict[str, str], prev_url: str, next_url: str) -> dict[str, str]:
+    if _url_origin(prev_url) == _url_origin(next_url):
+        return hdrs
+    return {k: v for k, v in hdrs.items() if k.lower() not in _SENSITIVE_REDIRECT_HDRS}
+
+def _parse_ip_literal(host: str) -> str | None:
+    h = (host or "").strip().strip("[]").lower()
+    if not h:
+        return None
+    try:
+        return str(ipaddress.ip_address(h))
+    except ValueError:
+        pass
+    try:
+        return str(ipaddress.IPv4Address(socket.inet_aton(h)))
+    except OSError:
+        return None
 
 def _is_public_domain_for_fake_ip(host: str) -> bool:
     h = (host or "").strip().lower().rstrip(".")
-    if not h or "." not in h or h in LOOPBACK:
+    if not h or "." not in h or ".." in h or h.startswith(".") or h in LOOPBACK:
         return False
     if any(h.endswith(suf) for suf in _LOCAL_DOMAIN_SUFFIXES):
         return False
-    try:
-        ipaddress.ip_address(h)
+    if _parse_ip_literal(h) is not None:
         return False
-    except ValueError:
-        return True
+    tld = h.rsplit(".", 1)[-1]
+    return bool(_RE_PUBLIC_TLD.match(tld))
 
 def _is_blocked_ip(ip_str: str, allow_fake_ip: bool = False) -> bool:
     try:
@@ -219,6 +211,196 @@ def _is_blocked_ip(ip_str: str, allow_fake_ip: bool = False) -> bool:
         or (isinstance(ip, ipaddress.IPv6Address) and (ip in ipaddress.ip_network("64:ff9b::/96") or ip in ipaddress.ip_network("2002::/16")))
     )
 
+def _safe_create_connection(
+    address: tuple[str, int],
+    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+    socket_options: Any = None,
+) -> socket.socket:
+    host, port = address
+    host_s = (host or "").strip().strip("[]").lower()
+    if not ALLOW_PRIVATE_NET:
+        if host_s in LOOPBACK or any(host_s.endswith(suf) for suf in _LOCAL_DOMAIN_SUFFIXES):
+            raise SSRFBlockedError(f"blocked private host: {host_s}")
+        ip_lit = _parse_ip_literal(host_s)
+        if ip_lit is not None and _is_blocked_ip(ip_lit, allow_fake_ip=False):
+            raise SSRFBlockedError(f"blocked private IP: {host_s}")
+    allow_fake = False if ALLOW_PRIVATE_NET else _is_public_domain_for_fake_ip(host_s)
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"getaddrinfo returns an empty list for {host}")
+    if not ALLOW_PRIVATE_NET:
+        for _, _, _, _, sa in infos:
+            if _is_blocked_ip(sa[0], allow_fake_ip=allow_fake):
+                raise SSRFBlockedError(f"blocked private destination IP {sa[0]} for {host_s}")
+    err: Exception | None = None
+    for af, socktype, proto, _, sa in infos:
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if socket_options and urllib3 is not None:
+                urllib3.util.connection._set_socket_options(sock, socket_options)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            err = exc
+            if sock is not None:
+                sock.close()
+    if err is not None:
+        raise err
+    raise OSError(f"failed to connect to {host}:{port}")
+
+if urllib3 is not None:
+    class _SafeHTTPConnection(urllib3.connection.HTTPConnection):
+        def _new_conn(self) -> socket.socket:
+            dns_host = getattr(self, "_dns_host", self.host)
+            try:
+                sock = _safe_create_connection(
+                    (dns_host, self.port),
+                    timeout=self.timeout,
+                    source_address=self.source_address,
+                    socket_options=self.socket_options,
+                )
+            except SSRFBlockedError:
+                raise
+            except socket.timeout as exc:
+                raise urllib3.exceptions.ConnectTimeoutError(
+                    self, f"Connection to {self.host} timed out. (connect timeout={self.timeout})"
+                ) from exc
+            except OSError as exc:
+                raise urllib3.exceptions.NewConnectionError(
+                    self, f"Failed to establish a new connection: {exc}"
+                ) from exc
+            return sock
+
+    class _SafeHTTPSConnection(_SafeHTTPConnection, urllib3.connection.HTTPSConnection):
+        pass
+
+    class _SafeHTTPConnectionPool(urllib3.connectionpool.HTTPConnectionPool):
+        ConnectionCls = _SafeHTTPConnection
+
+    class _SafeHTTPSConnectionPool(urllib3.connectionpool.HTTPSConnectionPool):
+        ConnectionCls = _SafeHTTPSConnection
+
+class _SafeStdHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        self.sock = _safe_create_connection((self.host, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+
+class _SafeStdHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        raw_sock = _safe_create_connection((self.host, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = raw_sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+
+class _SafeHTTPHandler(ur.HTTPHandler):
+    def http_open(self, req: ur.Request) -> Any:
+        return self.do_open(_SafeStdHTTPConnection, req)
+
+class _SafeHTTPSHandler(ur.HTTPSHandler):
+    def https_open(self, req: ur.Request) -> Any:
+        return self.do_open(_SafeStdHTTPSConnection, req, context=self._context, check_hostname=self._check_hostname)
+
+_YTDLP_SSRF_GUARD = threading.local()
+_ORIG_SOCKET_CREATE_CONN = socket.create_connection
+_ORIG_URLLIB3_CREATE_CONN = urllib3.util.connection.create_connection if urllib3 is not None else None
+_YTDLP_HOOK_LOCK = threading.Lock()
+_YTDLP_HOOK_INSTALLED = False
+
+def _guarded_socket_create_connection(address: Any, timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT, source_address: Any = None, *args: Any, **kwargs: Any) -> socket.socket:
+    if getattr(_YTDLP_SSRF_GUARD, "active", False):
+        return _safe_create_connection(address, timeout=timeout, source_address=source_address)
+    return _ORIG_SOCKET_CREATE_CONN(address, timeout, source_address, *args, **kwargs)
+
+def _guarded_urllib3_create_connection(address: Any, timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT, source_address: Any = None, socket_options: Any = None) -> socket.socket:
+    if getattr(_YTDLP_SSRF_GUARD, "active", False):
+        return _safe_create_connection(address, timeout=timeout, source_address=source_address, socket_options=socket_options)
+    return _ORIG_URLLIB3_CREATE_CONN(address, timeout=timeout, source_address=source_address, socket_options=socket_options)
+
+def _install_ytdlp_ssrf_hooks() -> None:
+    global _YTDLP_HOOK_INSTALLED
+    if _YTDLP_HOOK_INSTALLED:
+        return
+    with _YTDLP_HOOK_LOCK:
+        if _YTDLP_HOOK_INSTALLED:
+            return
+        socket.create_connection = _guarded_socket_create_connection  # type: ignore[assignment]
+        if urllib3 is not None and _ORIG_URLLIB3_CREATE_CONN is not None:
+            urllib3.util.connection.create_connection = _guarded_urllib3_create_connection  # type: ignore[assignment]
+        _YTDLP_HOOK_INSTALLED = True
+
+def _get_pool(url: str, proxy: str) -> Any:
+    eff_proxy = proxy if proxy and (up.urlparse(url).hostname or "").lower() not in LOOPBACK else ""
+    if eff_proxy and eff_proxy.lower().startswith("socks"):
+        if urllib3 is None:
+            raise UpstreamError("socks proxy requires PySocks")
+        try:
+            from urllib3.contrib.socks import SOCKSProxyManager  # type: ignore
+        except Exception as exc:
+            raise UpstreamError("socks proxy requires PySocks") from exc
+        with _POOL_LOCK:
+            pool = _HTTP_POOLS.get(eff_proxy)
+            if pool is not None:
+                return pool
+            if len(_HTTP_POOLS) >= 8:
+                for old in _HTTP_POOLS.values():
+                    try: old.clear()
+                    except Exception: pass
+                _HTTP_POOLS.clear()
+            pool = SOCKSProxyManager(eff_proxy, num_pools=16, maxsize=8, ssl_context=_SSL_CTX)
+            _HTTP_POOLS[eff_proxy] = pool
+            return pool
+    if urllib3 is None:
+        return None
+    with _POOL_LOCK:
+        pool = _HTTP_POOLS.get(eff_proxy)
+        if pool is not None:
+            return pool
+        if len(_HTTP_POOLS) >= 8:
+            for old in _HTTP_POOLS.values():
+                try: old.clear()
+                except Exception: pass
+            _HTTP_POOLS.clear()
+        if eff_proxy:
+            pool = urllib3.ProxyManager(eff_proxy, num_pools=16, maxsize=8, ssl_context=_SSL_CTX)
+        else:
+            pool = urllib3.PoolManager(num_pools=16, maxsize=8, ssl_context=_SSL_CTX)
+            pool.pool_classes_by_scheme = {"http": _SafeHTTPConnectionPool, "https": _SafeHTTPSConnectionPool}
+        _HTTP_POOLS[eff_proxy] = pool
+        return pool
+def _opener(url: str, proxy: str, follow: bool = True) -> ur.OpenerDirector:
+    eff_proxy = proxy if proxy and (up.urlparse(url).hostname or "").lower() not in LOOPBACK else ""
+    if eff_proxy and eff_proxy.lower().startswith("socks"):
+        raise UpstreamError("socks proxy requires PySocks")
+    key = (eff_proxy, follow)
+    with _POOL_LOCK:
+        op = _OPENERS.get(key)
+        if op is not None:
+            return op
+        if len(_OPENERS) >= 16:
+            _OPENERS.clear()
+        handlers: list[Any] = [
+            ur.ProxyHandler({"http": eff_proxy, "https": eff_proxy} if eff_proxy else {}),
+            ur.HTTPSHandler(context=_SSL_CTX) if eff_proxy else _SafeHTTPSHandler(context=_SSL_CTX),
+        ]
+        if not eff_proxy:
+            handlers.append(_SafeHTTPHandler())
+        if not follow:
+            handlers.append(_NoRedirect())
+        op = ur.build_opener(*handlers)
+        _OPENERS[key] = op
+        return op
+
 _OVERSEAS_SUFFIXES = (
     "youtube.com", "youtu.be", "ytimg.com", "googlevideo.com",
     "twitter.com", "x.com", "twimg.com", "t.co", "fxtwitter.com", "vxtwitter.com",
@@ -236,19 +418,17 @@ def _is_overseas_host(host: str) -> bool:
 def validate_public_url(raw_url: str, via_proxy: bool = False) -> None:
     u = up.urlparse((raw_url or "").strip())
     if u.scheme.lower() not in {"http", "https"} or not u.hostname:
-        raise UnsupportedError("invalid url scheme or host")
+        raise SSRFBlockedError("invalid url scheme or host")
     if ALLOW_PRIVATE_NET:
         return
     host = u.hostname.strip().lower()
-    if host in LOOPBACK or host.endswith(".local") or host.endswith(".lzcapp") or host.endswith(".internal"):
-        raise UnsupportedError(f"blocked private host: {host}")
-    try:
-        ipaddress.ip_address(host)
-        if _is_blocked_ip(host, allow_fake_ip=False):
-            raise UnsupportedError(f"blocked private IP: {host}")
+    if host in LOOPBACK or any(host.endswith(suf) for suf in _LOCAL_DOMAIN_SUFFIXES):
+        raise SSRFBlockedError(f"blocked private host: {host}")
+    ip_lit = _parse_ip_literal(host)
+    if ip_lit is not None:
+        if _is_blocked_ip(ip_lit, allow_fake_ip=False):
+            raise SSRFBlockedError(f"blocked private IP: {host}")
         return
-    except ValueError:
-        pass
     if via_proxy and _is_overseas_host(host):
         return
     try:
@@ -256,11 +436,11 @@ def validate_public_url(raw_url: str, via_proxy: bool = False) -> None:
     except OSError as exc:
         raise UpstreamError(f"dns resolve failed for {host}: {exc}") from exc
     if not infos:
-        raise UnsupportedError(f"unresolved host: {host}")
+        raise SSRFBlockedError(f"unresolved host: {host}")
     allow_fake = _is_public_domain_for_fake_ip(host)
     for _, _, _, _, sockaddr in infos:
         if _is_blocked_ip(sockaddr[0], allow_fake_ip=allow_fake):
-            raise UnsupportedError(f"blocked private destination IP for {host}")
+            raise SSRFBlockedError(f"blocked private destination IP for {host}")
 
 def _bounded_decompress(data: bytes, enc: str, max_bytes: int) -> bytes:
     wbits = (16 + zlib.MAX_WBITS) if enc == "gzip" else zlib.MAX_WBITS
@@ -291,7 +471,9 @@ def http_fetch(url: str, headers: dict[str, str] | None = None, timeout: float =
                     loc = resp.headers.get("Location") or resp.headers.get("location")
                     if not loc:
                         raise UpstreamError(f"HTTP {resp.status} missing Location")
-                    cur_url = up.urljoin(cur_url, loc)
+                    next_url = up.urljoin(cur_url, loc)
+                    hdrs = _redirect_headers(hdrs, cur_url, next_url)
+                    cur_url = next_url
                     continue
                 if resp.status >= 400:
                     raise UpstreamError(f"HTTP {resp.status} for {cur_url}")
@@ -334,7 +516,9 @@ def http_fetch(url: str, headers: dict[str, str] | None = None, timeout: float =
                     loc = rh.get("location")
                     if not loc:
                         raise UpstreamError(f"HTTP {status} missing Location")
-                    cur_url = up.urljoin(cur_url, loc)
+                    next_url = up.urljoin(cur_url, loc)
+                    hdrs = _redirect_headers(hdrs, cur_url, next_url)
+                    cur_url = next_url
                     continue
                 if (cl := rh.get("content-length", "").strip()).isdigit() and int(cl) > max_bytes: raise MediaTooLargeError("media exceeds max_bytes")
                 if out_path:
@@ -354,13 +538,15 @@ def http_fetch(url: str, headers: dict[str, str] | None = None, timeout: float =
                     data = _bounded_decompress(data, enc, max_bytes)
                 if len(data) > max_bytes: raise MediaTooLargeError("media exceeds max_bytes")
                 return data, rh, status
-        except (MediaTooLargeError, UnsupportedError): raise
+        except (MediaTooLargeError, UnsupportedError, UpstreamError): raise
         except urllib.error.HTTPError as exc:
             code = exc.code
             loc = exc.headers.get("Location") if exc.headers else None
             exc.close()
             if code in (301, 302, 303, 307, 308) and loc:
-                cur_url = up.urljoin(cur_url, loc)
+                next_url = up.urljoin(cur_url, loc)
+                hdrs = _redirect_headers(hdrs, cur_url, next_url)
+                cur_url = next_url
                 continue
             raise UpstreamError(f"HTTP {code} for {cur_url}") from exc
         except Exception as exc: raise UpstreamError(str(exc)) from exc
@@ -484,6 +670,8 @@ class Extractor:
         err: Exception | None = None
         if fn:
             try: return fn(orig, target, c, req)
+            except SSRFBlockedError:
+                raise
             except UnsupportedError as exc:
                 if plat == "douyin" and "/user/" in up.urlparse(target).path.lower() and "modal_id=" not in target:
                     raise
@@ -491,6 +679,8 @@ class Extractor:
             except Exception as exc: err = exc
         if yt_dlp is not None and not (isinstance(err, UpstreamError) and "blocked" in str(err).lower()) and c.rem() > 2.5:
             try: return self._extract_ytdlp(orig, target, plat or "generic", c)
+            except SSRFBlockedError:
+                raise
             except Exception as yexc: err = err or (yexc if fn else UnsupportedError(str(yexc)))
         raise err or UnsupportedError(f"unsupported platform: {plat or 'unknown'}")
 
@@ -505,8 +695,11 @@ class Extractor:
             q = up.parse_qs(u.query); pr, t, sp = (q.get("p") or [""])[0], (q.get("t") or [""])[0].strip(), (q.get("start_progress") or [""])[0].strip()
             start = int(sp) // 1000 if sp.isdigit() and int(sp) >= 1000 else 0
             if t:
-                try: start = max(0, int(float(t)))
-                except ValueError:
+                try:
+                    tf = float(t)
+                    if math.isfinite(tf):
+                        start = max(0, int(tf))
+                except (ValueError, OverflowError):
                     if (m := re.match(r"(?i)^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$", t)) and any(m.groups()):
                         start = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
             return self._bili_video(orig, bv.group(0) if bv else "", "" if bv else av.group(1), int(pr) if pr.isdigit() and int(pr) >= 1 else 1, start, deep, hdr, c)
@@ -679,7 +872,7 @@ class Extractor:
         mhdr = {"User-Agent": MOBILE_UA, "Referer": "https://www.iesdouyin.com/"}
         images, video, audio = collect_imgs(item.get("images"), lambda im: (pick_img(im.get("url_list") or []), im.get("width"), im.get("height")), mhdr), None, None
         if images and (m_urls := dig(item, "music", "play_url", "url_list")) and (au := (m_urls[0] or "").strip()): audio = {"url": au, "headers": dict(mhdr)}
-        elif not images and (p_urls := dig(item, "video", "play_addr", "url_list")) and (vu := p_urls[0].strip().replace("/playwm/", "/play/", 1).replace("playwm", "play", 1)):
+        elif not images and (p_urls := dig(item, "video", "play_addr", "url_list")) and (vu := (p_urls[0] or "").strip().replace("/playwm/", "/play/", 1).replace("playwm", "play", 1)):
             vo = item.get("video") or {}; video = vid_obj(vu, mhdr, dur, vo.get("width"), vo.get("height"))
         cover, st = images[0]["url"] if images else norm_https(first(*(dig(item, "video", "cover", "url_list") or []))), item.get("statistics") or {}
         stats = fmt_stats([(st.get("digg_count"), "赞"), (st.get("comment_count"), "评"), (st.get("collect_count"), "藏"), (st.get("share_count"), "转")], f"图文 {len(images)}张" if images else (f"时长 {fmt_dur(dur)}" if dur else ""))
@@ -759,7 +952,7 @@ class Extractor:
         video = vid_obj(vurl, mhdr, dur) if vurl else None
         if not caption and not video and not images: raise UnsupportedError("empty kuaishou content")
         cover = norm_https(first(photo.get("coverUrl"), photo.get("headUrl"), ((photo.get("coverUrls") or [{}])[0] or {}).get("url"))) or (images[0]["url"] if images else "")
-        stats = fmt_stats([(float(photo.get("viewCount") or 0), "播放"), (float(photo.get("likeCount") or 0), "赞")], f"图集 {len(images)}张" if images else (f"时长 {fmt_dur(dur)}" if dur else ""))
+        stats = fmt_stats([(photo.get("viewCount"), "播放"), (photo.get("likeCount"), "赞")], f"图集 {len(images)}张" if images else (f"时长 {fmt_dur(dur)}" if dur else ""))
         return make_result("kuaishou", orig, canonical_url=f"https://www.kuaishou.com/short-video/{pid}" if pid else target, title=clip(caption, 60) or f"{author} 的快手作品", author=author, stats=stats, summary=clip(caption, 300), raw_text=f"Kuaishou {pid}\nAuthor: {author} | {stats}\n\n{caption}", cover_url=cover, cover_headers=mhdr, images=images, video=video, duration_sec=dur)
     def _extract_netease(self, orig: str, target: str, c: _Ctx, _: dict[str, Any]) -> dict[str, Any]:
         u = up.urlparse(target); frag_id = (up.parse_qs(u.fragment.split("?", 1)[-1]).get("id") or [""])[0] if "id=" in u.fragment else ""
@@ -817,15 +1010,53 @@ class Extractor:
         validate_public_url(target, via_proxy=bool(proxy))
         opts = {
             "quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True,
-            "socket_timeout": timeout, "allowed_protocols": ["http", "https"],
+            "socket_timeout": timeout, "allowed_protocols": ["http", "https"], "enable_file_urls": False,
         } | ({"format": fmt} if fmt else {}) | ({"proxy": proxy} if proxy else {}) | ({"http_headers": {"Cookie": ck}} if ck else {})
-        with yt_dlp.YoutubeDL(opts) as ydl: info = ydl.extract_info(target, download=False)
+        if not proxy:
+            _install_ytdlp_ssrf_hooks()
+        prev_guard = getattr(_YTDLP_SSRF_GUARD, "active", False)
+        if not proxy:
+            _YTDLP_SSRF_GUARD.active = True
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                orig_urlopen = getattr(ydl, "urlopen", None)
+                if callable(orig_urlopen):
+                    def _safe_urlopen(req: Any) -> Any:
+                        req_url = getattr(req, "url", None) or getattr(req, "full_url", None) or (req if isinstance(req, str) else "")
+                        if req_url:
+                            validate_public_url(req_url, via_proxy=bool(proxy))
+                        resp = orig_urlopen(req)
+                        final_url = getattr(resp, "url", None) or (resp.geturl() if hasattr(resp, "geturl") else "")
+                        if final_url:
+                            validate_public_url(final_url, via_proxy=bool(proxy))
+                        return resp
+                    ydl.urlopen = _safe_urlopen  # type: ignore[method-assign]
+                rd = getattr(ydl, "_request_director", None)
+                orig_send = getattr(rd, "send", None) if rd is not None else None
+                if callable(orig_send):
+                    def _safe_send(req: Any) -> Any:
+                        req_url = getattr(req, "url", None)
+                        if req_url:
+                            validate_public_url(req_url, via_proxy=bool(proxy))
+                        resp = orig_send(req)
+                        final_url = getattr(resp, "url", None)
+                        if final_url:
+                            validate_public_url(final_url, via_proxy=bool(proxy))
+                        return resp
+                    rd.send = _safe_send  # type: ignore[method-assign]
+                info = ydl.extract_info(target, download=False)
+        finally:
+            _YTDLP_SSRF_GUARD.active = prev_guard
         if not isinstance(info, dict): raise UnsupportedError("yt_dlp returned no info")
+        if info_url := (info.get("url") or "").strip():
+            validate_public_url(info_url, via_proxy=bool(proxy))
         return info
     def _extract_ytdlp(self, orig: str, target: str, plat: str, c: _Ctx) -> dict[str, Any]:
         info = self._ytdlp_info(target, c.proxy, c.ck(plat), c.to)
         title, author, desc, dur = (info.get("title") or "").strip(), first(info.get("uploader"), info.get("channel")), collapse(info.get("description") or ""), int(info.get("duration") or 0)
         vurl, ud = info.get("url") or next((f["url"] for f in reversed(info.get("formats") or []) if f.get("url") and f.get("vcodec") != "none"), ""), str(info.get("upload_date") or "")
+        if vurl:
+            validate_public_url(vurl, via_proxy=bool(c.proxy))
         return make_result(plat, orig, canonical_url=info.get("webpage_url") or target, title=title, author=author, published_at=f"{ud[:4]}-{ud[4:6]}-{ud[6:8]}" if len(ud) == 8 else "", duration_sec=dur, summary=clip(desc or title, 300), raw_text=f"{plat} {title}\nAuthor: {author}\n\n{clip(desc, 6000)}", cover_url=norm_https(info.get("thumbnail") or ""), video=vid_obj(vurl, info.get("http_headers"), dur, info.get("width"), info.get("height")) if vurl else None)
     def fetch_media(self, req: dict[str, Any]) -> tuple[bytes, str, str]:
         kind, max_b = (req.get("kind") or "video").strip().lower(), mb if (mb := int(req.get("max_bytes") or DEFAULT_MAX_MEDIA_BYTES)) > 0 else DEFAULT_MAX_MEDIA_BYTES
@@ -836,9 +1067,12 @@ class Extractor:
         if not url: raise UnsupportedError("missing url or bvid+cid")
         try:
             data, rh, _ = http_fetch(url, dict(req.get("headers") or {}), c.rem(45.0), max_b, c.proxy, binary=True)
-            ct, base = rh.get("content-type", "").split(";")[0].strip().lower(), up.urlparse(url).path.rsplit("/", 1)[-1]
+            ct = rh.get("content-type", "").split(";")[0].strip().lower()
+            if _is_non_media_ct(ct):
+                raise UpstreamError(f"non-media content-type: {ct}")
+            base = up.urlparse(url).path.rsplit("/", 1)[-1]
             return data, ct if ct.startswith(("video/", "audio/")) else ("audio/mp4" if kind == "audio" else "video/mp4"), re.sub(r"[^A-Za-z0-9._-]", "_", base)[:64] if "." in base else f"media.{'m4a' if kind == 'audio' else 'mp4'}"
-        except MediaTooLargeError: raise
+        except (MediaTooLargeError, SSRFBlockedError): raise
         except Exception:
             if yt_dlp is not None and c.rem() > 3.0: return self._fetch_ytdlp_media(kind, url, max_b, c, c.ck(detect_platform(url)))
             raise
@@ -853,6 +1087,8 @@ class Extractor:
             last_err: Exception | None = None
             for u in cands:
                 try: return http_fetch(u, cdn_hdr, c.rem(45.0), max_b, c.proxy, binary=True)[0], False, None
+                except SSRFBlockedError:
+                    raise
                 except MediaTooLargeError:
                     if stop_large: raise
                     return None, True, None
@@ -869,6 +1105,7 @@ class Extractor:
             saw_large, seen, last = False, set(), UpstreamError("no bilibili mp4 stream")
             for plat, qn, hq in (("html5", 64, 1), ("html5", 32, 0), ("html5", 16, 0), ("pc", 32, 0), ("pc", 16, 0)):
                 try: durl = dig(c.json(play({"bvid": bvid, "cid": cid, "qn": qn, "fnval": 1, "fnver": 0, "fourk": 0, "platform": plat} | ({"high_quality": 1} if hq else {})), hdr, mb=1 << 20), "data", "durl") or []
+                except SSRFBlockedError: raise
                 except Exception as exc: last = exc; continue
                 if not durl or (int(durl[0].get("size") or 0) > max_b and (saw_large := True)): continue
                 cands = clean_urls([durl[0].get("url")] + (durl[0].get("backup_url") or []))
@@ -977,25 +1214,59 @@ class Extractor:
         if t1 <= t0: t1 = dur if dur > t0 else t0
         span = max(0.0, t1 - t0)
 
+        audio_proc_lock = threading.Lock()
+        audio_proc: list[subprocess.Popen[bytes] | None] = [None]
+        audio_cancel = threading.Event()
+
+        def _kill_audio_proc() -> None:
+            audio_cancel.set()
+            with audio_proc_lock:
+                p = audio_proc[0]
+            if p is not None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+
         def _extract_audio() -> tuple[str, str]:
             if not (extract_audio and has_audio and (dur <= max_audio_dur or (end_sec > start_sec and span <= max_audio_dur))):
                 return "", ""
-            if deadline - time.monotonic() < 1.5:
+            if deadline - time.monotonic() < 1.5 or audio_cancel.is_set():
                 return "", ""
             aud_path = os.path.join(td, "audio.m4a")
             acmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-threads", "2", "-y"]
             if t0 > 0: acmd += ["-ss", f"{t0:.2f}"]
             acmd += ["-i", in_path, "-t", str(min(max_audio_dur, int(span) + 2) if span > 0 else max_audio_dur), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "32k", aud_path]
+            proc: subprocess.Popen[bytes] | None = None
             try:
-                aproc = subprocess.run(acmd, capture_output=True, timeout=rem(18.0), check=False)
+                with audio_proc_lock:
+                    if audio_cancel.is_set():
+                        return "", ""
+                    proc = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    audio_proc[0] = proc
+                proc.communicate(timeout=rem(18.0))
             except (subprocess.TimeoutExpired, OSError):
+                if proc is not None:
+                    try: proc.kill()
+                    except OSError: pass
+                    try: proc.communicate(timeout=2.0)
+                    except Exception: pass
                 return "", ""
-            if aproc.returncode == 0 and os.path.exists(aud_path) and 0 < os.path.getsize(aud_path) <= (6 << 20):
+            finally:
+                if proc is not None and proc.poll() is None:
+                    try: proc.kill()
+                    except OSError: pass
+                    try: proc.wait(timeout=2.0)
+                    except Exception: pass
+                with audio_proc_lock:
+                    audio_proc[0] = None
+            if proc.returncode == 0 and os.path.exists(aud_path) and 0 < os.path.getsize(aud_path) <= (6 << 20):
                 with open(aud_path, "rb") as af:
                     return base64.b64encode(af.read()).decode("ascii"), "audio.m4a"
             return "", ""
 
         audio_fut = _WORKERS.submit(_extract_audio)
+        completed_ok = False
         try:
             extracted: list[tuple[bytes, float]] = []
             if not audio_only:
@@ -1066,12 +1337,19 @@ class Extractor:
             }
             if ret_indiv:
                 res["frames_b64"] = [base64.b64encode(fb).decode("ascii") for fb, _ in extracted]
+            completed_ok = True
             return res
         finally:
+            if not completed_ok:
+                _kill_audio_proc()
             try:
-                audio_fut.result(timeout=20.0)
+                audio_fut.result(timeout=max(0.5, min(20.0, deadline - time.monotonic() + 1.0)) if completed_ok else 3.0)
             except Exception:
-                pass
+                _kill_audio_proc()
+                try:
+                    audio_fut.result(timeout=3.0)
+                except Exception:
+                    pass
 
     def analyze_video_bytes(self, raw: bytes, opts: dict[str, Any]) -> dict[str, Any]:
         if not FFMPEG_BIN: raise UnsupportedError("ffmpeg not installed in sidecar")
@@ -1116,8 +1394,11 @@ class Extractor:
             with tempfile.TemporaryDirectory(prefix="ffvid_") as td:
                 in_path = os.path.join(td, "in.mp4")
                 try:
-                    http_fetch(url, dict(req.get("headers") or {}), c.rem(45.0), max_b, c.proxy, binary=True, out_path=in_path)
-                except MediaTooLargeError:
+                    _, rh, _ = http_fetch(url, dict(req.get("headers") or {}), c.rem(45.0), max_b, c.proxy, binary=True, out_path=in_path)
+                    ct = rh.get("content-type", "").split(";")[0].strip().lower()
+                    if _is_non_media_ct(ct):
+                        raise UpstreamError(f"non-media content-type: {ct}")
+                except (MediaTooLargeError, SSRFBlockedError):
                     raise
                 except Exception:
                     if yt_dlp is None or c.rem() <= 3.0:
@@ -1222,8 +1503,10 @@ class SidecarHandler(http.server.BaseHTTPRequestHandler):
         if not _REQ_SEM.acquire(timeout=5.0):
             self.close_connection = True
             return self._json(503, {"error": "sidecar busy"})
+        streaming_upload = False
         try:
             if path in {"/analyze-video", "/analyze-animated"} and ct != "application/json":
+                streaming_upload = True
                 max_up = MAX_ANIMATED_BYTES if path == "/analyze-animated" else MAX_UPLOAD_BYTES
                 if cl <= 0 or cl > max_up:
                     self.close_connection = True
@@ -1246,8 +1529,13 @@ class SidecarHandler(http.server.BaseHTTPRequestHandler):
         except MediaTooLargeError:
             self.close_connection = True
             self._json(413, {"error": "media exceeds max_bytes"})
-        except UnsupportedError as exc: self._json(422, {"error": str(exc), "unsupported": True})
+        except UnsupportedError as exc:
+            if streaming_upload:
+                self.close_connection = True
+            self._json(422, {"error": str(exc), "unsupported": True})
         except Exception as exc:
+            if streaming_upload:
+                self.close_connection = True
             if not getattr(self.server, "quiet_logs", False):
                 sys.stderr.write(f"[sidecar] 502 {path}: {type(exc).__name__}: {exc}\n")
             self._json(502, {"error": str(exc)})

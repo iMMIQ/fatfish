@@ -1272,3 +1272,234 @@ func TestNearDuplicateSearchQueryAndEarlyBubbleGuard(t *testing.T) {
 		t.Fatal("expected normal short line accepted by isSafeEarlyBubble")
 	}
 }
+
+func TestEarlyBubbleCyrillicRepairPreservesFirstLine(t *testing.T) {
+	var repairInput string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model    string `json:"model"`
+			Stream   bool   `json:"stream"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Model == "fast-model" {
+			if len(body.Messages) >= 2 {
+				repairInput, _ = body.Messages[1].Content.(string)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "fast-model",
+				"choices": []map[string]any{{
+					"message": map[string]any{"role": "assistant", "content": "第二行内容已经完全修好了"},
+				}},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"第一行已经发出去啦\\n\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"第二行内容混入了привет词\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 1280, 10)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "primary-model", TimeoutSec: 5},
+		Fast:    config.ModelEndpointConfig{BaseURL: srv.URL, Model: "fast-model", TimeoutSec: 5},
+	})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "96")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, "h", nil)
+
+	earlySent := ""
+	out, err := NewRunner(hub, st, fb, nil, nil).Run(context.Background(), TurnInput{
+		ChannelID: ch, Epoch: 1, Segment: seg, PersonaText: "p",
+		UserPayload: frame.StoredFramePayload{Role: "user", Text: "帮我看看这个问题"},
+		OnEarlyBubble: func(b string) bool {
+			earlySent = b
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if earlySent != "第一行已经发出去啦" || out.EarlyBubbleSent != "第一行已经发出去啦" {
+		t.Fatalf("expected early bubble sent, got earlySent=%q out=%q", earlySent, out.EarlyBubbleSent)
+	}
+	if strings.Contains(repairInput, "第一行已经发出去啦") {
+		t.Fatalf("expected repairStrayCyrillic to receive only unsent tail, got %q", repairInput)
+	}
+	wantText := "第一行已经发出去啦\n第二行内容已经完全修好了"
+	if out.Text != wantText {
+		t.Fatalf("expected first line preserved intact, want %q got %q", wantText, out.Text)
+	}
+}
+
+type stubMediaTool struct {
+	name  string
+	media []model.DirectMedia
+}
+
+func (s *stubMediaTool) Name() string        { return s.name }
+func (s *stubMediaTool) Description() string { return "stub media tool" }
+func (s *stubMediaTool) ReadOnly() bool      { return false }
+func (s *stubMediaTool) Execute(_ context.Context, _ tool.ToolContext, _ stubArgs) (tool.ToolResult, error) {
+	return tool.ToolResult{TextForLLM: "done", DirectMedia: s.media}, nil
+}
+
+func TestToolExhaustionSynthErrorAndDirectMediaPlaceholder(t *testing.T) {
+	var callNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := callNum.Add(1)
+		if n == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "primary-model",
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":       "c1",
+							"type":     "function",
+							"function": map[string]any{"name": "mk_media", "arguments": `{"x":"1"}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		// Synthesis calls fail with content filter error.
+		http.Error(w, `{"error":{"code":"1301","message":"content filter blocked"}}`, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 1280, 10)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{Primary: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "primary-model", TimeoutSec: 5}})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "97")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, "h", nil)
+
+	// Case 1: No DirectMedia -> synthesis error MUST be propagated (not swallowed).
+	regNoMedia := tool.NewRegistry(5 * time.Second)
+	_ = tool.Register[stubArgs](regNoMedia, &stubMediaTool{name: "mk_media"})
+	regNoMedia.Freeze()
+	if _, err := NewRunner(hub, st, fb, regNoMedia, nil).Run(context.Background(), TurnInput{
+		ChannelID: ch, Epoch: 1, Segment: seg, PersonaText: "p",
+		UserPayload:       frame.StoredFramePayload{Role: "user", Text: "run"},
+		MaxToolIterations: 1,
+	}); err == nil || !infer.IsContentFiltered(err) {
+		t.Fatalf("expected content-filter synthesis error to propagate when no directMedia, got %v", err)
+	}
+
+	// Case 2: DirectMedia present -> succeeds and persists non-empty placeholder assistant frame.
+	callNum.Store(0)
+	regWithMedia := tool.NewRegistry(5 * time.Second)
+	_ = tool.Register[stubArgs](regWithMedia, &stubMediaTool{
+		name:  "mk_media",
+		media: []model.DirectMedia{{Data: []byte("png"), MimeType: "image/png", Filename: "chart.png"}},
+	})
+	regWithMedia.Freeze()
+	out, err := NewRunner(hub, st, fb, regWithMedia, nil).Run(context.Background(), TurnInput{
+		ChannelID: ch, Epoch: 1, Segment: seg, PersonaText: "p",
+		UserPayload:       frame.StoredFramePayload{Role: "user", Text: "plot"},
+		MaxToolIterations: 1,
+	})
+	if err != nil {
+		t.Fatalf("expected DirectMedia-only turn to succeed despite synth err, got %v", err)
+	}
+	if len(out.DirectMedia) != 1 || len(out.NewFrames) == 0 {
+		t.Fatalf("unexpected DirectMedia output: %+v", out)
+	}
+	lastFrame := out.NewFrames[len(out.NewFrames)-1]
+	if lastFrame.Role != "assistant" || strings.TrimSpace(lastFrame.Text) == "" {
+		t.Fatalf("expected non-empty assistant frame for DirectMedia-only turn, got %+v", lastFrame)
+	}
+}
+
+func TestEverFallbackTelemetryOnSecondIteration(t *testing.T) {
+	var fbCalls atomic.Int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":{"message":"upstream down"}}`, http.StatusServiceUnavailable)
+	}))
+	defer primarySrv.Close()
+
+	fbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if fbCalls.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "fb-model",
+				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 10},
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":       "tc1",
+							"type":     "function",
+							"function": map[string]any{"name": "echo_tool", "arguments": `{"x":"hi"}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "fb-model",
+			"usage": map[string]any{"prompt_tokens": 140, "completion_tokens": 12},
+			"choices": []map[string]any{{
+				"message": map[string]any{"role": "assistant", "content": "done"},
+			}},
+		})
+	}))
+	defer fbSrv.Close()
+
+	st, err := store.Open(t.TempDir(), 1280, 10)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary:         config.ModelEndpointConfig{BaseURL: primarySrv.URL, Model: "primary-model", TimeoutSec: 5},
+		PrimaryFallback: config.ModelEndpointConfig{BaseURL: fbSrv.URL, Model: "fb-model", TimeoutSec: 5},
+	})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	reg := tool.NewRegistry(5 * time.Second)
+	_ = tool.Register[stubArgs](reg, &stubMediaTool{name: "echo_tool"})
+	reg.Freeze()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "98")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, "h", nil)
+
+	out, err := NewRunner(hub, st, fb, reg, nil).Run(context.Background(), TurnInput{
+		ChannelID: ch, Epoch: 1, Segment: seg, PersonaText: "p",
+		UserPayload: frame.StoredFramePayload{Role: "user", Text: "check"},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !out.Stats.FallbackUsed || out.Stats.Iterations != 2 {
+		t.Fatalf("expected 2 fallback iterations, got %+v", out.Stats)
+	}
+	metrics, err := st.RecentKVMetrics(context.Background(), 10)
+	if err != nil || len(metrics) < 2 {
+		t.Fatalf("RecentKVMetrics: err=%v len=%d", err, len(metrics))
+	}
+	wantModelKey := hub.ModelKey("primary_fallback")
+	for _, m := range metrics {
+		if m.ModelID != wantModelKey {
+			t.Fatalf("attempt %d: expected metric ModelID=%q, got %q", m.Attempt, wantModelKey, m.ModelID)
+		}
+		if m.MissReason != "fallback" {
+			t.Fatalf("attempt %d: expected MissReason=fallback, got %q", m.Attempt, m.MissReason)
+		}
+	}
+}

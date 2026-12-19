@@ -105,11 +105,15 @@ var (
 
 func (c *ChartRenderer) sanitizeText(s string) string {
 	clean := strings.Map(func(r rune) rune {
-		if r == '\uFE0E' || r == '\uFE0F' || r == '\u200D' || r == '\u200B' || r == '\r' ||
+		if r == '\t' {
+			return ' '
+		}
+		if (r < 0x20 && r != '\n') || r == 0x7F ||
+			r == '\uFE0E' || r == '\uFE0F' || r == '\u200D' || r == '\u200B' ||
 			(r >= 0x1F000 && r <= 0x1FAFF) || (r >= 0x2300 && r <= 0x23FF) {
 			return -1
 		}
-		return pick(r == '\t', ' ', r)
+		return r
 	}, emojiRepl.Replace(s))
 	for strings.Contains(clean, "  ") {
 		clean = strings.ReplaceAll(clean, "  ", " ")

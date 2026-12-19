@@ -65,7 +65,7 @@ func roundQty(qty float64, rule marketMicroRule, allowOddLot bool) float64 {
 		return 0
 	}
 	if rule.lotSize > 0 && !allowOddLot {
-		return math.Floor(qty/rule.lotSize) * rule.lotSize
+		return math.Floor(qty/rule.lotSize+1e-9) * rule.lotSize
 	}
 	pow := math.Pow10(rule.qtyPrecision)
 	return math.Floor(qty*pow+1e-9) / pow
@@ -261,7 +261,8 @@ type buyRequest struct {
 	Snapshot        *market.Snapshot
 	FXToCNY         float64
 	TargetTokens    float64
-	OrderType       string // "market" | "limit"
+	ExactQty        float64 // >0 starts from exact share/coin qty (used by limit_buy fills so fees aren't double-divided)
+	OrderType       string  // "market" | "limit"
 	LimitPrice      float64
 	StopLossPct     float64
 	TakeProfitPct   float64
@@ -401,7 +402,15 @@ func (s *Service) executeBuyLocked(ctx context.Context, acct *model.TradingAccou
 	if unitTok <= 0 {
 		return nil, errors.New("broker: invalid token unit price")
 	}
-	qty := roundQty(adjustedTokens/(unitTok*(1+rule.buyFeeBps/10000.0)), rule, false)
+	var qty float64
+	if req.ExactQty > 0 {
+		qty = roundQty(req.ExactQty, rule, false)
+		if qty*unitTok > adjustedTokens+1e-6 {
+			qty = roundQty(adjustedTokens/unitTok, rule, false)
+		}
+	} else {
+		qty = roundQty(adjustedTokens/(unitTok*(1+rule.buyFeeBps/10000.0)), rule, false)
+	}
 	if qty <= 0 {
 		return nil, fmt.Errorf("broker: target %s insufficient for 1 lot of %s (%s)", FormatTokens(adjustedTokens), sym, FormatTokens(unitTok*max(rule.lotSize, 1)))
 	}
@@ -461,14 +470,17 @@ func (s *Service) executeBuyLocked(ctx context.Context, acct *model.TradingAccou
 		pos.LastFXToCNY = fx
 		pos.LastChangePct = req.Snapshot.ChangePct
 		pos.HighWaterPrice = max(pos.HighWaterPrice, req.Snapshot.Price)
-		// Recalculate stop-loss safely when averaging down so StopLossPrice never stays above current price.
+		// Recalculate stop-loss and take-profit safely on position additions so
+		// StopLossPrice < Price < TakeProfitPrice always holds (both averaging down and pyramiding up).
 		newSL := pos.AvgCostLocal * (1 - slPct)
+		slCeiling := req.Snapshot.Price * (1 - slPct*0.5)
 		if pos.StopLossPrice <= 0 || pos.StopLossPrice >= req.Snapshot.Price {
-			pos.StopLossPrice = min(newSL, req.Snapshot.Price*(1-slPct*0.5))
+			pos.StopLossPrice = min(newSL, slCeiling)
 		} else {
-			pos.StopLossPrice = max(pos.StopLossPrice, newSL)
+			pos.StopLossPrice = min(max(pos.StopLossPrice, newSL), slCeiling)
 		}
-		pos.TakeProfitPrice = cmp.Or(pos.AvgCostLocal*(1+tpPct), pos.TakeProfitPrice)
+		tpFloor := req.Snapshot.Price * (1 + tpPct*0.5)
+		pos.TakeProfitPrice = max(pos.TakeProfitPrice, pos.AvgCostLocal*(1+tpPct), tpFloor)
 		if req.Thesis != "" {
 			pos.Thesis = req.Thesis
 		}

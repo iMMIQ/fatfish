@@ -244,8 +244,21 @@ func (b *BlobStore) writeOnce(path string, data []byte) (int64, error) {
 	return int64(len(data)), util.WriteFileAtomic(path, data, 0o644)
 }
 
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range 64 {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *BlobStore) blobPath(sha256Hex, ext string) string {
-	if len(sha256Hex) < 2 {
+	if !isValidSHA256Hex(sha256Hex) {
 		return ""
 	}
 	return filepath.Join(b.dir, sha256Hex[:2], sha256Hex+ext)

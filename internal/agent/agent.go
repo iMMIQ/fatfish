@@ -222,6 +222,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	}
 
 	activeRole := "primary"
+	everFallback := false
 	for iter := 1; iter <= maxIter; iter++ {
 		iterPrefixHash := assembled.PrefixHash
 		if iter > 1 {
@@ -282,6 +283,10 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		}
 		if resp.FallbackUsed {
 			activeRole = "primary_fallback"
+			everFallback = true
+		}
+		if everFallback {
+			resp.FallbackUsed = true
 		}
 		stats.add(resp)
 		r.recordTelemetry(in, assembled, modelKey, iter, iterPrefixHash, resp, &stats)
@@ -395,7 +400,17 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			}
 			resp, err = r.hub.Chat(ctx, activeRole, fallbackReq)
 		}
-		if err == nil {
+		if err != nil {
+			if len(directMedia) == 0 {
+				return nil, err
+			}
+		} else {
+			if resp.FallbackUsed {
+				everFallback = true
+			}
+			if everFallback {
+				resp.FallbackUsed = true
+			}
 			stats.add(resp)
 			r.recordTelemetry(in, assembled, modelKey, maxIter+1, computeIterHash(), resp, &stats)
 			finalText = strings.TrimSpace(resp.Content)
@@ -409,11 +424,20 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		cleanText = stripBracketResidue(leakedPseudoTagRe.ReplaceAllString(cleanText, ""))
 	}
 	if cleanText != "" && ctx.Err() == nil && hasStrayCyrillic(cleanText, in.UserPayload.Text) {
-		if repaired := r.repairStrayCyrillic(ctx, in.ChannelID, cleanText); repaired != "" {
+		if earlyBubbleSent != "" {
+			if nl := strings.IndexByte(cleanText, '\n'); nl >= 0 {
+				head, tail := cleanText[:nl], cleanText[nl+1:]
+				if strings.TrimSpace(tail) != "" && containsCyrillic(tail) {
+					if repaired := r.repairStrayCyrillic(ctx, in.ChannelID, tail); repaired != "" {
+						cleanText = head + "\n" + repaired
+					}
+				}
+			}
+		} else if repaired := r.repairStrayCyrillic(ctx, in.ChannelID, cleanText); repaired != "" {
 			cleanText = repaired
 		}
 	}
-	if cleanText != "" && ctx.Err() == nil && isEnglishAIRefusal(cleanText, in.UserPayload.Text) {
+	if cleanText != "" && earlyBubbleSent == "" && ctx.Err() == nil && isEnglishAIRefusal(cleanText, in.UserPayload.Text) {
 		cleanText = r.repairEnglishRefusal(ctx, in.ChannelID, cleanText)
 	}
 	if cleanText != "" || len(directMedia) > 0 || stickerIntent != "" || reactEmoji != "" || stealMediaID != "" {
@@ -427,6 +451,8 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 				assistantText = "[[steal: " + stealMediaID + "]]"
 			case reactEmoji != "":
 				assistantText = "[[react: " + reactEmoji + "]]"
+			case len(directMedia) > 0:
+				assistantText = "[已发送图片]"
 			}
 		}
 		newFrames = append(newFrames, frame.StoredFramePayload{Role: "assistant", Text: assistantText})

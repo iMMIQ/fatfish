@@ -845,6 +845,183 @@ class SidecarTestCase(unittest.TestCase):
         with self.assertRaises(se.MediaTooLargeError):
             se._bounded_decompress(bomb, "gzip", 8 * 1024)
 
+    def test_c1_ssrf_never_falls_back_to_ytdlp_and_h1_non_canonical_ip_and_dns_rebind(self) -> None:
+        from unittest import mock
+
+        ytdlp_calls: list[str] = []
+
+        class _SpyYDL:
+            def __init__(self, opts: dict[str, Any]) -> None:
+                self.opts = opts
+
+            def __enter__(self) -> "_SpyYDL":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                pass
+
+            def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+                ytdlp_calls.append(url)
+                return {"title": "Should Not Run", "url": "http://127.0.0.1:6185/secret"}
+
+        class _SpyMod:
+            YoutubeDL = _SpyYDL
+
+        orig_yt = se.yt_dlp
+        se.yt_dlp = _SpyMod
+        se.ALLOW_PRIVATE_NET = False
+        try:
+            # Non-canonical IPv4 literals must NOT be treated as public FQDNs for Fake-IP.
+            for bad_host in ("0306.022.0.1", "0xc6.0x12.0x00.0x01", "198.18.1", "198.1179649", "0177.0.0.1", "2130706433", "a..com", ".com"):
+                self.assertFalse(se._is_public_domain_for_fake_ip(bad_host), f"expected False for {bad_host}")
+            for good_host in ("example.com", "api.open-meteo.com", "sub.xn--fiqs8s"):
+                self.assertTrue(se._is_public_domain_for_fake_ip(good_host), f"expected True for {good_host}")
+            for bad_url in ("http://0306.022.0.1/test", "http://0177.0.0.1/admin", "http://2130706433/secret", "http://127.1/x"):
+                with self.assertRaises(se.SSRFBlockedError, msg=f"expected SSRFBlockedError for {bad_url}"):
+                    se.validate_public_url(bad_url)
+
+            # C1: SSRFBlockedError in extract(), fetch_media(), and analyze_video_req() must NEVER fall back to yt-dlp.
+            with self.assertRaises(se.SSRFBlockedError):
+                self.extractor.extract({"url": "http://127.0.0.1:6185/explore/66a1b2c3d4e5f60708091011", "platform": "xiaohongshu"})
+            with self.assertRaises(se.SSRFBlockedError):
+                self.extractor.fetch_media({"kind": "video", "url": "http://127.0.0.1:6185/v.mp4"})
+            if se.FFMPEG_BIN:
+                with self.assertRaises(se.SSRFBlockedError):
+                    self.extractor.analyze_video_req({"url": "http://127.0.0.1:6185/v.mp4"})
+            self.assertEqual(ytdlp_calls, [], f"yt-dlp must not be invoked on SSRFBlockedError, got {ytdlp_calls}")
+
+            # C1: _ytdlp_info rejects private media URL returned by extractor.
+            with mock.patch.object(se.socket, "getaddrinfo", return_value=[(se.socket.AF_INET, se.socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]):
+                with self.assertRaises(se.SSRFBlockedError):
+                    se.Extractor._ytdlp_info("https://example.com/watch?v=1", "", "", 5.0)
+
+            # H1: Post-DNS socket connect guard blocks DNS rebinding to loopback right before connect().
+            with mock.patch.object(se.socket, "getaddrinfo", return_value=[(se.socket.AF_INET, se.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]):
+                with self.assertRaises(se.SSRFBlockedError):
+                    se._safe_create_connection(("rebind.example.com", 80), timeout=1.0)
+        finally:
+            se.ALLOW_PRIVATE_NET = True
+            se.yt_dlp = orig_yt
+
+    def test_m9_redirect_strips_auth_m10_html_fallback_m11_kuaishou_m12_socks_and_keepalive_and_lows(self) -> None:
+        from unittest import mock
+
+        # M9: Cross-origin redirect strips Cookie/Authorization; same-origin preserves them.
+        seen_target_hdrs: list[dict[str, str]] = []
+        seen_same_hdrs: list[dict[str, str]] = []
+        dst_mock = self.start_mock(lambda h: (
+            seen_target_hdrs.append({k.lower(): v for k, v in h.headers.items()}),
+            _send_json(h, {"ok": True}),
+        ))
+
+        def src_handle(h: http.server.BaseHTTPRequestHandler) -> None:
+            if h.path == "/cross":
+                h.send_response(302)
+                h.send_header("Location", dst_mock.url + "/land")
+                h.end_headers()
+            elif h.path == "/same":
+                h.send_response(302)
+                h.send_header("Location", "/same-land")
+                h.end_headers()
+            elif h.path == "/same-land":
+                seen_same_hdrs.append({k.lower(): v for k, v in h.headers.items()})
+                _send_json(h, {"ok": True})
+            elif h.path == "/html-page":
+                _send_html(h, "<html><body>not a video</body></html>")
+            elif h.path == "/real.mp4":
+                payload = b"REALMP4"
+                h.send_response(200)
+                h.send_header("Content-Type", "video/mp4")
+                h.send_header("Content-Length", str(len(payload)))
+                h.end_headers()
+                h.wfile.write(payload)
+            elif h.path == "/short-video/3xwan":
+                _send_html(h, (
+                    '<script>window.INIT_STATE = {"page":{"photo":{"photoId":"3xwan","caption":"中文单位测试",'
+                    '"userName":"老铁B","duration":12000,"likeCount":"3.5万","viewCount":"1.2亿",'
+                    '"coverUrl":"https://ks.cdn/c.jpg","photoUrl":"https://ks.cdn/v.mp4"}}};</script>'
+                ))
+            elif h.path == "/share/video/7345678901234567800/":
+                _send_html(h, (
+                    '<script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":['
+                    '{"aweme_id":"7345678901234567800","desc":"空URL测试","duration":10000,"author":{"nickname":"达人"},'
+                    '"video":{"play_addr":{"url_list":[null]},"cover":{"url_list":["https://p3.douyinpic.com/c.jpg"]}}}'
+                    ']}}}};</script>'
+                ))
+            else:
+                _send_json(h, {}, 404)
+
+        src_mock = self.start_mock(src_handle)
+        se.http_fetch(src_mock.url + "/cross", headers={"Cookie": "sid=secret", "Authorization": "Bearer tok", "Proxy-Authorization": "Basic abc", "X-Custom": "keep"})
+        self.assertEqual(len(seen_target_hdrs), 1)
+        self.assertNotIn("cookie", seen_target_hdrs[0])
+        self.assertNotIn("authorization", seen_target_hdrs[0])
+        self.assertNotIn("proxy-authorization", seen_target_hdrs[0])
+        self.assertEqual(seen_target_hdrs[0].get("x-custom"), "keep")
+
+        se.http_fetch(src_mock.url + "/same", headers={"Cookie": "sid=secret", "Authorization": "Bearer tok"})
+        self.assertEqual(len(seen_same_hdrs), 1)
+        self.assertEqual(seen_same_hdrs[0].get("cookie"), "sid=secret")
+        self.assertEqual(seen_same_hdrs[0].get("authorization"), "Bearer tok")
+
+        # M10: fetch_media rejects text/html and triggers yt-dlp fallback.
+        class _MediaYDL:
+            def __init__(self, opts: dict[str, Any]) -> None:
+                pass
+            def __enter__(self) -> "_MediaYDL":
+                return self
+            def __exit__(self, *args: Any) -> None:
+                pass
+            def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+                return {"url": src_mock.url + "/real.mp4", "http_headers": {}}
+
+        class _MediaMod:
+            YoutubeDL = _MediaYDL
+
+        orig_yt = se.yt_dlp
+        se.yt_dlp = _MediaMod
+        try:
+            data, ct, _ = self.extractor.fetch_media({"kind": "video", "url": src_mock.url + "/html-page", "max_bytes": 1024})
+            self.assertEqual(data, b"REALMP4")
+            self.assertEqual(ct, "video/mp4")
+        finally:
+            se.yt_dlp = orig_yt
+
+        # M11: Kuaishou string stats ("3.5万", "1.2亿") must not crash float().
+        code, _, raw = self.http_call("POST", "/extract", {"url": f"{src_mock.url}/short-video/3xwan", "platform": "kuaishou"})
+        self.assertEqual(code, 200)
+        kres = json.loads(raw)
+        self.assertIn("1.2亿播放", kres["stats"])
+        self.assertIn("3.5万赞", kres["stats"])
+
+        # M12a: SOCKS5 proxy without PySocks raises clear UpstreamError.
+        with mock.patch.dict(sys.modules, {"urllib3.contrib.socks": None}):
+            with self.assertRaisesRegex(se.UpstreamError, "PySocks"):
+                se._get_pool("https://example.com/", "socks5h://127.0.0.1:1080")
+
+        # M12b: Streaming upload error on /analyze-video sets Connection: close.
+        with mock.patch.object(se, "FFMPEG_BIN", ""):
+            req = urllib.request.Request(self.base + "/analyze-video", data=b"0" * 16, headers={"Content-Type": "video/mp4"}, method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                self.opener.open(req, timeout=5)
+            self.assertEqual(ctx_err.exception.code, 422)
+            self.assertEqual((ctx_err.exception.headers.get("Connection") or "").lower(), "close")
+            ctx_err.exception.close()
+
+        # Low: Douyin url_list=[None] does not crash.
+        self.extractor.douyin_share = src_mock.url
+        code, _, raw = self.http_call("POST", "/extract", {"url": "https://www.douyin.com/video/7345678901234567800"})
+        self.assertEqual(code, 200)
+        self.assertIsNone(json.loads(raw)["video"])
+
+        # Low: Bilibili ?t=nan and ?t=inf do not crash.
+        with mock.patch.object(self.extractor, "_bili_video", return_value=se.make_result("bilibili", "u", title="ok")) as mv:
+            self.extractor._extract_bilibili("u", "https://www.bilibili.com/video/BV1xx411c7mD?t=nan", se._Ctx(), {})
+            self.extractor._extract_bilibili("u", "https://www.bilibili.com/video/BV1xx411c7mD?t=inf", se._Ctx(), {})
+            self.assertEqual(mv.call_count, 2)
+            self.assertEqual(mv.call_args_list[0].args[4], 0)
+            self.assertEqual(mv.call_args_list[1].args[4], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

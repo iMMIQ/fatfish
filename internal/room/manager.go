@@ -78,12 +78,16 @@ type Manager struct {
 	rooms                                                map[model.ChannelID]*Room
 	draining                                             atomic.Bool
 	wg                                                   sync.WaitGroup
+	bgMu                                                 sync.Mutex
+	bgClosed                                             bool
 	bgWG                                                 sync.WaitGroup
 	percSem, videoSem, videoPercSem, sumSem, autoCollSem chan struct{}
 	decThumbMu                                           sync.Mutex
 	decThumbCache                                        *simplelru.LRU[string, decisionThumbEntry]
 	shutdownCtx                                          context.Context
 	shutdownCancel                                       context.CancelFunc
+	stickerCtx                                           context.Context
+	stickerCancel                                        context.CancelFunc
 	bgCtx                                                context.Context
 	bgCancel                                             context.CancelFunc
 
@@ -127,6 +131,7 @@ func NewManager(deps Dependencies) *Manager {
 		}
 	}
 	sdCtx, sdCancel := context.WithCancel(context.Background())
+	stkCtx, stkCancel := context.WithCancel(context.Background())
 	bgCtx, bgCancel := context.WithCancel(sdCtx)
 	decThumbs, _ := simplelru.NewLRU[string, decisionThumbEntry](64, nil)
 	return &Manager{
@@ -140,6 +145,7 @@ func NewManager(deps Dependencies) *Manager {
 		autoCollSem:   make(chan struct{}, 2),
 		decThumbCache: decThumbs,
 		shutdownCtx:   sdCtx, shutdownCancel: sdCancel,
+		stickerCtx: stkCtx, stickerCancel: stkCancel,
 		bgCtx: bgCtx, bgCancel: bgCancel,
 	}
 }
@@ -196,8 +202,12 @@ func (m *Manager) enqueue(ch model.ChannelID, ev model.InboundEvent, checkPolicy
 	if m.draining.Load() || (checkPolicy && m.Policy != nil && !m.Policy.ChannelAllowed(ch)) {
 		return
 	}
+	r := m.getOrCreate(ch)
+	if r == nil {
+		return
+	}
 	select {
-	case m.getOrCreate(ch).mailbox <- ev:
+	case r.mailbox <- ev:
 	default:
 		m.Logger.Warn("room mailbox full, dropping "+label, "channel", ch)
 	}
@@ -241,6 +251,11 @@ func (m *Manager) enqueueClosedSegment(seg *store.SegmentRecord) {
 	if seg == nil || m.draining.Load() {
 		return
 	}
+	m.bgMu.Lock()
+	if m.bgClosed || m.draining.Load() {
+		m.bgMu.Unlock()
+		return
+	}
 	m.bgWG.Go(func() {
 		select {
 		case m.sumSem <- struct{}{}:
@@ -250,13 +265,29 @@ func (m *Manager) enqueueClosedSegment(seg *store.SegmentRecord) {
 		}
 		m.summarizeClosedSegment(seg)
 	})
+	m.bgMu.Unlock()
+}
+
+// CancelStickers cancels the async sticker delivery context after Stickers.Drain completes.
+func (m *Manager) CancelStickers() {
+	if m != nil && m.stickerCancel != nil {
+		m.stickerCancel()
+	}
 }
 
 // Drain stops accepting new events, cancels background summarization immediately, and waits up to timeout for in-flight turns to finish.
 func (m *Manager) Drain(timeout time.Duration) {
+	m.mu.Lock()
 	m.draining.Store(true)
+	rooms := slices.Collect(maps.Values(m.rooms))
+	m.mu.Unlock()
+
+	m.bgMu.Lock()
+	m.bgClosed = true
+	m.bgMu.Unlock()
+
 	m.bgCancel()
-	for _, r := range rlock(&m.mu, func() []*Room { return slices.Collect(maps.Values(m.rooms)) }) {
+	for _, r := range rooms {
 		r.stop()
 	}
 	timedOut := !util.WaitGroupTimeout(&m.wg, timeout)
@@ -269,11 +300,22 @@ func (m *Manager) Drain(timeout time.Duration) {
 }
 
 func (m *Manager) getOrCreate(ch model.ChannelID) *Room {
-	if r := rlock(&m.mu, func() *Room { return m.rooms[ch] }); r != nil {
+	m.mu.RLock()
+	if m.draining.Load() {
+		m.mu.RUnlock()
+		return nil
+	}
+	if r := m.rooms[ch]; r != nil {
+		m.mu.RUnlock()
 		return r
 	}
+	m.mu.RUnlock()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.draining.Load() {
+		return nil
+	}
 	if r := m.rooms[ch]; r != nil {
 		return r
 	}

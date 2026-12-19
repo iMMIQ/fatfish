@@ -205,3 +205,61 @@ func TestSidecarBilibiliMediaVideoAudioAndTooLarge(t *testing.T) {
 		t.Fatalf("FetchBilibiliAudio: fname=%q body=%q err=%v", fname, string(audio), err)
 	}
 }
+
+func TestBilibiliTimestampStrippedBeforeSidecarAndNoCachePollution(t *testing.T) {
+	var seenSidecarURLs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req sidecarExtractReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		seenSidecarURLs = append(seenSidecarURLs, req.URL)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"platform":      "bilibili",
+			"url":           req.URL,
+			"canonical_url": "https://www.bilibili.com/video/BV1TsClean999?p=2",
+			"title":         "时间戳测试视频",
+			"summary":       "原视频摘要",
+			"raw_text":      "Bilibili BV1TsClean999\n\nSubtitles (中文):\n[02:05] 关键段落内容在这里",
+			"bvid":          "BV1TsClean999",
+			"cid":           2002,
+			"has_subtitles": true,
+		})
+	}))
+	defer srv.Close()
+
+	svc := NewService(Options{SidecarURL: srv.URL, Timeout: 5 * time.Second, CacheTTL: 5 * time.Minute})
+	ctx := context.Background()
+
+	// First request has ?t=125&start_progress=125000: sidecar must receive timestamp-free URL,
+	// result must contain timestamp focus ONCE, and canonical cache must remain timestamp-neutral.
+	resTS, err := svc.Parse(ctx, "https://www.bilibili.com/video/BV1TsClean999?p=2&t=125&start_progress=125000", ParseOptions{Deep: true})
+	if err != nil {
+		t.Fatalf("parse with ?t failed: %v", err)
+	}
+	if len(seenSidecarURLs) != 1 || strings.Contains(seenSidecarURLs[0], "t=") || strings.Contains(seenSidecarURLs[0], "start_progress=") {
+		t.Fatalf("expected sidecar URL stripped of t/start_progress, got %v", seenSidecarURLs)
+	}
+	if strings.Count(resTS.Summary, "[空降定位 02:05]") != 1 {
+		t.Fatalf("expected exactly one timestamp tag in summary, got %q", resTS.Summary)
+	}
+	if strings.Count(resTS.RawText, "Requested Timestamp Focus (02:05):") != 1 {
+		t.Fatalf("expected exactly one timestamp focus block in raw_text, got %q", resTS.RawText)
+	}
+
+	// Second request without ?t= hits cache and must NOT be polluted by the earlier ?t=125 request.
+	resPlain, err := svc.Parse(ctx, "https://www.bilibili.com/video/BV1TsClean999?p=2", ParseOptions{Deep: true})
+	if err != nil {
+		t.Fatalf("plain cached parse failed: %v", err)
+	}
+	if len(seenSidecarURLs) != 1 {
+		t.Fatalf("expected cache hit (1 sidecar call), got %d", len(seenSidecarURLs))
+	}
+	if strings.Contains(resPlain.Summary, "[空降定位") || strings.Contains(resPlain.RawText, "Requested Timestamp Focus") {
+		t.Fatalf("canonical cache was polluted by ?t=: summary=%q raw=%q", resPlain.Summary, resPlain.RawText)
+	}
+
+	// Calling applyBilibiliTimestampFocus twice must be idempotent.
+	applyBilibiliTimestampFocus(resTS, 125)
+	if strings.Count(resTS.Summary, "[空降定位 02:05]") != 1 || strings.Count(resTS.RawText, "Requested Timestamp Focus (02:05):") != 1 {
+		t.Fatalf("expected idempotent applyBilibiliTimestampFocus, got summary=%q raw=%q", resTS.Summary, resTS.RawText)
+	}
+}

@@ -177,6 +177,7 @@ func RenderDOTWithHeader(ctx context.Context, title, subtitle, dotSrc, fontPath 
 	var x0, y0, vw, vh float64
 	if _, _ = fmt.Sscanf(vb, "%f %f %f %f", &x0, &y0, &vw, &vh); vw <= 0 || vh <= 0 {
 		vw, vh = 800, 420
+		vb = "0 0 800 420"
 	}
 	scale := max(float64(minW-48)/vw, min(1.25, 1600/vw))
 	hdrH := HeaderHeight(subtitle)
@@ -242,11 +243,7 @@ func (s *Builder) String() string {
 	return out.String()
 }
 func (s *Builder) PNG(ctx context.Context, fp string) ([]byte, error) {
-	svg := s.b.String()
-	if !strings.HasSuffix(svg, "</svg>") {
-		svg += "</svg>"
-	}
-	return RenderSVG(ctx, svg, fp)
+	return RenderSVG(ctx, s.String(), fp)
 }
 
 func optAttr(k, v string) string {

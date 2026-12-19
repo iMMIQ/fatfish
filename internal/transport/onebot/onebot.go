@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -162,12 +163,16 @@ func (c *Client) startReverseServer(ctx context.Context, onMessage func(*model.M
 			c.attachAndReadLoop(ctx, conn, onMessage)
 		}),
 	}
+	ln, err := net.Listen("tcp", c.cfg.WSListen)
+	if err != nil {
+		return fmt.Errorf("onebot: listen %s: %w", c.cfg.WSListen, err)
+	}
 	c.connMu.Lock()
 	c.revSrv = srv
 	c.connMu.Unlock()
 	go func() {
-		c.log.Info("onebot reverse ws listening", "addr", c.cfg.WSListen)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		c.log.Info("onebot reverse ws listening", "addr", ln.Addr().String())
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			c.log.Error("onebot reverse ws server error", "err", err)
 		}
 	}()
@@ -422,8 +427,14 @@ func parseEventFrame(ev *onebotRawFrame, fallbackSelfID string) *model.Message {
 	if ev.PostType != "message" && ev.PostType != "message_sent" {
 		return nil
 	}
+	chanUserID := userID
+	if ev.PostType == "message_sent" && ev.MessageType != "group" && groupID == "" {
+		if tid := string(ev.TargetID); tid != "" && tid != "0" {
+			chanUserID = tid
+		}
+	}
 	msg := &model.Message{
-		ChannelID: makeChannelID(selfID, groupID, userID, ev.MessageType == "group"), PlatformMsgID: string(ev.MessageID),
+		ChannelID: makeChannelID(selfID, groupID, chanUserID, ev.MessageType == "group"), PlatformMsgID: string(ev.MessageID),
 		SenderID: userID, SenderName: cmp.Or(strings.TrimSpace(ev.Sender.Card), strings.TrimSpace(ev.Sender.Nickname), userID),
 		SenderRole: strings.TrimSpace(ev.Sender.Role), FromBot: userID == selfID || ev.PostType == "message_sent", CreatedAt: ts,
 	}

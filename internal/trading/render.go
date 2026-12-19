@@ -692,6 +692,27 @@ type pitchRankRow struct {
 	hasLivePct bool
 }
 
+func selectLeaderboardHighlights(sortedRows []pitchRankRow) (best, worst pitchRankRow, hasWorst bool) {
+	if len(sortedRows) == 0 {
+		return pitchRankRow{}, pitchRankRow{}, false
+	}
+	var liveRows []pitchRankRow
+	for _, r := range sortedRows {
+		if r.hasLivePct {
+			liveRows = append(liveRows, r)
+		}
+	}
+	if len(liveRows) == 0 {
+		return sortedRows[0], pitchRankRow{}, false
+	}
+	best = liveRows[0]
+	if len(liveRows) >= 2 {
+		worst = liveRows[len(liveRows)-1]
+		hasWorst = true
+	}
+	return best, worst, hasWorst
+}
+
 // RenderPitchLeaderboardPNG renders a strictly channel-scoped "本群野生股神红黑榜" PNG
 // ranking member stock pitches by live % return since pitch time.
 func (s *Service) RenderPitchLeaderboardPNG(ctx context.Context, ch model.ChannelID) ([]byte, string, error) {
@@ -739,6 +760,7 @@ func (s *Service) RenderPitchLeaderboardPNG(ctx context.Context, ch model.Channe
 		}
 		return cmp.Or(cmp.Compare(b.returnPct, a.returnPct), cmp.Compare(b.pitch.ID, a.pitch.ID))
 	})
+	best, worst, hasWorst := selectLeaderboardHighlights(rows)
 	if len(rows) > 10 {
 		rows = rows[:10]
 	}
@@ -753,9 +775,7 @@ func (s *Service) RenderPitchLeaderboardPNG(ctx context.Context, ch model.Channe
 	b.Text(44, 56, 20, "#F8FAFC", "", "700", "本群野生股神红黑榜 · PITCH LEADERBOARD")
 	b.Text(float64(W-44), 56, 12, "#FBBF24", "end", "700", fmt.Sprintf("仅本群战绩 | %s", time.Now().In(market.ShanghaiLocation()).Format("01-02 15:04")))
 
-	// Highlight top & bottom badges
-	best := rows[0]
-	worst := rows[len(rows)-1]
+	// Highlight top & bottom badges (computed from full live-quoted slice before top-10 table truncation)
 	b.Rect(44, 98, 416, 66, "#1B2338", "#F59E0B", 1.1, 10)
 	b.Text(58, 119, 11, "#FBBF24", "", "700", "红榜榜首 · 本群股神")
 	bestLine := fmt.Sprintf("%s → %s (%+.2f%%)", best.pitch.MemberName, best.pitch.Name, best.returnPct)
@@ -767,7 +787,7 @@ func (s *Service) RenderPitchLeaderboardPNG(ctx context.Context, ch model.Channe
 	b.Rect(480, 98, 416, 66, "#13262A", "#34D399", 1.1, 10)
 	b.Text(494, 119, 11, "#34D399", "", "700", "黑榜焦点 · 荣誉反指")
 	worstLine := "暂无反指选手"
-	if len(rows) >= 2 && worst.hasLivePct {
+	if hasWorst {
 		worstLine = fmt.Sprintf("%s → %s (%+.2f%%)", worst.pitch.MemberName, worst.pitch.Name, worst.returnPct)
 	}
 	b.Text(494, 146, 15, "#F8FAFC", "", "700", svgrender.FirstLine(worstLine, 390, 15))

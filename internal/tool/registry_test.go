@@ -3,6 +3,8 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -185,5 +187,107 @@ func TestProfileToolAuthorizationAndSelfCorrection(t *testing.T) {
 	fres, err := pt.Execute(ctx, tcUser, ProfileArgs{Action: "forget", Content: "深圳"})
 	if err != nil || !strings.Contains(fres.TextForLLM, "Removed 1") {
 		t.Fatalf("expected self forget to remove 1 item, got %q err=%v", fres.TextForLLM, err)
+	}
+}
+
+func TestStripSchemaMetaPreservesParameterNamesNamedLikeMetaKeys(t *testing.T) {
+	raw := json.RawMessage(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"title": "RootTitle",
+		"type": "object",
+		"properties": {
+			"title": {"type": "string", "title": "InnerTitle", "default": "hi", "examples": ["ex"]},
+			"default": {"type": "boolean", "default": false},
+			"examples": {"type": "array", "items": {"type": "string"}},
+			"definitions": {"type": "string"}
+		},
+		"patternProperties": {
+			"title": {"type": "string", "title": "DropMe"}
+		},
+		"required": ["title"]
+	}`)
+	cleaned, err := StripSchemaMeta(raw)
+	if err != nil {
+		t.Fatalf("StripSchemaMeta failed: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(cleaned, &m); err != nil {
+		t.Fatalf("unmarshal cleaned schema: %v", err)
+	}
+	if _, hasRootTitle := m["title"]; hasRootTitle {
+		t.Fatalf("expected root metadata key 'title' stripped, got %s", cleaned)
+	}
+	props, _ := m["properties"].(map[string]any)
+	for _, k := range []string{"title", "default", "examples", "definitions"} {
+		propSchema, ok := props[k].(map[string]any)
+		if !ok {
+			t.Fatalf("expected property %q preserved in properties, got %s", k, cleaned)
+		}
+		if _, hasMeta := propSchema["title"]; hasMeta {
+			t.Fatalf("expected nested metadata 'title' stripped from property %q, got %s", k, cleaned)
+		}
+		if _, hasDefault := propSchema["default"]; hasDefault {
+			t.Fatalf("expected nested metadata 'default' stripped from property %q, got %s", k, cleaned)
+		}
+	}
+	patProps, _ := m["patternProperties"].(map[string]any)
+	if _, ok := patProps["title"]; !ok {
+		t.Fatalf("expected patternProperties key 'title' preserved, got %s", cleaned)
+	}
+}
+
+func TestFlagToolRejectsUnresolvedOrAmbiguousTargetMember(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ft := NewFlagTool(st)
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "10000", model.ChannelGroup, "50001")
+	_ = st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: "20001", DisplayName: "Caller", UpdatedAt: time.Now()})
+	_ = st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: "20002", DisplayName: "小明A", UpdatedAt: time.Now()})
+	_ = st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: "20003", DisplayName: "小明B", UpdatedAt: time.Now()})
+	tc := ToolContext{ChannelID: ch, SenderID: "20001", SenderName: "Caller"}
+
+	// Unresolved member must error rather than bind to tc.SenderID.
+	if _, err := ft.Execute(ctx, tc, FlagArgs{Action: "record", Member: "不存在的人", Quote: "明天早睡"}); err == nil {
+		t.Fatal("expected error for unresolved member")
+	}
+	// Ambiguous member must error rather than bind to tc.SenderID.
+	if _, err := ft.Execute(ctx, tc, FlagArgs{Action: "record", Member: "小明", Quote: "明天早睡"}); err == nil {
+		t.Fatal("expected error for ambiguous member")
+	}
+	flags, err := st.ListChannelFlags(ctx, ch, "", 10)
+	if err != nil {
+		t.Fatalf("ListChannelFlags: %v", err)
+	}
+	if len(flags) != 0 {
+		t.Fatalf("expected 0 flags recorded on unresolved/ambiguous targets, got %+v", flags)
+	}
+	// Exact unique member succeeds and binds to 20002 (not 20001).
+	if _, err := ft.Execute(ctx, tc, FlagArgs{Action: "record", Member: "小明A", Quote: "今晚11点前睡觉", Category: "sleep"}); err != nil {
+		t.Fatalf("unique member flag record failed: %v", err)
+	}
+	flags, _ = st.ListChannelFlags(ctx, ch, "", 10)
+	if len(flags) != 1 || flags[0].MemberID != "20002" {
+		t.Fatalf("expected flag bound to 20002, got %+v", flags)
+	}
+}
+
+func TestWebSearchToolChecksHTTPStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte("rate limited"))
+	}))
+	defer srv.Close()
+
+	orig := searchSpecs["bing"]
+	searchSpecs["bing"] = searchSpec{urlTpl: srv.URL + "/search?q=%s", empty: "(no results)"}
+	defer func() { searchSpecs["bing"] = orig }()
+
+	ws := NewWebSearchTool([]string{"127.0.0.1"})
+	if _, err := ws.Execute(context.Background(), ToolContext{}, WebSearchArgs{Query: "golang", Engine: "bing"}); err == nil || !strings.Contains(err.Error(), "429") {
+		t.Fatalf("expected HTTP 429 error from WebSearchTool, got %v", err)
 	}
 }

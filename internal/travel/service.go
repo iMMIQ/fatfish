@@ -71,7 +71,8 @@ type (
 		lastBudgetHintAt                                    time.Time
 		lastBudgetTier                                      string
 		stopCh                                              chan struct{}
-		stopOnce                                            sync.Once
+		bgMu                                                sync.Mutex
+		closed                                              bool
 		bgWG                                                sync.WaitGroup
 		renderCacheMu                                       sync.Mutex
 		renderCache                                         map[string][]byte
@@ -113,11 +114,14 @@ func (s *Service) Close() {
 	if s == nil {
 		return
 	}
-	s.stopOnce.Do(func() {
+	s.bgMu.Lock()
+	if !s.closed {
+		s.closed = true
 		if s.stopCh != nil {
 			close(s.stopCh)
 		}
-	})
+	}
+	s.bgMu.Unlock()
 	s.bgWG.Wait()
 }
 
@@ -724,6 +728,9 @@ func (s *Service) ForceTravel(ctx context.Context, query string, instant bool) (
 	if err != nil {
 		return nil, model.TravelCity{}, err
 	}
+	if cur.ID == target.ID {
+		return nil, target, fmt.Errorf("travel: already in %s (%s)", target.NameZH, target.ID)
+	}
 	mode, dur, distKm, layover, delayMin := PlanTransit(cur, target, false)
 	cfg, _, _, _, _, _ := s.snapshotConfig()
 	kind, jCity := "departure", cur
@@ -974,7 +981,7 @@ func (s *Service) SnapshotForChannel(ctx context.Context, ch model.ChannelID, no
 		return ""
 	}
 	hintCityID := v.cur.ID
-	if v.st.Status == "in_transit" {
+	if v.st.Status == "in_transit" && v.next.ID != "" {
 		hintCityID = v.next.ID
 	}
 	s.mu.RLock()
@@ -1152,7 +1159,7 @@ func (s *Service) DetailedStatus(ctx context.Context, ch model.ChannelID, now ti
 			fmt.Fprintf(&b, "准点状况: 小幅晚点约 %d 分钟\n", v.st.TransitDelayMin)
 		}
 		fmt.Fprintf(&b, "预计到达(目的地时间): %s（剩余约 %s）\n",
-			v.etaTime.Format("01-02 15:04"), formatShortDuration(time.Until(v.st.TransitETA)))
+			v.etaTime.Format("01-02 15:04"), formatShortDuration(v.st.TransitETA.Sub(now)))
 	} else {
 		fmt.Fprintf(&b, "当前位置: %s·%s (%s / %s)\n当地时间: %s %s %s (%s，%s)\n当前状态: 停留第 %d/%d 天（预计 %s 前往下一站）\n",
 			v.cur.CountryZH, v.cur.NameZH, v.cur.Name, v.cur.AirportCode,
@@ -1211,7 +1218,11 @@ func (s *Service) DetailedStatus(ctx context.Context, ch model.ChannelID, now ti
 		fmt.Fprintf(&b, "近期走过的站: %s\n", trail)
 	}
 	fmt.Fprintf(&b, "旅途统计: 已旅行 %d 天 | 足迹 %d 城 / %d 国 | 累计里程 %.0f km\n", v.daysRoad, citiesCnt, countriesCnt, v.st.TotalDistanceKm)
-	b.WriteString(s.channelHint(ctx, ch, v.cur.ID, false))
+	hintCityID := v.cur.ID
+	if v.st.Status == "in_transit" && v.next.ID != "" {
+		hintCityID = v.next.ID
+	}
+	b.WriteString(s.channelHint(ctx, ch, hintCityID, false))
 	s.writeRecentJournal(ctx, &b, 5, "\n最近旅行随手记:\n")
 	if pending, err := s.store.ListTravelSuggestions(ctx, "pending", 8); err == nil && len(pending) > 0 {
 		seen, names := make(map[string]bool, len(pending)), make([]string, 0, len(pending))
@@ -1745,8 +1756,15 @@ func (s *Service) maybeDispatchProactive(ctx context.Context, st *model.TravelSt
 			baseDelay = 4 * time.Minute
 		}
 		rest := events[1:]
+		s.bgMu.Lock()
+		if s.closed {
+			s.bgMu.Unlock()
+			st.LastProactiveAt = now
+			return true, false
+		}
 		stopCh := s.stopCh
 		s.bgWG.Add(1)
+		s.bgMu.Unlock()
 		go func() {
 			defer s.bgWG.Done()
 			for _, ev := range rest {
@@ -1852,7 +1870,14 @@ func jetLagDeltaHoursWithLoc(st *model.TravelState, loc *time.Location, now time
 		return 0
 	}
 	curOff := tzOffset(now, loc)
-	return (curOff - st.PrevTZOffsetSec) / 3600
+	delta := (curOff - st.PrevTZOffsetSec) / 3600
+	for delta > 12 {
+		delta -= 24
+	}
+	for delta < -12 {
+		delta += 24
+	}
+	return delta
 }
 
 func absInt(x int) int {

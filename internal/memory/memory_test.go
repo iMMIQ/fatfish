@@ -1275,3 +1275,85 @@ func TestProfileConsolidationSourceIDsAndSnapshotHighlightDedup(t *testing.T) {
 		t.Fatalf("expected overlapping segment episode deduped and earlier highlight kept, got %#v", snap.RecentHighlights)
 	}
 }
+
+func TestBuildSnapshotLoreContinueAndSelfBotIDExclusion(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 256, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	svc := NewService(st, nil, 4, nil)
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "999000", model.ChannelGroup, "55555")
+	now := time.Now()
+
+	// 1. Lore loop must use continue (not break) so older high-confidence lore after a fresh low-confidence entry is kept.
+	loreEntries := []model.LoreEntry{
+		{ChannelID: ch, Term: "梗一", Meaning: "高频老梗一", Confidence: 0.90, UpdatedAt: now.Add(-1 * time.Hour)},
+		{ChannelID: ch, Term: "梗二", Meaning: "高频老梗二", Confidence: 0.88, UpdatedAt: now.Add(-2 * time.Hour)},
+		{ChannelID: ch, Term: "梗三", Meaning: "高频老梗三", Confidence: 0.86, UpdatedAt: now.Add(-3 * time.Hour)},
+		// Fresh low-confidence entry (effective ~0.55) ranks ahead of 70-day-old high-confidence entry (0.85 * 2^(-70/60) ~ 0.38).
+		{ChannelID: ch, Term: "新梗四", Meaning: "刚出现的新说法", Confidence: 0.55, UpdatedAt: now},
+		{ChannelID: ch, Term: "老梗五", Meaning: "历史高置信度群黑话", Confidence: 0.85, UpdatedAt: now.AddDate(0, 0, -70)},
+	}
+	for _, le := range loreEntries {
+		if err := st.ReplaceLoreEntry(ctx, le); err != nil {
+			t.Fatalf("ReplaceLoreEntry %s: %v", le.Term, err)
+		}
+	}
+	snap, err := svc.BuildSnapshotWithTime(ctx, ch, nil, now, time.UTC)
+	if err != nil {
+		t.Fatalf("BuildSnapshotWithTime: %v", err)
+	}
+	hasOldHigh, hasFreshLow := false, false
+	for _, l := range snap.Lore {
+		if l.Term == "老梗五" {
+			hasOldHigh = true
+		}
+		if l.Term == "新梗四" {
+			hasFreshLow = true
+		}
+	}
+	if !hasOldHigh || hasFreshLow {
+		t.Fatalf("expected high-confidence 老梗五 retained and low-confidence 新梗四 skipped, got %+v", snap.Lore)
+	}
+
+	// 2. selfBotID ("999000") must be excluded across profile write and read paths.
+	botID := "999000"
+	_ = svc.MergeCandidateFactWithSlot(ctx, ch, botID, SlotBase, "常驻东京", 1, true)
+	_ = svc.AddProfileEvent(ctx, ch, botID, "下周去旅行", 1, 7)
+	_ = svc.AddProfileJoke(ctx, ch, botID, "机器人自嘲梗", 1)
+	_ = svc.UpdateProfileStyle(ctx, ch, botID, "话痨风")
+	_ = svc.UpdateProfileRelation(ctx, ch, botID, "互相吐槽")
+	_ = svc.RecordMemberDismissal(ctx, ch, botID)
+	if _, err := svc.CorrectProfileFact(ctx, ch, botID, SlotBase, "常驻上海"); err == nil {
+		t.Fatal("expected CorrectProfileFact to reject selfBotID")
+	}
+	if _, err := svc.CorrectProfileFact(ctx, ch, "invalid name!", SlotBase, "常驻上海"); err == nil {
+		t.Fatal("expected CorrectProfileFact to reject implausible memberID")
+	}
+	bp, err := st.GetProfile(ctx, ch, botID)
+	if err != nil {
+		t.Fatalf("GetProfile bot: %v", err)
+	}
+	if len(bp.Facts) != 0 || len(bp.RecentEvents) != 0 || len(bp.Jokes) != 0 || bp.StyleNote != "" || bp.RelationNote != "" || bp.DismissCount != 0 {
+		t.Fatalf("expected selfBotID write paths to be no-ops, got %+v", bp)
+	}
+
+	// Even if a legacy selfBotID profile exists in DB, read paths must exclude it.
+	_ = st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: botID, DisplayName: "大肥鱼机器人", UpdatedAt: now})
+	_ = st.SaveProfile(ctx, &model.MemberProfile{
+		ChannelID: ch, MemberID: botID, Summary: "常驻杭州后端工程师",
+		Facts: []model.ProfileFact{{Slot: SlotBase, Text: "常驻杭州", Confidence: 0.9, Tentative: false, UpdatedAt: now.UnixMilli()}},
+	})
+	snap2, err := svc.BuildSnapshotWithTime(ctx, ch, []string{botID}, now, time.UTC)
+	if err != nil || len(snap2.MemberCards) != 0 {
+		t.Fatalf("expected BuildSnapshotWithTime to exclude selfBotID, got cards=%v err=%v", snap2.MemberCards, err)
+	}
+	if deltas := svc.MemberCardDeltas(ctx, ch, []MemberDeltaInput{{MemberID: botID, DisplayName: "大肥鱼机器人"}}); len(deltas) != 0 {
+		t.Fatalf("expected MemberCardDeltas to exclude selfBotID, got %v", deltas)
+	}
+	if hits := svc.SearchProfiles(ctx, ch, "大肥鱼机器人 常驻杭州", 3); len(hits) != 0 {
+		t.Fatalf("expected SearchProfiles to exclude selfBotID, got %v", hits)
+	}
+}

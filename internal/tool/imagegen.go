@@ -76,29 +76,32 @@ func (t *ImageGenTool) checkAndReserveCooldown(tc ToolContext, now time.Time) er
 				return fmt.Errorf("generate_image: 主动二创梗图冷却中（请直接文字/表情包回复，不必生图）")
 			}
 		}
-		t.lastProactiveChan[tc.ChannelID] = now
-	}
-	if tc.IsAdmin && explicit {
-		return nil
-	}
-	if t.chanCooldown > 0 {
-		if last, ok := t.lastChan[tc.ChannelID]; ok {
-			if rem := t.chanCooldown - now.Sub(last); rem > 0 {
-				return fmt.Errorf("generate_image: 频道生图冷却中，请约 %d 秒后再试", max(int(rem.Seconds()+0.9), 1))
-			}
-		}
 	}
 	userKey := string(tc.ChannelID) + "|" + tc.SenderID
-	if t.userCooldown > 0 && tc.SenderID != "" {
-		if last, ok := t.lastUser[userKey]; ok {
-			if rem := t.userCooldown - now.Sub(last); rem > 0 {
-				return fmt.Errorf("generate_image: 你的生图冷却中，请约 %d 秒后再试", max(int(rem.Seconds()+0.9), 1))
+	if !(tc.IsAdmin && explicit) {
+		if t.chanCooldown > 0 {
+			if last, ok := t.lastChan[tc.ChannelID]; ok {
+				if rem := t.chanCooldown - now.Sub(last); rem > 0 {
+					return fmt.Errorf("generate_image: 频道生图冷却中，请约 %d 秒后再试", max(int(rem.Seconds()+0.9), 1))
+				}
+			}
+		}
+		if t.userCooldown > 0 && tc.SenderID != "" {
+			if last, ok := t.lastUser[userKey]; ok {
+				if rem := t.userCooldown - now.Sub(last); rem > 0 {
+					return fmt.Errorf("generate_image: 你的生图冷却中，请约 %d 秒后再试", max(int(rem.Seconds()+0.9), 1))
+				}
 			}
 		}
 	}
-	t.lastChan[tc.ChannelID] = now
-	if tc.SenderID != "" {
-		t.lastUser[userKey] = now
+	if !explicit && t.proactiveCooldown > 0 {
+		t.lastProactiveChan[tc.ChannelID] = now
+	}
+	if !(tc.IsAdmin && explicit) {
+		t.lastChan[tc.ChannelID] = now
+		if tc.SenderID != "" {
+			t.lastUser[userKey] = now
+		}
 	}
 	// Prune stale entries lazily to bound memory.
 	if len(t.lastUser) > 512 {

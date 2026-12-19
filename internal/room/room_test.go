@@ -24,7 +24,9 @@ import (
 	"github.com/iMMIQ/fatfish/internal/frame"
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/parser"
 	"github.com/iMMIQ/fatfish/internal/policy"
+	"github.com/iMMIQ/fatfish/internal/sticker"
 	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/transport"
 )
@@ -2002,4 +2004,399 @@ func tinyPNGBytes() []byte {
 	var buf bytes.Buffer
 	_ = png.Encode(&buf, img)
 	return buf.Bytes()
+}
+
+func TestManagerDrainConcurrentDispatchAndBgWG(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, 1280, 10)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	_ = os.WriteFile(cfgPath, []byte(`data_dir: "`+filepath.ToSlash(dir)+`"
+timezone: "Asia/Shanghai"
+`), 0o600)
+	cfgMgr, err := config.NewManager(cfgPath, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	pol, err := policy.NewEngine(cfgMgr.Get().Policy)
+	if err != nil {
+		t.Fatalf("policy.NewEngine: %v", err)
+	}
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st, Policy: pol})
+
+	var producers sync.WaitGroup
+	for i := range 8 {
+		producers.Add(1)
+		go func(id int) {
+			defer producers.Done()
+			for j := range 20 {
+				ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, fmt.Sprintf("%d_%d", id, j))
+				mgr.Dispatch(&model.Message{
+					ChannelID: ch, SenderID: "u1", SenderName: "Alice",
+					Parts: []model.Part{{Kind: model.PartText, Text: "hi"}}, CreatedAt: time.Now(),
+				})
+				mgr.enqueueClosedSegment(&store.SegmentRecord{ID: int64(j + 1), ChannelID: ch, SummaryText: "ok"})
+			}
+		}(i)
+	}
+	time.Sleep(2 * time.Millisecond)
+	mgr.Drain(2 * time.Second)
+	producers.Wait()
+	// Late calls after Drain must be no-ops without creating rooms or panicking.
+	lateCh := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "late_after_drain")
+	if r := mgr.getOrCreate(lateCh); r != nil {
+		t.Fatalf("expected getOrCreate to return nil after Drain, got %+v", r)
+	}
+	mgr.enqueueClosedSegment(&store.SegmentRecord{ID: 999, ChannelID: lateCh, SummaryText: "late"})
+}
+
+func TestRoomDrainPreservesStickerContextUntilCancelStickers(t *testing.T) {
+	mgr := NewManager(Dependencies{})
+	mgr.Drain(time.Second)
+	if mgr.shutdownCtx.Err() == nil {
+		t.Fatal("expected shutdownCtx to be canceled by Drain")
+	}
+	if mgr.stickerCtx.Err() != nil {
+		t.Fatalf("expected stickerCtx to remain alive after Drain until CancelStickers, got %v", mgr.stickerCtx.Err())
+	}
+	mgr.CancelStickers()
+	if mgr.stickerCtx.Err() == nil {
+		t.Fatal("expected stickerCtx to be canceled after CancelStickers")
+	}
+}
+
+func TestEarlyBubbleRateLimitCollapseAndStructuredDowngrade(t *testing.T) {
+	pol := config.PolicyConfig{
+		SplitNewlineBubbles:     true,
+		MaxReplyBubbles:         1, // Simulates rate-limit collapse to 1 bubble
+		StripTrailingPeriod:     true,
+		SoftenCasualPunctuation: true,
+	}
+
+	// 1. Rate-limit collapse with trailing period stripped on early bubble must NOT duplicate line 1 or leave stray "。".
+	early := &model.SentItem{Kind: "text", PlatformMsgID: "e1", Text: "确实挺离谱的"}
+	bubbles := buildBubblesWithEarly("确实挺离谱的。\n第二行内容\n第三行内容", early, "确实挺离谱的。", pol, false)
+	if len(bubbles) != 2 || bubbles[0] != "确实挺离谱的" {
+		t.Fatalf("unexpected bubbles after rate-limit collapse: %#v", bubbles)
+	}
+	if strings.HasPrefix(bubbles[1], "。") || strings.Contains(bubbles[1], "确实挺离谱的") {
+		t.Fatalf("bubble 2 duplicated early bubble or left stray punctuation: %q", bubbles[1])
+	}
+
+	// 2. Structured reply downgrade (lines 2..3 trigger IsStructuredReply) must NOT duplicate line 1 or leave stray "。".
+	polMulti := pol
+	polMulti.MaxReplyBubbles = 4
+	structuredFull := "给你排一下。\n1. 先买机票\n2. 再订酒店"
+	early2 := &model.SentItem{Kind: "text", PlatformMsgID: "e2", Text: "给你排一下"}
+	bubbles2 := buildBubblesWithEarly(structuredFull, early2, "给你排一下。", polMulti, false)
+	if len(bubbles2) != 2 || bubbles2[0] != "给你排一下" {
+		t.Fatalf("unexpected bubbles after structured reply downgrade: %#v", bubbles2)
+	}
+	if strings.HasPrefix(bubbles2[1], "。") || strings.Contains(bubbles2[1], "给你排一下") {
+		t.Fatalf("structured bubble 2 duplicated early bubble or left stray punctuation: %q", bubbles2[1])
+	}
+
+	// 3. Direct deliverPlanWithEarly with collapsed b0 still strips stray leading "。" cleanly.
+	dir := t.TempDir()
+	st, err := store.Open(dir, 1280, 10)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	_ = os.WriteFile(cfgPath, []byte(`data_dir: "`+filepath.ToSlash(dir)+`"
+timezone: "Asia/Shanghai"
+policy:
+  max_msgs_per_min: 10
+  strip_trailing_period: true
+`), 0o600)
+	cfgMgr, err := config.NewManager(cfgPath, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	var sentTexts []string
+	tr := &textCaptureTransport{mockTransport: &mockTransport{}, onSend: func(text string) { sentTexts = append(sentTexts, text) }}
+	fb := frame.NewBuilder(st, cfgMgr.Get().Frame)
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st, Frames: fb, Transport: tr})
+	defer mgr.Drain(time.Second)
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "90101")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, "scope-early", nil)
+	r := newRoom(mgr, ch)
+	plan := model.TurnPlan{
+		ChannelID: ch, Epoch: 1, SegmentID: seg.ID, TriggerKind: "mention",
+		RawText: "确实离谱。\n后面还有一句",
+		Bubbles: []string{"确实离谱。\n后面还有一句"},
+	}
+	ok := r.deliverPlanWithEarly(context.Background(), seg, plan,
+		[]frame.StoredFramePayload{{Role: "user", Text: "hi"}, {Role: "assistant", Text: plan.RawText}},
+		-1, false, agent.TurnStats{}, triggerState{kind: "mention"}, cfgMgr.Get(),
+		&model.SentItem{Kind: "text", PlatformMsgID: "e0", Text: "确实离谱"},
+	)
+	if !ok {
+		t.Fatal("expected deliverPlanWithEarly to commit")
+	}
+	if len(sentTexts) != 1 || sentTexts[0] != "后面还有一句" {
+		t.Fatalf("expected only remainder without stray period, got %#v", sentTexts)
+	}
+}
+
+type textCaptureTransport struct {
+	*mockTransport
+	onSend func(string)
+}
+
+func (t *textCaptureTransport) SendText(_ context.Context, _ model.ChannelID, text string, _ transport.SendOptions) (string, error) {
+	if t.onSend != nil {
+		t.onSend(text)
+	}
+	return "tc1", nil
+}
+
+func TestUncommittedTurnDoesNotPoisonSeenInSegment(t *testing.T) {
+	mgr := NewManager(Dependencies{})
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "90102")
+	r := newRoom(mgr, ch)
+	r.lastSegID = 10
+	r.seenInSegment["u_existing"] = true
+
+	// Uncommitted turn on the SAME segment must NOT merge seenMembers.
+	r.applyTurnOutcome(turnOutcome{
+		epoch: 1, segID: 10, committed: false,
+		seenMembers: []string{"u_existing", "u_new"},
+	})
+	if r.seenInSegment["u_new"] {
+		t.Fatal("uncommitted turn poisoned r.seenInSegment on same segment")
+	}
+
+	// Committed turn on the SAME segment MUST merge seenMembers.
+	r.applyTurnOutcome(turnOutcome{
+		epoch: 1, segID: 10, committed: true,
+		seenMembers: []string{"u_existing", "u_new"},
+	})
+	if !r.seenInSegment["u_new"] {
+		t.Fatal("committed turn should record seenMembers")
+	}
+
+	// Uncommitted turn on a NEW segment must initialize only from pinnedMembers.
+	r.applyTurnOutcome(turnOutcome{
+		epoch: 1, segID: 11, committed: false,
+		pinnedMembers: []string{"u_pinned"},
+		seenMembers:   []string{"u_pinned", "u_uncommitted_delta"},
+	})
+	if r.lastSegID != 11 || !r.seenInSegment["u_pinned"] || r.seenInSegment["u_uncommitted_delta"] {
+		t.Fatalf("unexpected seenInSegment on uncommitted new segment: %+v", r.seenInSegment)
+	}
+}
+
+func TestSystemTriggerQueuedBehindExplicitHumanTrigger(t *testing.T) {
+	mgr := NewManager(Dependencies{})
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "90103")
+	r := newRoom(mgr, ch)
+	humanMsg := model.Message{ChannelID: ch, PlatformMsgID: "m_human", SenderID: "u1", Parts: []model.Part{{Kind: model.PartText, Text: "@bot 帮我查一下"}}}
+	r.armTrigger(humanMsg, "mention", false, time.Now())
+
+	if started := r.onSystemTrigger(model.SystemTriggerEvent{ChannelID: ch, Kind: "cron", Prompt: "daily reminder", CreatedAt: time.Now()}); started {
+		t.Fatal("expected system trigger to queue instead of starting immediately over explicit human trigger")
+	}
+	if r.pendingTrigger == nil || r.pendingTrigger.kind != "mention" || r.pendingTrigger.msg.PlatformMsgID != "m_human" {
+		t.Fatalf("expected explicit human trigger preserved, got %+v", r.pendingTrigger)
+	}
+	if len(r.pendingSysTriggers) != 1 || r.pendingSysTriggers[0].Prompt != "daily reminder" {
+		t.Fatalf("expected system trigger queued in pendingSysTriggers, got %+v", r.pendingSysTriggers)
+	}
+	// Cap at maxPendingSysTriggers.
+	for i := range maxPendingSysTriggers + 4 {
+		r.onSystemTrigger(model.SystemTriggerEvent{ChannelID: ch, Kind: "cron", Prompt: fmt.Sprintf("p%d", i), CreatedAt: time.Now()})
+	}
+	if len(r.pendingSysTriggers) != maxPendingSysTriggers {
+		t.Fatalf("expected pendingSysTriggers capped at %d, got %d", maxPendingSysTriggers, len(r.pendingSysTriggers))
+	}
+}
+
+func TestApplyQuoteMessageRemoteImage(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 1280, 10)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	mgr := NewManager(Dependencies{Store: st})
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "90104")
+	r := newRoom(mgr, ch)
+
+	msg := &model.Message{ChannelID: ch, SenderID: "u2", ReplyToMsgID: "remote_1", Parts: []model.Part{{Kind: model.PartText, Text: "这是啥图"}}}
+	prev := &model.Message{
+		ChannelID: ch, PlatformMsgID: "remote_1", SenderID: "u1", SenderName: "Alice",
+		Parts: []model.Part{{Kind: model.PartImage, URL: "https://example.com/pic.png", FileID: "pic.png"}},
+	}
+	var chain []string
+	r.applyQuoteMessage(msg, prev, "remote_1", 0, &chain)
+
+	var found *model.Part
+	for i := range msg.Parts {
+		if msg.Parts[i].Kind == model.PartImage {
+			found = &msg.Parts[i]
+			break
+		}
+	}
+	if found == nil || found.URL != "https://example.com/pic.png" || found.RefMsgID != "remote_1" {
+		t.Fatalf("expected remotely-fetched quoted image to be attached for perception, got parts=%+v", msg.Parts)
+	}
+}
+
+func TestStickerDispatchedFalseWhenStickersDisabled(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, 1280, 10)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	_ = os.WriteFile(cfgPath, []byte(`data_dir: "`+filepath.ToSlash(dir)+`"
+timezone: "Asia/Shanghai"
+sticker:
+  enabled: false
+`), 0o600)
+	cfgMgr, err := config.NewManager(cfgPath, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	stk := sticker.NewEngine(st, nil, cfgMgr.Get().Sticker, 4, nil)
+	var reacted atomic.Int32
+	tr := &mockTransport{}
+	// Wrap mockTransport to observe synchronous SendReaction when sticker dispatch returns false.
+	reactTr := &reactObserveTransport{mockTransport: tr, onReact: func() { reacted.Add(1) }}
+	fb := frame.NewBuilder(st, cfgMgr.Get().Frame)
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st, Frames: fb, Stickers: stk, Transport: reactTr})
+	defer mgr.Drain(time.Second)
+
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "90105")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, "scope-stk", nil)
+	r := newRoom(mgr, ch)
+
+	if dispatched := r.dispatchStickerAsync(1, "happy", "ctx", cfgMgr.Get(), nil); dispatched {
+		t.Fatal("expected dispatchStickerAsync to return false when stickers disabled")
+	}
+	// When StickerIntent is set alongside a non-empty StealMediaID (so stickerOnly=false) that isn't found in Store,
+	// stickerDispatched must remain false so ReactEmoji still sends synchronously and commits the turn.
+	plan := model.TurnPlan{
+		ChannelID: ch, Epoch: 1, SegmentID: seg.ID, TriggerMsgID: "m_react", TriggerKind: "mention",
+		StickerIntent: "happy", StealMediaID: "m_missing", ReactEmoji: "76",
+	}
+	committed := r.deliverPlanWithEarly(context.Background(), seg, plan,
+		[]frame.StoredFramePayload{{Role: "user", Text: "hi"}, {Role: "assistant", Text: "[[react: 赞]]"}},
+		-1, false, agent.TurnStats{}, triggerState{kind: "mention"}, cfgMgr.Get(), nil,
+	)
+	if !committed || reacted.Load() != 1 {
+		t.Fatalf("expected synchronous react delivery when DispatchAsync returned false, committed=%v reacted=%d", committed, reacted.Load())
+	}
+}
+
+type reactObserveTransport struct {
+	*mockTransport
+	onReact func()
+}
+
+func (r *reactObserveTransport) SendReaction(_ context.Context, _ model.ChannelID, _, _ string) error {
+	if r.onReact != nil {
+		r.onReact()
+	}
+	return nil
+}
+
+func TestBuildTurnModeTagExtraTriggersSameSender(t *testing.T) {
+	same := triggerState{
+		kind:          "mention",
+		msg:           model.Message{SenderID: "u1", Parts: []model.Part{{Kind: model.PartText, Text: "第二句"}}},
+		extraTriggers: []model.Message{{SenderID: "u1", Parts: []model.Part{{Kind: model.PartText, Text: "第一句"}}}},
+	}
+	if tag := buildTurnModeTag(same, AdvisoryDomainNone); strings.Contains(tag, "[触发: 多人同时找你]") {
+		t.Fatalf("expected same-sender extraTrigger NOT to inject multi-user tag, got %q", tag)
+	}
+	diff := triggerState{
+		kind:          "mention",
+		msg:           model.Message{SenderID: "u2", Parts: []model.Part{{Kind: model.PartText, Text: "我也问"}}},
+		extraTriggers: []model.Message{{SenderID: "u1", Parts: []model.Part{{Kind: model.PartText, Text: "我先问"}}}},
+	}
+	if tag := buildTurnModeTag(diff, AdvisoryDomainNone); !strings.Contains(tag, "[触发: 多人同时找你]") {
+		t.Fatalf("expected different-sender extraTrigger to inject multi-user tag, got %q", tag)
+	}
+}
+
+type galleryFallbackTransport struct {
+	*mockTransport
+	imgSent atomic.Int32
+}
+
+func (g *galleryFallbackTransport) SendForward(context.Context, model.ChannelID, []transport.ForwardNode, string) (string, error) {
+	return "", errors.New("forward resource upload failed")
+}
+func (g *galleryFallbackTransport) SendImage(context.Context, model.ChannelID, []byte, string, transport.SendOptions) (string, error) {
+	n := g.imgSent.Add(1)
+	return fmt.Sprintf("img_%d", n), nil
+}
+
+func TestLinkGalleryFallbackPacingAndOutboundCount(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, 1280, 10)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	imgBytes := tinyPNGBytes()
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(imgBytes)
+	}))
+	defer imgSrv.Close()
+
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	_ = os.WriteFile(cfgPath, []byte(`data_dir: "`+filepath.ToSlash(dir)+`"
+timezone: "Asia/Shanghai"
+policy:
+  max_msgs_per_min: 10
+tools:
+  ssrf_allow_hosts: ["127.0.0.1"]
+`), 0o600)
+	cfgMgr, err := config.NewManager(cfgPath, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	tr := &galleryFallbackTransport{mockTransport: &mockTransport{}}
+	ps := parser.NewService(parser.OptionsFromConfig(cfgMgr.Get(), nil))
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st, Parser: ps, Transport: tr})
+	defer mgr.Drain(2 * time.Second)
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "90106")
+	r := newRoom(mgr, ch)
+
+	textDone := make(chan struct{})
+	close(textDone)
+	var textOK, mediaOK, cardSent atomic.Bool
+	textOK.Store(true)
+	mediaOK.Store(true)
+	it := parsedLink{
+		res: &parser.Result{
+			Platform: "xiaohongshu",
+			Title:    "Test Gallery",
+			Images: []parser.MediaAsset{
+				{Kind: parser.MediaImage, URL: imgSrv.URL + "/1.png"},
+				{Kind: parser.MediaImage, URL: imgSrv.URL + "/2.png"},
+				{Kind: parser.MediaImage, URL: imgSrv.URL + "/3.png"},
+			},
+		},
+	}
+	start := time.Now()
+	r.downloadAndSendLinkGallery(it, 1, cfgMgr.Get(), "测试鱼", textDone, &textOK, &mediaOK, &cardSent)
+	elapsed := time.Since(start)
+	if tr.imgSent.Load() != 3 {
+		t.Fatalf("expected 3 fallback images sent, got %d", tr.imgSent.Load())
+	}
+	if elapsed < 900*time.Millisecond {
+		t.Fatalf("expected inter-image pacing delay >= 900ms for 3 images, got %v", elapsed)
+	}
+	if cnt := r.outCount(time.Now(), nil); cnt != 3 {
+		t.Fatalf("expected r.outSent to record exact count 3, got %d", cnt)
+	}
 }

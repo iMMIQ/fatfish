@@ -3,9 +3,15 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/store"
@@ -113,4 +119,93 @@ func TestMCPReadOnlyAndOutputTrim(t *testing.T) {
 		strings.Contains(compacted, `\"title\"`) {
 		t.Fatalf("unexpected compacted MCP search output:\n%s", compacted)
 	}
+}
+
+func TestMCPInvokeWebReaderSoftErrorNoDoubleWrapAndCloseRace(t *testing.T) {
+	var returnIsErr atomic.Bool
+	var slowConnect atomic.Bool
+
+	mcpSrv := mcp.NewServer(&mcp.Implementation{Name: "test-wr", Version: "1.0.0"}, nil)
+	mcpSrv.AddTool(&mcp.Tool{
+		Name:        "webReader",
+		Description: "Read a webpage",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}}}`),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if returnIsErr.Load() {
+			return &mcp.CallToolResult{
+				IsError: true,
+				Content: []mcp.Content{&mcp.TextContent{Text: "403 Forbidden by target"}},
+			}, nil
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "Clean article body from webReader"}},
+		}, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slowConnect.Load() {
+			select {
+			case <-time.After(150 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer httpSrv.Close()
+
+	bridge := NewMCPBridge(nil, nil)
+	reg := NewRegistry(5 * time.Second)
+	bridge.InitAndRegister(context.Background(), []config.MCPServerConfig{{
+		Name:         "web_reader",
+		Transport:    "streamable_http",
+		URL:          httpSrv.URL,
+		TimeoutSec:   5,
+		InternalOnly: true,
+	}}, reg)
+
+	// 1. Success returns raw unwrapped content (no <external_data>) so ReadSourceTool wraps once.
+	txt, err := bridge.InvokeWebReader(context.Background(), "https://example.com/page")
+	if err != nil {
+		t.Fatalf("InvokeWebReader success failed: %v", err)
+	}
+	if txt != "Clean article body from webReader" || strings.Contains(txt, "<external_data") {
+		t.Fatalf("expected clean unwrapped webReader output, got %q", txt)
+	}
+
+	// 2. MCP IsError (SoftError) must return an error instead of being treated as article body.
+	returnIsErr.Store(true)
+	if got, err := bridge.InvokeWebReader(context.Background(), "https://example.com/blocked"); err == nil {
+		t.Fatalf("expected error on MCP SoftError, got text=%q", got)
+	}
+	returnIsErr.Store(false)
+
+	// 3. Close() racing with concurrent acquireSession/invoke must never leak sessions or double-close.
+	slowConnect.Store(true)
+	bridge2 := NewMCPBridge(nil, nil)
+	bridge2.mu.Lock()
+	bridge2.servers["web_reader"] = &mcpServerConn{cfg: config.MCPServerConfig{
+		Name: "web_reader", Transport: "streamable_http", URL: httpSrv.URL, TimeoutSec: 5,
+	}}
+	bridge2.mu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = bridge2.InvokeWebReader(context.Background(), "https://example.com/race")
+	})
+	time.Sleep(30 * time.Millisecond)
+	bridge2.Close()
+	wg.Wait()
+
+	bridge2.mu.Lock()
+	conn := bridge2.servers["web_reader"]
+	bridge2.mu.Unlock()
+	conn.mu.Lock()
+	leaked := conn.session != nil
+	closed := conn.closed
+	conn.mu.Unlock()
+	if !closed || leaked {
+		t.Fatalf("expected conn closed with no leaked session, got closed=%v leaked=%v", closed, leaked)
+	}
+	bridge.Close()
 }

@@ -54,8 +54,23 @@ func TestMarketClassificationAndRules(t *testing.T) {
 			t.Errorf("CNPriceLimitPct(%q) = %v, want %v", tc.sym, got, tc.limitPct)
 		}
 	}
-	if !IsSTName("*ST海航") || !IsSTName("ST康美") || !IsSTName("某某退市") || IsSTName("贵州茅台") {
-		t.Fatalf("IsSTName classification mismatch")
+	if !IsSTName("*ST海航") || !IsSTName("*ST海润") || !IsSTName("ST康美") || !IsSTName("SST前锋") || !IsSTName("S*ST前锋") ||
+		!IsSTName("退市商城") || !IsSTName("某某退市") || !IsSTName("乐视退") || !IsSTName("＊ST海润") || !IsSTName("ST 康美") {
+		t.Fatalf("IsSTName failed to flag CN ST/delisting stock")
+	}
+	for _, allowed := range []string{
+		"贵州茅台",
+		"纳指100ETF-Invesco QQQ Trust",
+		"Costco",
+		"Starbucks",
+		"STARBUCKS",
+		"CrowdStrike",
+		"STMicroelectronics",
+		"State Street",
+	} {
+		if IsSTName(allowed) {
+			t.Fatalf("IsSTName falsely flagged %q as ST", allowed)
+		}
 	}
 
 	// Calendar checks: Saturday closed for CN/US/commodity, open for crypto.
@@ -138,10 +153,24 @@ func TestFXCacheAndStaleWhileRevalidate(t *testing.T) {
 
 	sn3, err := cli.FetchFXQuote(context.Background(), "USDCNY")
 	if err != nil || sn3 == nil || math.Abs(sn3.Price-7.25) > 1e-6 {
-		t.Fatalf("expected stale-while-revalidate FX fallback, got sn=%+v err=%v", sn3, err)
+		t.Fatalf("expected bounded stale-while-revalidate FX fallback, got sn=%+v err=%v", sn3, err)
 	}
-	if r, live := cli.RateToCNYStrict(context.Background(), "USD"); !live || math.Abs(r-7.25) > 1e-6 {
-		t.Fatalf("expected stale cached rate to remain live=true, got rate=%v live=%v", r, live)
+	// RateToCNYStrict must mark stale cache fallback as live=false while still returning cached rate.
+	if r, live := cli.RateToCNYStrict(context.Background(), "USD"); live || math.Abs(r-7.25) > 1e-6 {
+		t.Fatalf("expected stale cached rate to return live=false with rate=7.25, got rate=%v live=%v", r, live)
+	}
+	// Once stale cache exceeds 24h max staleness, FetchFXQuote errors and RateToCNYStrict falls back to static estimate.
+	cli.fxMu.Lock()
+	ent = cli.fxCache["USD"]
+	ent.fetchedAt = time.Now().Add(-25 * time.Hour)
+	ent.expiresAt = time.Now().Add(-24 * time.Hour)
+	cli.fxCache["USD"] = ent
+	cli.fxMu.Unlock()
+	if _, err := cli.FetchFXQuote(context.Background(), "USDCNY"); err == nil {
+		t.Fatalf("expected >24h stale FX cache to return error on FetchFXQuote")
+	}
+	if r, live := cli.RateToCNYStrict(context.Background(), "USD"); live || math.Abs(r-6.80) > 1e-6 {
+		t.Fatalf("expected >24h stale FX cache to fall back to static 6.80 live=false, got rate=%v live=%v", r, live)
 	}
 	// Fresh client with failing upstream must report live=false so callers never corrupt persisted FX.
 	coldCli := NewClient([]string{"127.0.0.1"})
@@ -157,6 +186,65 @@ func TestFXCacheAndStaleWhileRevalidate(t *testing.T) {
 	}
 	if !IsMarketOpen("us", usReg) {
 		t.Fatalf("expected US regular hours 09:35 ET to be open")
+	}
+}
+
+func TestFXExpiredCacheTriesEastmoneyLiveFallback(t *testing.T) {
+	var erFail, emFail atomic.Bool
+	var emHits atomic.Int32
+	erSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if erFail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"time_last_update_utc":"Fri, 18 Dec 2026 00:00:00","rates":{"CNY":7.25,"HKD":7.78}}`))
+	}))
+	defer erSrv.Close()
+
+	emSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		emHits.Add(1)
+		if emFail.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"f43":7.18,"f60":7.17}}`))
+	}))
+	defer emSrv.Close()
+
+	cli := NewClient([]string{"127.0.0.1"})
+	cli.SetFXBaseURL(erSrv.URL)
+	cli.emFXBaseURL = emSrv.URL
+
+	// Prime cache with 7.25 from primary FX table.
+	if r, live := cli.RateToCNYStrict(context.Background(), "USD"); !live || math.Abs(r-7.25) > 1e-6 {
+		t.Fatalf("initial RateToCNYStrict = (%v, %v), want (7.25, true)", r, live)
+	}
+	// Expire cache and fail primary: must try Eastmoney live fallback instead of returning stale 7.25!
+	cli.fxMu.Lock()
+	ent := cli.fxCache["USD"]
+	ent.expiresAt = time.Now().Add(-time.Minute)
+	cli.fxCache["USD"] = ent
+	cli.fxMu.Unlock()
+	erFail.Store(true)
+
+	r, live := cli.RateToCNYStrict(context.Background(), "USD")
+	if !live || math.Abs(r-7.18) > 1e-6 || emHits.Load() == 0 {
+		t.Fatalf("expected Eastmoney live fallback (7.18, true), got (%v, %v), emHits=%d", r, live, emHits.Load())
+	}
+
+	// Now expire cache again and fail BOTH primary and Eastmoney: must fall back to <24h stale 7.18 with live=false.
+	cli.fxMu.Lock()
+	ent = cli.fxCache["USD"]
+	ent.expiresAt = time.Now().Add(-time.Minute)
+	cli.fxCache["USD"] = ent
+	cli.fxMu.Unlock()
+	emFail.Store(true)
+
+	r2, live2 := cli.RateToCNYStrict(context.Background(), "USD")
+	if live2 || math.Abs(r2-7.18) > 1e-6 {
+		t.Fatalf("expected bounded stale cache fallback (7.18, false) after both upstreams fail, got (%v, %v)", r2, live2)
 	}
 }
 

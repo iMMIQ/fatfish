@@ -2,10 +2,12 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoadEnvExpansionAndValidation(t *testing.T) {
@@ -109,5 +111,94 @@ func TestExampleConfigParsesCleanly(t *testing.T) {
 	}
 	if cfg.Timezone == "" || cfg.Frame.InputTokenBudget <= 0 {
 		t.Fatalf("unexpected parsed example config: tz=%q budget=%d", cfg.Timezone, cfg.Frame.InputTokenBudget)
+	}
+}
+
+func TestSavePersonaValidatesBeforeDiskWriteAndWatchRelocatedPersona(t *testing.T) {
+	dir := t.TempDir()
+	persona1 := filepath.Join(dir, "persona1.md")
+	if err := os.WriteFile(persona1, []byte("original persona"), 0o600); err != nil {
+		t.Fatalf("write persona1: %v", err)
+	}
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	makeYAML := func(pFile string) []byte {
+		return []byte(`data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "Asia/Shanghai"
+persona:
+  file: "` + filepath.ToSlash(pFile) + `"
+`)
+	}
+	if err := os.WriteFile(cfgPath, makeYAML(persona1), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	mgr, err := NewManager(cfgPath, func(c *Config) error {
+		if c.PersonaText == "FORBIDDEN" {
+			return errors.New("persona rejected")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Rejected SavePersona MUST NOT overwrite the persona file on disk.
+	if _, err := mgr.SavePersona("FORBIDDEN"); err == nil {
+		t.Fatal("expected validator to reject FORBIDDEN persona")
+	}
+	onDisk, err := os.ReadFile(persona1)
+	if err != nil {
+		t.Fatalf("read persona1: %v", err)
+	}
+	if string(onDisk) != "original persona" {
+		t.Fatalf("expected persona1 on disk unchanged after rejected SavePersona, got %q", string(onDisk))
+	}
+
+	// Watch must follow relocated persona.file into a brand-new directory after reload.
+	subDir := filepath.Join(dir, "relocated")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatalf("mkdir relocated: %v", err)
+	}
+	persona2 := filepath.Join(subDir, "new_persona.md")
+	if err := os.WriteFile(persona2, []byte("relocated v1"), 0o600); err != nil {
+		t.Fatalf("write persona2: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reloaded := make(chan string, 4)
+	mgr.OnReload(func(c *Config) {
+		select {
+		case reloaded <- c.PersonaText:
+		default:
+		}
+	})
+	if err := mgr.Watch(ctx, nil); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	// Relocate persona.file via editing fatfish.yaml on disk.
+	if err := os.WriteFile(cfgPath, makeYAML(persona2), 0o600); err != nil {
+		t.Fatalf("update fatfish.yaml: %v", err)
+	}
+	deadline := time.After(3 * time.Second)
+	for mgr.Get().PersonaText != "relocated v1" {
+		select {
+		case <-reloaded:
+		case <-deadline:
+			t.Fatalf("timed out waiting for config relocation reload, got %q", mgr.Get().PersonaText)
+		}
+	}
+
+	// Now edit the relocated persona file in the new directory; Watch must detect and reload it.
+	if err := os.WriteFile(persona2, []byte("relocated v2"), 0o600); err != nil {
+		t.Fatalf("update persona2: %v", err)
+	}
+	deadline = time.After(3 * time.Second)
+	for mgr.Get().PersonaText != "relocated v2" {
+		select {
+		case <-reloaded:
+		case <-deadline:
+			t.Fatalf("timed out waiting for relocated persona edit reload, got %q", mgr.Get().PersonaText)
+		}
 	}
 }

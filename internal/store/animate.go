@@ -151,10 +151,10 @@ func scanGIFMeta(raw []byte, stopAt int) (w, h, frames int, ok bool) {
 			}
 			fw := int(binary.LittleEndian.Uint16(raw[off+5 : off+7]))
 			fh := int(binary.LittleEndian.Uint16(raw[off+7 : off+9]))
-			if w <= 0 {
+			if fw > w {
 				w = fw
 			}
-			if h <= 0 {
+			if fh > h {
 				h = fh
 			}
 			lctPacked := raw[off+9]
@@ -168,6 +168,9 @@ func scanGIFMeta(raw []byte, stopAt int) (w, h, frames int, ok bool) {
 			off++ // LZW minimum code size
 			frames++
 			if stopAt > 0 && frames >= stopAt {
+				return w, h, frames, true
+			}
+			if stopAt == 0 && w > 0 && h > 0 && int64(w)*int64(h)*int64(frames) > maxAnimTotalPixels {
 				return w, h, frames, true
 			}
 			if !skipSubBlocks() {
@@ -219,7 +222,7 @@ func isAnimatedPNGBytes(raw []byte) bool {
 // --- GIF Compositor ---
 
 func decodeAnimatedGIF(raw []byte, maxFrames, maxDim int) (*animDecoded, error) {
-	sw, sh, estFrames, ok := scanGIFMeta(raw, maxAnimScanFrames+1)
+	sw, sh, estFrames, ok := scanGIFMeta(raw, 0)
 	if !ok || sw <= 0 || sh <= 0 || int64(sw)*int64(sh) > maxAnimCanvasPixels {
 		return nil, errors.New("store: gif dimensions out of safe bounds")
 	}
@@ -349,10 +352,15 @@ func decodeAnimatedWebP(raw []byte, maxFrames, maxDim int) (*animDecoded, error)
 			if dur <= 0 {
 				dur = 100
 			}
+			fw := int(u24le(buf[6:9])) + 1
+			fh := int(u24le(buf[9:12])) + 1
+			if fw <= 0 || fh <= 0 || int64(fw)*int64(fh) > maxAnimCanvasPixels || (canvasW > 0 && fw > canvasW) || (canvasH > 0 && fh > canvasH) {
+				return nil, errors.New("store: animated webp subframe dimensions out of safe bounds")
+			}
 			flags := buf[15]
 			anmfs = append(anmfs, anmfRec{
 				x: int(u24le(buf[0:3])) * 2, y: int(u24le(buf[3:6])) * 2,
-				w: int(u24le(buf[6:9])) + 1, h: int(u24le(buf[9:12])) + 1,
+				w: fw, h: fh,
 				durMs: dur, disposeBG: (flags & 0x01) != 0, noBlend: (flags & 0x02) != 0,
 				payload: buf[16:],
 			})
@@ -360,6 +368,11 @@ func decodeAnimatedWebP(raw []byte, maxFrames, maxDim int) (*animDecoded, error)
 	}
 	if canvasW <= 0 || canvasH <= 0 || len(anmfs) == 0 {
 		return nil, errors.New("store: animated webp contains no decodable frames")
+	}
+	for _, a := range anmfs {
+		if a.w > canvasW || a.h > canvasH {
+			return nil, errors.New("store: animated webp subframe dimensions exceed canvas")
+		}
 	}
 	totalMs := 0
 	for _, a := range anmfs {
@@ -474,7 +487,14 @@ func decodeAnimatedPNG(raw []byte, maxFrames, maxDim int) (*animDecoded, error) 
 			ancillary = append(ancillary, fullChunk)
 		case "fcTL":
 			if clen != 26 || len(frames) >= maxAnimScanFrames {
+				cur = nil
 				continue
+			}
+			fw := int(binary.BigEndian.Uint32(cdata[4:8]))
+			fh := int(binary.BigEndian.Uint32(cdata[8:12]))
+			if fw <= 0 || fh <= 0 || fw > canvasW || fh > canvasH || int64(fw)*int64(fh) > maxAnimCanvasPixels {
+				cur = nil
+				return nil, errors.New("store: apng subframe dimensions out of safe bounds")
 			}
 			dNum := int(binary.BigEndian.Uint16(cdata[20:22]))
 			dDen := int(binary.BigEndian.Uint16(cdata[22:24]))
@@ -486,8 +506,8 @@ func decodeAnimatedPNG(raw []byte, maxFrames, maxDim int) (*animDecoded, error) 
 				durMs = 100
 			}
 			frames = append(frames, apngFrame{
-				w:     int(binary.BigEndian.Uint32(cdata[4:8])),
-				h:     int(binary.BigEndian.Uint32(cdata[8:12])),
+				w:     fw,
+				h:     fh,
 				x:     int(binary.BigEndian.Uint32(cdata[12:16])),
 				y:     int(binary.BigEndian.Uint32(cdata[16:20])),
 				durMs: durMs, disposeOp: cdata[24], blend: cdata[25],

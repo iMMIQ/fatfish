@@ -327,6 +327,15 @@ func cleanSchemaNode(v any, defs map[string]any, depth int) any {
 			switch k {
 			case "$ref", "$schema", "$id", "$defs", "definitions", "additionalProperties", "title", "$comment", "examples", "default":
 				continue
+			case "properties", "patternProperties":
+				if pm, ok := val.(map[string]any); ok {
+					cleanProps := make(map[string]any, len(pm))
+					for propName, propSchema := range pm {
+						cleanProps[propName] = cleanSchemaNode(propSchema, defs, depth+1)
+					}
+					out[k] = cleanProps
+					continue
+				}
 			}
 			out[k] = cleanSchemaNode(val, defs, depth+1)
 		}

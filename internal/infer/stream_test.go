@@ -3,6 +3,7 @@ package infer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -269,5 +270,68 @@ func TestGenerateImageHalfOpenAbortAndCallerTimeoutNoTrip(t *testing.T) {
 	}
 	if hub.IsCircuitOpen("primary") {
 		t.Fatalf("short caller deadlines should not trip primary breaker")
+	}
+}
+
+func TestHubChatSSEErrorChunks(t *testing.T) {
+	var mode atomic.Int32 // 0 = pre-token content filter error, 1 = mid-stream 500 error
+	var primaryHits, fallbackHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Model == "m-primary" {
+			primaryHits.Add(1)
+		} else {
+			fallbackHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if mode.Load() == 0 {
+			_, _ = fmt.Fprint(w, `data: {"contentFilter":[{"level":2,"role":"user"}],"error":{"code":"1301","message":"blocked by content filter"}}`+"\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"partial output"}}]}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"error":{"code":500,"message":"upstream stream exploded"}}`+"\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	hub := NewHub(config.ModelsConfig{
+		Primary:         config.ModelEndpointConfig{BaseURL: srv.URL, Model: "m-primary", TimeoutSec: 5},
+		PrimaryFallback: config.ModelEndpointConfig{Model: "m-fallback"},
+	})
+
+	// 1. Pre-token content-filter SSE error must abort, return ErrContentFiltered, skip fallback, and not trip breaker.
+	resp, err := hub.Chat(context.Background(), "primary", ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		Stream:   true,
+	})
+	if resp != nil || !IsContentFiltered(err) {
+		t.Fatalf("expected content-filtered error on SSE error chunk, got resp=%+v err=%v", resp, err)
+	}
+	if primaryHits.Load() != 1 || fallbackHits.Load() != 0 {
+		t.Fatalf("expected content-filtered SSE error to skip fallback, got primary=%d fallback=%d", primaryHits.Load(), fallbackHits.Load())
+	}
+	if hub.IsCircuitOpen("primary") {
+		t.Fatal("content-filtered SSE error must not trip primary breaker")
+	}
+
+	// 2. Mid-stream error after partial content must abort and return *APIError instead of partial success.
+	mode.Store(1)
+	emitted := false
+	resp2, err2 := hub.Chat(context.Background(), "primary", ChatRequest{
+		Messages:    []ChatMessage{{Role: "user", Content: "hi"}},
+		Stream:      true,
+		OnTextDelta: func(string) { emitted = true },
+		CanFallback: func() bool { return !emitted },
+	})
+	if resp2 != nil || err2 == nil {
+		t.Fatalf("expected mid-stream SSE error to fail, got resp=%+v err=%v", resp2, err2)
+	}
+	var apiErr *APIError
+	if !errors.As(err2, &apiErr) || apiErr.StatusCode != 500 || !strings.Contains(apiErr.Body, "upstream stream exploded") {
+		t.Fatalf("expected *APIError(500) preserving body, got %T %v", err2, err2)
 	}
 }

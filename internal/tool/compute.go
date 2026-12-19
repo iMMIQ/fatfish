@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"sync"
@@ -105,15 +106,20 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 		}
 		return true
 	}
-	var walk func(n syntax.Node, inLoop bool)
-	walkLoop := func(hdr syntax.Expr, body []syntax.Stmt, inLoop bool) bool {
-		walk(hdr, inLoop)
+	var walk func(n syntax.Node, inLoop bool, loopMut map[string]struct{})
+	walkLoop := func(hdr syntax.Expr, body []syntax.Stmt, inLoop bool, loopMut map[string]struct{}) bool {
+		walk(hdr, inLoop, loopMut)
+		merged := maps.Clone(loopMut)
+		if merged == nil {
+			merged = make(map[string]struct{})
+		}
+		collectLoopMutatedVars(body, merged)
 		for _, st := range body {
-			walk(st, true)
+			walk(st, true, merged)
 		}
 		return false
 	}
-	walk = func(n syntax.Node, inLoop bool) {
+	walk = func(n syntax.Node, inLoop bool, loopMut map[string]struct{}) {
 		if blockErr != nil || n == nil {
 			return
 		}
@@ -123,9 +129,9 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 			}
 			switch x := cur.(type) {
 			case *syntax.ForStmt:
-				return walkLoop(x.X, x.Body, inLoop)
+				return walkLoop(x.X, x.Body, inLoop, loopMut)
 			case *syntax.WhileStmt:
-				return walkLoop(x.Cond, x.Body, inLoop)
+				return walkLoop(x.Cond, x.Body, inLoop, loopMut)
 			case *syntax.AssignStmt:
 				if lhs := identName(x.LHS); lhs != "" {
 					if m, isSeq := seqMultiplier(x.RHS, seqMul); isSeq {
@@ -182,12 +188,30 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 							}
 						}
 					case "replace":
-						// Block OOM amplification via s.replace(sub, huge_str) when receiver/replacement is a large sequence.
+						// Block OOM amplification via s.replace(sub, huge_str) when receiver/replacement is a large sequence or loop-mutated.
+						if inLoop && (exprReferencesAny(dot.X, loopMut) || (len(x.Args) >= 2 && exprReferencesAny(x.Args[1], loopMut))) {
+							return block("string.replace inside loop can exponentially amplify memory")
+						}
 						if len(x.Args) >= 2 {
 							rm, _ := seqMultiplier(dot.X, seqMul)
 							am, _ := seqMultiplier(x.Args[1], seqMul)
 							if (rm > 64 && am > 64) || rm*am > maxStarlarkRepeatMul*4 {
 								return block("string.replace amplification exceeds safe limit")
+							}
+						}
+					case "join":
+						// Block OOM amplification via sep.join(items) in loops or with large separator/sequence multipliers.
+						if inLoop && (exprReferencesAny(dot.X, loopMut) || (len(x.Args) >= 1 && exprReferencesAny(x.Args[0], loopMut))) {
+							return block("string.join inside loop can exponentially amplify memory")
+						}
+						if len(x.Args) >= 1 {
+							rm, _ := seqMultiplier(dot.X, seqMul)
+							am, amKnown := seqMultiplier(x.Args[0], seqMul)
+							if !amKnown {
+								am = 256
+							}
+							if (rm > 64 && am > 64) || am > maxStarlarkRepeatMul*4 || (rm > 0 && am > (maxStarlarkRepeatMul*4)/rm) {
+								return block("string.join amplification exceeds safe limit")
 							}
 						}
 					}
@@ -196,21 +220,198 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 			return true
 		})
 	}
-	walk(file, false)
+	walk(file, false, nil)
 	return file, blockErr
 }
 
+func collectLoopMutatedVars(body []syntax.Stmt, out map[string]struct{}) {
+	var recordTarget func(e syntax.Expr)
+	recordTarget = func(e syntax.Expr) {
+		switch t := e.(type) {
+		case *syntax.Ident:
+			out[t.Name] = struct{}{}
+		case *syntax.ParenExpr:
+			recordTarget(t.X)
+		case *syntax.TupleExpr:
+			for _, elem := range t.List {
+				recordTarget(elem)
+			}
+		case *syntax.ListExpr:
+			for _, elem := range t.List {
+				recordTarget(elem)
+			}
+		case *syntax.IndexExpr:
+			recordTarget(t.X)
+		}
+	}
+	for _, st := range body {
+		syntax.Walk(st, func(cur syntax.Node) bool {
+			switch x := cur.(type) {
+			case *syntax.AssignStmt:
+				recordTarget(x.LHS)
+			case *syntax.CallExpr:
+				if dot, ok := x.Fn.(*syntax.DotExpr); ok {
+					switch dot.Name.Name {
+					case "append", "extend", "insert", "update", "setdefault":
+						recordTarget(dot.X)
+					}
+				}
+			}
+			return true
+		})
+	}
+}
+
+func exprReferencesAny(e syntax.Expr, vars map[string]struct{}) bool {
+	if e == nil || len(vars) == 0 {
+		return false
+	}
+	found := false
+	syntax.Walk(e, func(cur syntax.Node) bool {
+		if found {
+			return false
+		}
+		if id, ok := cur.(*syntax.Ident); ok {
+			if _, hit := vars[id.Name]; hit {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func constRangeLen(args []syntax.Expr) (int64, bool) {
+	if len(args) == 0 || len(args) > 3 {
+		return 0, false
+	}
+	vals := make([]int64, len(args))
+	for i, a := range args {
+		v, ok := evalConstInt(a)
+		if !ok {
+			return 0, false
+		}
+		vals[i] = v
+	}
+	var start, stop, step int64 = 0, vals[0], 1
+	if len(vals) >= 2 {
+		start, stop = vals[0], vals[1]
+	}
+	if len(vals) == 3 {
+		step = vals[2]
+	}
+	if step == 0 {
+		return 0, false
+	}
+	n := safeRangeLen(start, stop, step)
+	if n > math.MaxInt64 {
+		return math.MaxInt64, true
+	}
+	return int64(n), true
+}
+
 func seqMultiplier(e syntax.Expr, seqMul map[string]int64) (int64, bool) {
+	const capLimit = maxStarlarkRepeatMul*4 + 1
 	switch x := e.(type) {
-	case *syntax.ListExpr, *syntax.TupleExpr, *syntax.Comprehension:
-		return 1, true
+	case *syntax.ListExpr:
+		var total int64
+		for _, elem := range x.List {
+			em, _ := seqMultiplier(elem, seqMul)
+			total += max(em, 1)
+			if total >= capLimit {
+				return capLimit, true
+			}
+		}
+		return max(total, 1), true
+	case *syntax.TupleExpr:
+		var total int64
+		for _, elem := range x.List {
+			em, _ := seqMultiplier(elem, seqMul)
+			total += max(em, 1)
+			if total >= capLimit {
+				return capLimit, true
+			}
+		}
+		return max(total, 1), true
+	case *syntax.Comprehension:
+		bodyW, _ := seqMultiplier(x.Body, seqMul)
+		prod := max(bodyW, 1)
+		for _, cl := range x.Clauses {
+			fc, ok := cl.(*syntax.ForClause)
+			if !ok {
+				continue
+			}
+			var iterW int64 = 64
+			if call, isCall := fc.X.(*syntax.CallExpr); isCall && identName(call.Fn) == "range" {
+				if n, cok := constRangeLen(call.Args); cok {
+					iterW = max(n, 1)
+				} else if prod > 64 {
+					iterW = maxStarlarkRangeLen
+				} else {
+					iterW = 256
+				}
+			} else if m, mok := seqMultiplier(fc.X, seqMul); mok {
+				iterW = max(m, 1)
+			}
+			if prod > capLimit/max(iterW, 1) {
+				return capLimit, true
+			}
+			prod *= iterW
+		}
+		return prod, true
 	case *syntax.Literal:
-		return 1, x.Token == syntax.STRING
+		if x.Token == syntax.STRING {
+			if s, ok := x.Value.(string); ok {
+				return max(int64(len(s)), 1), true
+			}
+			return 1, true
+		}
+		return 0, false
 	case *syntax.Ident:
 		m, ok := seqMul[x.Name]
 		return max(m, 1), ok
 	case *syntax.ParenExpr:
 		return seqMultiplier(x.X, seqMul)
+	case *syntax.CallExpr:
+		switch identName(x.Fn) {
+		case "range":
+			if n, ok := constRangeLen(x.Args); ok {
+				return min(max(n, 1), maxStarlarkRepeatMul), true
+			}
+			return maxStarlarkRepeatMul, true
+		case "list", "tuple":
+			if len(x.Args) == 1 {
+				return seqMultiplier(x.Args[0], seqMul)
+			}
+		}
+		if dot, ok := x.Fn.(*syntax.DotExpr); ok {
+			switch dot.Name.Name {
+			case "join":
+				if len(x.Args) >= 1 {
+					rm, _ := seqMultiplier(dot.X, seqMul)
+					am, amKnown := seqMultiplier(x.Args[0], seqMul)
+					if !amKnown {
+						am = 256
+					}
+					rm, am = max(rm, 1), max(am, 1)
+					if rm > capLimit/am {
+						return capLimit, true
+					}
+					return rm * am, true
+				}
+			case "replace":
+				if len(x.Args) >= 2 {
+					rm, _ := seqMultiplier(dot.X, seqMul)
+					am, _ := seqMultiplier(x.Args[1], seqMul)
+					rm, am = max(rm, 1), max(am, 1)
+					if rm > capLimit/am {
+						return capLimit, true
+					}
+					return rm * am, true
+				}
+			}
+		}
 	case *syntax.BinaryExpr:
 		if x.Op == syntax.STAR {
 			for _, p := range [2][2]syntax.Expr{{x.X, x.Y}, {x.Y, x.X}} {
@@ -358,6 +559,19 @@ func (t *ComputeTool) Execute(ctx context.Context, _ ToolContext, args ComputeAr
 	return ToolResult{TextForLLM: output, DirectMedia: charts}, nil
 }
 
+func safeRangeLen(start, stop, step int64) uint64 {
+	if step > 0 {
+		if stop <= start {
+			return 0
+		}
+		return (uint64(stop)-uint64(start)-1)/uint64(step) + 1
+	}
+	if start <= stop {
+		return 0
+	}
+	return (uint64(start)-uint64(stop)-1)/(-uint64(step)) + 1
+}
+
 func slSafeRange(thread *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var a, b, step int64 = 0, 0, 1
 	if err := starlark.UnpackPositionalArgs("range", args, kwargs, 1, &a, &b, &step); err != nil {
@@ -366,17 +580,12 @@ func slSafeRange(thread *starlark.Thread, _ *starlark.Builtin, args starlark.Tup
 	if step == 0 {
 		return nil, errors.New("range: step argument must not be zero")
 	}
-	diff, absStep := b-a, step
+	start, stop := a, b
 	if len(args) == 1 {
-		diff = a
+		start, stop = 0, a
 	}
-	if step < 0 {
-		diff, absStep = -diff, -step
-	}
-	if diff > 0 {
-		if count := (diff-1)/absStep + 1; count > maxStarlarkRangeLen {
-			return nil, fmt.Errorf("%w: runtime range length %d exceeds %d", ErrStarlarkOOMBlocked, count, maxStarlarkRangeLen)
-		}
+	if count := safeRangeLen(start, stop, step); count > maxStarlarkRangeLen {
+		return nil, fmt.Errorf("%w: runtime range length %d exceeds %d", ErrStarlarkOOMBlocked, count, maxStarlarkRangeLen)
 	}
 	return starlark.Universe["range"].(*starlark.Builtin).CallInternal(thread, args, kwargs)
 }

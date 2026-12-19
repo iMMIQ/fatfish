@@ -353,8 +353,13 @@ func (e *Engine) PickOne(ctx context.Context, opts SearchOptions) (*SearchHit, e
 	if len(hits) == 1 {
 		return &hits[0], nil
 	}
-	temp, maxS, sum := 0.25, hits[0].FinalScore, 0.0
-	if span := maxS - hits[len(hits)-1].FinalScore; span > 0 && span < 0.1 {
+	maxS, minS := hits[0].FinalScore, hits[0].FinalScore
+	for _, h := range hits[1:] {
+		maxS = max(maxS, h.FinalScore)
+		minS = min(minS, h.FinalScore)
+	}
+	temp, sum := 0.25, 0.0
+	if span := maxS - minS; span > 0 && span < 0.1 {
 		temp = max(span*0.55, 0.003)
 	}
 	weights := make([]float64, len(hits))

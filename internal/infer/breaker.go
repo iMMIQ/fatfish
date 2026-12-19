@@ -103,7 +103,7 @@ func (cb *CircuitBreaker) recordFailureLocked(err error, forceOpen bool, cooldow
 	if forceOpen || cb.snap.State == StateHalfOpen || cb.snap.Failures >= cb.failureThreshold {
 		cb.snap.State = StateOpen
 		until := time.Now().Add(max(cooldown, cb.openDuration))
-		if !forceOpen || until.After(cb.snap.OpenUntil) {
+		if until.After(cb.snap.OpenUntil) {
 			cb.snap.OpenUntil = until
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -65,13 +66,18 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 		// Overlap sticker embedding/rerank/file-read with bubble delivery for non-sticker-only turns.
 		stickerOnly := len(plan.Bubbles) == 0 && len(plan.DirectMedia) == 0 && len(plan.ForwardNodes) < 2 && plan.StealMediaID == ""
 		var bubblesDoneCh chan struct{}
+		var closeBubblesDoneOnce sync.Once
+		closeBubblesDone := func() {
+			if bubblesDoneCh != nil {
+				closeBubblesDoneOnce.Do(func() { close(bubblesDoneCh) })
+			}
+		}
+		defer closeBubblesDone()
 		if !stickerOnly && plan.StickerIntent != "" && r.mgr.Stickers != nil &&
 			(!r.ch.IsGroup() || r.outboundRemaining(time.Now(), maxPerMin) >= 2) {
 			bubblesDoneCh = make(chan struct{})
-			defer close(bubblesDoneCh)
 			ctxQ := trig.msg.PlainText() + " -> " + plan.RawText
-			stickerDispatched = true
-			r.dispatchStickerAsync(plan.Epoch, plan.StickerIntent, ctxQ, cfg, func(sctx context.Context) (bool, error) {
+			stickerDispatched = r.dispatchStickerAsync(plan.Epoch, plan.StickerIntent, ctxQ, cfg, func(sctx context.Context) (bool, error) {
 				select {
 				case <-bubblesDoneCh:
 				case <-sctx.Done():
@@ -88,6 +94,10 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 				}
 				return !r.ch.IsGroup() || maxPerMin <= 0 || r.outboundRemaining(time.Now(), maxPerMin) > 0, nil
 			})
+			if !stickerDispatched {
+				closeBubblesDone()
+				bubblesDoneCh = nil
+			}
 		}
 
 		if r.ch.IsGroup() && maxPerMin > 0 {
@@ -141,7 +151,14 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 					case b0 == earlySent.Text || (b0 != "" && strings.HasPrefix(earlySent.Text, b0)):
 						startIdx = 1
 					case strings.HasPrefix(b0, earlySent.Text):
-						rest := strings.TrimLeft(strings.TrimPrefix(b0, earlySent.Text), " \t\r\n")
+						rest := strings.TrimPrefix(b0, earlySent.Text)
+						if cfg.Policy.StripTrailingPeriod && strings.HasPrefix(rest, "。") {
+							after := strings.TrimPrefix(rest, "。")
+							if after == "" || strings.HasPrefix(after, "\n") || strings.HasPrefix(after, "\r") || strings.HasPrefix(after, " ") {
+								rest = after
+							}
+						}
+						rest = strings.TrimLeft(rest, " \t\r\n")
 						if rest == "" {
 							startIdx = 1
 						} else {
@@ -205,6 +222,7 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 		if status == model.DeliverySent && bubblesDoneCh != nil {
 			bubblesOK.Store(true)
 		}
+		closeBubblesDone()
 		if status == model.DeliverySent && stickerOnly && plan.StickerIntent != "" && r.mgr.Stickers != nil {
 			ctxQ := trig.msg.PlainText() + " -> " + plan.RawText
 			sCtx, sCancel := context.WithTimeout(ctx, 6*time.Second)
@@ -287,14 +305,23 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 		r.mgr.Logger.Warn("rotated poisoned segment after content-filter recovery", "channel", r.ch, "segment", seg.ID)
 		return true
 	}
-	if status != model.DeliverySent && len(newFrames) > 0 && newFrames[len(newFrames)-1].Role == "assistant" {
-		var parts []string
-		for _, s := range sent {
-			if s.Text != "" {
-				parts = append(parts, s.Text)
+	if len(newFrames) > 0 && newFrames[len(newFrames)-1].Role == "assistant" {
+		hasDeliveredMedia := slices.ContainsFunc(sent, func(s model.SentItem) bool { return s.Kind == "image" || s.Kind == "sticker" })
+		if status != model.DeliverySent {
+			var parts []string
+			for _, s := range sent {
+				if s.Text != "" {
+					parts = append(parts, s.Text)
+				}
 			}
+			if len(parts) > 0 {
+				newFrames[len(newFrames)-1].Text = strings.Join(parts, "\n")
+			} else if hasDeliveredMedia {
+				newFrames[len(newFrames)-1].Text = "[已发送图片]"
+			}
+		} else if strings.TrimSpace(newFrames[len(newFrames)-1].Text) == "" && (hasDeliveredMedia || len(plan.DirectMedia) > 0) {
+			newFrames[len(newFrames)-1].Text = "[已发送图片]"
 		}
-		newFrames[len(newFrames)-1].Text = strings.Join(parts, "\n")
 	}
 	_ = r.mgr.Frames.AppendFrozenFramesWithTrim(commitCtx, seg, trimUpToIdx, newFrames...)
 	return true
@@ -369,6 +396,38 @@ func FormatBubblesWithMode(text string, pol config.PolicyConfig, advisory bool) 
 		bubbles[i] = formatLine(bubbles[i])
 	}
 	return bubbles
+}
+
+// buildBubblesWithEarly formats reply bubbles when an early first bubble was already sent,
+// stripping the sent first line before FormatBubblesWithMode so rate-limit collapse or
+// structured-reply downgrade can never duplicate line 1 or leave stray leading punctuation.
+func buildBubblesWithEarly(cleanOutText string, earlySent *model.SentItem, earlyRaw string, pol config.PolicyConfig, advisoryMode bool) []string {
+	if earlySent == nil {
+		return FormatBubblesWithMode(cleanOutText, pol, advisoryMode)
+	}
+	trimmed := strings.TrimLeft(cleanOutText, " \t\r\n")
+	if trimmed == "" {
+		return []string{earlySent.Text}
+	}
+	firstLine, restText, _ := strings.Cut(trimmed, "\n")
+	firstTrim := strings.TrimSpace(firstLine)
+	matchesEarly := firstTrim == earlySent.Text ||
+		(earlyRaw != "" && (firstTrim == earlyRaw || SanitizeReplyMarkdown(earlyRaw) == firstTrim)) ||
+		formatBubbleLine(firstTrim, pol, true, 60) == earlySent.Text ||
+		strings.TrimRight(firstTrim, "。") == earlySent.Text
+	if !matchesEarly {
+		return FormatBubblesWithMode(cleanOutText, pol, advisoryMode)
+	}
+	restText = strings.TrimSpace(restText)
+	if restText == "" {
+		return []string{earlySent.Text}
+	}
+	restPol := pol
+	if restPol.MaxReplyBubbles > 1 {
+		restPol.MaxReplyBubbles--
+	}
+	restBubbles := FormatBubblesWithMode(restText, restPol, advisoryMode)
+	return append([]string{earlySent.Text}, restBubbles...)
 }
 
 // SmartReplyDecoration omits quote/@ when directly below target, quotes when displaced, never quotes pokes.

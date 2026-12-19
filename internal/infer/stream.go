@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,57 @@ import (
 
 	"github.com/iMMIQ/fatfish/internal/config"
 )
+
+// APIError represents an upstream inference API error (including mid-stream SSE error chunks).
+type APIError struct {
+	Label      string
+	StatusCode int
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("infer: %s HTTP %d: %s", e.Label, e.StatusCode, e.Body)
+}
+
+func sseErrorStatusCode(errRaw []byte, fullData string) int {
+	if hasContentFilterMarker(fullData) {
+		return http.StatusBadRequest
+	}
+	var obj struct {
+		Code   any    `json:"code"`
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(errRaw, &obj) == nil {
+		switch v := obj.Code.(type) {
+		case float64:
+			if c := int(v); c >= 400 && c <= 599 {
+				return c
+			}
+		case string:
+			if c, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && c >= 400 && c <= 599 {
+				return c
+			}
+		}
+		switch strings.ToUpper(strings.TrimSpace(obj.Status)) {
+		case "INVALID_ARGUMENT":
+			return http.StatusBadRequest
+		case "NOT_FOUND":
+			return http.StatusNotFound
+		case "RESOURCE_EXHAUSTED":
+			return http.StatusTooManyRequests
+		case "UNAVAILABLE":
+			return http.StatusServiceUnavailable
+		}
+	}
+	low := strings.ToLower(fullData)
+	if strings.Contains(low, "exceeds available device memory") || strings.Contains(low, "exceeds device memory") ||
+		strings.Contains(low, "service_unavailable") || strings.Contains(low, "insufficient unified memory") ||
+		strings.Contains(low, "loaded-model capacity") || strings.Contains(low, "resource lock is busy") ||
+		strings.Contains(low, "overloaded") {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusInternalServerError
+}
 
 type wireChatRequest struct {
 	Model              string         `json:"model"`
@@ -261,6 +313,7 @@ func (h *Hub) doChatStream(
 
 	// Headers arrived; switch watchdog to idle-chunk budget (keeping remaining TTFT if first token hasn't arrived yet).
 	type wireStreamChunk struct {
+		Error   json.RawMessage `json:"error"`
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Delta        struct {
@@ -328,6 +381,29 @@ func (h *Hub) doChatStream(
 		var chunk wireStreamChunk
 		if uerr := json.Unmarshal([]byte(data), &chunk); uerr != nil {
 			continue
+		}
+		if errRaw := bytes.TrimSpace(chunk.Error); len(errRaw) > 0 && !bytes.Equal(errRaw, []byte("null")) {
+			stopWatchdog()
+			rawBytes := []byte(data)
+			statusCode := sseErrorStatusCode(errRaw, data)
+			if onStatus != nil {
+				if customErr := onStatus(statusCode, rawBytes); customErr != nil {
+					return wireChatResp{}, customErr
+				}
+			}
+			apiErr := &APIError{
+				Label:      label,
+				StatusCode: statusCode,
+				Body:       redactBody(rawBytes, ep.APIKey, 400),
+			}
+			if cb != nil {
+				if statusCode == http.StatusBadRequest {
+					cb.AbortProbe()
+				} else {
+					cb.Record(apiErr)
+				}
+			}
+			return wireChatResp{}, apiErr
 		}
 		if chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 || chunk.Usage.TotalTokens > 0 || chunk.Usage.PromptTokensDetails.CachedTokens > 0 || chunk.Usage.PromptCacheHitTok > 0) {
 			usage = *chunk.Usage

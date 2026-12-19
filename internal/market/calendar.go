@@ -184,8 +184,35 @@ func IsCNETF(sym string) bool {
 
 // IsSTName reports whether a CN stock display name marks a Special Treatment / delisting-risk stock.
 func IsSTName(name string) bool {
-	up := strings.ToUpper(strings.TrimSpace(name))
-	return strings.Contains(up, "ST") || strings.Contains(up, "退市") || strings.HasSuffix(up, "退")
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return false
+	}
+	s = strings.ReplaceAll(s, "＊", "*")
+	if strings.Contains(s, "退市") || strings.HasSuffix(s, "退") {
+		return true
+	}
+	up := strings.ToUpper(s)
+	for _, pfx := range []string{"S*ST", "S *ST", "*ST", "* ST", "SST", "S ST", "ST"} {
+		rest, ok := strings.CutPrefix(up, pfx)
+		if !ok {
+			continue
+		}
+		if strings.ContainsRune(pfx, '*') {
+			return true
+		}
+		// For "ST" / "SST" / "S ST" without '*', require a non-ASCII-letter boundary after the prefix
+		// so English words like "Starbucks", "State Street", or "STMicro" are never matched.
+		if rest == "" {
+			return false
+		}
+		first := rest[0]
+		if first >= 'A' && first <= 'Z' {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 // CNPriceLimitPct returns the daily limit threshold (percentage points) for A-share equities/ETFs, or 0 for non-CN.

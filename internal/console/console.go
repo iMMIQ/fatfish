@@ -1,7 +1,9 @@
 package console
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -26,6 +28,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/iMMIQ/fatfish/internal/config"
@@ -39,15 +42,20 @@ import (
 	"github.com/iMMIQ/fatfish/internal/tool"
 	"github.com/iMMIQ/fatfish/internal/trading"
 	"github.com/iMMIQ/fatfish/internal/travel"
+	"github.com/iMMIQ/fatfish/internal/util"
 	"github.com/iMMIQ/fatfish/web"
 )
 
-const sessionCookieName = "fatfish_session"
+const (
+	sessionCookieName = "fatfish_session"
+	sessionHMACDomain = "fatfish-console-session-v1"
+)
 
 type (
 	Dependencies struct {
 		Listen, Token                                    string
 		TrustAuthHeader, TrustRoleHeader, TrustRoleValue string
+		TrustedProxies                                   []string
 		Config                                           *config.Manager
 		Store                                            *store.Store
 		Hub                                              *infer.Hub
@@ -66,14 +74,15 @@ type (
 	}
 	// Server serves the embedded HTMX admin console on 127.0.0.1:6185 with constant-time Token Auth.
 	Server struct {
-		deps         Dependencies
-		tmpl         *template.Template
-		assetVer     string
-		http         *http.Server
-		shutdownCh   chan struct{}
-		shutdownOnce sync.Once
-		loginMu      sync.Mutex
-		loginFails   map[string]loginFailEntry
+		deps           Dependencies
+		trustedProxies []netip.Prefix
+		tmpl           *template.Template
+		assetVer       string
+		http           *http.Server
+		shutdownCh     chan struct{}
+		shutdownOnce   sync.Once
+		loginMu        sync.Mutex
+		loginFails     map[string]loginFailEntry
 	}
 )
 
@@ -146,7 +155,18 @@ func NewServer(deps Dependencies) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("console: parse templates: %w", err)
 	}
-	s := &Server{deps: deps, tmpl: t, assetVer: computeAssetVersion(), shutdownCh: make(chan struct{}), loginFails: make(map[string]loginFailEntry)}
+	trustedProxies, err := parseTrustedProxies(deps.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		deps:           deps,
+		trustedProxies: trustedProxies,
+		tmpl:           t,
+		assetVer:       computeAssetVersion(),
+		shutdownCh:     make(chan struct{}),
+		loginFails:     make(map[string]loginFailEntry),
+	}
 	s.http = &http.Server{Addr: deps.Listen, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	return s, nil
 }
@@ -161,7 +181,25 @@ func (s *Server) Start() error {
 	}
 	return nil
 }
+func escapeJSONASCII(raw []byte) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range string(raw) {
+		if r <= 0x7f {
+			b.WriteByte(byte(r))
+			continue
+		}
+		if r <= 0xffff {
+			fmt.Fprintf(&b, `\u%04x`, r)
+		} else {
+			r1, r2 := utf16.EncodeRune(r)
+			fmt.Fprintf(&b, `\u%04x\u%04x`, r1, r2)
+		}
+	}
+	return b.String()
+}
 func setHTMXToast(w http.ResponseWriter, level, msg string, refresh bool) {
+	msg = util.ClipRunes(msg, 240)
 	payload := map[string]any{
 		"consoleToast": map[string]string{"message": msg, "level": level},
 	}
@@ -169,7 +207,7 @@ func setHTMXToast(w http.ResponseWriter, level, msg string, refresh bool) {
 		payload["refreshPage"] = map[string]int{"delay": 650}
 	}
 	if raw, err := json.Marshal(payload); err == nil {
-		w.Header().Set("HX-Trigger", string(raw))
+		w.Header().Set("HX-Trigger", escapeJSONASCII(raw))
 	}
 }
 func writeBadge(w http.ResponseWriter, status int, cls, msg string) {
@@ -218,6 +256,9 @@ func readOptionalFile(path, fallback string) string {
 	return fallback
 }
 func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, data map[string]any) {
+	s.renderStatus(w, r, http.StatusOK, page, data)
+}
+func (s *Server) renderStatus(w http.ResponseWriter, r *http.Request, status int, page string, data map[string]any) {
 	if data == nil {
 		data = map[string]any{}
 	}
@@ -230,8 +271,16 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, dat
 	if r != nil {
 		data["ProxyAuth"] = s.proxyAuthOK(r)
 	}
+	var buf bytes.Buffer
+	if err := s.tmpl.ExecuteTemplate(&buf, "layout.html", data); err != nil {
+		http.Error(w, "template render error", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = s.tmpl.ExecuteTemplate(w, "layout.html", data)
+	if status != 0 && status != http.StatusOK {
+		w.WriteHeader(status)
+	}
+	_, _ = w.Write(buf.Bytes())
 }
 func (s *Server) serveTravelPNG(fn func(*travel.Service, context.Context) ([]byte, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -268,11 +317,22 @@ func (s *Server) routes() http.Handler {
 		}
 		s.render(w, r, "login", nil)
 	})
-	mux.HandleFunc("POST /login", s.handleLoginSubmit)
+	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+		s.handleLoginSubmit(w, r)
+	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 
 	p.HandleFunc("POST /logout", func(w http.ResponseWriter, r *http.Request) {
-		http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   s.isSecureRequest(r),
+			SameSite: http.SameSiteStrictMode,
+		})
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 	})
 	p.HandleFunc("GET /{$}", s.handleDashboard)
@@ -304,7 +364,23 @@ func (s *Server) routes() http.Handler {
 		return "Pinned note saved", d.Store.SaveNote(r.Context(), model.Note{ChannelID: ch, Key: key, Content: content, AuthorID: "console", Pinned: true}, 50)
 	}))
 	p.HandleFunc("POST /api/memory/note/delete", require(d.Store != nil, "store", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = d.Store.DeleteNote(r.Context(), model.ChannelID(formTrim(r, "channel")), formTrim(r, "key"))
+		ch, key := model.ChannelID(formTrim(r, "channel")), formTrim(r, "key")
+		if ch == "" || key == "" {
+			setHTMXToast(w, "err", "missing channel or key", false)
+			writeBadge(w, http.StatusBadRequest, "err", "missing channel or key")
+			return
+		}
+		deleted, err := d.Store.DeleteNote(r.Context(), ch, key)
+		if err != nil {
+			setHTMXToast(w, "err", err.Error(), false)
+			writeBadge(w, http.StatusInternalServerError, "err", err.Error())
+			return
+		}
+		if !deleted {
+			setHTMXToast(w, "err", "Pinned note not found", false)
+			writeBadge(w, http.StatusNotFound, "err", "Pinned note not found")
+			return
+		}
 		setHTMXToast(w, "ok", "Pinned note deleted", false)
 		_, _ = w.Write([]byte(`<span class="muted">deleted</span>`))
 	}))
@@ -368,18 +444,36 @@ func (s *Server) routes() http.Handler {
 	})
 	p.HandleFunc("GET /api/stickers/search", s.handleStickerSearch)
 	p.HandleFunc("GET /api/stickers/image", s.handleStickerImage)
-	p.HandleFunc("POST /api/stickers/approve", badgeAction(d.Store != nil, "store", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/stickers/approve", require(d.Store != nil, "store", func(w http.ResponseWriter, r *http.Request) {
 		id := formTrim(r, "id")
+		if id == "" {
+			setHTMXToast(w, "err", "missing sticker id", false)
+			writeBadge(w, http.StatusBadRequest, "err", "missing sticker id")
+			return
+		}
 		if err := d.Store.UpdateStickerStatus(r.Context(), id, "ready", formTrim(r, "ocr"), formTrim(r, "intent"), formTrim(r, "content")); err != nil {
-			return "", err
+			setHTMXToast(w, "err", err.Error(), false)
+			writeBadge(w, http.StatusInternalServerError, "err", err.Error())
+			return
 		}
 		if d.Stickers != nil {
-			_ = d.Stickers.ReindexOne(r.Context(), id)
+			if err := d.Stickers.ReindexOne(r.Context(), id); err != nil {
+				msg := "Approved (reindex failed: " + err.Error() + ")"
+				setHTMXToast(w, "warn", msg, false)
+				writeBadge(w, http.StatusOK, "warn", msg)
+				return
+			}
 		}
-		return "Approved & Indexed", nil
+		setHTMXToast(w, "ok", "Approved & Indexed", false)
+		writeBadge(w, http.StatusOK, "ok", "Approved & Indexed")
 	}))
 	p.HandleFunc("POST /api/stickers/reject", require(d.Store != nil, "store", func(w http.ResponseWriter, r *http.Request) {
 		id := formTrim(r, "id")
+		if id == "" {
+			setHTMXToast(w, "err", "missing sticker id", false)
+			writeBadge(w, http.StatusBadRequest, "err", "missing sticker id")
+			return
+		}
 		row, _ := d.Store.GetStickerByID(r.Context(), id)
 		if err := d.Store.UpdateStickerStatus(r.Context(), id, "disabled", "", "", ""); err != nil {
 			setHTMXToast(w, "err", err.Error(), false)
@@ -548,7 +642,7 @@ func (s *Server) routes() http.Handler {
 			next(w, r)
 		}
 	}
-	p.HandleFunc("GET /debug/pprof/", pprof.Index)
+	p.HandleFunc("GET /debug/pprof/", capPprofSeconds(pprof.Index))
 	p.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
 	p.HandleFunc("GET /debug/pprof/profile", capPprofSeconds(pprof.Profile))
 	p.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
@@ -582,7 +676,50 @@ func (s *Server) tokenMatch(cand string) bool {
 	return tok != "" && cand != "" && subtle.ConstantTimeCompare([]byte(cand), []byte(tok)) == 1
 }
 
-func isTrustedProxyPeer(remoteAddr string) bool {
+func (s *Server) sessionCookieValue() string {
+	tok := s.currentToken()
+	if tok == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(tok))
+	_, _ = mac.Write([]byte(sessionHMACDomain))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) sessionCookieMatch(cand string) bool {
+	want := s.sessionCookieValue()
+	return want != "" && cand != "" && subtle.ConstantTimeCompare([]byte(cand), []byte(want)) == 1
+}
+
+func parseTrustedProxies(raw []string) ([]netip.Prefix, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, entry := range raw {
+		v := strings.TrimSpace(entry)
+		if v == "" {
+			continue
+		}
+		if strings.Contains(v, "/") {
+			pfx, err := netip.ParsePrefix(v)
+			if err != nil {
+				return nil, fmt.Errorf("console: invalid trusted_proxies CIDR %q: %w", entry, err)
+			}
+			out = append(out, pfx.Masked())
+		} else {
+			addr, err := netip.ParseAddr(v)
+			if err != nil {
+				return nil, fmt.Errorf("console: invalid trusted_proxies IP %q: %w", entry, err)
+			}
+			addr = addr.Unmap()
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return out, nil
+}
+
+func (s *Server) isTrustedProxyPeer(remoteAddr string) bool {
 	host := strings.TrimSpace(remoteAddr)
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
@@ -592,7 +729,30 @@ func isTrustedProxyPeer(remoteAddr string) bool {
 		return false
 	}
 	u := addr.Unmap()
+	proxies := s.trustedProxies
+	if s.deps.Config != nil {
+		if cfg := s.deps.Config.Get(); cfg != nil && len(cfg.Console.TrustedProxies) > 0 {
+			if parsed, err := parseTrustedProxies(cfg.Console.TrustedProxies); err == nil && len(parsed) > 0 {
+				proxies = parsed
+			}
+		}
+	}
+	if len(proxies) > 0 {
+		for _, pfx := range proxies {
+			if pfx.Contains(u) || pfx.Contains(addr) {
+				return true
+			}
+		}
+		return false
+	}
 	return u.IsLoopback() || u.IsPrivate() || u.IsLinkLocalUnicast()
+}
+
+func (s *Server) isSecureRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return r.TLS != nil || (s.isTrustedProxyPeer(r.RemoteAddr) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"))
 }
 
 func (s *Server) proxyAuthOK(r *http.Request) bool {
@@ -603,7 +763,7 @@ func (s *Server) proxyAuthOK(r *http.Request) bool {
 		}
 	}
 	authHdr = strings.TrimSpace(authHdr)
-	if authHdr == "" || !isTrustedProxyPeer(r.RemoteAddr) {
+	if authHdr == "" || !s.isTrustedProxyPeer(r.RemoteAddr) {
 		return false
 	}
 	userVals := r.Header.Values(authHdr)
@@ -627,7 +787,8 @@ func (s *Server) auth(next http.Handler) http.Handler {
 		}
 		tok, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		ck, ckErr := r.Cookie(sessionCookieName)
-		if !(hasBearer && s.tokenMatch(strings.TrimSpace(tok))) && !(ckErr == nil && s.tokenMatch(ck.Value)) {
+		hasCred := hasBearer || (ckErr == nil && ck.Value != "")
+		if !hasCred {
 			if strings.HasPrefix(r.URL.Path, "/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 			} else {
@@ -635,6 +796,24 @@ func (s *Server) auth(next http.Handler) http.Handler {
 			}
 			return
 		}
+		key, now := clientRateKey(r), time.Now()
+		if locked, retryAfter := s.checkRateLimit(key, now); locked {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			http.Error(w, "too many authentication attempts", http.StatusTooManyRequests)
+			return
+		}
+		validBearer := hasBearer && s.tokenMatch(strings.TrimSpace(tok))
+		validCookie := ckErr == nil && s.sessionCookieMatch(ck.Value)
+		if !validBearer && !validCookie {
+			s.recordAuthFail(key, now)
+			if strings.HasPrefix(r.URL.Path, "/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			} else {
+				http.Redirect(w, r, "/login", http.StatusSeeOther)
+			}
+			return
+		}
+		s.clearAuthFail(key)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -648,46 +827,80 @@ func clientRateKey(r *http.Request) string {
 	return "local"
 }
 
-func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
-	key, now := clientRateKey(r), time.Now()
+func (s *Server) checkRateLimit(key string, now time.Time) (locked bool, retryAfterSec int) {
 	s.loginMu.Lock()
-	ent := s.loginFails[key]
-	if now.Before(ent.lockedUntil) {
-		s.loginMu.Unlock()
-		w.Header().Set("Retry-After", strconv.Itoa(max(int(time.Until(ent.lockedUntil).Seconds()), 1)))
-		w.WriteHeader(http.StatusTooManyRequests)
-		s.render(w, r, "login", map[string]any{"Error": "Too many failed login attempts. Please wait and try again."})
-		return
+	defer s.loginMu.Unlock()
+	ent, ok := s.loginFails[key]
+	if !ok || !now.Before(ent.lockedUntil) {
+		return false, 0
 	}
+	return true, max(int(ent.lockedUntil.Sub(now).Seconds()), 1)
+}
+
+func (s *Server) recordAuthFail(key string, now time.Time) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	ent := s.loginFails[key]
 	if !ent.lastAt.IsZero() && now.Sub(ent.lastAt) > 15*time.Minute {
 		ent = loginFailEntry{}
 	}
-	s.loginMu.Unlock()
-
-	if tok := formTrim(r, "token"); !s.tokenMatch(tok) {
-		s.loginMu.Lock()
-		ent.count++
-		ent.lastAt = now
-		if ent.count >= 5 {
-			shift := min(ent.count-5, 4)
-			ent.lockedUntil = now.Add(time.Duration(60<<shift) * time.Second)
-		}
-		if len(s.loginFails) >= 128 {
-			maps.DeleteFunc(s.loginFails, func(_ string, v loginFailEntry) bool {
-				return now.Sub(v.lastAt) > 15*time.Minute && now.After(v.lockedUntil)
-			})
-		}
-		s.loginFails[key] = ent
-		s.loginMu.Unlock()
-		w.WriteHeader(http.StatusUnauthorized)
-		s.render(w, r, "login", map[string]any{"Error": "Invalid console token"})
-		return
+	ent.count++
+	ent.lastAt = now
+	if ent.count >= 5 {
+		shift := min(ent.count-5, 4)
+		ent.lockedUntil = now.Add(time.Duration(60<<shift) * time.Second)
 	}
+	if len(s.loginFails) >= 128 {
+		maps.DeleteFunc(s.loginFails, func(_ string, v loginFailEntry) bool {
+			return now.Sub(v.lastAt) > 15*time.Minute && !now.Before(v.lockedUntil)
+		})
+	}
+	s.loginFails[key] = ent
+}
 
+func (s *Server) clearAuthFail(key string) {
 	s.loginMu.Lock()
 	delete(s.loginFails, key)
 	s.loginMu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: formTrim(r, "token"), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+}
+
+func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
+	key, now := clientRateKey(r), time.Now()
+	if locked, retryAfter := s.checkRateLimit(key, now); locked {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		s.renderStatus(w, r, http.StatusTooManyRequests, "login", map[string]any{"Error": "Too many failed login attempts. Please wait and try again."})
+		return
+	}
+	if ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))); strings.HasPrefix(ct, "multipart/") {
+		s.renderStatus(w, r, http.StatusUnsupportedMediaType, "login", map[string]any{"Error": "Unsupported form encoding"})
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			s.renderStatus(w, r, http.StatusRequestEntityTooLarge, "login", map[string]any{"Error": "Login request body too large"})
+			return
+		}
+		s.renderStatus(w, r, http.StatusBadRequest, "login", map[string]any{"Error": "Invalid login request"})
+		return
+	}
+
+	tok := strings.TrimSpace(r.PostForm.Get("token"))
+	if !s.tokenMatch(tok) {
+		s.recordAuthFail(key, now)
+		s.renderStatus(w, r, http.StatusUnauthorized, "login", map[string]any{"Error": "Invalid console token"})
+		return
+	}
+
+	s.clearAuthFail(key)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    s.sessionCookieValue(),
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.isSecureRequest(r),
+		SameSite: http.SameSiteStrictMode,
+	})
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 func (s *Server) dashboardData(r *http.Request) map[string]any {
@@ -717,6 +930,9 @@ func (s *Server) dashboardData(r *http.Request) map[string]any {
 		"Goroutines":  runtime.NumGoroutine(),
 		"ActiveRooms": 0,
 		"UpdatedAt":   time.Now().Format("15:04:05"),
+		"Breakers":    []infer.BreakerSnapshot(nil),
+		"ToolStats":   []tool.Stat(nil),
+		"KVMetrics":   []model.KVMetric(nil),
 	}
 	if s.deps.Hub != nil {
 		data["Breakers"] = s.deps.Hub.BreakerSnapshots()
@@ -772,7 +988,15 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 			selected = string(channels[0].ChannelID)
 		}
 	}
-	data := map[string]any{"Channels": channels, "SelectedChannel": selected}
+	data := map[string]any{
+		"Channels":        channels,
+		"SelectedChannel": selected,
+		"Notes":           []model.Note(nil),
+		"Episodes":        []model.Episode(nil),
+		"Profiles":        []model.MemberProfile(nil),
+		"MemberNames":     map[string]string{},
+		"Lore":            []model.LoreEntry(nil),
+	}
 	if selected != "" && s.deps.Store != nil {
 		ch := model.ChannelID(selected)
 		data["Notes"], _ = s.deps.Store.ListNotes(ctx, ch, false)
@@ -846,6 +1070,11 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+		return
+	}
+	flusher.Flush()
 	heartbeat := time.NewTicker(25 * time.Second)
 	defer heartbeat.Stop()
 	for {

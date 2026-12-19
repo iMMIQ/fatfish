@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jmoiron/sqlx"
+
 	"github.com/iMMIQ/fatfish/internal/model"
 )
 
@@ -28,31 +30,39 @@ func (s *Store) AddMemberFlag(ctx context.Context, f *model.MemberFlag, maxActiv
 		f.ExpiresAt = f.CreatedAt.Add(10 * 24 * time.Hour)
 	}
 	dedupSince := f.CreatedAt.Add(-12 * time.Hour).UnixMilli()
-	exists, err := queryScalarOrZero[int](ctx, s.readDB,
-		`SELECT COUNT(*) FROM member_flags WHERE channel_id = ? AND member_id = ? AND category = ? AND status = 'active' AND created_at >= ?`,
-		string(f.ChannelID), f.MemberID, f.Category, dedupSince)
-	if err != nil {
-		return false, err
-	}
-	if exists > 0 {
-		return false, nil
-	}
-	f.ID, err = execInsertID(ctx, s.writeDB,
-		`INSERT INTO member_flags(channel_id, member_id, member_name, quote, category, keyword, status, check_after_at, expires_at, created_at, triggered_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		string(f.ChannelID), f.MemberID, f.MemberName, strings.TrimSpace(f.Quote), f.Category, strings.TrimSpace(f.Keyword),
-		f.Status, toUnixMs(f.CheckAfterAt), toUnixMs(f.ExpiresAt), f.CreatedAt.UnixMilli(), toUnixMs(f.TriggeredAt))
-	if err != nil {
-		return false, err
-	}
-	if capN := defaultLimit(maxActivePerChannel, 30); capN > 0 {
-		_ = s.exec(ctx, `
-			UPDATE member_flags SET status = 'expired'
-			WHERE channel_id = ? AND status = 'active'
-			  AND id NOT IN (SELECT id FROM member_flags WHERE channel_id = ? AND status = 'active' ORDER BY created_at DESC, id DESC LIMIT ?)`,
-			string(f.ChannelID), string(f.ChannelID), capN)
-	}
-	return true, nil
+	var added bool
+	err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		exists, err := queryScalarOrZero[int](ctx, tx,
+			`SELECT COUNT(*) FROM member_flags WHERE channel_id = ? AND member_id = ? AND category = ? AND status = 'active' AND created_at >= ?`,
+			string(f.ChannelID), f.MemberID, f.Category, dedupSince)
+		if err != nil {
+			return err
+		}
+		if exists > 0 {
+			return nil
+		}
+		id, err := execInsertID(ctx, tx,
+			`INSERT INTO member_flags(channel_id, member_id, member_name, quote, category, keyword, status, check_after_at, expires_at, created_at, triggered_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			string(f.ChannelID), f.MemberID, f.MemberName, strings.TrimSpace(f.Quote), f.Category, strings.TrimSpace(f.Keyword),
+			f.Status, toUnixMs(f.CheckAfterAt), toUnixMs(f.ExpiresAt), f.CreatedAt.UnixMilli(), toUnixMs(f.TriggeredAt))
+		if err != nil {
+			return err
+		}
+		f.ID = id
+		if capN := defaultLimit(maxActivePerChannel, 30); capN > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE member_flags SET status = 'expired'
+				WHERE channel_id = ? AND status = 'active'
+				  AND id NOT IN (SELECT id FROM member_flags WHERE channel_id = ? AND status = 'active' ORDER BY created_at DESC, id DESC LIMIT ?)`,
+				string(f.ChannelID), string(f.ChannelID), capN); err != nil {
+				return err
+			}
+		}
+		added = true
+		return nil
+	})
+	return added, err
 }
 
 // ListActiveMemberFlags returns unexpired active flags for a specific member in a channel.

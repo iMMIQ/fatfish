@@ -290,6 +290,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 			TrustAuthHeader: cfg.Console.TrustAuthHeader,
 			TrustRoleHeader: cfg.Console.TrustRoleHeader,
 			TrustRoleValue:  cfg.Console.TrustRoleValue,
+			TrustedProxies:  cfg.Console.TrustedProxies,
 			Config:          a.Config, Store: a.Store,
 			Hub: a.Hub, Rooms: a.Rooms, Memory: a.Memory, Registry: a.Registry, Stickers: a.Stickers,
 			Travel: a.Travel, Trading: a.Trading, Logs: a.Logs,
@@ -352,14 +353,16 @@ func New(configPath string, enableTransport bool) (*App, error) {
 func (a *App) Serve(ctx context.Context) error {
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
 
 	bootStart := time.Now()
 	var epCount, stkCount int
 	var epErr, stkErr error
 	var epDur, stkDur time.Duration
 	util.RunParallel(
-		func() { t0 := time.Now(); epCount, epErr = a.Memory.LoadIndex(ctx); epDur = time.Since(t0) },
-		func() { t0 := time.Now(); stkCount, stkErr = a.Stickers.LoadIndex(ctx); stkDur = time.Since(t0) },
+		func() { t0 := time.Now(); epCount, epErr = a.Memory.LoadIndex(runCtx); epDur = time.Since(t0) },
+		func() { t0 := time.Now(); stkCount, stkErr = a.Stickers.LoadIndex(runCtx); stkDur = time.Since(t0) },
 	)
 	if epErr == nil {
 		a.Logger.Info("loaded episode vectors", "count", epCount, "elapsed_ms", epDur.Milliseconds())
@@ -367,12 +370,12 @@ func (a *App) Serve(ctx context.Context) error {
 	if stkErr == nil {
 		a.Logger.Info("loaded sticker vectors", "count", stkCount, "elapsed_ms", stkDur.Milliseconds())
 	}
-	if err := a.Config.Watch(ctx, func(err error) { a.Logger.Warn("config hot-reload rejected", "err", err) }); err != nil {
+	if err := a.Config.Watch(runCtx, func(err error) { a.Logger.Warn("config hot-reload rejected", "err", err) }); err != nil {
 		a.Logger.Warn("config fsnotify watch disabled", "err", err)
 	}
 
 	schedDone := make(chan struct{})
-	go func() { defer close(schedDone); a.Sched.Start(ctx) }()
+	go func() { defer close(schedDone); a.Sched.Start(runCtx) }()
 
 	if a.Console != nil {
 		go func() {
@@ -383,13 +386,32 @@ func (a *App) Serve(ctx context.Context) error {
 		}()
 	}
 	if a.Trans != nil {
-		if err := a.Trans.Start(ctx, a.Rooms.Dispatch); err != nil {
+		if err := a.Trans.Start(runCtx, a.Rooms.Dispatch); err != nil {
+			runCancel()
+			if a.Console != nil {
+				sdCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = a.Console.Shutdown(sdCtx)
+				cancel()
+			}
+			select {
+			case <-schedDone:
+			case <-time.After(2 * time.Second):
+				a.Logger.Warn("scheduler shutdown wait timed out after transport start failure")
+			}
+			if a.Rooms != nil {
+				a.Rooms.Drain(2 * time.Second)
+				a.Rooms.CancelStickers()
+			}
+			if cerr := a.closeErr(); cerr != nil {
+				a.Logger.Warn("cleanup after transport start failure returned error", "err", cerr)
+			}
 			return err
 		}
 	}
 
 	a.Logger.Info("fatfish started", "tools", len(a.Registry.Definitions()), "boot_ms", time.Since(bootStart).Milliseconds())
 	<-ctx.Done()
+	runCancel()
 	a.Logger.Info("shutdown signal received, draining up to 15s...")
 
 	// Graceful Shutdown (SPEC 11.3): fit all drain steps strictly inside the 15s budget,
@@ -411,6 +433,9 @@ func (a *App) Serve(ctx context.Context) error {
 	}
 	if a.Stickers != nil {
 		a.Stickers.Drain(budget(2 * time.Second))
+	}
+	if a.Rooms != nil {
+		a.Rooms.CancelStickers()
 	}
 	select {
 	case <-schedDone:
@@ -480,6 +505,9 @@ func (a *App) Check(ctx context.Context) error {
 }
 
 func (a *App) closeErr() error {
+	if a.Rooms != nil {
+		a.Rooms.CancelStickers()
+	}
 	if a.Travel != nil {
 		a.Travel.Close()
 	}

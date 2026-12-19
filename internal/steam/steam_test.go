@@ -1,10 +1,13 @@
 package steam
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -363,6 +366,7 @@ func TestPopularDealsAndDailyDigest(t *testing.T) {
 
 func TestITADAndGGDealsProviders(t *testing.T) {
 	ctx := context.Background()
+	var ggHits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/lookup/id/shop/61/v1":
@@ -372,17 +376,18 @@ func TestITADAndGGDealsProviders(t *testing.T) {
 				{
 					"id": "uuid-elden",
 					"low": map[string]any{
-						"price":     map[string]any{"amountInt": 17880},
+						"price":     map[string]any{"amountInt": 3999, "currency": "USD"},
 						"cut":       40,
 						"timestamp": "2025-12-20T00:00:00Z",
 					},
 				},
 			})
 		case "/v1/prices/by-steam-app-id/":
+			ggHits++
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{
 					"2358720": map[string]any{
-						"prices": map[string]any{"historicalRetail": "214.40"},
+						"prices": map[string]any{"historicalRetail": "47.99", "currency": "USD"},
 					},
 				},
 			})
@@ -395,11 +400,184 @@ func TestITADAndGGDealsProviders(t *testing.T) {
 	cli := NewClient([]string{"127.0.0.1"}, "")
 	cli.setBases(srv.URL, srv.URL, srv.URL, srv.URL)
 
-	res := cli.FetchHistoricalLows(ctx, []int64{1245620, 2358720}, "CN", "fake-itad-key", "fake-gg-key", nil)
-	if res[1245620].Source != "itad" || res[1245620].LowFen != 17880 || res[1245620].ITADID != "uuid-elden" {
+	res := cli.FetchHistoricalLows(ctx, []int64{1245620, 2358720}, "US", "fake-itad-key", "fake-gg-key", nil)
+	if res[1245620].Source != "itad" || res[1245620].LowFen != 3999 || res[1245620].ITADID != "uuid-elden" || res[1245620].Currency != "USD" {
 		t.Fatalf("unexpected ITAD result: %+v", res[1245620])
 	}
-	if res[2358720].Source != "ggdeals" || res[2358720].LowFen != 21440 {
+	if res[2358720].Source != "ggdeals" || res[2358720].LowFen != 4799 || res[2358720].Currency != "USD" {
 		t.Fatalf("unexpected GG.deals result: %+v", res[2358720])
+	}
+	if ggHits != 1 {
+		t.Fatalf("expected 1 GG.deals hit for US, got %d", ggHits)
+	}
+}
+
+func TestHistoricalLowCurrencyVerificationAndGGDealsSkip(t *testing.T) {
+	ctx := context.Background()
+	var ggCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/lookup/id/shop/61/v1":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"app/1001": "uuid-1001",
+				"app/1002": "uuid-1002",
+			})
+		case "/games/historylow/v1":
+			// 1001 returns wrong USD currency for CN (must be discarded and fall through to Augmented Steam);
+			// 1002 returns valid CNY currency.
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "uuid-1001", "low": map[string]any{"price": map[string]any{"amountInt": 2999, "currency": "USD"}, "cut": 50}},
+				{"id": "uuid-1002", "low": map[string]any{"price": map[string]any{"amountInt": 9900, "currency": "CNY"}, "cut": 50}},
+			})
+		case "/v1/prices/by-steam-app-id/":
+			ggCalls++
+			// For US test, return wrong EUR currency for 2001 and valid USD for 2002.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"2001": map[string]any{"prices": map[string]any{"historicalRetail": "19.99", "currency": "EUR"}},
+					"2002": map[string]any{"prices": map[string]any{"historicalRetail": "24.99", "currency": "USD"}},
+				},
+			})
+		case "/prices/v2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"prices": map[string]any{
+					"app/1001": map[string]any{"lowest": map[string]any{"price": map[string]any{"amountInt": 14900, "currency": "CNY"}, "cut": 50}},
+					"app/1003": map[string]any{"lowest": map[string]any{"price": map[string]any{"amountInt": 1999, "currency": "USD"}, "cut": 50}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient([]string{"127.0.0.1"}, "")
+	cli.setBases(srv.URL, srv.URL, srv.URL, srv.URL)
+
+	// For CN: GG.deals must be skipped completely; ITAD USD result for 1001 discarded & filled by AS CNY;
+	// AS USD result for 1003 discarded.
+	resCN := cli.FetchHistoricalLows(ctx, []int64{1001, 1002, 1003}, "CN", "itad-key", "gg-key", nil)
+	if ggCalls != 0 {
+		t.Fatalf("expected GG.deals to be skipped for CN, got %d calls", ggCalls)
+	}
+	if resCN[1001].Source != "augmented_steam" || resCN[1001].LowFen != 14900 || resCN[1001].Currency != "CNY" {
+		t.Fatalf("expected 1001 to discard ITAD USD and fall back to AS CNY, got %+v", resCN[1001])
+	}
+	if resCN[1002].Source != "itad" || resCN[1002].LowFen != 9900 || resCN[1002].Currency != "CNY" {
+		t.Fatalf("expected 1002 ITAD CNY, got %+v", resCN[1002])
+	}
+	if _, exists := resCN[1003]; exists {
+		t.Fatalf("expected 1003 AS USD result to be discarded for CN, got %+v", resCN[1003])
+	}
+
+	// For US: GG.deals discards EUR (2001) and keeps USD (2002).
+	resUS := cli.FetchHistoricalLows(ctx, []int64{2001, 2002}, "US", "", "gg-key", nil)
+	if ggCalls != 1 {
+		t.Fatalf("expected 1 GG.deals call for US, got %d", ggCalls)
+	}
+	if _, exists := resUS[2001]; exists {
+		t.Fatalf("expected GG.deals EUR result for 2001 to be discarded for US, got %+v", resUS[2001])
+	}
+	if resUS[2002].Source != "ggdeals" || resUS[2002].LowFen != 2499 || resUS[2002].Currency != "USD" {
+		t.Fatalf("expected GG.deals USD result for 2002, got %+v", resUS[2002])
+	}
+}
+
+func TestFetchSpecialsCandidatesReturnsErrorOnHTTPFailures(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	chA := model.ChannelID("onebot:10001:group:3001")
+	_, _ = st.EnsureChannel(ctx, chA)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	cli := NewClient([]string{"127.0.0.1"}, "")
+	cli.setBases(srv.URL, srv.URL, srv.URL, srv.URL)
+	if _, err := cli.FetchSpecialsCandidates(ctx, "CN", "schinese", 20); err == nil {
+		t.Fatal("expected FetchSpecialsCandidates to return error when both endpoints return HTTP 429")
+	}
+
+	loc := time.FixedZone("CST", 8*3600)
+	enabled := true
+	svc := NewService(st, config.SteamConfig{
+		Enabled:           &enabled,
+		Country:           "CN",
+		Lang:              "schinese",
+		ProactiveEnabled:  true,
+		ProactiveChannels: []string{"3001"},
+		DealsHour:         20,
+		DealsMinute:       0,
+	}, loc, "", []string{"127.0.0.1"}, "", nil)
+	defer svc.Close()
+	svc.client.setBases(srv.URL, srv.URL, srv.URL, srv.URL)
+	svc.SetHooks(&captureDispatcher{}, allowAllFilter{})
+
+	now := time.Date(2026, 6, 25, 20, 5, 0, 0, loc)
+	if err := svc.maybeDispatchDailyDeals(ctx, now, now, svc.cfg); err == nil {
+		t.Fatal("expected maybeDispatchDailyDeals to propagate HTTP 429 error")
+	}
+	if last, _ := st.GetMeta(ctx, "steam_deals_last_day"); last != "" {
+		t.Fatalf("expected steam_deals_last_day not set on HTTP error, got %q", last)
+	}
+}
+
+func TestEvaluateAndRenderNewLowPreservesPriorLowDelta(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 25, 14, 0, 0, 0, time.UTC)
+	histAt := now.Add(-60 * 24 * time.Hour)
+
+	// Simulate post-LookupByAppID state where ObservedLowFen was updated to FinalFen (14900)
+	// while prior external HistLowFen is 17880.
+	g := model.SteamGame{
+		AppID:           1245620,
+		NameCN:          "艾尔登法环",
+		InitialFen:      29800,
+		FinalFen:        14900,
+		DiscountPct:     50,
+		HistLowFen:      17880,
+		HistLowCut:      40,
+		HistLowSource:   "augmented_steam",
+		HistLowAt:       histAt,
+		ObservedLowFen:  14900,
+		ObservedLowAt:   now,
+		ReviewPct:       93,
+		ReviewTotal:     740000,
+		ReviewScoreDesc: "特别好评",
+	}
+	ev := Evaluate(g, now)
+	if ev.Status != StatusNewLow || ev.StatusLabel != "新史低" {
+		t.Fatalf("expected StatusNewLow, got %+v", ev)
+	}
+	if ev.EffLowFen != 17880 || ev.PrevHistLowFen != 17880 || ev.EffLowSrc != "ITAD/AS 史低" {
+		t.Fatalf("expected EffLowFen anchored to prior external low 17880 with accurate source, got %+v", ev)
+	}
+	deltaMain, deltaSub, _ := gameCardDelta(ev)
+	if deltaMain != "-¥29.8" || !strings.Contains(deltaSub, "低于前史低") {
+		t.Fatalf("unexpected StatusNewLow card delta: main=%q sub=%q", deltaMain, deltaSub)
+	}
+
+	// Render the card PNG cleanly.
+	fontPath := filepath.Join("..", "..", "assets", "fonts", "NotoSansSC-Regular.ttf")
+	svc := NewService(nil, config.SteamConfig{}, time.UTC, fontPath, nil, "", nil)
+	defer svc.Close()
+	pngBytes, err := svc.RenderGameCardPNG(ctx, ev)
+	if err != nil {
+		t.Fatalf("RenderGameCardPNG failed: %v", err)
+	}
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil || img.Bounds().Dx() < 800 {
+		t.Fatalf("invalid rendered game card PNG: err=%v bounds=%v", err, img.Bounds())
+	}
+
+	// Once sale ends (FinalFen=29800), lower local ObservedLowFen=14900 should be adopted with "本地观测低价" source.
+	gAfter := g
+	gAfter.FinalFen = 29800
+	gAfter.DiscountPct = 0
+	evAfter := Evaluate(gAfter, now.Add(10*24*time.Hour))
+	if evAfter.EffLowFen != 14900 || evAfter.EffLowSrc != "本地观测低价" {
+		t.Fatalf("expected observed low 14900 with observed source after sale ends, got %+v", evAfter)
 	}
 }

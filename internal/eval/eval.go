@@ -119,7 +119,7 @@ func Run(ctx context.Context, suite *Suite, opts Options) (*Report, error) {
 			res.Failures = append(res.Failures, fmt.Sprintf("advisory_domain=%q want=%q", res.DetectedDomain, *tc.ExpectAdvisoryDomain))
 		}
 
-		if opts.RunLive && (tc.Live || len(tc.ExpectToolsAny) > 0 || len(tc.ExpectContains) > 0 || tc.ExpectSkip != nil || tc.Rubric != "") {
+		if opts.RunLive && (tc.Live || len(tc.ExpectToolsAny) > 0 || len(tc.ForbidTools) > 0 || len(tc.ExpectContains) > 0 || len(tc.ForbidContains) > 0 || tc.ForbidMarkdown || tc.ExpectSkip != nil || tc.Rubric != "") {
 			if opts.Runner == nil || opts.Config == nil {
 				res.Passed = false
 				res.Failures = append(res.Failures, "live eval requested but runner/config unavailable")

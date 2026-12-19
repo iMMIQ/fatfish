@@ -21,7 +21,7 @@ RUN if [ -n "${ALPINE_MIRROR}" ]; then \
     addgroup -g 65532 -S nonroot && \
     adduser -u 65532 -S -G nonroot -H -D nonroot && \
     mkdir -p /app/data /app/configs /app/assets/fonts && \
-    chown -R 65532:65532 /app/data && \
+    chown -R 65532:65532 /app/data /app/configs && \
     ln -sf /app/fatfish /usr/local/bin/fatfish
 
 WORKDIR /app

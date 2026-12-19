@@ -142,3 +142,58 @@ func TestDecisionJudgeEval(t *testing.T) {
 		t.Fatalf("unexpected decision judge details: %+v", rep.Results[0])
 	}
 }
+
+func TestLiveEvalRunsForNegativeAssertionsOnly(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "### 标题\n**禁止词**"},
+			}},
+			"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 12},
+		})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfg := &config.Config{
+		PersonaText: "你是群聊助手。",
+		Models: config.ModelsConfig{
+			Primary: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "mock-primary"},
+		},
+	}
+	hub := infer.NewHub(cfg.Models)
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 16000, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	runner := agent.NewRunner(hub, st, fb, nil, nil)
+
+	suite := &Suite{
+		Name: "negative-only",
+		Cases: []Case{
+			{Name: "forbid contains only", Input: "hello", ForbidContains: []string{"禁止词"}},
+			{Name: "forbid markdown only", Input: "hello", ForbidMarkdown: true},
+			{Name: "forbid tools only", Input: "hello", ForbidTools: []string{"web_search"}},
+		},
+	}
+	rep, err := Run(context.Background(), suite, Options{
+		RunLive: true,
+		Runner:  runner,
+		Hub:     hub,
+		Config:  cfg,
+	})
+	if err != nil {
+		t.Fatalf("eval.Run: %v", err)
+	}
+	if hits != 3 {
+		t.Fatalf("expected all 3 negative-assertion-only cases to execute live, got %d LLM hits", hits)
+	}
+	if rep.Results[0].Passed || rep.Results[1].Passed || !rep.Results[2].Passed {
+		t.Fatalf("unexpected pass/fail results for negative-only assertions: %+v", rep.Results)
+	}
+}

@@ -42,7 +42,7 @@ type SearchOptions struct {
 type Service struct {
 	hub     *infer.Hub
 	log     *slog.Logger
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	path    string
 	db      *sql.DB
 	modTime time.Time
@@ -76,9 +76,9 @@ func (s *Service) Enabled() bool {
 	if s == nil {
 		return false
 	}
-	s.mu.Lock()
+	s.mu.RLock()
 	p := s.path
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	st, err := os.Stat(p)
 	return p != "" && err == nil && !st.IsDir() && st.Size() > 0
 }
@@ -93,62 +93,86 @@ func (s *Service) Close() error {
 	return s.closeLocked()
 }
 
-func (s *Service) ensureDB() (*sql.DB, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.path == "" {
-		return nil, fmt.Errorf("kb: database path not configured")
+func (s *Service) withDB(fn func(*sql.DB) error) error {
+	s.mu.RLock()
+	p := s.path
+	if p == "" {
+		s.mu.RUnlock()
+		return fmt.Errorf("kb: database path not configured")
 	}
-	fi, err := os.Stat(s.path)
+	fi, err := os.Stat(p)
 	if err != nil {
-		return nil, fmt.Errorf("kb: database unavailable: %w", err)
+		s.mu.RUnlock()
+		return fmt.Errorf("kb: database unavailable: %w", err)
 	}
 	if s.db != nil && fi.ModTime().Equal(s.modTime) && fi.Size() == s.size {
-		return s.db, nil
+		err := fn(s.db)
+		s.mu.RUnlock()
+		return err
 	}
-	_ = s.closeLocked()
-	u := &url.URL{Scheme: "file", Path: s.path, RawQuery: "mode=ro&immutable=1&_pragma=temp_store(MEMORY)&_pragma=cache_size(-4000)&_pragma=mmap_size(33554432)"}
-	db, err := sql.Open("sqlite", u.String())
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	if s.path == "" {
+		s.mu.Unlock()
+		return fmt.Errorf("kb: database path not configured")
+	}
+	fi, err = os.Stat(s.path)
 	if err != nil {
-		return nil, fmt.Errorf("kb: open sqlite: %w", err)
+		s.mu.Unlock()
+		return fmt.Errorf("kb: database unavailable: %w", err)
 	}
-	db.SetMaxOpenConns(2)
-	db.SetMaxIdleConns(1)
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("kb: ping sqlite: %w", err)
+	if s.db == nil || !fi.ModTime().Equal(s.modTime) || fi.Size() != s.size {
+		_ = s.closeLocked()
+		u := &url.URL{Scheme: "file", Path: s.path, RawQuery: "mode=ro&immutable=1&_pragma=temp_store(MEMORY)&_pragma=cache_size(-4000)&_pragma=mmap_size(33554432)"}
+		db, oerr := sql.Open("sqlite", u.String())
+		if oerr != nil {
+			s.mu.Unlock()
+			return fmt.Errorf("kb: open sqlite: %w", oerr)
+		}
+		db.SetMaxOpenConns(2)
+		db.SetMaxIdleConns(1)
+		if perr := db.Ping(); perr != nil {
+			_ = db.Close()
+			s.mu.Unlock()
+			return fmt.Errorf("kb: ping sqlite: %w", perr)
+		}
+		s.db, s.modTime, s.size = db, fi.ModTime(), fi.Size()
 	}
-	s.db, s.modTime, s.size = db, fi.ModTime(), fi.Size()
-	return db, nil
+	s.mu.Unlock()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return fmt.Errorf("kb: database closed")
+	}
+	return fn(s.db)
 }
 
 // Meta returns key/value stats from kb_meta (e.g. total_books, total_chunks).
 func (s *Service) Meta(ctx context.Context) (map[string]string, error) {
-	db, err := s.ensureDB()
-	if err != nil {
-		return nil, err
-	}
-	rows, err := db.QueryContext(ctx, `SELECT key, value FROM kb_meta`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[string]string)
-	for rows.Next() {
-		var k, v string
-		if rows.Scan(&k, &v) == nil {
+	var out map[string]string
+	err := s.withDB(func(db *sql.DB) error {
+		rows, err := db.QueryContext(ctx, `SELECT key, value FROM kb_meta`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		out = make(map[string]string)
+		for rows.Next() {
+			var k, v string
+			if err := rows.Scan(&k, &v); err != nil {
+				return err
+			}
 			out[k] = v
 		}
-	}
-	return out, nil
+		return rows.Err()
+	})
+	return out, err
 }
 
 // Search performs progressive entity-scoped FTS5 recall, optional local Rerank, and section deduplication.
 func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, error) {
-	db, err := s.ensureDB()
-	if err != nil {
-		return nil, err
-	}
 	limit := min(cmp.Or(max(opts.Limit, 0), 4), 8)
 	candLimit := min(max(limit*5, 20), 32)
 	query, entity := strings.TrimSpace(opts.Query), strings.TrimSpace(opts.Entity)
@@ -184,40 +208,45 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 
 	var cands []Chunk
 	seen := make(map[int64]struct{})
-	addStage := func(below int, expr, cat string) {
-		if len(cands) >= below || expr == "" {
-			return
-		}
-		rows, qerr := queryFTS(ctx, db, expr, cat, candLimit)
-		if qerr != nil {
-			return
-		}
-		for _, c := range rows {
-			if _, ok := seen[c.ID]; !ok {
-				seen[c.ID] = struct{}{}
-				cands = append(cands, c)
+	if err := s.withDB(func(db *sql.DB) error {
+		addStage := func(below int, expr, cat string) {
+			if len(cands) >= below || expr == "" {
+				return
+			}
+			rows, qerr := queryFTS(ctx, db, expr, cat, candLimit)
+			if qerr != nil {
+				return
+			}
+			for _, c := range rows {
+				if _, ok := seen[c.ID]; !ok {
+					seen[c.ID] = struct{}{}
+					cands = append(cands, c)
+				}
 			}
 		}
-	}
-	// Progressive fallback: strict AND entity+query -> OR entity+query -> entity-only -> relax category -> global FTS (AND then OR).
-	addStage(1, entAndQStrict, category)
-	addStage(1, entAndQ, category)
-	addStage(limit, entOnly, category)
-	if category != "" {
-		addStage(limit, cmp.Or(entAndQStrict, entAndQ, entOnly), "")
-		if entAndQ != "" && entAndQ != entAndQStrict {
-			addStage(limit, entAndQ, "")
+		// Progressive fallback: strict AND entity+query -> OR entity+query -> entity-only -> relax category -> global FTS (AND then OR).
+		addStage(1, entAndQStrict, category)
+		addStage(1, entAndQ, category)
+		addStage(limit, entOnly, category)
+		if category != "" {
+			addStage(limit, cmp.Or(entAndQStrict, entAndQ, entOnly), "")
+			if entAndQ != "" && entAndQ != entAndQStrict {
+				addStage(limit, entAndQ, "")
+			}
 		}
-	}
-	if combAnd != "" && combAndN >= 2 && combAndN <= 5 {
-		addStage(1, combAnd, category)
-	}
-	addStage(1, combExpr, category)
-	if category != "" {
 		if combAnd != "" && combAndN >= 2 && combAndN <= 5 {
-			addStage(1, combAnd, "")
+			addStage(1, combAnd, category)
 		}
-		addStage(1, combExpr, "")
+		addStage(1, combExpr, category)
+		if category != "" {
+			if combAnd != "" && combAndN >= 2 && combAndN <= 5 {
+				addStage(1, combAnd, "")
+			}
+			addStage(1, combExpr, "")
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	if len(cands) == 0 {
 		return nil, nil
@@ -282,10 +311,14 @@ func queryFTS(ctx context.Context, db *sql.DB, matchExpr, category string, limit
 	var out []Chunk
 	for rows.Next() {
 		var c Chunk
-		if rows.Scan(&c.ID, &c.Source, &c.BookID, &c.BookTitle, &c.Entity,
-			&c.Breadcrumb, &c.Category, &c.PubYear, &c.Priority, &c.Content, &c.Score) == nil {
-			out = append(out, c)
+		if err := rows.Scan(&c.ID, &c.Source, &c.BookID, &c.BookTitle, &c.Entity,
+			&c.Breadcrumb, &c.Category, &c.PubYear, &c.Priority, &c.Content, &c.Score); err != nil {
+			return nil, err
 		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

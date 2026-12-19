@@ -84,30 +84,47 @@ func (r *Room) decisionEnabled(cfg *config.Config) bool {
 	return r.decisionConfigured(cfg) && r.mgr.Hub.CanDecide()
 }
 
+func imageFormatMime(format, fallback string) string {
+	switch strings.ToLower(format) {
+	case "png":
+		return "image/png"
+	case "webp":
+		return "image/webp"
+	case "gif":
+		return "image/gif"
+	case "jpeg", "jpg":
+		return "image/jpeg"
+	default:
+		return cmp.Or(fallback, "image/jpeg")
+	}
+}
+
 // downscaleDecisionImage produces a compact <=512px JPEG thumbnail (~25-45 KiB) for fast
 // multimodal Decision API uploads without decoding or touching images already small enough.
 func downscaleDecisionImage(raw []byte, mime string) ([]byte, string) {
 	if len(raw) == 0 {
 		return raw, mime
 	}
-	if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	detectedMime := imageFormatMime(format, mime)
+	if err == nil && cfg.Width > 0 && cfg.Height > 0 {
 		if cfg.Width <= maxDecisionImageDim && cfg.Height <= maxDecisionImageDim && len(raw) <= 96<<10 {
-			return raw, cmp.Or(mime, "image/jpeg")
+			return raw, detectedMime
 		}
 		if int64(cfg.Width)*int64(cfg.Height) > 36_000_000 {
-			return raw, cmp.Or(mime, "image/jpeg")
+			return raw, detectedMime
 		}
 	} else {
 		return raw, cmp.Or(mime, "image/jpeg")
 	}
 	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
-		return raw, cmp.Or(mime, "image/jpeg")
+		return raw, detectedMime
 	}
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
-		return raw, cmp.Or(mime, "image/jpeg")
+		return raw, detectedMime
 	}
 	nw, nh := w, h
 	if m := max(w, h); m > maxDecisionImageDim {
@@ -119,7 +136,7 @@ func downscaleDecisionImage(raw []byte, mime string) ([]byte, string) {
 	var out bytes.Buffer
 	out.Grow(32 << 10)
 	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 80}); err != nil {
-		return raw, cmp.Or(mime, "image/jpeg")
+		return raw, detectedMime
 	}
 	return out.Bytes(), "image/jpeg"
 }
@@ -598,7 +615,7 @@ func (r *Room) checkLinkPreviewDecision(ctx context.Context, previewBody string,
 	var coverMime string
 	for _, it := range fresh {
 		if len(it.cover) > 0 && len(it.cover) <= maxDecisionImageBytes {
-			cover, coverMime = downscaleDecisionImage(it.cover, "image/jpeg")
+			cover, coverMime = downscaleDecisionImage(it.cover, "")
 			break
 		}
 	}

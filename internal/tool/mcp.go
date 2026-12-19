@@ -38,14 +38,16 @@ type (
 		Parameters  json.RawMessage `json:"parameters"`
 	}
 	mcpSession struct {
-		sess     *mcp.ClientSession
-		active   int
-		detached bool
+		sess      *mcp.ClientSession
+		active    int
+		detached  bool
+		closeOnce sync.Once
 	}
 	mcpServerConn struct {
 		cfg       config.MCPServerConfig
 		mu        sync.Mutex
 		session   *mcpSession
+		closed    bool
 		connectSF singleflight.Group
 	}
 	// MCPBridge connects Streamable HTTP and stdio MCP servers with SQLite cached manifest fallback.
@@ -58,6 +60,7 @@ type (
 		bgCancel  context.CancelFunc
 		bgWG      sync.WaitGroup
 		mu        sync.Mutex
+		closed    bool
 		servers   map[string]*mcpServerConn
 		cached    map[string][]CachedMCPTool
 	}
@@ -66,9 +69,19 @@ type (
 
 func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func mcpTimeout(sec int) time.Duration                             { return time.Duration(cmp.Or(max(sec, 0), 30)) * time.Second }
+func (ms *mcpSession) close() {
+	if ms != nil && ms.sess != nil {
+		ms.closeOnce.Do(func() {
+			_ = ms.sess.Close()
+		})
+	}
+}
 func (c *mcpServerConn) acquire(target *mcpSession) *mcpSession {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
 	if ms := cmp.Or(target, c.session); ms != nil && !ms.detached {
 		ms.active++
 		return ms
@@ -77,7 +90,7 @@ func (c *mcpServerConn) acquire(target *mcpSession) *mcpSession {
 }
 func (c *mcpServerConn) release(ms *mcpSession, invalidate bool) {
 	c.mu.Lock()
-	var toClose *mcp.ClientSession
+	var toClose *mcpSession
 	if target := cmp.Or(ms, c.session); target != nil {
 		if invalidate && c.session == target {
 			c.session, target.detached = nil, true
@@ -86,12 +99,12 @@ func (c *mcpServerConn) release(ms *mcpSession, invalidate bool) {
 			target.active--
 		}
 		if target.detached && target.active == 0 {
-			toClose = target.sess
+			toClose = target
 		}
 	}
 	c.mu.Unlock()
 	if toClose != nil {
-		go func(s *mcp.ClientSession) { _ = s.Close() }(toClose)
+		go toClose.close()
 	}
 }
 func NewMCPBridge(st *store.Store, logger *slog.Logger) *MCPBridge {
@@ -108,8 +121,8 @@ func (b *MCPBridge) Close() {
 	if b.bgCancel != nil {
 		b.bgCancel()
 	}
-	_ = util.WaitGroupTimeout(&b.bgWG, 2*time.Second)
 	b.mu.Lock()
+	b.closed = true
 	conns := make([]*mcpServerConn, 0, len(b.servers))
 	for _, conn := range b.servers {
 		conns = append(conns, conn)
@@ -118,15 +131,17 @@ func (b *MCPBridge) Close() {
 	var wg sync.WaitGroup
 	for _, conn := range conns {
 		conn.mu.Lock()
+		conn.closed = true
 		ms := conn.session
 		if ms != nil {
 			conn.session, ms.detached = nil, true
 		}
 		conn.mu.Unlock()
-		if ms != nil && ms.sess != nil {
-			wg.Go(func() { _ = ms.sess.Close() })
+		if ms != nil {
+			wg.Go(func() { ms.close() })
 		}
 	}
+	_ = util.WaitGroupTimeout(&b.bgWG, 2*time.Second)
 	_ = util.WaitGroupTimeout(&wg, 2*time.Second)
 	if b.transport != nil {
 		b.transport.CloseIdleConnections()
@@ -151,6 +166,7 @@ func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPSer
 	forEachServer(ctx, servers, func(gctx context.Context, i int, scfg config.MCPServerConfig) {
 		conn := &mcpServerConn{cfg: scfg}
 		b.mu.Lock()
+		conn.closed = b.closed
 		b.servers[scfg.Name] = conn
 		b.mu.Unlock()
 		var cachedTools []CachedMCPTool
@@ -273,9 +289,12 @@ func (b *MCPBridge) InvokeWebReader(ctx context.Context, rawURL string) (string,
 	argsJSON, _ := json.Marshal(map[string]any{"url": rawURL})
 	timeout := mcpTimeout(conn.cfg.TimeoutSec)
 	maxRunes := cmp.Or(max(conn.cfg.MaxOutputRunes, 0), defaultMCPMaxOutputRunes)
-	res, err := b.invoke(ctx, serverName, remoteName, argsJSON, timeout, maxRunes)
+	res, err := b.invokeRaw(ctx, serverName, remoteName, argsJSON, timeout, maxRunes, false)
 	if err != nil {
 		return "", err
+	}
+	if res.SoftError != "" {
+		return "", fmt.Errorf("web_reader mcp error: %s", res.SoftError)
 	}
 	txt := strings.TrimSpace(res.TextForLLM)
 	if txt == "" || strings.Contains(txt, "temporarily unavailable") {
@@ -313,11 +332,19 @@ func (b *MCPBridge) discoverServer(ctx context.Context, conn *mcpServerConn, tim
 
 func (b *MCPBridge) acquireSession(ctx context.Context, conn *mcpServerConn, timeout time.Duration) (*mcpSession, error) {
 	for range 2 {
-		if ms := conn.acquire(nil); ms != nil {
+		conn.mu.Lock()
+		if conn.closed {
+			conn.mu.Unlock()
+			return nil, fmt.Errorf("mcp bridge closed")
+		}
+		if ms := conn.session; ms != nil && !ms.detached {
+			ms.active++
+			conn.mu.Unlock()
 			return ms, nil
 		}
+		conn.mu.Unlock()
 		ch := conn.connectSF.DoChan("connect", func() (any, error) {
-			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+			cctx, cancel := context.WithTimeout(cmp.Or(b.bgCtx, context.Background()), timeout)
 			defer cancel()
 			sess, err := b.connect(cctx, conn.cfg)
 			if err != nil {
@@ -325,6 +352,10 @@ func (b *MCPBridge) acquireSession(ctx context.Context, conn *mcpServerConn, tim
 			}
 			conn.mu.Lock()
 			defer conn.mu.Unlock()
+			if conn.closed {
+				_ = sess.Close()
+				return nil, fmt.Errorf("mcp bridge closed")
+			}
 			if conn.session != nil && !conn.session.detached {
 				_ = sess.Close()
 				return conn.session, nil
@@ -348,6 +379,10 @@ func (b *MCPBridge) acquireSession(ctx context.Context, conn *mcpServerConn, tim
 }
 
 func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, rawArgs json.RawMessage, timeout time.Duration, maxRunes int) (ToolResult, error) {
+	return b.invokeRaw(ctx, serverName, remoteName, rawArgs, timeout, maxRunes, true)
+}
+
+func (b *MCPBridge) invokeRaw(ctx context.Context, serverName, remoteName string, rawArgs json.RawMessage, timeout time.Duration, maxRunes int, wrapExternal bool) (ToolResult, error) {
 	b.mu.Lock()
 	conn, hub := b.servers[serverName], b.hub
 	b.mu.Unlock()
@@ -413,7 +448,10 @@ func (b *MCPBridge) invoke(ctx context.Context, serverName, remoteName string, r
 			return last, nil
 		}
 		joined = trimMCPOutput(ctx, hub, compactMCPSearchOutput(serverName, remoteName, joined), argMap, maxRunes)
-		return ToolResult{TextForLLM: netutil.WrapExternalData("mcp:"+serverName+":"+remoteName, joined)}, nil
+		if wrapExternal {
+			joined = netutil.WrapExternalData("mcp:"+serverName+":"+remoteName, joined)
+		}
+		return ToolResult{TextForLLM: joined}, nil
 	}
 	return last, nil
 }

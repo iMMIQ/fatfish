@@ -88,12 +88,35 @@
     barEnd();
     showToast('Network error — could not reach console server', 'err');
   });
-  // HTMX 2.0 skips swapping 4xx/5xx by default; allow swapping error badge HTML cleanly.
+  // HTMX 2.0 skips swapping 4xx/5xx by default; allow swapping error badge HTML cleanly,
+  // but never run delete/none swaps on failure (keep failed items in DOM and show a fallback toast).
   document.addEventListener('htmx:beforeSwap', (evt) => {
-    const xhr = evt.detail && evt.detail.xhr;
-    if (xhr && xhr.status >= 400 && xhr.status !== 401 && xhr.responseText) {
-      evt.detail.shouldSwap = true;
-      evt.detail.isError = false;
+    const d = evt.detail;
+    const xhr = d && d.xhr;
+    if (!xhr || xhr.status < 400 || xhr.status === 401) return;
+    const triggerElt = (d.requestConfig && d.requestConfig.elt) || d.elt;
+    const swapSpec = (
+      d.swapOverride ||
+      (triggerElt && triggerElt.getAttribute && triggerElt.getAttribute('hx-swap')) ||
+      (d.elt && d.elt.getAttribute && d.elt.getAttribute('hx-swap')) ||
+      ''
+    ).trim().toLowerCase();
+    if (swapSpec.startsWith('delete') || swapSpec.startsWith('none')) {
+      d.shouldSwap = false;
+      const trig = xhr.getResponseHeader && (
+        xhr.getResponseHeader('HX-Trigger') ||
+        xhr.getResponseHeader('HX-Trigger-After-Settle') ||
+        xhr.getResponseHeader('HX-Trigger-After-Swap')
+      );
+      if (!trig) {
+        const plain = (xhr.responseText || '').replace(/<[^>]*>/g, '').trim();
+        showToast(plain || `Request failed (HTTP ${xhr.status})`, 'err');
+      }
+      return;
+    }
+    if (xhr.responseText) {
+      d.shouldSwap = true;
+      d.isError = false;
     }
   });
   document.addEventListener('consoleToast', (evt) => {
@@ -316,7 +339,7 @@
   /* ==================== Code Editors (Config & Persona) ==================== */
   function initEditors() {
     document.querySelectorAll('textarea[data-code-editor]').forEach((ta) => {
-      const initial = ta.value;
+      let initial = ta.value;
       const form = ta.closest('form');
       const metaEl = form && form.querySelector('[data-editor-meta]');
       const dirtyEl = form && form.querySelector('[data-dirty-badge]');
@@ -343,8 +366,10 @@
       });
       if (form) {
         form.addEventListener('htmx:afterRequest', (evt) => {
-          if (evt.detail && evt.detail.successful && dirtyEl) {
-            dirtyEl.style.display = 'none';
+          if (!evt.detail || evt.detail.elt !== form) return;
+          if (evt.detail.successful) {
+            initial = ta.value;
+            if (dirtyEl) dirtyEl.style.display = 'none';
           }
         });
       }
@@ -480,7 +505,15 @@
 
     function rerenderAll() {
       const frag = document.createDocumentFragment();
-      entries.forEach((it) => { if (matches(it)) frag.appendChild(buildRow(it)); });
+      entries.forEach((it) => {
+        if (matches(it)) {
+          const row = buildRow(it);
+          it.el = row;
+          frag.appendChild(row);
+        } else {
+          it.el = null;
+        }
+      });
       viewport.innerHTML = '';
       viewport.appendChild(frag);
       updateCount();
@@ -492,12 +525,19 @@
       if (!item) return;
       entries.push(item);
       if (entries.length > MAX_ENTRIES) {
-        entries.shift();
-        if (viewport.children.length >= MAX_ENTRIES) viewport.firstElementChild.remove();
+        const evicted = entries.shift();
+        if (evicted && evicted.el) {
+          evicted.el.remove();
+          evicted.el = null;
+        }
       }
       if (matches(item)) {
-        viewport.appendChild(buildRow(item));
+        const row = buildRow(item);
+        item.el = row;
+        viewport.appendChild(row);
         if (!followChk || followChk.checked) viewport.scrollTop = viewport.scrollHeight;
+      } else {
+        item.el = null;
       }
       updateCount();
     }
@@ -531,12 +571,30 @@
       pauseBtn.textContent = paused ? 'Resume' : 'Pause';
     });
 
+    let authChecking = false;
     const es = new EventSource('/api/logs/stream');
     es.onopen = () => {
       if (statusDot) { statusDot.className = 'dot ok dot-pulse'; }
       if (statusText) { statusText.textContent = 'Live'; }
     };
     es.onerror = () => {
+      if (es.readyState === EventSource.CLOSED) {
+        if (statusDot) { statusDot.className = 'dot err'; }
+        if (statusText) { statusText.textContent = 'Disconnected (session expired)'; }
+        if (!authChecking) {
+          authChecking = true;
+          fetch('/api/dashboard/partial', { credentials: 'same-origin' })
+            .then((res) => {
+              if (res.status === 401) {
+                showToast('Session expired — redirecting to sign in', 'warn', 2500);
+                setTimeout(() => { window.location.href = '/login'; }, 600);
+              }
+            })
+            .catch(() => {})
+            .finally(() => { authChecking = false; });
+        }
+        return;
+      }
       if (statusDot) { statusDot.className = 'dot warn'; }
       if (statusText) { statusText.textContent = 'Reconnecting…'; }
     };

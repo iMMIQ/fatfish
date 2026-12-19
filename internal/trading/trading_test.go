@@ -832,3 +832,514 @@ func TestTargetWeightDeltaAndFXSafety(t *testing.T) {
 		t.Fatalf("expected no false emergency review right after opening, got emergSym=%q", emergSym)
 	}
 }
+
+func TestCircuitBreakerCooldownResetAndAdminResume(t *testing.T) {
+	ctx := context.Background()
+	mkt := newMockMarket()
+	mkt.setQuote("crypto:BTC", "BTC/USDT", 95000.0, 1.0)
+	cfg := defaultTestTradingConfig()
+	svc, st := newTestService(t, nil, mkt, cfg)
+
+	t0 := time.Date(2026, 12, 10, 10, 0, 0, 0, market.ShanghaiLocation())
+	acct, _ := svc.EnsureAccount(ctx, t0)
+
+	// Record historical NAV drop before circuit fires (100M -> 88M, -12%).
+	_ = st.UpsertTradingNav(ctx, model.TradingNavPoint{DayKey: "2026-12-08", NavTokens: 100_000_000, CreatedAt: t0.Add(-48 * time.Hour)})
+	_ = st.UpsertTradingNav(ctx, model.TradingNavPoint{DayKey: "2026-12-09", NavTokens: 93_000_000, CreatedAt: t0.Add(-24 * time.Hour)})
+	_ = st.UpsertTradingNav(ctx, model.TradingNavPoint{DayKey: "2026-12-10", NavTokens: 88_000_000, CreatedAt: t0})
+
+	acct.CashTokens = 88_000_000
+	if !svc.evaluateCircuitBreakerLocked(ctx, acct, nil, cfg, t0) {
+		t.Fatal("expected circuit breaker to trip at 12% drawdown")
+	}
+	if acct.PeakNavTokens != 100_000_000 || math.Abs(acct.MaxDrawdownPct-12.0) > 1e-6 {
+		t.Fatalf("historical peak/drawdown corrupted: peak=%v maxDD=%v", acct.PeakNavTokens, acct.MaxDrawdownPct)
+	}
+
+	// After 48h cooldown expires at same 88M NAV, circuit clears and does NOT immediately re-trip!
+	tAfter := t0.Add(49 * time.Hour)
+	if svc.evaluateCircuitBreakerLocked(ctx, acct, nil, cfg, tAfter) {
+		t.Fatal("circuit breaker must not immediately re-trip when cooldown expires")
+	}
+	if !acct.CircuitUntil.IsZero() || acct.CircuitReason != "" {
+		t.Fatalf("expected CircuitUntil & CircuitReason cleared after cooldown, got until=%v reason=%q", acct.CircuitUntil, acct.CircuitReason)
+	}
+	if acct.PeakNavTokens != 100_000_000 || math.Abs(acct.MaxDrawdownPct-12.0) > 1e-6 {
+		t.Fatalf("historical PeakNavTokens/MaxDrawdownPct must remain accurate: peak=%v maxDD=%v", acct.PeakNavTokens, acct.MaxDrawdownPct)
+	}
+	// Next tick at 88M still does not re-trip (neither drawdown nor stale pre-cooldown weekly loss).
+	if svc.evaluateCircuitBreakerLocked(ctx, acct, nil, cfg, tAfter.Add(time.Minute)) {
+		t.Fatal("circuit breaker deadlocked on next tick after cooldown expiry")
+	}
+	// Buying is allowed again post-cooldown.
+	if _, err := svc.riskCheckBuy(ctx, acct, nil, cfg, buyRequest{
+		Symbol: "crypto:BTC", Snapshot: mkt.quotes["crypto:BTC"], FXToCNY: 7.2, TargetTokens: 5_000_000, TriggerSource: "llm",
+	}, tAfter.Add(2*time.Minute)); err != nil {
+		t.Fatalf("expected buy allowed post-cooldown, got %v", err)
+	}
+
+	// If NAV rises to 92M then drops >=10% to 82M, circuit trips again from new 92M watermark.
+	acct.CashTokens = 92_000_000
+	if svc.evaluateCircuitBreakerLocked(ctx, acct, nil, cfg, tAfter.Add(time.Hour)) {
+		t.Fatal("unexpected circuit trip on NAV recovery")
+	}
+	acct.CashTokens = 82_000_000
+	if !svc.evaluateCircuitBreakerLocked(ctx, acct, nil, cfg, tAfter.Add(2*time.Hour)) {
+		t.Fatal("expected circuit trip after >=10% drop from post-cooldown watermark 92M")
+	}
+	_ = st.SaveTradingAccount(ctx, acct)
+
+	// Admin resume via SetPaused(ctx, false) clears active circuit and resets watermark & cleared_at so neither drawdown nor old weekly NAV re-trips.
+	nowReal := time.Now()
+	_ = st.UpsertTradingNav(ctx, model.TradingNavPoint{DayKey: "2026-12-11", NavTokens: 92_000_000, CreatedAt: nowReal.Add(-2 * time.Hour)})
+	_ = st.UpsertTradingNav(ctx, model.TradingNavPoint{DayKey: "2026-12-12", NavTokens: 82_000_000, CreatedAt: nowReal.Add(-time.Hour)})
+	if err := svc.SetPaused(ctx, false); err != nil {
+		t.Fatalf("SetPaused(false): %v", err)
+	}
+	acct, _ = st.GetTradingAccount(ctx)
+	if !acct.CircuitUntil.IsZero() {
+		t.Fatalf("SetPaused(false) failed to clear CircuitUntil: %v", acct.CircuitUntil)
+	}
+	if svc.evaluateCircuitBreakerLocked(ctx, acct, nil, cfg, nowReal.Add(time.Minute)) {
+		t.Fatal("circuit breaker re-tripped immediately after admin SetPaused(false)")
+	}
+
+	// New post-clear weekly NAV drop (>=6%) MUST still trip the weekly loss circuit.
+	_ = st.UpsertTradingNav(ctx, model.TradingNavPoint{DayKey: "2026-12-13", NavTokens: 82_000_000, CreatedAt: nowReal.Add(24 * time.Hour)})
+	_ = st.UpsertTradingNav(ctx, model.TradingNavPoint{DayKey: "2026-12-14", NavTokens: 76_000_000, CreatedAt: nowReal.Add(48 * time.Hour)})
+	acct.CashTokens = 76_000_000 // -7.3% vs 82M (below 10% DD threshold, above 6% weekly threshold)
+	if !svc.evaluateCircuitBreakerLocked(ctx, acct, nil, cfg, nowReal.Add(49*time.Hour)) {
+		t.Fatal("expected weekly loss circuit to trip on fresh post-clear 7.3% weekly drop")
+	}
+}
+
+func TestAddPositionStopLossAndTakeProfitClamping(t *testing.T) {
+	ctx := context.Background()
+	mkt := newMockMarket()
+	mkt.setQuote("crypto:BTC", "BTC/USDT", 100000.0, 0.0)
+	mkt.setQuote("crypto:ETH", "ETH/USDT", 2000.0, 0.0)
+
+	cfg := defaultTestTradingConfig()
+	cfg.MaxDailyTrades = 10
+	svc, st := newTestService(t, nil, mkt, cfg)
+	now := time.Date(2026, 12, 17, 14, 0, 0, 0, market.ShanghaiLocation())
+	acct, _ := svc.EnsureAccount(ctx, now)
+
+	// Case 1: Averaging down — initial buy at 100k with 12% SL (88k), price drops to 91k (>88k),
+	// add more with tighter 4% SL where AvgCostLocal*(1-0.04) > 91k!
+	if _, err := svc.executeBuyLocked(ctx, acct, nil, cfg, buyRequest{
+		Symbol: "crypto:BTC", Snapshot: mkt.quotes["crypto:BTC"], FXToCNY: 7.2,
+		TargetTokens: 10_000_000, StopLossPct: 0.12, TakeProfitPct: 0.25, TriggerSource: "llm",
+	}, now); err != nil {
+		t.Fatalf("initial BTC buy: %v", err)
+	}
+	mkt.setQuote("crypto:BTC", "BTC/USDT", 91000.0, -4.0)
+	posList, _ := st.ListTradingPositions(ctx)
+	resDown, err := svc.executeBuyLocked(ctx, acct, posList, cfg, buyRequest{
+		Symbol: "crypto:BTC", Snapshot: mkt.quotes["crypto:BTC"], FXToCNY: 7.2,
+		TargetTokens: 5_000_000, StopLossPct: 0.04, TakeProfitPct: 0.25, TriggerSource: "llm",
+	}, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("average-down BTC buy: %v", err)
+	}
+	if !(resDown.Position.StopLossPrice > 0 && resDown.Position.StopLossPrice < 91000.0 && 91000.0 < resDown.Position.TakeProfitPrice) {
+		t.Fatalf("average-down bracket invalid: SL=%v Price=91000 TP=%v", resDown.Position.StopLossPrice, resDown.Position.TakeProfitPrice)
+	}
+	if trig, _, _, _ := checkBracketTrigger(*resDown.Position, 91000.0, cfg); trig != "" {
+		t.Fatalf("average-down position immediately triggered %q at current price", trig)
+	}
+
+	// Case 2: Pyramiding up — initial ETH buy at 2000, rallies to 2800 (+40%), add more at 2800
+	// where AvgCostLocal*(1+0.18) would be < 2800!
+	posList, _ = st.ListTradingPositions(ctx)
+	if _, err := svc.executeBuyLocked(ctx, acct, posList, cfg, buyRequest{
+		Symbol: "crypto:ETH", Snapshot: mkt.quotes["crypto:ETH"], FXToCNY: 7.2,
+		TargetTokens: 8_000_000, StopLossPct: 0.10, TakeProfitPct: 0.18, TriggerSource: "llm",
+	}, now); err != nil {
+		t.Fatalf("initial ETH buy: %v", err)
+	}
+	mkt.setQuote("crypto:ETH", "ETH/USDT", 2800.0, 10.0)
+	posList, _ = st.ListTradingPositions(ctx)
+	resUp, err := svc.executeBuyLocked(ctx, acct, posList, cfg, buyRequest{
+		Symbol: "crypto:ETH", Snapshot: mkt.quotes["crypto:ETH"], FXToCNY: 7.2,
+		TargetTokens: 4_000_000, StopLossPct: 0.10, TakeProfitPct: 0.18, TriggerSource: "llm",
+	}, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("pyramid-up ETH buy: %v", err)
+	}
+	if !(resUp.Position.StopLossPrice > 0 && resUp.Position.StopLossPrice < 2800.0 && 2800.0 < resUp.Position.TakeProfitPrice) {
+		t.Fatalf("pyramid-up bracket invalid: SL=%v Price=2800 TP=%v", resUp.Position.StopLossPrice, resUp.Position.TakeProfitPrice)
+	}
+	if trig, _, _, _ := checkBracketTrigger(*resUp.Position, 2800.0, cfg); trig != "" {
+		t.Fatalf("pyramid-up position immediately triggered %q at current price", trig)
+	}
+}
+
+func TestIsSTNameGatedToCNMarket(t *testing.T) {
+	ctx := context.Background()
+	mkt := newMockMarket()
+	mkt.setQuote("usQQQ", "纳指100ETF-Invesco QQQ Trust", 520.0, 0.5)
+	mkt.setQuote("usCOST", "Costco", 950.0, 0.4)
+	mkt.setQuote("usSBUX", "Starbucks", 98.0, 0.3)
+	mkt.setQuote("usCRWD", "CrowdStrike", 380.0, 1.1)
+	mkt.setQuote("sh600401", "*ST海润", 1.2, 0.0)
+	mkt.setQuote("sh600518", "ST康美", 2.1, 0.0)
+	mkt.setQuote("sh600306", "退市商城", 0.9, 0.0)
+	mkt.setQuote("sz300104", "乐视退", 0.2, 0.0)
+
+	cfg := defaultTestTradingConfig()
+	svc, _ := newTestService(t, nil, mkt, cfg)
+	ch := model.ChannelID("onebot:999:group:10001")
+	cnOpen := time.Date(2026, 12, 17, 10, 15, 0, 0, market.ShanghaiLocation())
+	usOpen := time.Date(2026, 12, 17, 10, 15, 0, 0, market.NewYorkLocation())
+	acct, _ := svc.EnsureAccount(ctx, cnOpen)
+
+	for _, sym := range []string{"usQQQ", "usCOST", "usSBUX", "usCRWD"} {
+		if _, err := svc.riskCheckBuy(ctx, acct, nil, cfg, buyRequest{
+			Symbol: sym, Snapshot: mkt.quotes[sym], FXToCNY: 7.2, TargetTokens: 5_000_000, TriggerSource: "llm",
+		}, usOpen); err != nil {
+			t.Fatalf("expected US symbol %s (%s) to pass riskCheckBuy, got %v", sym, mkt.quotes[sym].Name, err)
+		}
+		if _, err := svc.RecordPitch(ctx, ch, "u1", "Alice", sym, "good"); err != nil {
+			t.Fatalf("expected US symbol %s (%s) to pass RecordPitch, got %v", sym, mkt.quotes[sym].Name, err)
+		}
+	}
+	for _, sym := range []string{"sh600401", "sh600518", "sh600306", "sz300104"} {
+		if _, err := svc.riskCheckBuy(ctx, acct, nil, cfg, buyRequest{
+			Symbol: sym, Snapshot: mkt.quotes[sym], FXToCNY: 1.0, TargetTokens: 5_000_000, TriggerSource: "llm",
+		}, cnOpen); err == nil || !strings.Contains(err.Error(), "ST") {
+			t.Fatalf("expected CN ST symbol %s (%s) blocked in riskCheckBuy, got %v", sym, mkt.quotes[sym].Name, err)
+		}
+		if _, err := svc.RecordPitch(ctx, ch, "u1", "Alice", sym, "yolo"); err == nil || !strings.Contains(err.Error(), "ST") {
+			t.Fatalf("expected CN ST symbol %s (%s) blocked in RecordPitch, got %v", sym, mkt.quotes[sym].Name, err)
+		}
+	}
+}
+
+func TestLimitBuySingleLotCNExactQtyFill(t *testing.T) {
+	ctx := context.Background()
+	mkt := newMockMarket()
+	mkt.setQuote("sh600519", "贵州茅台", 1550.0, 0.5)
+
+	cfg := defaultTestTradingConfig()
+	svc, st := newTestService(t, nil, mkt, cfg)
+	cnOpen := time.Date(2026, 12, 17, 10, 15, 0, 0, market.ShanghaiLocation())
+	acct, _ := svc.EnsureAccount(ctx, cnOpen)
+
+	// Place a 1-lot (100 shares) CN limit_buy at 1500.0 (NotionalTokens = 15,000,000).
+	limRes, err := svc.executeBuyLocked(ctx, acct, nil, cfg, buyRequest{
+		Symbol: "sh600519", Snapshot: mkt.quotes["sh600519"], FXToCNY: 1.0,
+		TargetTokens: 16_000_000, OrderType: "limit", LimitPrice: 1500.0, TriggerSource: "llm", Thesis: "挂一手低吸",
+	}, cnOpen)
+	if err != nil || limRes.Order.Qty != 100 {
+		t.Fatalf("expected 100-share pending limit_buy, got res=%+v err=%v", limRes, err)
+	}
+
+	// Price touches exact LimitPrice (1500.0): sentinel MUST fill 100 shares (not fail with 0 lots).
+	mkt.setQuote("sh600519", "贵州茅台", 1500.0, -2.5)
+	pend, _ := st.ListTradingOrders(ctx, "pending", 10)
+	evs, _, _, _ := svc.runSentinelLocked(ctx, acct, nil, pend, cfg, cnOpen.Add(5*time.Minute))
+	if len(evs) != 1 || evs[0].Order.Side != "buy" || evs[0].Order.Qty != 100 {
+		t.Fatalf("expected 1-lot (100 share) CN limit_buy fill, got %+v", evs)
+	}
+	pos, _ := st.GetTradingPosition(ctx, "sh600519")
+	if pos == nil || pos.Qty != 100 {
+		t.Fatalf("expected 100 shares held after limit_match, got %+v", pos)
+	}
+}
+
+func TestDryRunScheduledSlotAdvancesOnce(t *testing.T) {
+	ctx := context.Background()
+	var llmCalls int
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "mock-trader",
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"market_view":"观望","mood":"淡定","diary":"先看看","actions":[]}`,
+				},
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: llmSrv.URL, APIKey: "k", Model: "mock-trader", TimeoutSec: 10},
+	})
+	mkt := newMockMarket()
+	cfg := defaultTestTradingConfig()
+	cfg.DryRun = true
+	svc, st := newTestService(t, hub, mkt, cfg)
+
+	slotTime := time.Date(2026, 12, 17, 10, 15, 0, 0, market.ShanghaiLocation())
+	if err := svc.Tick(ctx, slotTime); err != nil {
+		t.Fatalf("Tick 1: %v", err)
+	}
+	if err := svc.Tick(ctx, slotTime.Add(time.Minute)); err != nil {
+		t.Fatalf("Tick 2: %v", err)
+	}
+	if llmCalls != 1 {
+		t.Fatalf("expected dry_run scheduled slot to fire once, got %d LLM calls", llmCalls)
+	}
+	acct, _ := st.GetTradingAccount(ctx)
+	if acct.LastDecisionSlot != "" {
+		t.Fatalf("dry_run must not persist LastDecisionSlot, got %q", acct.LastDecisionSlot)
+	}
+
+	// ResetAccount clears in-memory dryRunLastSlot so the slot can fire again after reset.
+	if _, err := svc.ResetAccount(ctx); err != nil {
+		t.Fatalf("ResetAccount: %v", err)
+	}
+	if err := svc.Tick(ctx, slotTime.Add(2*time.Minute)); err != nil {
+		t.Fatalf("Tick after reset: %v", err)
+	}
+	if llmCalls != 2 {
+		t.Fatalf("expected dry_run slot to fire once after ResetAccount, got %d LLM calls", llmCalls)
+	}
+}
+
+func TestRejectedPitchBoomerangsBeyondFirst12(t *testing.T) {
+	ctx := context.Background()
+	mkt := newMockMarket()
+	mkt.setQuote("usNVDA", "英伟达", 150.0, 2.0)
+
+	cfg := defaultTestTradingConfig()
+	svc, st := newTestService(t, nil, mkt, cfg)
+	disp := &recDispatcher{}
+	svc.SetHooks(disp, nil)
+	chWhite := model.ChannelID("onebot:999:group:10001")
+	_, _ = st.EnsureChannel(ctx, chWhite)
+
+	now := time.Date(2026, 12, 17, 15, 30, 0, 0, market.ShanghaiLocation())
+	acct, _ := svc.EnsureAccount(ctx, now)
+
+	// Insert 13 older rejected pitches already notified, plus pitch #14 unnotified with +50% gain!
+	for i := range 13 {
+		p := &model.TradingPitch{
+			ChannelID: chWhite, MemberID: "u1", MemberName: "OldMember",
+			Symbol: "usNVDA", Name: "英伟达", Market: "us", PitchPrice: 100.0,
+			Status: "rejected", OutcomeNotified: true,
+			CreatedAt: now.Add(-time.Duration(20-i) * 24 * time.Hour),
+		}
+		if err := st.AddTradingPitch(ctx, p); err != nil {
+			t.Fatalf("AddTradingPitch %d: %v", i, err)
+		}
+	}
+	target := &model.TradingPitch{
+		ChannelID: chWhite, MemberID: "u14", MemberName: "LuckyMember",
+		Symbol: "usNVDA", Name: "英伟达", Market: "us", PitchPrice: 100.0,
+		Status: "rejected", OutcomeNotified: false,
+		CreatedAt: now.Add(-10 * 24 * time.Hour),
+	}
+	if err := st.AddTradingPitch(ctx, target); err != nil {
+		t.Fatalf("AddTradingPitch target: %v", err)
+	}
+
+	svc.checkRejectedPitchBoomerangsLocked(ctx, acct, now)
+	evs := disp.snapshot()
+	if len(evs) != 1 || !strings.Contains(evs[0].Prompt, "LuckyMember") {
+		t.Fatalf("expected boomerang for 14th rejected pitch, got %+v", evs)
+	}
+	updated, _ := st.GetTradingPitch(ctx, target.ID)
+	if updated == nil || !updated.OutcomeNotified {
+		t.Fatalf("expected target pitch marked notified, got %+v", updated)
+	}
+}
+
+func TestEmergencyAnomalyScanDoesNotMaskSecondHolding(t *testing.T) {
+	ctx := context.Background()
+	mkt := newMockMarket()
+	mkt.setQuote("crypto:BTC", "BTC/USDT", 100000.0, 0.0)
+	mkt.setQuote("crypto:ETH", "ETH/USDT", 3000.0, 0.0)
+
+	cfg := defaultTestTradingConfig()
+	svc, st := newTestService(t, nil, mkt, cfg)
+	openAt := time.Date(2026, 12, 17, 8, 0, 0, 0, market.ShanghaiLocation())
+	acct, _ := svc.EnsureAccount(ctx, openAt)
+
+	// Open larger BTC (15M) and smaller ETH (8M) so BTC sorts first in ListTradingPositions.
+	if _, err := svc.executeBuyLocked(ctx, acct, nil, cfg, buyRequest{
+		Symbol: "crypto:BTC", Snapshot: mkt.quotes["crypto:BTC"], FXToCNY: 7.2,
+		TargetTokens: 15_000_000, TriggerSource: "llm",
+	}, openAt); err != nil {
+		t.Fatalf("buy BTC: %v", err)
+	}
+	pos, _ := st.ListTradingPositions(ctx)
+	if _, err := svc.executeBuyLocked(ctx, acct, pos, cfg, buyRequest{
+		Symbol: "crypto:ETH", Snapshot: mkt.quotes["crypto:ETH"], FXToCNY: 7.2,
+		TargetTokens: 8_000_000, TriggerSource: "llm",
+	}, openAt); err != nil {
+		t.Fatalf("buy ETH: %v", err)
+	}
+
+	// Both move >= 6.5%, >4h later; BTC already reviewed today -> ETH must NOT be masked!
+	checkAt := openAt.Add(5 * time.Hour)
+	mkt.setQuote("crypto:BTC", "BTC/USDT", 108000.0, 8.0)
+	mkt.setQuote("crypto:ETH", "ETH/USDT", 3225.0, 7.5)
+	svc.markEmergencyDone("crypto:BTC", market.TradingDayKey("crypto", checkAt))
+
+	pos, _ = st.ListTradingPositions(ctx)
+	_, emergSym, _, _ := svc.runSentinelLocked(ctx, acct, pos, nil, cfg, checkAt)
+	if emergSym != "crypto:ETH" {
+		t.Fatalf("expected crypto:ETH emergency anomaly when crypto:BTC already reviewed, got %q", emergSym)
+	}
+}
+
+func TestTargetWeightTrimWithTPlusOnePartialLock(t *testing.T) {
+	ctx := context.Background()
+	mkt := newMockMarket()
+	mkt.setQuote("sh600519", "贵州茅台", 1000.0, 1.0)
+
+	// LLM asks to trim sh600519 from 20% down to 10% via target_weight_pct (no explicit sell_ratio).
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "mock-trader",
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"market_view":"兑现部分仓位","mood":"稳健","diary":"茅台减到10%","actions":[{"op":"sell","symbol":"sh600519","target_weight_pct":10,"thesis":"减仓至10%"}]}`,
+				},
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: llmSrv.URL, APIKey: "k", Model: "mock-trader", TimeoutSec: 10},
+	})
+	cfg := defaultTestTradingConfig()
+	cfg.MinHoldHours = 0
+	svc, st := newTestService(t, hub, mkt, cfg)
+
+	cnOpen := time.Date(2026, 12, 17, 10, 15, 0, 0, market.ShanghaiLocation())
+	acct, _ := svc.EnsureAccount(ctx, cnOpen)
+	// Seed 200 shares (20M Token = 20% NAV): 100 sellable + 100 bought today (T+1 locked).
+	acct.CashTokens = 80_000_000
+	_ = st.SaveTradingAccount(ctx, acct)
+	_ = st.UpsertTradingPosition(ctx, &model.TradingPosition{
+		Symbol: "sh600519", Name: "贵州茅台", Market: "cn", Currency: "CNY",
+		Qty: 200, SellableQty: 100, BoughtTodayQty: 100, BoughtDayKey: market.TradingDayKey("cn", cnOpen),
+		AvgCostLocal: 1000.0, AvgFXToCNY: 1.0, AvgCostTokens: 100_000.0,
+		LastPrice: 1000.0, LastFXToCNY: 1.0, StopLossPrice: 920.0, TakeProfitPrice: 1200.0,
+		OpenedAt: cnOpen.Add(-48 * time.Hour), UpdatedAt: cnOpen,
+	})
+
+	res, err := svc.runAutonomousDecisionLocked(ctx, acct, cfg, "manual:trim", "", nil, cnOpen)
+	if err != nil || len(res.Executed) != 1 {
+		t.Fatalf("target_weight_pct trim failed: res=%+v err=%v", res, err)
+	}
+	pos, _ := st.GetTradingPosition(ctx, "sh600519")
+	if pos == nil || pos.Qty != 100 || pos.SellableQty != 0 {
+		t.Fatalf("expected 100 shares sold leaving 100 locked shares, got %+v", pos)
+	}
+}
+
+func TestEnsureAccountConcurrencyAndResetAccountClearsState(t *testing.T) {
+	ctx := context.Background()
+	cfg := defaultTestTradingConfig()
+	svc, st := newTestService(t, nil, newMockMarket(), cfg)
+	now := time.Now()
+
+	// Concurrent EnsureAccount on cold DB must succeed cleanly.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if acct, err := svc.EnsureAccount(ctx, now); err != nil || acct == nil {
+				t.Errorf("concurrent EnsureAccount failed: acct=%v err=%v", acct, err)
+			}
+		})
+	}
+	wg.Wait()
+
+	// Mutate account to 85M cash, then call EnsureTradingAccount directly with a fresh 100M struct:
+	// INSERT OR IGNORE must NEVER overwrite the live mutated row!
+	acct, _ := st.GetTradingAccount(ctx)
+	acct.CashTokens = 85_000_000
+	if err := st.SaveTradingAccount(ctx, acct); err != nil {
+		t.Fatalf("SaveTradingAccount: %v", err)
+	}
+	got, err := st.EnsureTradingAccount(ctx, &model.TradingAccount{
+		InitialTokens: 100_000_000, CashTokens: 100_000_000, TokensPerCNY: 100,
+		PeakNavTokens: 100_000_000, LastNavTokens: 100_000_000, StartedAt: now, UpdatedAt: now,
+	})
+	if err != nil || got == nil || got.CashTokens != 85_000_000 {
+		t.Fatalf("EnsureTradingAccount overwrote existing mutated account: got=%+v err=%v", got, err)
+	}
+
+	// Populate all in-memory fields + circuit meta keys, then verify ResetAccount wipes them all.
+	svc.pendingProactive = []string{"deferred"}
+	svc.limitBlockUntil[42] = now.Add(time.Hour)
+	svc.slotFailCount["s1"] = 2
+	svc.slotNextRetry["s1"] = now.Add(time.Hour)
+	svc.reviewFailCount["w1"] = 2
+	svc.reviewNextRetry["w1"] = now.Add(time.Hour)
+	svc.lastSentinelAt = now
+	svc.lastSentinelSave = now
+	svc.lastPitchChkDay = "2026-12-17"
+	svc.lastBoardWeek = "2026-W51"
+	svc.mu.Lock()
+	svc.lastEmergencyDay["crypto:BTC"] = "2026-12-17"
+	svc.dryRunLastSlot = "2026-12-17:cn_am"
+	svc.dryRunLastAt = now
+	svc.mu.Unlock()
+	svc.resetCircuitWatermark(ctx, 88_000_000, now)
+
+	if _, err := svc.ResetAccount(ctx); err != nil {
+		t.Fatalf("ResetAccount: %v", err)
+	}
+	if len(svc.pendingProactive) != 0 || len(svc.limitBlockUntil) != 0 || len(svc.slotFailCount) != 0 ||
+		len(svc.slotNextRetry) != 0 || len(svc.reviewFailCount) != 0 || len(svc.reviewNextRetry) != 0 ||
+		!svc.lastSentinelAt.IsZero() || !svc.lastSentinelSave.IsZero() ||
+		svc.lastPitchChkDay != "" || svc.lastBoardWeek != "" ||
+		len(svc.lastEmergencyDay) != 0 || svc.dryRunLastSlot != "" || !svc.dryRunLastAt.IsZero() {
+		t.Fatalf("ResetAccount left stale in-memory state")
+	}
+	if v, _ := st.GetMeta(ctx, metaCircuitPeakNav); v != "" {
+		t.Fatalf("ResetAccount left metaCircuitPeakNav=%q", v)
+	}
+	if v, _ := st.GetMeta(ctx, metaCircuitClearedAt); v != "" {
+		t.Fatalf("ResetAccount left metaCircuitClearedAt=%q", v)
+	}
+}
+
+func TestLeaderboardHighlightsAndDueSlotCNHKPairing(t *testing.T) {
+	// 1. Leaderboard best/worst must use full live-quoted slice BEFORE top-10 truncation.
+	rows := make([]pitchRankRow, 0, 12)
+	for i := range 11 {
+		rows = append(rows, pitchRankRow{
+			pitch:      model.TradingPitch{ID: int64(i + 1), MemberName: fmt.Sprintf("M%d", i+1), Name: fmt.Sprintf("S%d", i+1)},
+			returnPct:  float64(20 - i*4), // +20, +16, ..., -16, -20
+			hasLivePct: true,
+		})
+	}
+	// Trailing unquoted row (hasLivePct=false) must be ignored for worst badge.
+	rows = append(rows, pitchRankRow{
+		pitch:      model.TradingPitch{ID: 12, MemberName: "Unquoted", Name: "Missing"},
+		hasLivePct: false,
+	})
+	best, worst, hasWorst := selectLeaderboardHighlights(rows)
+	if !hasWorst || best.pitch.MemberName != "M1" || worst.pitch.MemberName != "M11" || worst.returnPct != -20 {
+		t.Fatalf("unexpected leaderboard highlights: best=%+v worst=%+v hasWorst=%v", best, worst, hasWorst)
+	}
+
+	// 2. dueDecisionSlot cn_am must pair each market with its own trading-day check:
+	// 2026-10-02 is CN National Day holiday (CN closed) while HK is open.
+	cnHolidayHKOpen := time.Date(2026, 10, 2, 10, 15, 0, 0, market.ShanghaiLocation())
+	acct := &model.TradingAccount{}
+	cnOnly := defaultTestTradingConfig()
+	cnOnly.AllowedMarkets = []string{"cn"}
+	if slot := dueDecisionSlot(cnOnly, acct, cnHolidayHKOpen); slot != "" {
+		t.Fatalf("expected no cn_am slot when only CN is allowed on CN holiday, got %q", slot)
+	}
+	hkOnly := defaultTestTradingConfig()
+	hkOnly.AllowedMarkets = []string{"hk"}
+	if slot := dueDecisionSlot(hkOnly, acct, cnHolidayHKOpen); slot != "2026-10-02:cn_am" {
+		t.Fatalf("expected cn_am slot when HK is allowed and open, got %q", slot)
+	}
+}

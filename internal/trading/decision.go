@@ -464,6 +464,7 @@ func (s *Service) runAutonomousDecisionLocked(ctx context.Context, acct *model.T
 				continue
 			}
 			sellRatio := act.SellRatio
+			var exactQty float64
 			if sellRatio <= 0 && act.TargetWeightPct > 0 {
 				val := ComputeValuation(acct, positions)
 				targetW := normalizePctFrac(act.TargetWeightPct, 0)
@@ -471,6 +472,7 @@ func (s *Service) runAutonomousDecisionLocked(ctx context.Context, acct *model.T
 					if p.Symbol == sn.Symbol && val.NavTokens > 0 {
 						curW := PositionValueTokens(p, acct.TokensPerCNY) / val.NavTokens
 						if curW > targetW {
+							exactQty = p.Qty * (curW - targetW) / curW
 							sellRatio = (curW - targetW) / curW
 						} else {
 							sellRatio = -1 // already at or below target weight
@@ -486,6 +488,7 @@ func (s *Service) runAutonomousDecisionLocked(ctx context.Context, acct *model.T
 			sReq := sellRequest{
 				Symbol: sn.Symbol, Snapshot: sn, FXToCNY: fx,
 				SellRatio:     sellRatio,
+				ExactQty:      exactQty,
 				OrderType:     pickStr(op == "limit_sell", "limit", "market"),
 				LimitPrice:    act.LimitPrice,
 				TriggerSource: "llm",
@@ -589,7 +592,16 @@ func (s *Service) runAutonomousDecisionLocked(ctx context.Context, acct *model.T
 	positions, _ = s.store.ListTradingPositions(ctx)
 	applyFreshMarket(positions)
 	finalVal := ComputeValuation(acct, positions)
-	if !dryRun {
+	if dryRun {
+		s.mu.Lock()
+		if !strings.HasPrefix(slot, "manual:") && !strings.HasPrefix(slot, "emergency:") {
+			s.dryRunLastSlot = slot
+			s.dryRunLastAt = now
+		} else if strings.HasPrefix(slot, "emergency:") {
+			s.dryRunLastAt = now
+		}
+		s.mu.Unlock()
+	} else {
 		if !strings.HasPrefix(slot, "manual:") && !strings.HasPrefix(slot, "emergency:") {
 			acct.LastDecisionSlot = slot
 		}

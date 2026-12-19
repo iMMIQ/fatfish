@@ -62,6 +62,12 @@ func (r *Room) startTurn(trig triggerState) {
 				r.turnSuperseded = 0
 			}
 			r.applyTurnOutcome(out)
+			for len(r.pendingSysTriggers) > 0 && r.pendingTrigger == nil {
+				nextEv := r.pendingSysTriggers[0]
+				r.pendingSysTriggers[0] = model.SystemTriggerEvent{}
+				r.pendingSysTriggers = r.pendingSysTriggers[1:]
+				r.onSystemTrigger(nextEv)
+			}
 			if r.pendingTrigger != nil && !r.debounceArmed {
 				r.armDebounce(10 * time.Millisecond)
 			}
@@ -100,9 +106,19 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 	if out.segID > 0 {
 		if out.segID != r.lastSegID {
 			r.lastSegID, r.seenInSegment, r.recentTailEmojis = out.segID, make(map[string]bool), nil
-		}
-		for _, id := range out.seenMembers {
-			r.seenInSegment[id] = true
+			if out.committed {
+				for _, id := range out.seenMembers {
+					r.seenInSegment[id] = true
+				}
+			} else {
+				for _, id := range out.pinnedMembers {
+					r.seenInSegment[id] = true
+				}
+			}
+		} else if out.committed {
+			for _, id := range out.seenMembers {
+				r.seenInSegment[id] = true
+			}
 		}
 	}
 	if out.committed {
@@ -250,6 +266,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		// Only mark members whose cards actually survived snapshot budget truncation as seen,
 		// so truncated members are cleanly injected via MemberCardDelta when they speak later.
 		included := extractSnapshotMemberIDs(seg.PinnedSnapshot)
+		outcome.pinnedMembers = included
 		seenInSegment, recentTailEmojis = make(map[string]bool, len(included)), nil
 		for _, id := range included {
 			seenInSegment[id] = true
@@ -397,7 +414,10 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			}
 			sanitized := SanitizeReplyMarkdown(cand)
 			sanitized = stripRepeatedTailEmoji(sanitized, recentTailEmojis)
-			if sanitized == "" {
+			if sanitized == "" || util.ContainsAny(sanitized, "——", "；") {
+				return false
+			}
+			if rn := []rune(sanitized); len(rn) > 25 && rn[len(rn)-1] == '。' {
 				return false
 			}
 			// Match FormatBubblesWithMode softening & period stripping so delivery prefix-dedup stays exact.
@@ -528,7 +548,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 	outcome.tailEmoji = extractTrailingEmoji(cleanOutText)
 	if cleanOutText != out.Text && len(out.NewFrames) > 0 && out.NewFrames[len(out.NewFrames)-1].Role == "assistant" {
-		if repl := cmp.Or(cleanOutText, pick(out.StickerIntent != "", "[[sticker: "+out.StickerIntent+"]]", ""), pick(out.StealMediaID != "", "[[steal: "+out.StealMediaID+"]]", ""), pick(reactEmoji != "", "[[react: "+qqEmojiDisplayName(reactEmoji)+"]]", "")); repl != "" {
+		if repl := cmp.Or(cleanOutText, pick(out.StickerIntent != "", "[[sticker: "+out.StickerIntent+"]]", ""), pick(out.StealMediaID != "", "[[steal: "+out.StealMediaID+"]]", ""), pick(reactEmoji != "", "[[react: "+qqEmojiDisplayName(reactEmoji)+"]]", ""), pick(len(out.DirectMedia) > 0, "[已发送图片]", "")); repl != "" {
 			out.NewFrames[len(out.NewFrames)-1].Text = repl
 		}
 	}
@@ -538,11 +558,16 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		return outcome
 	}
 
+	earlySent := waitEarly()
 	bubblePolicy, cleanRuneLen := cfg.Policy, len([]rune(strings.TrimSpace(cleanOutText)))
 	if trig.soloMonologue && !advisoryMode {
 		bubblePolicy.MaxReplyBubbles = 1
 	} else if r.ch.IsGroup() && !advisoryMode && cfg.Policy.MaxMsgsPerMin > 0 {
-		if rem := r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin); rem <= 2 {
+		rem := r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin)
+		if earlySent != nil {
+			rem++
+		}
+		if rem <= 2 {
 			bubblePolicy.MaxReplyBubbles = 1
 		} else if rem <= 4 {
 			bubblePolicy.MaxReplyBubbles = min(posOr(bubblePolicy.MaxReplyBubbles, 3), 2)
@@ -551,7 +576,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	var forwardLead string
 	var forwardNodeTexts []string
 	fwdMin := pick(len(out.DirectMedia) > 0 && cfg.Policy.Advisory.ForwardMinChars > 0, max(cfg.Policy.Advisory.ForwardMinChars*2, 700), cfg.Policy.Advisory.ForwardMinChars)
-	if r.ch.IsGroup() && fwdMin > 0 && ((advisoryMode && cleanRuneLen >= fwdMin) ||
+	if earlySent == nil && r.ch.IsGroup() && fwdMin > 0 && ((advisoryMode && cleanRuneLen >= fwdMin) ||
 		(!advisoryMode && len(out.DirectMedia) == 0 && cleanRuneLen >= max(fwdMin+170, 550) && IsStructuredReply(cleanOutText))) {
 		if lead, fnodes := BuildForwardGuide(cleanOutText, r.botDisplayName(cfg), r.selfID()); len(fnodes) >= 2 {
 			forwardLead = lead
@@ -568,7 +593,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 
 	plan := model.TurnPlan{
 		ChannelID: r.ch, Epoch: startEpoch, SegmentID: seg.ID, TriggerMsgID: trig.msg.PlatformMsgID, TriggerUserID: trig.msg.SenderID,
-		TriggerKind: trig.kind, Advisory: advisoryMode, RawText: cleanOutText, Bubbles: FormatBubblesWithMode(cleanOutText, bubblePolicy, advisoryMode),
+		TriggerKind: trig.kind, Advisory: advisoryMode, RawText: cleanOutText, Bubbles: buildBubblesWithEarly(cleanOutText, earlySent, out.EarlyBubbleSent, bubblePolicy, advisoryMode),
 		ForwardLead: forwardLead, ForwardNodes: forwardNodeTexts, DirectMedia: out.DirectMedia,
 		StickerIntent: out.StickerIntent, ReactEmoji: reactEmoji, StealMediaID: out.StealMediaID,
 		ReplyToMsgID: replyTo, MentionUserID: mentionUser, PokeAfterReply: pokeAfter,
@@ -579,7 +604,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		commitEarlyOnly("phase_cas_or_canceled")
 		return outcome
 	}
-	if r.deliverPlanWithEarly(ctx, seg, plan, out.NewFrames, out.TrimUpToIndex, out.ContentFilterRecovered, out.Stats, trig, cfg, waitEarly()) {
+	if r.deliverPlanWithEarly(ctx, seg, plan, out.NewFrames, out.TrimUpToIndex, out.ContentFilterRecovered, out.Stats, trig, cfg, earlySent) {
 		outcome.committed, outcome.uncommittedBatch, outcome.botPhrases = true, nil, plan.Bubbles
 		if plan.ReactEmoji != "" && trig.msg.PlatformMsgID != "" {
 			outcome.proactiveReactEmoji, outcome.proactiveReactTarget = plan.ReactEmoji, trig.msg.SenderName
@@ -681,7 +706,7 @@ func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
 	if trig.botInFlight && !advisoryMode && trig.kind != "cron" && trig.kind != "travel" && trig.kind != "trading" {
 		tag = strings.TrimPrefix(tag+"\n[瞬时状态: 航班途中信号不太稳，回话简短随口]", "\n")
 	}
-	if len(trig.extraTriggers) > 0 {
+	if slices.ContainsFunc(trig.extraTriggers, func(em model.Message) bool { return em.SenderID != trig.msg.SenderID }) {
 		return strings.TrimPrefix(tag+"\n[触发: 多人同时找你] 多位群友同时找你，顺手分别简短回应别漏前一位。", "\n")
 	}
 	return tag
