@@ -511,12 +511,81 @@ func normalizeDecisionResponse(out *DecisionResponse) {
 	}
 }
 
-// rerankWithDecision scores <=32 candidate documents against query in one Decisions API pass
-// as a resilience fallback when the local reranker is unavailable or circuit-open.
-func (h *Hub) rerankWithDecision(ctx context.Context, query string, docs []string, skipHost string) ([]RerankResult, error) {
-	if len(docs) == 0 || len(docs) > 32 {
-		return nil, errors.New("infer: decision rerank requires 1..32 docs")
+// rerankViaDecisionRole scores candidate documents against query on a specific decision/rerank role.
+// For local System One endpoints, it uses a single-pass multi-way choice question (with a "none" abstain
+// option) so all candidates are ranked in one prefill (~0.68s) with [0,1] relevance-calibrated scores.
+// For Gemini Decisions API endpoints, it uses parallel per-doc 0..3 ScoreQ questions in one cloud pass.
+func (h *Hub) rerankViaDecisionRole(ctx context.Context, role string, ep config.ModelEndpointConfig, query string, docs []string) ([]RerankResult, error) {
+	if len(docs) == 0 {
+		return nil, nil
 	}
+	batchSize := min(clampBatch(ep.MaxBatch), 32)
+	proto := decisionProtocol(ep)
+	all := make([]RerankResult, 0, len(docs))
+	for offset := 0; offset < len(docs); offset += batchSize {
+		end := min(offset+batchSize, len(docs))
+		batch := docs[offset:end]
+		var part []RerankResult
+		var err error
+		if proto == "systemone" {
+			part, err = h.rerankBatchSystemOneChoice(ctx, role, ep, query, batch, offset)
+		} else {
+			part, err = h.rerankBatchDecisionScore(ctx, role, ep, query, batch, offset)
+		}
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, part...)
+	}
+	return all, nil
+}
+
+func (h *Hub) rerankBatchSystemOneChoice(ctx context.Context, role string, ep config.ModelEndpointConfig, query string, docs []string, offset int) ([]RerankResult, error) {
+	var b strings.Builder
+	b.WriteString("Query: ")
+	b.WriteString(util.ClipRunes(strings.TrimSpace(query), 300))
+	b.WriteString("\n\nCandidate documents:\n")
+	criteria := make(map[string]string, len(docs)+1)
+	for i, doc := range docs {
+		idx := strconv.Itoa(i)
+		fmt.Fprintf(&b, "[%s] %s\n", idx, util.ClipRunes(strings.TrimSpace(doc), 300))
+		criteria[idx] = "Candidate document [" + idx + "]"
+	}
+	criteria["none"] = "None of the candidate documents are relevant to the Query."
+	resp, err := h.decideOnce(ctx, role, DecisionRequest{
+		InputText: b.String(),
+		Questions: map[string]DecisionQuestion{
+			"best": ChoiceQ("Select the candidate document [i] that is most directly relevant and useful for answering the Query, or 'none' if none is relevant.", criteria),
+		},
+		Timeout:         endpointTimeout(ep, 10*time.Second),
+		FallbackTimeout: endpointTimeout(ep, 10*time.Second),
+	})
+	if err != nil {
+		return nil, err
+	}
+	_, probs, _, ok := resp.Choice("best")
+	if !ok || len(probs) == 0 {
+		return nil, fmt.Errorf("infer: %s choice rerank returned empty probabilities", role)
+	}
+	noneProb := probs["none"]
+	maxDocProb := 0.0
+	rawProbs := make([]float64, len(docs))
+	for i := range docs {
+		p := probs[strconv.Itoa(i)]
+		rawProbs[i] = p
+		if p > maxDocProb {
+			maxDocProb = p
+		}
+	}
+	denom := max(maxDocProb, noneProb, 1e-9)
+	out := make([]RerankResult, len(docs))
+	for i, p := range rawProbs {
+		out[i] = RerankResult{Index: offset + i, Score: p / denom}
+	}
+	return out, nil
+}
+
+func (h *Hub) rerankBatchDecisionScore(ctx context.Context, role string, ep config.ModelEndpointConfig, query string, docs []string, offset int) ([]RerankResult, error) {
 	var b strings.Builder
 	b.WriteString("Query: ")
 	b.WriteString(util.ClipRunes(strings.TrimSpace(query), 300))
@@ -533,12 +602,12 @@ func (h *Hub) rerankWithDecision(ctx context.Context, query string, docs []strin
 		fmt.Fprintf(&b, "[%s] %s\n", idx, util.ClipRunes(strings.TrimSpace(doc), 500))
 		qs["d"+idx] = ScoreQ("Rate how relevant candidate ["+idx+"] is to the Query.", rubric)
 	}
-	resp, err := h.Decide(ctx, DecisionRequest{
+	to := endpointTimeout(ep, 6*time.Second)
+	resp, err := h.decideOnce(ctx, role, DecisionRequest{
 		InputText:       b.String(),
 		Questions:       qs,
-		Timeout:         6 * time.Second,
-		FallbackTimeout: 10 * time.Second,
-		skipHost:        skipHost,
+		Timeout:         to,
+		FallbackTimeout: max(to, 10*time.Second),
 	})
 	if err != nil {
 		return nil, err
@@ -546,7 +615,41 @@ func (h *Hub) rerankWithDecision(ctx context.Context, query string, docs []strin
 	out := make([]RerankResult, len(docs))
 	for i := range docs {
 		sc, _, _, _ := resp.Score("d" + strconv.Itoa(i))
-		out[i] = RerankResult{Index: i, Score: sc / 3.0}
+		out[i] = RerankResult{Index: offset + i, Score: sc / 3.0}
 	}
 	return out, nil
+}
+
+// rerankWithDecision scores <=32 candidate documents against query via decision endpoints
+// (trying primary decision first, then decision_fallback, skipping skipHost for systemone).
+func (h *Hub) rerankWithDecision(ctx context.Context, query string, docs []string, skipHost string) ([]RerankResult, error) {
+	if len(docs) == 0 || len(docs) > 32 {
+		return nil, errors.New("infer: decision rerank requires 1..32 docs")
+	}
+	var firstErr error
+	for _, role := range []string{"decision", "decision_fallback"} {
+		if firstErr != nil && ctx.Err() != nil {
+			break
+		}
+		ep, _, err := h.endpoint(role)
+		if err != nil {
+			continue
+		}
+		if skipHost != "" && decisionProtocol(ep) == "systemone" && endpointHost(ep.BaseURL) == skipHost {
+			continue
+		}
+		res, callErr := h.rerankViaDecisionRole(ctx, role, ep, query, docs)
+		if callErr == nil {
+			return res, nil
+		}
+		if firstErr == nil {
+			firstErr = callErr
+		} else {
+			return nil, fmt.Errorf("infer: decision rerank failed (%v); %s failed: %w", firstErr, role, callErr)
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return nil, errors.New("infer: no decision endpoint available for rerank")
 }

@@ -77,7 +77,7 @@ type (
 	}
 	ModelEndpointConfig struct {
 		Enabled             *bool    `yaml:"enabled,omitempty"`
-		Protocol            string   `yaml:"protocol,omitempty"` // Optional protocol selector for decision endpoints: "auto" | "gemini" | "systemone"
+		Protocol            string   `yaml:"protocol,omitempty"` // Optional protocol selector for decision/rerank endpoints: "auto" | "gemini" | "systemone"
 		BaseURL             string   `yaml:"base_url"`
 		ProxyURL            string   `yaml:"proxy_url,omitempty"`
 		APIKey              string   `yaml:"api_key"`

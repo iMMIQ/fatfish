@@ -320,3 +320,121 @@ func TestHubDecidePreferLocalAndStats(t *testing.T) {
 		t.Fatalf("unexpected DecisionStats: %+v", st)
 	}
 }
+
+func TestHubRerankSystemOneChoiceCalibrationCacheAndProbe(t *testing.T) {
+	var s1Calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/systemone" {
+			t.Errorf("unexpected path %q, want /v1/systemone", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		s1Calls.Add(1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		qs, _ := body["questions"].(map[string]any)
+		w.Header().Set("Content-Type", "application/json")
+		if _, isPing := qs["ok"]; isPing {
+			_, _ = w.Write([]byte(`{"answers":{"ok":{"type":"noul","noul":0.99}}}`))
+			return
+		}
+		if len(qs) != 1 {
+			t.Errorf("expected single-pass 1x choice question, got %d questions", len(qs))
+		}
+		state, _ := body["state"].(string)
+		if strings.Contains(state, "quantum") {
+			_, _ = w.Write([]byte(`{"answers":{"best":{"type":"choice","choice":"none","probabilities":{"0":0.005,"1":0.005,"none":0.99}}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"answers":{"best":{"type":"choice","choice":"1","probabilities":{"0":0.24,"1":0.60,"none":0.06}}}}`))
+	}))
+	defer srv.Close()
+
+	hub := NewHub(config.ModelsConfig{
+		Rerank: config.ModelEndpointConfig{
+			Enabled:  boolPtr(true),
+			Protocol: "systemone",
+			BaseURL:  srv.URL + "/v1",
+			APIKey:   "local-key",
+			Model:    "vllm-d3-mini",
+		},
+	})
+
+	if err := hub.ProbeEndpoint(context.Background(), "rerank"); err != nil {
+		t.Fatalf("ProbeEndpoint(rerank) failed: %v", err)
+	}
+
+	res, err := hub.Rerank(context.Background(), "ramen shop", []string{"sushi place", "tonkotsu ramen guide"})
+	if err != nil {
+		t.Fatalf("SystemOne choice Rerank failed: %v", err)
+	}
+	if len(res) != 2 || res[1].Score != 1.0 || res[0].Score < 0.39 || res[0].Score > 0.41 {
+		t.Fatalf("unexpected calibrated scores: %+v", res)
+	}
+
+	// Second identical call should hit rerankCache without an extra HTTP round-trip.
+	callsBefore := s1Calls.Load()
+	cached, err := hub.Rerank(context.Background(), "ramen shop", []string{"sushi place", "tonkotsu ramen guide"})
+	if err != nil || len(cached) != 2 || s1Calls.Load() != callsBefore {
+		t.Fatalf("expected cache hit: err=%v len=%d calls=%d->%d", err, len(cached), callsBefore, s1Calls.Load())
+	}
+
+	// Irrelevant query should keep scores near 0 instead of falsely inflating to 1.0.
+	irrel, err := hub.Rerank(context.Background(), "quantum decoherence", []string{"cat meme", "dog meme"})
+	if err != nil {
+		t.Fatalf("irrelevant Rerank failed: %v", err)
+	}
+	if irrel[0].Score > 0.02 || irrel[1].Score > 0.02 {
+		t.Fatalf("expected near-zero scores for irrelevant query, got %+v", irrel)
+	}
+}
+
+func TestHubRerankSystemOneFallbackToGeminiDecision(t *testing.T) {
+	var localCalls, cloudCalls atomic.Int32
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localCalls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("local systemone down"))
+	}))
+	defer localSrv.Close()
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"d0":{"type":"score","score":0.3},"d1":{"type":"score","score":2.7}}}`))
+	}))
+	defer cloudSrv.Close()
+
+	hub := NewHub(config.ModelsConfig{
+		Rerank: config.ModelEndpointConfig{
+			Enabled:  boolPtr(true),
+			Protocol: "systemone",
+			BaseURL:  localSrv.URL + "/v1",
+			Model:    "vllm-d3-mini",
+		},
+		Decision: config.ModelEndpointConfig{
+			Enabled:  boolPtr(true),
+			Protocol: "gemini",
+			BaseURL:  cloudSrv.URL + "/v1beta",
+			APIKey:   "cloud-key",
+			Model:    "gemini-decision-2",
+		},
+		DecisionFallback: config.ModelEndpointConfig{
+			Enabled:  boolPtr(true),
+			Protocol: "systemone",
+			BaseURL:  localSrv.URL + "/v1",
+			Model:    "vllm-d3-mini",
+		},
+	})
+
+	res, err := hub.Rerank(context.Background(), "docker error", []string{"cat photo", "docker compose bind error"})
+	if err != nil {
+		t.Fatalf("fallback to gemini decision failed: %v", err)
+	}
+	if localCalls.Load() != 1 || cloudCalls.Load() != 1 {
+		t.Fatalf("expected local=1 cloud=1 (skipping same-host decision_fallback), got local=%d cloud=%d", localCalls.Load(), cloudCalls.Load())
+	}
+	if len(res) != 2 || res[1].Score <= res[0].Score {
+		t.Fatalf("unexpected fallback scores: %+v", res)
+	}
+}

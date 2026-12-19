@@ -325,12 +325,12 @@ func (h *Hub) endpoint(role string) (ep config.ModelEndpointConfig, cb *CircuitB
 	default:
 		return ep, nil, fmt.Errorf("infer: unknown role %q", role)
 	}
-	if (role == "primary_fallback" || role == "image" || role == "decision") && (ep.Model != "" || (ep.Enabled != nil && *ep.Enabled)) {
+	if (role == "primary_fallback" || role == "image" || role == "decision" || (role == "rerank" && strings.EqualFold(strings.TrimSpace(ep.Protocol), "gemini"))) && (ep.Model != "" || (ep.Enabled != nil && *ep.Enabled)) {
 		if strings.TrimSpace(ep.BaseURL) == "" {
 			ep.BaseURL, ep.ProxyURL = cfg.Primary.BaseURL, cmp.Or(strings.TrimSpace(ep.ProxyURL), cfg.Primary.ProxyURL)
 		}
 		ep.APIKey = cmp.Or(strings.TrimSpace(ep.APIKey), cfg.Primary.APIKey)
-		if role != "decision" {
+		if role != "decision" && role != "rerank" {
 			ep.TimeoutSec = cmp.Or(max(ep.TimeoutSec, 0), cfg.Primary.TimeoutSec)
 		}
 	} else if role == "fast" && !ep.IsEnabled() {
@@ -924,7 +924,8 @@ func (h *Hub) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	return results, nil
 }
 
-// Rerank scores documents against query via POST /v1/rerank, respecting max_batch <= 128.
+// Rerank scores documents against query via POST /v1/rerank (or System One / Decisions API
+// when protocol is "systemone"/"gemini"), respecting max_batch <= 128 and caching results.
 func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]RerankResult, error) {
 	if len(docs) == 0 {
 		return nil, nil
@@ -932,26 +933,39 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 	ep, cb, err := h.endpoint("rerank")
 	if err != nil {
 		if h.canDecideExcludingHost("") && len(docs) <= 32 {
-			return h.rerankWithDecision(ctx, query, docs, "")
+			cacheKey := h.rerankCacheKey("decision", "auto", query, docs)
+			if cached, ok := h.getRerankCache(cacheKey); ok {
+				return cached, nil
+			}
+			res, rerr := h.rerankWithDecision(ctx, query, docs, "")
+			if rerr == nil {
+				h.putRerankCache(cacheKey, res)
+			}
+			return res, rerr
 		}
 		return nil, err
 	}
-	var cacheKey string
-	if h.rerankCache != nil {
-		sum := sha256.New()
-		sum.Write([]byte(strings.TrimRight(ep.BaseURL, "/")))
-		sum.Write([]byte{0})
-		sum.Write([]byte(ep.Model))
-		sum.Write([]byte{0})
-		sum.Write([]byte(query))
-		for _, d := range docs {
-			sum.Write([]byte{0})
-			sum.Write([]byte(d))
+	proto := strings.ToLower(strings.TrimSpace(ep.Protocol))
+	cacheKey := h.rerankCacheKey(strings.TrimRight(ep.BaseURL, "/")+"|"+proto, ep.Model, query, docs)
+	if cached, ok := h.getRerankCache(cacheKey); ok {
+		return cached, nil
+	}
+	if proto == "systemone" || proto == "gemini" {
+		res, rerr := h.rerankViaDecisionRole(ctx, "rerank", ep, query, docs)
+		if rerr != nil {
+			if len(docs) <= 32 {
+				skipHost := endpointHost(ep.BaseURL)
+				if h.canDecideExcludingHost(skipHost) {
+					if fb, fbErr := h.rerankWithDecision(ctx, query, docs, skipHost); fbErr == nil {
+						h.putRerankCache(cacheKey, fb)
+						return fb, nil
+					}
+				}
+			}
+			return nil, rerr
 		}
-		cacheKey = hex.EncodeToString(sum.Sum(nil))
-		if ent, ok := h.rerankCache.Get(cacheKey); ok && time.Now().Before(ent.expiresAt) {
-			return slices.Clone(ent.results), nil
-		}
+		h.putRerankCache(cacheKey, res)
+		return res, nil
 	}
 	type wireResp struct {
 		Results []struct {
@@ -968,6 +982,7 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 				skipHost := endpointHost(ep.BaseURL)
 				if h.canDecideExcludingHost(skipHost) {
 					if fb, fbErr := h.rerankWithDecision(ctx, query, docs, skipHost); fbErr == nil {
+						h.putRerankCache(cacheKey, fb)
 						return fb, nil
 					}
 				}
@@ -988,10 +1003,38 @@ func (h *Hub) Rerank(ctx context.Context, query string, docs []string) ([]Rerank
 		cb.Record(nil)
 		all, offset = append(all, part...), offset+len(batch)
 	}
-	if h.rerankCache != nil && cacheKey != "" && len(all) > 0 {
-		h.rerankCache.Add(cacheKey, rerankCacheEntry{results: slices.Clone(all), expiresAt: time.Now().Add(rerankCacheTTL)})
-	}
+	h.putRerankCache(cacheKey, all)
 	return all, nil
+}
+func (h *Hub) rerankCacheKey(scope, modelName, query string, docs []string) string {
+	if h.rerankCache == nil {
+		return ""
+	}
+	sum := sha256.New()
+	sum.Write([]byte(scope))
+	sum.Write([]byte{0})
+	sum.Write([]byte(modelName))
+	sum.Write([]byte{0})
+	sum.Write([]byte(query))
+	for _, d := range docs {
+		sum.Write([]byte{0})
+		sum.Write([]byte(d))
+	}
+	return hex.EncodeToString(sum.Sum(nil))
+}
+func (h *Hub) getRerankCache(cacheKey string) ([]RerankResult, bool) {
+	if h.rerankCache == nil || cacheKey == "" {
+		return nil, false
+	}
+	if ent, ok := h.rerankCache.Get(cacheKey); ok && time.Now().Before(ent.expiresAt) {
+		return slices.Clone(ent.results), true
+	}
+	return nil, false
+}
+func (h *Hub) putRerankCache(cacheKey string, res []RerankResult) {
+	if h.rerankCache != nil && cacheKey != "" && len(res) > 0 {
+		h.rerankCache.Add(cacheKey, rerankCacheEntry{results: slices.Clone(res), expiresAt: time.Now().Add(rerankCacheTTL)})
+	}
 }
 func (h *Hub) Transcribe(ctx context.Context, filename string, audioBytes []byte) (string, error) {
 	return h.TranscribeWithTimeout(ctx, filename, audioBytes, 0)
@@ -1058,6 +1101,16 @@ func (h *Hub) ProbeEndpoint(ctx context.Context, role string) error {
 	ep, _, err := h.endpoint(role)
 	if err != nil {
 		return err
+	}
+	if role == "rerank" {
+		if p := strings.ToLower(strings.TrimSpace(ep.Protocol)); p == "systemone" || p == "gemini" {
+			_, err := h.decideOnce(ctx, role, DecisionRequest{
+				InputText: "ping",
+				Questions: map[string]DecisionQuestion{"ok": NoulQ("Is this input non-empty?")},
+				Timeout:   8 * time.Second,
+			})
+			return err
+		}
 	}
 	status, _, err := h.doHTTP(ctx, ep, http.MethodGet, "/models", "", nil, 5*time.Second, 0)
 	if err == nil && status >= 500 {
