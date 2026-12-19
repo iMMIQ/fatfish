@@ -1,0 +1,33 @@
+{{define "page_logs"}}
+<div class="card mb-0">
+  <div class="log-toolbar">
+    <div class="bar">
+      <span class="badge">
+        <span id="log-conn-dot" class="dot warn"></span>
+        <span id="log-conn-text">Connecting…</span>
+      </span>
+      <div class="level-pills" role="group" aria-label="Filter by level">
+        <button type="button" class="level-pill active" data-lvl="ALL">ALL</button>
+        <button type="button" class="level-pill" data-lvl="DEBUG">DEBUG</button>
+        <button type="button" class="level-pill" data-lvl="INFO">INFO</button>
+        <button type="button" class="level-pill" data-lvl="WARN">WARN</button>
+        <button type="button" class="level-pill" data-lvl="ERROR">ERROR</button>
+      </div>
+      <span id="log-count" class="muted mono">0 / 0</span>
+    </div>
+
+    <div class="bar" style="flex:1;justify-content:flex-end;">
+      <input id="log-search" type="search" placeholder="Search logs (component, channel, msg…)" style="max-width:280px;" />
+      <label class="chk"><input id="log-follow" type="checkbox" checked /> Follow</label>
+      <button id="log-pause" type="button" class="secondary btn-sm">Pause</button>
+      <button id="log-clear" type="button" class="ghost btn-sm">Clear</button>
+    </div>
+  </div>
+
+  <div id="log-viewport" class="log-viewport" aria-live="off"></div>
+  <div class="muted mt-sm" style="font-size:11.5px;">Tip: Click any log row to expand full pretty-printed JSON fields.</div>
+</div>
+
+<textarea id="log-seed" hidden aria-hidden="true">{{range .RecentLogs}}{{.}}
+{{end}}</textarea>
+{{end}}

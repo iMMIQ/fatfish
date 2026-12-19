@@ -1,0 +1,35 @@
+{{define "page_login"}}
+<div class="login-shell">
+  <div class="login-card">
+    <div class="login-brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 12c.94-3.46 4.94-6 8.5-6 3.56 0 6.06 2.54 7 6-.94 3.47-3.44 6-7 6s-7.56-2.53-8.5-6Z"/><path d="M18 12v.5"/><path d="M16 17.93a9.77 9.77 0 0 1 0-11.86"/><path d="M7 10.67C7 8 5.58 5.97 2.73 5.5c-1 1.5-1 5 .23 6.5-1.24 1.5-1.24 5-.23 6.5C5.58 18.03 7 16 7 13.33"/></svg>
+      </span>
+      <div>
+        <h1>fatfish Console</h1>
+        <div class="muted">Admin &amp; Telemetry Control Plane</div>
+      </div>
+    </div>
+
+    {{if .Error}}
+    <div style="margin-bottom:14px;">
+      <span class="badge err" style="width:100%;justify-content:flex-start;padding:7px 10px;border-radius:var(--radius-sm);">{{.Error}}</span>
+    </div>
+    {{end}}
+
+    <form method="POST" action="/login">
+      <label class="field-label" for="console-token">Console Token</label>
+      <div class="input-group">
+        <input id="console-token" type="password" name="token" placeholder="Enter FATFISH_CONSOLE_TOKEN" required autofocus autocomplete="current-password" />
+        <button type="button" class="input-eye" data-toggle-pass="console-token" aria-label="Toggle token visibility">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+      <p class="muted mt-sm">Stored securely in an <code>HttpOnly</code> <code>SameSite=Strict</code> session cookie.</p>
+      <div class="bar mt-md">
+        <button type="submit" style="width:100%;padding:10px 14px;">Sign In</button>
+      </div>
+    </form>
+  </div>
+</div>
+{{end}}

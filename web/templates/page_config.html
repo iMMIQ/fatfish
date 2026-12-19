@@ -1,0 +1,67 @@
+{{define "page_config"}}
+<div class="tabs" data-tab-group="config">
+  <button type="button" class="tab-btn active" data-tab="yaml">YAML &amp; expr Policy</button>
+  <button type="button" class="tab-btn" data-tab="persona">Persona Markdown</button>
+</div>
+
+<div class="tab-panel active" data-tab-for="config" data-tab-panel="yaml">
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">YAML Configuration &amp; expr Policy Live Editor</h2>
+        <div class="muted">Dry-run or save compiles every <code>expr</code> rule before atomically swapping live config. Invalid syntax is rejected cleanly.</div>
+      </div>
+    </div>
+    <form hx-post="/api/config/save" hx-target="#cfg-status" hx-swap="innerHTML">
+      <div class="editor-shell">
+        <div class="editor-bar">
+          <div class="bar" style="gap:8px;">
+            <span class="mono">fatfish.yaml</span>
+            <span class="badge warn" data-dirty-badge style="display:none;">Unsaved changes</span>
+          </div>
+          <div class="bar" style="gap:10px;">
+            <span class="mono" data-editor-meta></span>
+            <span>Tab = 2 spaces · ⌘S save</span>
+          </div>
+        </div>
+        <textarea id="cfg-yaml" name="yaml" rows="26" spellcheck="false" data-code-editor>{{.ConfigYAML}}</textarea>
+      </div>
+      <div class="bar bar-mt">
+        <button type="button" class="secondary" hx-post="/api/config/validate" hx-include="#cfg-yaml" hx-target="#cfg-status" hx-swap="innerHTML">Dry-Run Validate</button>
+        <button type="submit">Validate &amp; Atomic Save</button>
+        <div id="cfg-status"></div>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="tab-panel" data-tab-for="config" data-tab-panel="persona">
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">Persona Markdown Editor</h2>
+        <div class="muted">Saving updates <code>persona.file</code> atomically and rotates segment <code>scope_hash</code> cleanly.</div>
+      </div>
+    </div>
+    <form hx-post="/api/persona/save" hx-target="#persona-status" hx-swap="innerHTML">
+      <div class="editor-shell">
+        <div class="editor-bar">
+          <div class="bar" style="gap:8px;">
+            <span class="mono">persona.md</span>
+            <span class="badge warn" data-dirty-badge style="display:none;">Unsaved changes</span>
+          </div>
+          <div class="bar" style="gap:10px;">
+            <span class="mono" data-editor-meta></span>
+            <span>⌘S save</span>
+          </div>
+        </div>
+        <textarea name="persona" rows="18" data-code-editor>{{.PersonaMD}}</textarea>
+      </div>
+      <div class="bar bar-mt">
+        <button type="submit">Save Persona</button>
+        <div id="persona-status"></div>
+      </div>
+    </form>
+  </div>
+</div>
+{{end}}

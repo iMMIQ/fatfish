@@ -1,0 +1,240 @@
+{{define "page_memory"}}
+<div class="card">
+  <div class="row mb-0">
+    <form method="GET" action="/memory" class="inline" style="flex:2;min-width:260px;">
+      <select name="channel" onchange="this.form.submit()" aria-label="Select channel" style="flex:1;">
+        {{if not .Channels}}<option value="">No channels recorded yet</option>{{end}}
+        {{range .Channels}}<option value="{{.ChannelID}}" {{if eq (printf "%s" .ChannelID) $.SelectedChannel}}selected{{end}}>{{.ChannelID}} (epoch {{.Epoch}})</option>{{end}}
+      </select>
+      <button type="submit" class="secondary fit">Load</button>
+    </form>
+    {{if .SelectedChannel}}
+    <div style="flex:1.4;min-width:220px;">
+      <input type="search" placeholder="Filter notes, episodes, lore &amp; profiles…" data-filter-scope="#memory-workspace" data-filter-count="#mem-filter-count" />
+    </div>
+    <span id="mem-filter-count" class="badge fit">All</span>
+    {{end}}
+  </div>
+</div>
+
+{{if .SelectedChannel}}
+<div id="memory-workspace">
+  <div class="tabs" data-tab-group="memory">
+    <button type="button" class="tab-btn active" data-tab="profiles">Member Profiles <span class="tab-count">{{len .Profiles}}</span></button>
+    <button type="button" class="tab-btn" data-tab="notes">Pinned Notes <span class="tab-count">{{len .Notes}}</span></button>
+    <button type="button" class="tab-btn" data-tab="episodes">L1 Episodes <span class="tab-count">{{len .Episodes}}</span></button>
+    <button type="button" class="tab-btn" data-tab="lore">L2 Lore <span class="tab-count">{{len .Lore}}</span></button>
+  </div>
+
+  <!-- Member Profiles -->
+  <div class="tab-panel active" data-tab-for="memory" data-tab-panel="profiles">
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">L2 Member Profiles</h2>
+        <div class="bar">
+          <form hx-post="/api/memory/profile/prune" hx-target="#profile-prune-status" class="inline">
+            <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
+            <button class="secondary btn-sm" type="submit">Prune &amp; Refresh Tags</button>
+          </form>
+          <div id="profile-prune-status"></div>
+        </div>
+      </div>
+
+      {{if .Profiles}}
+      <div class="profile-grid">
+        {{range .Profiles}}{{$mid := .MemberID}}{{$name := index $.MemberNames $mid}}
+        <div class="profile-card" data-filter-item>
+          <div class="profile-head">
+            <div class="profile-id-wrap">
+              <div class="avatar">{{initials $name $mid}}</div>
+              <div style="min-width:0;">
+                <div style="font-weight:650;">{{if $name}}{{$name}}{{else}}{{$mid}}{{end}}</div>
+                <div class="muted mono" style="font-size:11px;">{{$mid}}</div>
+              </div>
+            </div>
+            <div class="bar" style="gap:4px;">
+              {{if .BehaviorTag}}<span class="badge accent">{{.BehaviorTag}}</span>{{end}}
+              {{if .BoundaryNote}}<span class="badge warn">{{.BoundaryNote}}</span>{{end}}
+            </div>
+          </div>
+
+          {{if or .Summary .StyleNote .RelationNote}}
+          <div class="stack-sm">
+            {{if .Summary}}<div style="font-size:13px;">{{.Summary}}</div>{{end}}
+            {{if .StyleNote}}<div class="muted">风格：{{.StyleNote}}</div>{{end}}
+            {{if .RelationNote}}<div class="muted">关系：{{.RelationNote}}</div>{{end}}
+          </div>
+          {{end}}
+
+          {{if .Facts}}
+          <div>
+            <div class="field-label">Facts ({{len .Facts}})</div>
+            <div class="fact-list">
+              {{range .Facts}}
+              <span class="fact-pill {{if .Tentative}}tentative{{end}}">
+                {{if .Slot}}<span class="badge" style="padding:0 5px;font-size:10px;">{{.Slot}}</span>{{end}}
+                <span>{{if .Tentative}}[tentative] {{end}}{{.Text}}</span>
+                <span class="muted mono" style="font-size:10.5px;">{{printf "%.2f" .Confidence}}</span>
+                <form hx-post="/api/memory/profile/delete-fact" hx-target="closest .fact-pill" hx-swap="delete" class="inline">
+                  <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
+                  <input type="hidden" name="member_id" value="{{$mid}}" />
+                  <input type="hidden" name="text" value="{{.Text}}" />
+                  <button class="pill-del" type="submit" title="Delete fact">×</button>
+                </form>
+              </span>
+              {{end}}
+            </div>
+          </div>
+          {{end}}
+
+          {{if or .RecentEvents .Jokes}}
+          <div>
+            <div class="field-label">Jokes &amp; Recent Events</div>
+            <div class="fact-list">
+              {{range .RecentEvents}}
+              <span class="fact-pill"><span class="badge purple" style="padding:0 5px;font-size:10px;">近期</span> {{.Text}}</span>
+              {{end}}
+              {{range .Jokes}}
+              <span class="fact-pill">
+                <span>{{.Text}}{{if gt .Hits 1}} <span class="muted mono">(×{{.Hits}})</span>{{end}}</span>
+                <form hx-post="/api/memory/profile/delete-joke" hx-target="closest .fact-pill" hx-swap="delete" class="inline">
+                  <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
+                  <input type="hidden" name="member_id" value="{{$mid}}" />
+                  <input type="hidden" name="text" value="{{.Text}}" />
+                  <button class="pill-del" type="submit" title="Delete joke">×</button>
+                </form>
+              </span>
+              {{end}}
+            </div>
+          </div>
+          {{end}}
+
+          <div class="bar mt-sm" style="border-top:1px solid var(--border);padding-top:10px;justify-content:flex-end;">
+            <form hx-post="/api/memory/profile/consolidate" hx-swap="none" class="inline">
+              <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
+              <input type="hidden" name="member_id" value="{{$mid}}" />
+              <button class="secondary btn-xs" type="submit">Consolidate</button>
+            </form>
+            {{if .BoundaryNote}}
+            <form hx-post="/api/memory/profile/clear-boundary" hx-swap="none" class="inline">
+              <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
+              <input type="hidden" name="member_id" value="{{$mid}}" />
+              <button class="secondary btn-xs" type="submit">Clear Quiet</button>
+            </form>
+            {{end}}
+          </div>
+        </div>
+        {{end}}
+      </div>
+      {{else}}
+      <div class="empty-state">No member profiles distilled for this channel yet.</div>
+      {{end}}
+    </div>
+  </div>
+
+  <!-- Pinned Notes -->
+  <div class="tab-panel" data-tab-for="memory" data-tab-panel="notes">
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">Pinned Notes</h2>
+        <div id="note-status"></div>
+      </div>
+      <form hx-post="/api/memory/note" hx-target="#note-status" class="row">
+        <input type="hidden" name="channel" value="{{.SelectedChannel}}" />
+        <input name="key" placeholder="Note key (e.g. group_rules)" required style="max-width:240px;" />
+        <input name="content" placeholder="Note content injected into channel memory…" required />
+        <button type="submit" class="fit">Save Pinned Note</button>
+      </form>
+      {{if .Notes}}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Key</th><th>Content</th><th>Pinned</th><th>Action</th></tr></thead>
+          <tbody>
+            {{range .Notes}}
+            <tr data-filter-item>
+              <td class="mono"><strong>{{.Key}}</strong></td>
+              <td>{{.Content}}</td>
+              <td><span class="badge {{if .Pinned}}ok{{end}}">{{if .Pinned}}pinned{{else}}normal{{end}}</span></td>
+              <td>
+                <form hx-post="/api/memory/note/delete" hx-target="closest tr" hx-swap="delete" class="inline">
+                  <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
+                  <input type="hidden" name="key" value="{{.Key}}" />
+                  <button class="danger btn-xs" type="submit">Delete</button>
+                </form>
+              </td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+      {{else}}
+      <div class="empty-state">No pinned notes for this channel.</div>
+      {{end}}
+    </div>
+  </div>
+
+  <!-- L1 Episodes -->
+  <div class="tab-panel" data-tab-for="memory" data-tab-panel="episodes">
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">L1 Episodes</h2>
+        <span class="muted">Latest {{len .Episodes}} episodes</span>
+      </div>
+      {{if .Episodes}}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Time</th><th>Topic</th><th>Summary</th></tr></thead>
+          <tbody>
+            {{range .Episodes}}
+            <tr data-filter-item>
+              <td class="muted mono" style="white-space:nowrap;">{{.StartTS.Format "2006-01-02 15:04"}}</td>
+              <td><strong>{{.Topic}}</strong></td>
+              <td class="text-secondary">{{.Summary}}</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+      {{else}}
+      <div class="empty-state">No L1 episodes distilled yet.</div>
+      {{end}}
+    </div>
+  </div>
+
+  <!-- L2 Channel Lore -->
+  <div class="tab-panel" data-tab-for="memory" data-tab-panel="lore">
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">L2 Channel Lore</h2>
+        <span class="muted">{{len .Lore}} terms</span>
+      </div>
+      {{if .Lore}}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Term</th><th>Meaning</th><th>Confidence</th></tr></thead>
+          <tbody>
+            {{range .Lore}}
+            <tr data-filter-item>
+              <td><strong>{{.Term}}</strong></td>
+              <td>{{.Meaning}}</td>
+              <td class="num" style="width:130px;">
+                <div class="score-bar-wrap">
+                  <div class="score-bar"><span style="width:{{fmtPct100 .Confidence}};"></span></div>
+                  <span class="muted mono">{{printf "%.2f" .Confidence}}</span>
+                </div>
+              </td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+      {{else}}
+      <div class="empty-state">No channel lore extracted yet.</div>
+      {{end}}
+    </div>
+  </div>
+</div>
+{{else}}
+<div class="card"><div class="empty-state">Select a channel above to inspect isolated memory.</div></div>
+{{end}}
+{{end}}

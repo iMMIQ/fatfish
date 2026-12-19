@@ -386,4 +386,83 @@ func TestConsoleTradingPageAndControls(t *testing.T) {
 	if pRec.Code != http.StatusOK || !strings.Contains(pRec.Body.String(), "paused") {
 		t.Fatalf("pause endpoint failed: code=%d body=%s", pRec.Code, pRec.Body.String())
 	}
+	if trig := pRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "consoleToast") || !strings.Contains(trig, "refreshPage") {
+		t.Fatalf("expected HX-Trigger toast+refresh header, got %q", trig)
+	}
+}
+
+func TestConsoleModernPagesPartialAssetsAndLogout(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, 1024, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	lb := NewLogBroadcaster(io.Discard, slog.LevelInfo, 32)
+	slog.New(lb).Info("booted", "component", "console")
+
+	const testTok = "unit-modern-secret"
+	srv, err := NewServer(Dependencies{
+		Listen: "127.0.0.1:0",
+		Token:  testTok,
+		Store:  st,
+		Logs:   lb,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// All primary pages render cleanly with layout shell and asset version.
+	for _, path := range []string{"/", "/config", "/memory", "/stickers", "/travel", "/trading", "/logs"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+testTok)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		body := rec.Body.String()
+		if rec.Code != http.StatusOK || !strings.Contains(body, "/static/console.css?v=") || !strings.Contains(body, "/static/console.js?v=") {
+			t.Fatalf("GET %s failed: code=%d len=%d", path, rec.Code, len(body))
+		}
+	}
+
+	// Static CSS & JS assets are embedded and served.
+	for _, asset := range []string{"/static/console.css", "/static/console.js", "/static/htmx.min.js"} {
+		req := httptest.NewRequest(http.MethodGet, asset, nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.Len() < 500 {
+			t.Fatalf("GET %s failed: code=%d len=%d", asset, rec.Code, rec.Body.Len())
+		}
+	}
+
+	// Dashboard partial renders telemetry fragment without full HTML shell.
+	pReq := httptest.NewRequest(http.MethodGet, "/api/dashboard/partial", nil)
+	pReq.Header.Set("Authorization", "Bearer "+testTok)
+	pRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusOK || strings.Contains(pRec.Body.String(), "<!DOCTYPE html>") || !strings.Contains(pRec.Body.String(), "KV Prefix Cache Hit Rate") {
+		t.Fatalf("GET /api/dashboard/partial unexpected: code=%d body=%s", pRec.Code, pRec.Body.String())
+	}
+
+	// POST /logout clears session cookie and redirects to /login.
+	lReq := httptest.NewRequest(http.MethodPost, "/logout", nil)
+	lReq.Header.Set("Authorization", "Bearer "+testTok)
+	lRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(lRec, lReq)
+	if lRec.Code != http.StatusSeeOther || lRec.Header().Get("Location") != "/login" {
+		t.Fatalf("POST /logout unexpected: code=%d loc=%q", lRec.Code, lRec.Header().Get("Location"))
+	}
+	if ck := lRec.Header().Get("Set-Cookie"); !strings.Contains(ck, sessionCookieName+"=") || !strings.Contains(ck, "Max-Age=0") {
+		t.Fatalf("POST /logout expected cleared cookie, got %q", ck)
+	}
+
+	// Template helper checks.
+	if got := initials("小明", "123"); got != "小" {
+		t.Fatalf("initials CJK: got %q", got)
+	}
+	if got := initials("", "alice"); got != "A" {
+		t.Fatalf("initials fallback: got %q", got)
+	}
+	if got := clampPct(150, 100); got != 100 {
+		t.Fatalf("clampPct cap: got %d", got)
+	}
 }

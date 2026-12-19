@@ -2,7 +2,10 @@ package console
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -13,6 +16,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/infer"
@@ -62,6 +68,7 @@ type (
 	Server struct {
 		deps         Dependencies
 		tmpl         *template.Template
+		assetVer     string
 		http         *http.Server
 		shutdownCh   chan struct{}
 		shutdownOnce sync.Once
@@ -70,15 +77,61 @@ type (
 	}
 )
 
+var pageMeta = map[string][2]string{
+	"login":     {"Sign In", ""},
+	"dashboard": {"Dashboard", "Runtime telemetry, circuit breakers & KV prefix cache"},
+	"config":    {"Config & Policy", "Live Persona & YAML / expr hot-reload editor"},
+	"memory":    {"Memory Explorer", "Channel-isolated notes, episodes, profiles & lore"},
+	"stickers":  {"Stickers", "Dual-vector search lab & review queue"},
+	"travel":    {"Travel", "Footprint map, boarding pass & micro-journal"},
+	"trading":   {"Trading", "Autonomous portfolio, quant lab & audit ledger"},
+	"logs":      {"Live Logs", "Real-time structured JSON stream (SSE)"},
+}
+
+func computeAssetVersion() string {
+	h := sha256.New()
+	for _, p := range []string{"static/console.css", "static/console.js"} {
+		if raw, err := web.Assets.ReadFile(p); err == nil {
+			_, _ = h.Write(raw)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))[:8]
+}
+
 func pct(a, b int) float64 {
 	if b <= 0 {
 		return 0
 	}
 	return float64(a) * 100.0 / float64(b)
 }
+func clampPct(part, total float64) int {
+	if total <= 0 || part <= 0 {
+		return 0
+	}
+	v := int(part * 100.0 / total)
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+func initials(name, fallback string) string {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		s = strings.TrimSpace(fallback)
+	}
+	if s == "" {
+		return "?"
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	return string(unicode.ToUpper(r))
+}
 func NewServer(deps Dependencies) (*Server, error) {
 	t, err := template.New("layout.html").Funcs(template.FuncMap{
 		"pct":          pct,
+		"clampPct":     clampPct,
+		"initials":     initials,
+		"gtf":          func(a, b float64) bool { return a > b },
+		"ltf":          func(a, b float64) bool { return a < b },
 		"fmtPct100":    func(v float64) string { return fmt.Sprintf("%.1f%%", v*100) },
 		"fmtTokens":    trading.FormatTokens,
 		"fmtSignedTok": trading.FormatSignedTokens,
@@ -89,11 +142,11 @@ func NewServer(deps Dependencies) (*Server, error) {
 			_, pp := trading.PositionPnL(p, tpCNY)
 			return pp
 		},
-	}).ParseFS(web.Assets, "templates/layout.html")
+	}).ParseFS(web.Assets, "templates/*.html")
 	if err != nil {
 		return nil, fmt.Errorf("console: parse templates: %w", err)
 	}
-	s := &Server{deps: deps, tmpl: t, shutdownCh: make(chan struct{}), loginFails: make(map[string]loginFailEntry)}
+	s := &Server{deps: deps, tmpl: t, assetVer: computeAssetVersion(), shutdownCh: make(chan struct{}), loginFails: make(map[string]loginFailEntry)}
 	s.http = &http.Server{Addr: deps.Listen, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	return s, nil
 }
@@ -107,6 +160,17 @@ func (s *Server) Start() error {
 		return err
 	}
 	return nil
+}
+func setHTMXToast(w http.ResponseWriter, level, msg string, refresh bool) {
+	payload := map[string]any{
+		"consoleToast": map[string]string{"message": msg, "level": level},
+	}
+	if refresh {
+		payload["refreshPage"] = map[string]int{"delay": 650}
+	}
+	if raw, err := json.Marshal(payload); err == nil {
+		w.Header().Set("HX-Trigger", string(raw))
+	}
 }
 func writeBadge(w http.ResponseWriter, status int, cls, msg string) {
 	if status != 0 && status != http.StatusOK {
@@ -129,10 +193,19 @@ func require(ok bool, name string, h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 func badgeAction(ok bool, dep string, errStatus int, errPrefix string, fn func(*http.Request) (string, error)) http.HandlerFunc {
+	return badgeActionOpt(ok, dep, errStatus, errPrefix, false, fn)
+}
+func badgeActionRefresh(ok bool, dep string, errStatus int, errPrefix string, fn func(*http.Request) (string, error)) http.HandlerFunc {
+	return badgeActionOpt(ok, dep, errStatus, errPrefix, true, fn)
+}
+func badgeActionOpt(ok bool, dep string, errStatus int, errPrefix string, refresh bool, fn func(*http.Request) (string, error)) http.HandlerFunc {
 	return require(ok, dep, func(w http.ResponseWriter, r *http.Request) {
 		if msg, err := fn(r); err != nil {
-			writeBadge(w, errStatus, "err", errPrefix+err.Error())
+			errText := errPrefix + err.Error()
+			setHTMXToast(w, "err", errText, false)
+			writeBadge(w, errStatus, "err", errText)
 		} else {
+			setHTMXToast(w, "ok", msg, refresh)
 			writeBadge(w, http.StatusOK, "ok", msg)
 		}
 	})
@@ -144,12 +217,21 @@ func readOptionalFile(path, fallback string) string {
 	}
 	return fallback
 }
-func (s *Server) render(w http.ResponseWriter, page string, data map[string]any) {
+func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, data map[string]any) {
 	if data == nil {
 		data = map[string]any{}
 	}
 	data["Page"] = page
-	_ = s.tmpl.Execute(w, data)
+	data["AssetVer"] = s.assetVer
+	if meta, ok := pageMeta[page]; ok {
+		data["PageTitle"] = meta[0]
+		data["PageSub"] = meta[1]
+	}
+	if r != nil {
+		data["ProxyAuth"] = s.proxyAuthOK(r)
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = s.tmpl.ExecuteTemplate(w, "layout.html", data)
 }
 func (s *Server) serveTravelPNG(fn func(*travel.Service, context.Context) ([]byte, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -184,20 +266,25 @@ func (s *Server) routes() http.Handler {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
-		s.render(w, "login", nil)
+		s.render(w, r, "login", nil)
 	})
 	mux.HandleFunc("POST /login", s.handleLoginSubmit)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 
+	p.HandleFunc("POST /logout", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+	})
 	p.HandleFunc("GET /{$}", s.handleDashboard)
-	p.HandleFunc("GET /config", func(w http.ResponseWriter, _ *http.Request) {
+	p.HandleFunc("GET /api/dashboard/partial", s.handleDashboardPartial)
+	p.HandleFunc("GET /config", func(w http.ResponseWriter, r *http.Request) {
 		var rawYAML, personaMD string
 		if d.Config != nil {
 			if cfg := d.Config.Get(); cfg != nil {
 				rawYAML, personaMD = readOptionalFile(cfg.ConfigPath, ""), readOptionalFile(cfg.PersonaPath, cfg.PersonaText)
 			}
 		}
-		s.render(w, "config", map[string]any{"ConfigYAML": rawYAML, "PersonaMD": personaMD})
+		s.render(w, r, "config", map[string]any{"ConfigYAML": rawYAML, "PersonaMD": personaMD})
 	})
 	p.HandleFunc("POST /api/config/validate", badgeAction(true, "", http.StatusBadRequest, "", s.validateConfig))
 	p.HandleFunc("POST /api/config/save", badgeAction(d.Config != nil, "config manager", http.StatusBadRequest, "Rejected: ", func(r *http.Request) (string, error) {
@@ -209,38 +296,43 @@ func (s *Server) routes() http.Handler {
 		return "Persona Saved & Hot-Reloaded", err
 	}))
 	p.HandleFunc("GET /memory", s.handleMemoryPage)
-	p.HandleFunc("POST /api/memory/note", badgeAction(d.Store != nil, "store", http.StatusBadRequest, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/memory/note", badgeActionRefresh(d.Store != nil, "store", http.StatusBadRequest, "", func(r *http.Request) (string, error) {
 		ch, key, content := model.ChannelID(formTrim(r, "channel")), formTrim(r, "key"), formTrim(r, "content")
 		if ch == "" || key == "" || content == "" {
 			return "", errors.New("missing fields")
 		}
-		return "Saved (refresh to view updated table)", d.Store.SaveNote(r.Context(), model.Note{ChannelID: ch, Key: key, Content: content, AuthorID: "console", Pinned: true}, 50)
+		return "Pinned note saved", d.Store.SaveNote(r.Context(), model.Note{ChannelID: ch, Key: key, Content: content, AuthorID: "console", Pinned: true}, 50)
 	}))
 	p.HandleFunc("POST /api/memory/note/delete", require(d.Store != nil, "store", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = d.Store.DeleteNote(r.Context(), model.ChannelID(formTrim(r, "channel")), formTrim(r, "key"))
+		setHTMXToast(w, "ok", "Pinned note deleted", false)
 		_, _ = w.Write([]byte(`<span class="muted">deleted</span>`))
 	}))
 	p.HandleFunc("POST /api/memory/profile/delete-fact", require(d.Memory != nil, "memory", func(w http.ResponseWriter, r *http.Request) {
 		ch, mid, txt := model.ChannelID(formTrim(r, "channel")), formTrim(r, "member_id"), formTrim(r, "text")
 		if _, err := d.Memory.DeleteProfileFact(r.Context(), ch, mid, txt); err != nil {
+			setHTMXToast(w, "err", err.Error(), false)
 			writeBadge(w, http.StatusInternalServerError, "err", err.Error())
 			return
 		}
+		setHTMXToast(w, "ok", "Fact removed", false)
 		_, _ = w.Write([]byte(`<span class="muted">removed</span>`))
 	}))
 	p.HandleFunc("POST /api/memory/profile/delete-joke", require(d.Memory != nil, "memory", func(w http.ResponseWriter, r *http.Request) {
 		ch, mid, txt := model.ChannelID(formTrim(r, "channel")), formTrim(r, "member_id"), formTrim(r, "text")
 		if _, err := d.Memory.DeleteProfileJoke(r.Context(), ch, mid, txt); err != nil {
+			setHTMXToast(w, "err", err.Error(), false)
 			writeBadge(w, http.StatusInternalServerError, "err", err.Error())
 			return
 		}
+		setHTMXToast(w, "ok", "Joke removed", false)
 		_, _ = w.Write([]byte(`<span class="muted">removed</span>`))
 	}))
-	p.HandleFunc("POST /api/memory/profile/clear-boundary", badgeAction(d.Memory != nil, "memory", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/memory/profile/clear-boundary", badgeActionRefresh(d.Memory != nil, "memory", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
 		err := d.Memory.ClearMemberBoundary(r.Context(), model.ChannelID(formTrim(r, "channel")), formTrim(r, "member_id"))
 		return "Boundary cleared", err
 	}))
-	p.HandleFunc("POST /api/memory/profile/consolidate", badgeAction(d.Memory != nil, "memory", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/memory/profile/consolidate", badgeActionRefresh(d.Memory != nil, "memory", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
 		p, err := d.Memory.ConsolidateProfile(r.Context(), model.ChannelID(formTrim(r, "channel")), formTrim(r, "member_id"), "distill", false)
 		if err != nil {
 			return "", err
@@ -248,9 +340,9 @@ func (s *Server) routes() http.Handler {
 		if p == nil {
 			return "Skipped", nil
 		}
-		return fmt.Sprintf("Consolidated (%d facts) — refresh to view", len(p.Facts)), nil
+		return fmt.Sprintf("Consolidated (%d facts)", len(p.Facts)), nil
 	}))
-	p.HandleFunc("POST /api/memory/profile/prune", badgeAction(d.Memory != nil, "memory", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/memory/profile/prune", badgeActionRefresh(d.Memory != nil, "memory", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
 		ch := model.ChannelID(formTrim(r, "channel"))
 		rep, err := d.Memory.PruneDirtyProfiles(r.Context(), ch)
 		if err != nil {
@@ -261,7 +353,7 @@ func (s *Server) routes() http.Handler {
 			loc = d.Config.Get().Location()
 		}
 		beh, _ := d.Memory.RefreshChannelBehaviorTags(r.Context(), ch, time.Now(), loc)
-		return fmt.Sprintf("Pruned %d orphan/bot rows, %d facts, %d jokes; refreshed %d behavior tags — refresh to view",
+		return fmt.Sprintf("Pruned %d rows, %d facts, %d jokes; refreshed %d tags",
 			rep.DeletedProfiles, rep.PrunedFacts, rep.PrunedJokes, beh), nil
 	}))
 	p.HandleFunc("GET /stickers", func(w http.ResponseWriter, r *http.Request) {
@@ -272,7 +364,7 @@ func (s *Server) routes() http.Handler {
 				review = review[:100]
 			}
 		}
-		s.render(w, "stickers", map[string]any{"ReviewStickers": review})
+		s.render(w, r, "stickers", map[string]any{"ReviewStickers": review})
 	})
 	p.HandleFunc("GET /api/stickers/search", s.handleStickerSearch)
 	p.HandleFunc("GET /api/stickers/image", s.handleStickerImage)
@@ -290,6 +382,7 @@ func (s *Server) routes() http.Handler {
 		id := formTrim(r, "id")
 		row, _ := d.Store.GetStickerByID(r.Context(), id)
 		if err := d.Store.UpdateStickerStatus(r.Context(), id, "disabled", "", "", ""); err != nil {
+			setHTMXToast(w, "err", err.Error(), false)
 			writeBadge(w, http.StatusInternalServerError, "err", err.Error())
 			return
 		}
@@ -298,6 +391,7 @@ func (s *Server) routes() http.Handler {
 				sticker.DeleteStickerFile(d.Config.Get().Sticker.PackDir, row.Sticker.RelPath)
 			}
 		}
+		setHTMXToast(w, "ok", "Sticker rejected", false)
 		_, _ = w.Write([]byte(`<span class="muted">Rejected</span>`))
 	}))
 	p.HandleFunc("GET /travel", func(w http.ResponseWriter, r *http.Request) {
@@ -309,7 +403,7 @@ func (s *Server) routes() http.Handler {
 				data["Error"] = err.Error()
 			}
 		}
-		s.render(w, "travel", data)
+		s.render(w, r, "travel", data)
 	})
 	p.HandleFunc("GET /api/travel/map.png", s.serveTravelPNG((*travel.Service).RenderMapPNG))
 	p.HandleFunc("GET /api/travel/ticket.png", s.serveTravelPNG((*travel.Service).RenderBoardingPassPNG))
@@ -328,24 +422,24 @@ func (s *Server) routes() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(raw)
 	})
-	p.HandleFunc("POST /api/travel/go", badgeAction(d.Travel != nil, "travel", http.StatusBadRequest, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/travel/go", badgeActionRefresh(d.Travel != nil, "travel", http.StatusBadRequest, "", func(r *http.Request) (string, error) {
 		instant := r.FormValue("instant") == "1"
 		if _, target, err := d.Travel.ForceTravel(r.Context(), formTrim(r, "city"), instant); err != nil {
 			return "", err
 		} else if instant {
-			return fmt.Sprintf("arrived at %s·%s (%s) — refresh page to view", target.CountryZH, target.NameZH, target.AirportCode), nil
+			return fmt.Sprintf("Arrived at %s·%s (%s)", target.CountryZH, target.NameZH, target.AirportCode), nil
 		} else {
-			return fmt.Sprintf("departed toward %s·%s (%s) — refresh page to view", target.CountryZH, target.NameZH, target.AirportCode), nil
+			return fmt.Sprintf("Departed toward %s·%s (%s)", target.CountryZH, target.NameZH, target.AirportCode), nil
 		}
 	}))
-	p.HandleFunc("POST /api/travel/diary", badgeAction(d.Travel != nil, "travel", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/travel/diary", badgeActionRefresh(d.Travel != nil, "travel", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
 		if e, err := d.Travel.TriggerDiaryNow(r.Context()); err != nil {
 			return "", err
 		} else {
 			return "New entry: " + e.Content, nil
 		}
 	}))
-	p.HandleFunc("POST /api/travel/weather", badgeAction(d.Travel != nil, "travel", http.StatusBadGateway, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/travel/weather", badgeActionRefresh(d.Travel != nil, "travel", http.StatusBadGateway, "", func(r *http.Request) (string, error) {
 		if info, err := d.Travel.RefreshWeatherNow(r.Context()); err != nil {
 			return "", err
 		} else {
@@ -361,7 +455,7 @@ func (s *Server) routes() http.Handler {
 				data["Error"] = err.Error()
 			}
 		}
-		s.render(w, "trading", data)
+		s.render(w, r, "trading", data)
 	})
 	p.HandleFunc("GET /api/trading/card.png", s.serveTradingPNG((*trading.Service).RenderPortfolioCardPNG))
 	p.HandleFunc("GET /api/trading/curve.png", s.serveTradingPNG((*trading.Service).RenderEquityCurvePNG))
@@ -381,15 +475,15 @@ func (s *Server) routes() http.Handler {
 	p.HandleFunc("POST /api/trading/quant/sync", badgeAction(d.Trading != nil, "trading", http.StatusBadGateway, "", func(r *http.Request) (string, error) {
 		return d.Trading.TriggerQuantSync(r.Context())
 	}))
-	p.HandleFunc("POST /api/trading/quant/job", badgeAction(d.Trading != nil, "trading", http.StatusConflict, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/trading/quant/job", badgeActionRefresh(d.Trading != nil, "trading", http.StatusConflict, "", func(r *http.Request) (string, error) {
 		return d.Trading.TriggerQuantAgentJob(r.Context(), formTrim(r, "owner_goal"))
 	}))
-	p.HandleFunc("POST /api/trading/quant/status", badgeAction(d.Trading != nil, "trading", http.StatusBadRequest, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/trading/quant/status", badgeActionRefresh(d.Trading != nil, "trading", http.StatusBadRequest, "", func(r *http.Request) (string, error) {
 		slug, st := formTrim(r, "slug"), formTrim(r, "status")
 		if err := d.Trading.SetQuantStrategyStatus(r.Context(), slug, st); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Strategy %s -> %s (reload page to view)", slug, st), nil
+		return fmt.Sprintf("Strategy %s -> %s", slug, st), nil
 	}))
 	p.HandleFunc("GET /api/trading/receipt.png", func(w http.ResponseWriter, r *http.Request) {
 		if d.Trading == nil {
@@ -403,14 +497,14 @@ func (s *Server) routes() http.Handler {
 			writeAsset(w, "image/png", "no-store", raw)
 		}
 	})
-	p.HandleFunc("POST /api/trading/refresh", badgeAction(d.Trading != nil, "trading", http.StatusBadGateway, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/trading/refresh", badgeActionRefresh(d.Trading != nil, "trading", http.StatusBadGateway, "", func(r *http.Request) (string, error) {
 		val, err := d.Trading.RefreshValuationNow(r.Context())
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("NAV refreshed: %s (%+.2f%%) — reload page to view", trading.FormatTokens(val.NavTokens), val.ReturnPct), nil
+		return fmt.Sprintf("NAV refreshed: %s (%+.2f%%)", trading.FormatTokens(val.NavTokens), val.ReturnPct), nil
 	}))
-	p.HandleFunc("POST /api/trading/decide", badgeAction(d.Trading != nil, "trading", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/trading/decide", badgeActionRefresh(d.Trading != nil, "trading", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
 		dryRun := r.FormValue("dry_run") == "1"
 		res, err := d.Trading.TriggerDecisionNow(r.Context(), dryRun)
 		if err != nil {
@@ -418,7 +512,7 @@ func (s *Server) routes() http.Handler {
 		}
 		return fmt.Sprintf("Done (dry=%v, exec=%d, blocked=%d): %s", res.DryRun, len(res.Executed), len(res.RiskBlocked), res.Diary), nil
 	}))
-	p.HandleFunc("POST /api/trading/pause", badgeAction(d.Trading != nil, "trading", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/trading/pause", badgeActionRefresh(d.Trading != nil, "trading", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
 		paused := r.FormValue("paused") == "1"
 		if err := d.Trading.SetPaused(r.Context(), paused); err != nil {
 			return "", err
@@ -428,19 +522,19 @@ func (s *Server) routes() http.Handler {
 		}
 		return "Autonomous trading resumed (circuit cleared)", nil
 	}))
-	p.HandleFunc("POST /api/trading/reset", badgeAction(d.Trading != nil, "trading", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
+	p.HandleFunc("POST /api/trading/reset", badgeActionRefresh(d.Trading != nil, "trading", http.StatusInternalServerError, "", func(r *http.Request) (string, error) {
 		acct, err := d.Trading.ResetAccount(r.Context())
 		if err != nil {
 			return "", err
 		}
-		return "Account reset to " + trading.FormatTokens(acct.InitialTokens) + " — reload page to view", nil
+		return "Account reset to " + trading.FormatTokens(acct.InitialTokens), nil
 	}))
-	p.HandleFunc("GET /logs", func(w http.ResponseWriter, _ *http.Request) {
+	p.HandleFunc("GET /logs", func(w http.ResponseWriter, r *http.Request) {
 		var recent []string
 		if d.Logs != nil {
 			recent = d.Logs.Recent()
 		}
-		s.render(w, "logs", map[string]any{"RecentLogs": recent})
+		s.render(w, r, "logs", map[string]any{"RecentLogs": recent})
 	})
 	p.HandleFunc("GET /api/logs/stream", require(d.Logs != nil, "logs", s.handleLogsStream))
 	capPprofSeconds := func(next http.HandlerFunc) http.HandlerFunc {
@@ -562,7 +656,7 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		s.loginMu.Unlock()
 		w.Header().Set("Retry-After", strconv.Itoa(max(int(time.Until(ent.lockedUntil).Seconds()), 1)))
 		w.WriteHeader(http.StatusTooManyRequests)
-		s.render(w, "login", map[string]any{"Error": "Too many failed login attempts. Please wait and try again."})
+		s.render(w, r, "login", map[string]any{"Error": "Too many failed login attempts. Please wait and try again."})
 		return
 	}
 	if !ent.lastAt.IsZero() && now.Sub(ent.lastAt) > 15*time.Minute {
@@ -586,7 +680,7 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		s.loginFails[key] = ent
 		s.loginMu.Unlock()
 		w.WriteHeader(http.StatusUnauthorized)
-		s.render(w, "login", map[string]any{"Error": "Invalid console token"})
+		s.render(w, r, "login", map[string]any{"Error": "Invalid console token"})
 		return
 	}
 
@@ -596,7 +690,7 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: formTrim(r, "token"), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
-func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+func (s *Server) dashboardData(r *http.Request) map[string]any {
 	samples := []metrics.Sample{
 		{Name: "/memory/classes/heap/objects:bytes"},
 		{Name: "/memory/classes/total:bytes"},
@@ -617,7 +711,13 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	data := map[string]any{"RSSMiB": rss, "HeapMiB": float64(heapBytes) / (1 << 20), "Goroutines": runtime.NumGoroutine(), "ActiveRooms": 0}
+	data := map[string]any{
+		"RSSMiB":      rss,
+		"HeapMiB":     float64(heapBytes) / (1 << 20),
+		"Goroutines":  runtime.NumGoroutine(),
+		"ActiveRooms": 0,
+		"UpdatedAt":   time.Now().Format("15:04:05"),
+	}
 	if s.deps.Hub != nil {
 		data["Breakers"] = s.deps.Hub.BreakerSnapshots()
 		data["GeminiCache"] = s.deps.Hub.GeminiCacheStats()
@@ -639,7 +739,15 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	data["KVHitRate"] = pct(sumCached, sumPrompt)
-	s.render(w, "dashboard", data)
+	return data
+}
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	s.render(w, r, "dashboard", s.dashboardData(r))
+}
+func (s *Server) handleDashboardPartial(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = s.tmpl.ExecuteTemplate(w, "dashboard_partial", s.dashboardData(r))
 }
 func (s *Server) validateConfig(r *http.Request) (string, error) {
 	var baseDir string
@@ -682,12 +790,12 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 		}
 		data["Lore"], _ = s.deps.Store.ListLore(ctx, ch, 50)
 	}
-	s.render(w, "memory", data)
+	s.render(w, r, "memory", data)
 }
 func (s *Server) handleStickerSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if s.deps.Stickers == nil || q == "" {
-		_, _ = w.Write([]byte(`<p class="muted">No results.</p>`))
+		_, _ = w.Write([]byte(`<div class="empty-state">Enter a query to test dual-vector sticker retrieval.</div>`))
 		return
 	}
 	hits, err := s.deps.Stickers.Search(r.Context(), sticker.SearchOptions{Query: q, ExplicitLookup: r.URL.Query().Get("explicit") == "1", TopK: 10})
@@ -695,15 +803,22 @@ func (s *Server) handleStickerSearch(w http.ResponseWriter, r *http.Request) {
 		writeBadge(w, http.StatusOK, "err", err.Error())
 		return
 	}
+	if len(hits) == 0 {
+		_, _ = w.Write([]byte(`<div class="empty-state">No matching stickers found.</div>`))
+		return
+	}
 	var b strings.Builder
-	b.WriteString(`<table><thead><tr><th>ID</th><th>Pack</th><th>Final</th><th>v_intent</th><th>v_content</th><th>FTS</th><th>RRF</th><th>Rerank</th><th>Decay</th><th>Intent / Content</th></tr></thead><tbody>`)
+	b.WriteString(`<div class="table-wrap"><table><thead><tr><th>Preview</th><th>ID / Pack</th><th>Final</th><th>v_intent</th><th>v_content</th><th>FTS</th><th>RRF</th><th>Rerank</th><th>Decay</th><th>Intent / Content</th></tr></thead><tbody>`)
 	for _, h := range hits {
-		fmt.Fprintf(&b, `<tr><td>%s</td><td>%s</td><td>%.3f</td><td>%.3f</td><td>%.3f</td><td>%.1f</td><td>%.3f</td><td>%.3f</td><td>%.2f</td><td>%s | %s</td></tr>`,
-			html.EscapeString(h.Sticker.StickerID), html.EscapeString(h.Sticker.PackID),
-			h.FinalScore, h.IntentScore, h.ContentScore, h.FTSScore, h.RRFScore, h.RerankScore, h.DecayFactor,
+		idEsc := html.EscapeString(h.Sticker.StickerID)
+		idURL := url.QueryEscape(h.Sticker.StickerID)
+		scorePct := clampPct(h.FinalScore, 1.0)
+		fmt.Fprintf(&b, `<tr><td><div class="sticker-thumb sticker-thumb-sm"><img src="/api/stickers/image?id=%s" alt="%s" data-lightbox loading="lazy" /></div></td><td><div class="mono" style="font-size:12px;">%s</div><span class="badge">%s</span></td><td class="num"><div class="score-bar-wrap"><div class="score-bar"><span style="width:%d%%;"></span></div><strong>%.3f</strong></div></td><td class="num">%.3f</td><td class="num">%.3f</td><td class="num">%.1f</td><td class="num">%.3f</td><td class="num">%.3f</td><td class="num">%.2f</td><td class="text-secondary">%s <span class="muted">|</span> %s</td></tr>`,
+			idURL, idEsc, idEsc, html.EscapeString(h.Sticker.PackID),
+			scorePct, h.FinalScore, h.IntentScore, h.ContentScore, h.FTSScore, h.RRFScore, h.RerankScore, h.DecayFactor,
 			html.EscapeString(h.Sticker.IntentText), html.EscapeString(h.Sticker.ContentText))
 	}
-	_, _ = w.Write([]byte(b.String() + `</tbody></table>`))
+	_, _ = w.Write([]byte(b.String() + `</tbody></table></div>`))
 }
 func (s *Server) handleStickerImage(w http.ResponseWriter, r *http.Request) {
 	if id := strings.TrimSpace(r.URL.Query().Get("id")); s.deps.Store != nil && s.deps.Stickers != nil && id != "" {

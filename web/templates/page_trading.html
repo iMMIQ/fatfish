@@ -1,0 +1,256 @@
+{{define "page_trading"}}
+{{if .Error}}<div class="card"><span class="badge err">{{.Error}}</span></div>{{end}}
+{{if .Overview}}
+{{$ov := .Overview}}
+
+<div class="grid">
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Total NAV (Token)</span>
+      <div class="bar" style="gap:4px;">
+        {{if $ov.Enabled}}<span class="badge ok">enabled</span>{{else}}<span class="badge warn">disabled</span>{{end}}
+        {{if $ov.DryRun}}<span class="badge warn">dry-run</span>{{end}}
+        {{if $ov.Account.Paused}}<span class="badge err">paused</span>{{end}}
+        {{if $ov.CircuitActive}}<span class="badge warn">circuit</span>{{end}}
+      </div>
+    </div>
+    <div class="kpi">{{fmtTokens $ov.Valuation.NavTokens}}</div>
+    <div class="kpi-meta"><span>Init {{fmtTokens $ov.Account.InitialTokens}}</span></div>
+  </div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top"><span class="kpi-label">Total Return</span></div>
+    <div class="kpi kpi-sm {{if gtf $ov.Valuation.ReturnPct 0}}kpi-ok{{else if ltf $ov.Valuation.ReturnPct 0}}kpi-err{{end}}">{{printf "%+.2f%%" $ov.Valuation.ReturnPct}}</div>
+    <div class="kpi-meta"><span>{{fmtSignedTok $ov.Valuation.ReturnTokens}} · Realized {{fmtSignedTok $ov.Account.RealizedPnL}}</span></div>
+  </div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top"><span class="kpi-label">Cash &amp; Exposure</span></div>
+    <div class="kpi kpi-sm">{{fmtTokens $ov.Valuation.CashTokens}}</div>
+    <div class="kpi-meta"><span>Cash {{printf "%.1f%%" $ov.Valuation.CashPct}} · Holdings {{len $ov.Positions}} · Crypto {{printf "%.1f%%" $ov.Valuation.CryptoPct}}</span></div>
+    <div class="meter"><div class="meter-fill" style="width:{{printf "%.0f" $ov.Valuation.CashPct}}%;"></div></div>
+  </div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Win Rate &amp; Max DD</span>
+      <span class="badge accent">{{$ov.Style}}</span>
+    </div>
+    <div class="kpi kpi-sm">{{$ov.Account.WinTrades}}W / {{$ov.Account.LossTrades}}L</div>
+    <div class="kpi-meta"><span>Max DD <strong class="mono">{{printf "%.2f%%" $ov.Account.MaxDrawdownPct}}</strong></span></div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <h2 class="card-title">Autonomous Controls</h2>
+    <div id="trading-action-status"></div>
+  </div>
+  <div class="bar" style="justify-content:space-between;">
+    <div class="bar">
+      <button type="button" class="secondary btn-sm" hx-post="/api/trading/refresh" hx-target="#trading-action-status">Refresh Quotes &amp; NAV</button>
+      <form hx-post="/api/trading/decide" hx-target="#trading-action-status" class="inline">
+        <label class="chk"><input type="checkbox" name="dry_run" value="1" /> Dry-Run</label>
+        <button type="submit" class="btn-sm">Run Autonomous Decision Now</button>
+      </form>
+      {{if $ov.Account.Paused}}
+        <button type="button" class="secondary btn-sm" hx-post="/api/trading/pause" hx-vals='{"paused":"0"}' hx-target="#trading-action-status">Resume Trading</button>
+      {{else}}
+        <button type="button" class="secondary btn-sm" hx-post="/api/trading/pause" hx-vals='{"paused":"1"}' hx-target="#trading-action-status">Pause Trading</button>
+      {{end}}
+    </div>
+    <button type="button" class="danger btn-sm" hx-post="/api/trading/reset" hx-confirm="Reset all positions, orders, and NAV history back to initial Token capital?" hx-target="#trading-action-status">Reset Ledger</button>
+  </div>
+</div>
+
+<div class="grid-lg">
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">Portfolio Overview Card</h3><span class="muted">Click to zoom</span></div>
+    <img src="/api/trading/card.png?t={{.CacheBust}}" alt="Portfolio Card" class="img-card" />
+  </div>
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">Equity Curve vs Benchmarks</h3><span class="muted">Click to zoom</span></div>
+    <img src="/api/trading/curve.png?t={{.CacheBust}}" alt="Equity Curve" class="img-card" />
+  </div>
+</div>
+
+{{if $ov.QuantConfigured}}
+<div class="card">
+  <div class="card-head">
+    <h2 class="card-title">Quant Strategy Lab &amp; Isolated Coding Agent (agy)</h2>
+    <div id="quant-action-status"></div>
+  </div>
+  <div class="bar">
+    <button type="button" class="secondary btn-sm" hx-post="/api/trading/quant/sync" hx-target="#quant-action-status">Sync Historical Candles</button>
+    <form hx-post="/api/trading/quant/job" hx-target="#quant-action-status" class="inline" style="flex:1;min-width:280px;">
+      <input type="text" name="owner_goal" placeholder="Optional owner research directive (authenticated admin only)" style="flex:1;" />
+      <button type="submit" class="btn-sm">Dispatch Isolated agy Research Job</button>
+    </form>
+  </div>
+
+  {{if $ov.Quant}}
+  <div class="grid-lg mt-md">
+    <div><img src="/api/trading/strategies.png?t={{.CacheBust}}" alt="Quant Strategy Matrix" class="img-card" /></div>
+    <div><img src="/api/trading/backtest.png?t={{.CacheBust}}" alt="Top Strategy Backtest Tear-Sheet" class="img-card" /></div>
+  </div>
+
+  <h3 class="card-title mt-md" style="margin-bottom:8px;">Verified Strategies ({{len $ov.Quant.Strategies}})</h3>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Strategy</th><th>Family</th><th>Status</th><th>Weight</th><th>Full Sharpe / CAGR</th><th>Lockbox OOS</th><th>MaxDD</th><th>Live Track</th><th>Control</th></tr></thead>
+      <tbody>{{range $ov.Quant.Strategies}}<tr>
+        <td><strong>{{.Name}}</strong> <span class="muted mono">{{.ID}}</span></td>
+        <td class="muted">{{.Family}}</td>
+        <td><span class="badge {{if eq .Status "active"}}ok{{else if eq .Status "shadow"}}warn{{else}}err{{end}}">{{.Status}}</span></td>
+        <td class="num">{{fmtPct100 .AllocWeight}}</td>
+        <td class="num">{{printf "%.2f / %+.1f%%" .FullSharpe .FullCagr}}</td>
+        <td class="num">{{printf "%.2f (%+.1f%%)" .OOSSharpe .OOSCagr}}</td>
+        <td class="num">{{printf "%.1f%%" .FullMaxDD}}</td>
+        <td class="muted num">{{.Live.LiveDays}}d ({{printf "%+.1f%%" .Live.LiveReturnPct}})</td>
+        <td style="white-space:nowrap;">
+          <a href="/api/trading/backtest.png?strategy={{.ID}}" target="_blank" class="btn btn-ghost btn-xs">Tear-Sheet</a>
+          <form class="inline" hx-post="/api/trading/quant/status" hx-target="#quant-action-status">
+            <input type="hidden" name="slug" value="{{.ID}}">
+            <input type="hidden" name="status" value="{{if eq .Status "active"}}shadow{{else}}active{{end}}">
+            <button type="submit" class="secondary btn-xs">{{if eq .Status "active"}}To Shadow{{else}}Promote{{end}}</button>
+          </form>
+        </td>
+      </tr>{{end}}</tbody>
+    </table>
+  </div>
+
+  {{if $ov.Quant.RecentJobs}}
+  <h3 class="card-title mt-md" style="margin-bottom:8px;">Recent Isolated Coding Agent (agy) Jobs</h3>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Job ID</th><th>Trigger / Action</th><th>Model</th><th>Outcome</th><th>Target</th><th>Conversation Handoff</th><th>Summary</th></tr></thead>
+      <tbody>{{range $ov.Quant.RecentJobs}}<tr>
+        <td class="muted mono">{{.JobID}}</td>
+        <td>{{.Trigger}} · {{.Action}}</td>
+        <td class="muted mono">{{.Model}}</td>
+        <td><span class="badge {{if eq .Status "verified_pass"}}ok{{else if eq .Status "running"}}warn{{else}}err{{end}}">{{.Status}}</span></td>
+        <td class="mono">{{.TargetSlug}}</td>
+        <td style="white-space:nowrap;">
+          {{if .ConversationID}}
+          <code>agy -r {{.ConversationID}}</code>
+          <button type="button" class="btn-ghost btn-xs" data-copy="agy -r {{.ConversationID}}" title="Copy handoff command">Copy</button>
+          {{else}}—{{end}}
+        </td>
+        <td class="muted">{{.Summary}}</td>
+      </tr>{{end}}</tbody>
+    </table>
+  </div>
+  {{end}}
+  {{else}}
+  <p class="muted mt-sm">Quant engine configured but currently unreachable (graceful fallback active).</p>
+  {{end}}
+</div>
+{{end}}
+
+<div class="grid-lg">
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">Latest Execution Receipt</h3><span class="muted">Click to zoom</span></div>
+    <img src="/api/trading/receipt.png?t={{.CacheBust}}" alt="Latest Trade Receipt" class="img-card" />
+  </div>
+  <div class="card">
+    <div class="card-head">
+      <h3 class="card-title">Self-Reflection Lessons &amp; Snapshot ([msg 1])</h3>
+      <button type="button" class="secondary btn-xs" data-copy-target="#trading-snapshot-pre">Copy</button>
+    </div>
+    {{if $ov.Lessons}}<ul style="margin:0 0 10px;padding-left:18px;color:var(--text-secondary);">{{range $ov.Lessons}}<li>{{.}}</li>{{end}}</ul>{{else}}<p class="muted">No weekly lessons distilled yet.</p>{{end}}
+    <pre id="trading-snapshot-pre" class="prebox">{{if $ov.SnapshotPreview}}{{$ov.SnapshotPreview}}{{else}}(disabled or empty){{end}}</pre>
+  </div>
+</div>
+
+<div class="tabs" data-tab-group="trading">
+  <button type="button" class="tab-btn active" data-tab="positions">Open Positions <span class="tab-count">{{len $ov.Positions}}</span></button>
+  <button type="button" class="tab-btn" data-tab="orders">Filled Orders <span class="tab-count">{{len $ov.FilledOrders}}</span></button>
+  <button type="button" class="tab-btn" data-tab="pitches">Member Pitches <span class="tab-count">{{len $ov.Pitches}}</span></button>
+  <button type="button" class="tab-btn" data-tab="journal">Audit Journal <span class="tab-count">{{len $ov.Journal}}</span></button>
+</div>
+
+<div class="tab-panel active" data-tab-for="trading" data-tab-panel="positions">
+  <div class="card">
+    {{if $ov.Positions}}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Symbol</th><th>Market</th><th>Qty</th><th>Cost → Last</th><th>Value (Token)</th><th>PnL %</th><th>SL / TP</th><th>Thesis</th></tr></thead>
+        <tbody>{{range $ov.Positions}}{{$pp := posPnLPct . $ov.Account.TokensPerCNY}}<tr>
+          <td><strong>{{.Name}}</strong> <span class="muted mono">{{.Symbol}}</span></td>
+          <td><span class="badge">{{mktLabel .Market}}</span></td>
+          <td class="num">{{printf "%.4g" .Qty}}</td>
+          <td class="muted num">{{printf "%.4g" .AvgCostLocal}} → {{printf "%.4g" .LastPrice}} {{.Currency}}</td>
+          <td class="num">{{fmtTokens (posValTokens . $ov.Account.TokensPerCNY)}}</td>
+          <td class="num"><span class="badge {{if gtf $pp 0}}ok{{else if ltf $pp 0}}err{{end}}">{{printf "%+.2f%%" $pp}}</span></td>
+          <td class="muted num">{{printf "%.4g" .StopLossPrice}} / {{printf "%.4g" .TakeProfitPrice}}</td>
+          <td class="muted">{{.Thesis}}</td>
+        </tr>{{end}}</tbody>
+      </table>
+    </div>
+    {{else}}<div class="empty-state">No open positions right now.</div>{{end}}
+  </div>
+</div>
+
+<div class="tab-panel" data-tab-for="trading" data-tab-panel="orders">
+  <div class="card">
+    {{if $ov.FilledOrders}}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Time</th><th>Side</th><th>Symbol</th><th>Fill</th><th>Notional</th><th>Realized PnL</th><th>Source</th></tr></thead>
+        <tbody>{{range $ov.FilledOrders}}<tr>
+          <td class="muted mono" style="white-space:nowrap;">{{.FilledAt.Format "01-02 15:04"}}</td>
+          <td><span class="badge {{if eq .Side "buy"}}ok{{else}}warn{{end}}">{{.Side}}</span></td>
+          <td><strong>{{.Name}}</strong> <span class="muted mono">{{.Symbol}}</span></td>
+          <td class="num">{{printf "%.4g" .FillPrice}} {{.Currency}}</td>
+          <td class="num">{{fmtTokens .NotionalTokens}}</td>
+          <td class="num {{if eq .Side "sell"}}{{if gtf .RealizedPnLPct 0}}text-ok{{else if ltf .RealizedPnLPct 0}}text-err{{end}}{{end}}">{{if eq .Side "sell"}}{{fmtSignedTok .RealizedPnL}} ({{printf "%+.1f%%" .RealizedPnLPct}}){{else}}—{{end}}</td>
+          <td class="muted">{{trigSource .TriggerSource}}</td>
+        </tr>{{end}}</tbody>
+      </table>
+    </div>
+    {{else}}<div class="empty-state">No filled orders recorded yet.</div>{{end}}
+  </div>
+</div>
+
+<div class="tab-panel" data-tab-for="trading" data-tab-panel="pitches">
+  <div class="card">
+    {{if $ov.Pitches}}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Symbol</th><th>Member</th><th>Note</th><th>Status</th><th>Decision</th></tr></thead>
+        <tbody>{{range $ov.Pitches}}<tr>
+          <td><strong>{{.Name}}</strong> <span class="muted mono">{{.Symbol}}</span></td>
+          <td class="muted">{{.MemberName}}</td>
+          <td class="muted">{{.Note}}</td>
+          <td><span class="badge {{if eq .Status "adopted"}}ok{{else if eq .Status "pending"}}warn{{else}}err{{end}}">{{.Status}}</span></td>
+          <td class="muted">{{.DecisionNote}}</td>
+        </tr>{{end}}</tbody>
+      </table>
+    </div>
+    {{else}}<div class="empty-state">No member pitches submitted yet.</div>{{end}}
+  </div>
+</div>
+
+<div class="tab-panel" data-tab-for="trading" data-tab-panel="journal">
+  <div class="card">
+    {{if $ov.Journal}}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Time</th><th>Kind</th><th>Market View</th><th>Diary</th><th>Risk Notes</th></tr></thead>
+        <tbody>{{range $ov.Journal}}<tr>
+          <td class="muted mono" style="white-space:nowrap;">{{.CreatedAt.Format "01-02 15:04"}}</td>
+          <td><span class="badge ok">{{.Kind}}</span></td>
+          <td class="muted">{{.MarketView}}</td>
+          <td>{{.Diary}}</td>
+          <td class="muted">{{.RiskNotes}}</td>
+        </tr>{{end}}</tbody>
+      </table>
+    </div>
+    {{else}}<div class="empty-state">No autonomous decision journal entries yet.</div>{{end}}
+  </div>
+</div>
+
+{{else}}
+<div class="card"><div class="empty-state">Trading service not initialized.</div></div>
+{{end}}
+{{end}}

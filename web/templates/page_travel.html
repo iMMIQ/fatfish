@@ -1,0 +1,163 @@
+{{define "page_travel"}}
+{{if .Error}}<div class="card"><span class="badge err">{{.Error}}</span></div>{{end}}
+{{if .Overview}}
+{{$ov := .Overview}}
+
+<div class="grid">
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Current Location</span>
+      {{if $ov.Enabled}}<span class="badge ok">enabled</span>{{else}}<span class="badge warn">disabled</span>{{end}}
+    </div>
+    <div class="kpi kpi-sm">{{$ov.CurrentCity.CountryZH}} · {{$ov.CurrentCity.NameZH}}</div>
+    <div class="kpi-meta"><span class="mono">{{$ov.CurrentCity.Name}} ({{$ov.CurrentCity.AirportCode}})</span></div>
+  </div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Local Clock &amp; Jet Lag</span>
+    </div>
+    <div class="kpi kpi-sm mono">{{$ov.LocalTimeStr}}</div>
+    <div class="kpi-meta"><span>{{$ov.TimezoneDelta}}</span></div>
+  </div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Status &amp; Weather</span>
+      <span class="badge {{if eq $ov.State.Status "in_transit"}}accent{{else}}ok{{end}}">{{$ov.State.Status}}</span>
+    </div>
+    <div class="kpi kpi-sm">
+      {{if eq $ov.State.Status "in_transit"}}In Transit{{if $ov.LayoverCity}} via {{$ov.LayoverCity.NameZH}}{{end}}{{if $ov.NextCity}} → {{$ov.NextCity.NameZH}}{{end}}{{else}}Day {{$ov.DaysOnRoad}}{{if $ov.PlannedNextCity}} · Next {{$ov.PlannedNextCity.NameZH}}{{end}}{{end}}
+    </div>
+    <div class="kpi-meta"><span>{{if $ov.State.WeatherSummary}}{{$ov.State.WeatherSummary}}{{else}}Weather pending{{end}}</span></div>
+  </div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Footprints &amp; Distance</span>
+      <span class="badge">Leg #{{$ov.State.LegCount}}</span>
+    </div>
+    <div class="kpi">{{$ov.CitiesVisited}} <span class="muted" style="font-size:13px;font-weight:500;">cities / {{$ov.CountriesCount}} countries</span></div>
+    <div class="kpi-meta"><span class="mono">{{printf "%.0f" $ov.State.TotalDistanceKm}} km traveled</span></div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <h2 class="card-title">Live Controls</h2>
+    <div id="travel-action-status"></div>
+  </div>
+  <form hx-post="/api/travel/go" hx-target="#travel-action-status" class="row">
+    <input name="city" list="travel-cities" placeholder="Target city e.g. 里斯本 / Reykjavik / Tokyo" required />
+    <datalist id="travel-cities">{{range .Cities}}<option value="{{.NameZH}}">{{.CountryZH}}·{{.NameZH}} ({{.Name}} / {{.AirportCode}})</option>{{end}}</datalist>
+    <label class="chk"><input type="checkbox" name="instant" value="1" checked /> Instant arrive</label>
+    <button type="submit" class="fit">Go Now</button>
+  </form>
+  <div class="bar">
+    <button type="button" class="secondary btn-sm" hx-post="/api/travel/diary" hx-target="#travel-action-status">Write Diary Now</button>
+    <button type="button" class="secondary btn-sm" hx-post="/api/travel/weather" hx-target="#travel-action-status">Refresh Weather</button>
+  </div>
+</div>
+
+<div class="grid-lg">
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">World Footprint Map (Live Day/Night)</h3><span class="muted">Click to zoom</span></div>
+    <img src="/api/travel/map.png?t={{.CacheBust}}" alt="World Footprint Map" class="img-card" />
+  </div>
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">Ticket / Travel Postcard</h3><span class="muted">Click to zoom</span></div>
+    <img src="/api/travel/ticket.png?t={{.CacheBust}}" alt="Ticket or Postcard" class="img-card" />
+  </div>
+</div>
+
+<div class="grid-lg">
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">Passport Entry Stamps</h3><span class="muted">Click to zoom</span></div>
+    <img src="/api/travel/passport.png?t={{.CacheBust}}" alt="Passport Stamps" class="img-card" />
+  </div>
+  <div class="card">
+    <div class="card-head"><h3 class="card-title">Current Stay Arc</h3></div>
+    {{if $ov.StayProfile}}
+      <div class="metric-chips" style="margin-bottom:12px;">
+        <span class="chip">Base <strong>{{$ov.StayProfile.BaseArea}}</strong></span>
+        {{if $ov.StayProfile.LocalFX}}<span class="chip">FX <strong>{{$ov.StayProfile.LocalFX}}</strong></span>{{end}}
+        {{if $ov.StayProfile.CarryStatus}}<span class="chip">Carry <strong>{{$ov.StayProfile.CarryStatus}}</strong></span>{{end}}
+      </div>
+      {{if $ov.StayProfile.LocalBuzz}}<p class="text-secondary" style="margin:0 0 8px;"><strong>Local Buzz:</strong> {{$ov.StayProfile.LocalBuzz}}</p>{{end}}
+      {{if $ov.Luggage}}
+      <div style="margin-bottom:10px;">
+        <span class="field-label">Luggage</span>
+        <div class="metric-chips">{{range $ov.Luggage}}<span class="badge">{{.}}</span>{{end}}</div>
+      </div>
+      {{end}}
+      {{if $ov.StayProfile.DayPlans}}
+      <span class="field-label">Loose Day Arc</span>
+      <ul style="margin:4px 0 10px;padding-left:18px;color:var(--text-secondary);">{{range $ov.StayProfile.DayPlans}}<li>{{.}}</li>{{end}}</ul>
+      {{end}}
+    {{else}}
+      <p class="muted">No active stay profile yet.</p>
+    {{end}}
+    {{if $ov.HasCachedPhoto}}
+      <p class="muted mt-sm"><strong>Latest Snapshot:</strong> {{$ov.CachedPhotoCaption}}</p>
+      <img src="/api/travel/photo?t={{.CacheBust}}" alt="Latest Travel Snapshot" class="img-card" />
+    {{end}}
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <h3 class="card-title">Segment-Pinned Snapshot Preview ([msg 1])</h3>
+    <button type="button" class="secondary btn-xs" data-copy-target="#travel-snapshot-pre">Copy</button>
+  </div>
+  <pre id="travel-snapshot-pre" class="prebox">{{if $ov.SnapshotPreview}}{{$ov.SnapshotPreview}}{{else}}(disabled or empty){{end}}</pre>
+</div>
+
+<div class="tabs" data-tab-group="travel">
+  <button type="button" class="tab-btn active" data-tab="journal">Micro-Journal <span class="tab-count">{{len $ov.Journal}}</span></button>
+  <button type="button" class="tab-btn" data-tab="visits">Visited Cities <span class="tab-count">{{len $ov.Visits}}</span></button>
+  <button type="button" class="tab-btn" data-tab="suggestions">Suggestions &amp; Errands <span class="tab-count">{{len $ov.Suggestions}}</span></button>
+</div>
+
+<div class="tab-panel active" data-tab-for="travel" data-tab-panel="journal">
+  <div class="card">
+    {{if $ov.Journal}}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Local Time</th><th>City</th><th>Kind</th><th>Weather</th><th>Entry</th></tr></thead>
+        <tbody>{{range $ov.Journal}}<tr><td class="muted mono" style="white-space:nowrap;">{{.LocalTime}}</td><td style="white-space:nowrap;">{{.Country}}·{{.CityName}}</td><td><span class="badge ok">{{.Kind}}</span></td><td class="muted">{{.Weather}}</td><td>{{.Content}}</td></tr>{{end}}</tbody>
+      </table>
+    </div>
+    {{else}}<div class="empty-state">No journal entries yet.</div>{{end}}
+  </div>
+</div>
+
+<div class="tab-panel" data-tab-for="travel" data-tab-panel="visits">
+  <div class="card">
+    {{if $ov.Visits}}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Arrived</th><th>City</th><th>Leg</th><th>Highlight</th></tr></thead>
+        <tbody>{{range $ov.Visits}}<tr><td class="muted mono" style="white-space:nowrap;">{{.ArrivedAt.Format "2006-01-02 15:04"}}</td><td><strong>{{.Country}}·{{.CityName}}</strong></td><td class="muted mono">{{if gt .DistanceKm 0.0}}{{.TransportMode}} {{printf "%.0f" .DistanceKm}}km{{else}}start{{end}}</td><td class="muted">{{.Highlight}}</td></tr>{{end}}</tbody>
+      </table>
+    </div>
+    {{else}}<div class="empty-state">No cities visited yet.</div>{{end}}
+  </div>
+</div>
+
+<div class="tab-panel" data-tab-for="travel" data-tab-panel="suggestions">
+  <div class="card">
+    {{if $ov.Suggestions}}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Kind</th><th>City</th><th>Member</th><th>Note</th><th>Status</th></tr></thead>
+        <tbody>{{range $ov.Suggestions}}<tr><td><span class="badge">{{.Kind}}</span></td><td><strong>{{.CityName}}</strong></td><td class="muted">{{.MemberName}}</td><td class="muted">{{.Note}}</td><td><span class="badge {{if eq .Status "selected"}}warn{{else}}ok{{end}}">{{.Status}}</span></td></tr>{{end}}</tbody>
+      </table>
+    </div>
+    {{else}}<div class="empty-state">No channel suggestions or errands recorded.</div>{{end}}
+  </div>
+</div>
+
+{{else}}
+<div class="card"><div class="empty-state">Travel service not initialized.</div></div>
+{{end}}
+{{end}}

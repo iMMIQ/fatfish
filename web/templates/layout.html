@@ -1,513 +1,187 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>fatfish Console</title>
+  <title>{{if .PageTitle}}{{.PageTitle}} · {{end}}fatfish Console</title>
+  <script>
+    (function(){
+      try {
+        var t = localStorage.getItem('fatfish_theme');
+        if (!t) t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', t);
+      } catch(e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/console.css?v={{.AssetVer}}" />
   <script src="/static/htmx.min.js"></script>
-  <style>
-    :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
-    * { box-sizing:border-box; }
-    body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
-    header { display:flex; align-items:center; justify-content:space-between; padding:12px 20px; border-bottom:1px solid var(--border); background:#0b1220; }
-    header h1 { margin:0; font-size:18px; color:var(--accent); }
-    nav { display:flex; gap:10px; }
-    nav a { color:var(--muted); text-decoration:none; padding:6px 12px; border-radius:6px; font-size:14px; }
-    nav a.active, nav a:hover { background:var(--card); color:var(--text); }
-    main { max-width:1180px; margin:20px auto; padding:0 16px; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-bottom:16px; }
-    .grid-lg { grid-template-columns:repeat(auto-fit,minmax(380px,1fr)); }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; margin-bottom:14px; }
-    .card h2, .card h3 { margin:0 0 10px 0; font-size:15px; color:#f8fafc; }
-    .kpi { font-size:24px; font-weight:700; color:var(--accent); }
-    .kpi-sm { font-size:18px; }
-    .muted { color:var(--muted); font-size:12px; }
-    table { width:100%; border-collapse:collapse; font-size:13px; }
-    th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
-    th { color:var(--muted); font-weight:600; }
-    .badge { display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:600; }
-    .ok { background:rgba(34,197,94,.2); color:var(--ok); }
-    .warn { background:rgba(245,158,11,.2); color:var(--warn); }
-    .err { background:rgba(239,68,68,.2); color:var(--err); }
-    textarea, input, select { width:100%; background:#0b1220; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px; font-family:ui-monospace,monospace; font-size:13px; }
-    button { background:var(--accent); color:#0b1220; border:none; border-radius:6px; padding:7px 14px; font-weight:600; cursor:pointer; }
-    button.secondary { background:var(--border); color:var(--text); }
-    pre.logbox { background:#0b1220; border:1px solid var(--border); border-radius:6px; padding:10px; height:460px; overflow:auto; font-size:12px; line-height:1.45; }
-    pre.prebox { margin:0; white-space:pre-wrap; background:#0b1220; border:1px solid var(--border); border-radius:6px; padding:10px; font-size:12px; }
-    .row { display:flex; gap:10px; align-items:center; margin-bottom:10px; }
-    .row > * { flex:1; }
-    .fit { flex:0 0 auto; }
-    .bar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:10px; }
-    .chk { flex:0 0 auto; display:flex; align-items:center; gap:4px; font-size:12px; }
-    .chk input { width:auto; }
-    .img-card { width:100%; border-radius:6px; border:1px solid var(--border); }
-    .kvchart { display:flex; align-items:flex-end; gap:4px; height:68px; padding:8px 4px; margin-bottom:10px; background:#0b1220; border:1px solid var(--border); border-radius:6px; }
-    .kvbar { flex:1; min-height:2px; background:var(--accent); border-radius:2px 2px 0 0; }
-    .inline { display:inline; }
-  </style>
+  <script src="/static/console.js?v={{.AssetVer}}" defer></script>
 </head>
 <body>
-<header>
-  <h1>fatfish</h1>
-  {{if ne .Page "login"}}
-  <nav>
-    <a href="/" class="{{if eq .Page "dashboard"}}active{{end}}">Dashboard</a>
-    <a href="/config" class="{{if eq .Page "config"}}active{{end}}">Config &amp; Policy</a>
-    <a href="/memory" class="{{if eq .Page "memory"}}active{{end}}">Memory</a>
-    <a href="/stickers" class="{{if eq .Page "stickers"}}active{{end}}">Stickers</a>
-    <a href="/travel" class="{{if eq .Page "travel"}}active{{end}}">Travel</a>
-    <a href="/trading" class="{{if eq .Page "trading"}}active{{end}}">Trading</a>
-    <a href="/logs" class="{{if eq .Page "logs"}}active{{end}}">Live Logs</a>
-  </nav>
-  {{end}}
-</header>
-<main>
+<div id="htmx-bar" aria-hidden="true"></div>
+
 {{if eq .Page "login"}}
-  <div class="card" style="max-width:420px;margin:60px auto;">
-    <h2>Console Authentication</h2>
-    {{if .Error}}<p class="badge err">{{.Error}}</p>{{end}}
-    <form method="POST" action="/login">
-      <p class="muted">Enter FATFISH_CONSOLE_TOKEN (stored in HttpOnly SameSite=Strict cookie).</p>
-      <input type="password" name="token" placeholder="Console Token" required autofocus />
-      <div class="bar"><button type="submit">Sign In</button></div>
-    </form>
-  </div>
-
-{{else if eq .Page "dashboard"}}
-  <div class="grid">
-    <div class="card"><div class="muted">Process RSS / Go Heap</div><div class="kpi">{{printf "%.1f" .RSSMiB}} <span class="muted">MiB (heap {{printf "%.1f" .HeapMiB}})</span></div></div>
-    <div class="card"><div class="muted">Goroutines</div><div class="kpi">{{.Goroutines}}</div></div>
-    <div class="card"><div class="muted">Active Rooms</div><div class="kpi">{{.ActiveRooms}}</div></div>
-    <div class="card"><div class="muted">KV Prefix Cache Hit Rate</div><div class="kpi">{{printf "%.1f%%" .KVHitRate}}</div></div>
-  </div>
-  {{if or .GeminiCache .DecisionStats .PipelineStats}}
-  <div class="card">
-    <h2>Runtime Pipeline &amp; Cache Telemetry</h2>
-    <table>
-      <thead><tr><th>Subsystem</th><th>Metrics</th></tr></thead>
-      <tbody>
-        {{with .GeminiCache}}<tr><td>Gemini Explicit Cache</td><td>creates={{.Creates}} · hits={{.Hits}} · failures={{.Failures}} · invalidations={{.Invalidations}} · active={{.ActiveEntries}} · backed_off={{.BackedOff}}{{if .LastError}} <span class="muted">({{.LastError}})</span>{{end}}</td></tr>{{end}}
-        {{with .DecisionStats}}<tr><td>Decisions API</td><td>calls={{.Calls}} · failovers={{.Fallbacks}} · errors={{.Errors}} · avg_latency={{.AvgLatencyMs}}ms</td></tr>{{end}}
-        {{with .PipelineStats}}<tr><td>Room Pipeline</td><td>quick_recall={{.QuickRecallCalls}} (embed_timeout={{.QuickRecallEmbedTimeouts}}) · proactive_reply={{.ProactiveReplyDecided}} / react={{.ProactiveReacted}} / skip={{.ProactiveReplySkipped}} · early_bubble={{.EarlyBubbleSent}} · sticker_collect={{.StickerAutoCollected}} (dedup_skip={{.StickerDedupSkipped}})</td></tr>{{end}}
-      </tbody>
-    </table>
-  </div>
-  {{end}}
-  <div class="card">
-    <h2>Inference Circuit Breakers</h2>
-    <table>
-      <thead><tr><th>Capability</th><th>State</th><th>Calls</th><th>Errors</th><th>Last Error</th></tr></thead>
-      <tbody>{{range .Breakers}}<tr><td>{{.Name}}</td><td><span class="badge {{if eq (printf "%s" .State) "closed"}}ok{{else if eq (printf "%s" .State) "half_open"}}warn{{else}}err{{end}}">{{.State}}</span></td><td>{{.TotalCalls}}</td><td>{{.TotalErrors}}</td><td class="muted">{{.LastError}}</td></tr>{{end}}</tbody>
-    </table>
-  </div>
-  <div class="card">
-    <h2>Tool Latency &amp; Errors</h2>
-    <table>
-      <thead><tr><th>Tool</th><th>Calls</th><th>Errors</th><th>Avg Latency (ms)</th><th>Last Error</th></tr></thead>
-      <tbody>{{range .ToolStats}}<tr><td>{{.Name}}</td><td>{{.Calls}}</td><td>{{.Errors}}</td><td>{{.AvgMs}}</td><td class="muted">{{.LastErrStr}}</td></tr>{{end}}</tbody>
-    </table>
-  </div>
-  <div class="card">
-    <h2>Recent KV Cache Telemetry</h2>
-    {{if .KVMetrics}}
-    <div class="kvchart">
-      {{range .KVMetrics}}{{$p := pct .CachedTokens .PromptTokens}}<div class="kvbar" title="#{{.SegmentID}} {{printf "%.1f%%" $p}} ({{.CachedTokens}}/{{.PromptTokens}})" style="height:{{if gt .PromptTokens 0}}{{printf "%.0f%%" $p}}{{else}}2px{{end}};"></div>{{end}}
+  {{template "page_login" .}}
+{{else}}
+<div class="app-shell">
+  <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+  <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+    <div class="sidebar-brand">
+      <a href="/" class="brand-link">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 12c.94-3.46 4.94-6 8.5-6 3.56 0 6.06 2.54 7 6-.94 3.47-3.44 6-7 6s-7.56-2.53-8.5-6Z"/><path d="M18 12v.5"/><path d="M16 17.93a9.77 9.77 0 0 1 0-11.86"/><path d="M7 10.67C7 8 5.58 5.97 2.73 5.5c-1 1.5-1 5 .23 6.5-1.24 1.5-1.24 5-.23 6.5C5.58 18.03 7 16 7 13.33"/></svg>
+        </span>
+        <span>fatfish</span>
+      </a>
+      <span class="brand-tag">Console</span>
     </div>
-    {{end}}
-    <table>
-      <thead><tr><th>Channel</th><th>Segment</th><th>Prompt</th><th>Cached</th><th>Hit %</th><th>Latency</th></tr></thead>
-      <tbody>{{range .KVMetrics}}<tr><td>{{.ChannelID}}</td><td>#{{.SegmentID}}</td><td>{{.PromptTokens}}</td><td>{{.CachedTokens}}</td><td>{{if gt .PromptTokens 0}}{{printf "%.1f%%" (pct .CachedTokens .PromptTokens)}}{{else}}-{{end}}</td><td>{{.LatencyMs}}ms</td></tr>{{end}}</tbody>
-    </table>
-  </div>
 
-{{else if eq .Page "config"}}
-  <div class="card">
-    <h2>Persona Markdown Editor</h2>
-    <p class="muted">Saving updates persona.file atomically and rotates segment scope_hash cleanly.</p>
-    <form hx-post="/api/persona/save" hx-target="#persona-status" hx-swap="innerHTML">
-      <textarea name="persona" rows="10">{{.PersonaMD}}</textarea>
-      <div class="bar"><button type="submit">Save Persona</button><div id="persona-status"></div></div>
-    </form>
-  </div>
-  <div class="card">
-    <h2>YAML Configuration &amp; expr Policy Live Editor</h2>
-    <p class="muted">Dry-run or save compiles every expr rule before atomically swapping live config. Invalid syntax is rejected cleanly.</p>
-    <form hx-post="/api/config/save" hx-target="#cfg-status" hx-swap="innerHTML">
-      <textarea id="cfg-yaml" name="yaml" rows="24">{{.ConfigYAML}}</textarea>
-      <div class="bar">
-        <button type="button" class="secondary" hx-post="/api/config/validate" hx-include="#cfg-yaml" hx-target="#cfg-status" hx-swap="innerHTML">Dry-Run Validate</button>
-        <button type="submit">Validate &amp; Atomic Save</button>
-        <div id="cfg-status"></div>
+    <div class="sidebar-search-wrap">
+      <button type="button" class="cmdk-trigger" data-open-cmdk>
+        <span class="cmdk-trigger-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span>Quick jump…</span>
+        </span>
+        <span class="kbd">⌘K</span>
+      </button>
+    </div>
+
+    <nav class="sidebar-nav">
+      <div>
+        <div class="nav-group-label">Operations</div>
+        <div class="nav-list">
+          <a href="/" class="nav-item {{if eq .Page "dashboard"}}active{{end}}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
+            <span>Dashboard</span>
+          </a>
+          <a href="/logs" class="nav-item {{if eq .Page "logs"}}active{{end}}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+            <span>Live Logs</span>
+          </a>
+        </div>
       </div>
-    </form>
-  </div>
 
-{{else if eq .Page "memory"}}
-  <div class="card">
-    <h2>Memory Explorer (Channel-Isolated)</h2>
-    <form method="GET" action="/memory" class="row">
-      <select name="channel">
-        {{range .Channels}}<option value="{{.ChannelID}}" {{if eq (printf "%s" .ChannelID) $.SelectedChannel}}selected{{end}}>{{.ChannelID}} (epoch {{.Epoch}})</option>{{end}}
-      </select>
-      <button type="submit" class="fit">Load Channel</button>
-    </form>
-  </div>
-  {{if .SelectedChannel}}
-  <div class="card">
-    <h3>Pinned Notes</h3>
-    <form hx-post="/api/memory/note" hx-target="#note-status" class="row">
-      <input type="hidden" name="channel" value="{{.SelectedChannel}}" />
-      <input name="key" placeholder="Note key" required />
-      <input name="content" placeholder="Note content" required />
-      <button type="submit" class="fit">Save Pinned Note</button>
-    </form>
-    <div id="note-status" class="muted"></div>
-    <table>
-      <thead><tr><th>Key</th><th>Content</th><th>Pinned</th><th>Action</th></tr></thead>
-      <tbody>
-        {{range .Notes}}
-        <tr>
-          <td>{{.Key}}</td><td>{{.Content}}</td><td>{{.Pinned}}</td>
-          <td><form hx-post="/api/memory/note/delete" hx-swap="outerHTML" class="inline"><input type="hidden" name="channel" value="{{$.SelectedChannel}}" /><input type="hidden" name="key" value="{{.Key}}" /><button class="secondary" type="submit">Delete</button></form></td>
-        </tr>
+      <div>
+        <div class="nav-group-label">Intelligence</div>
+        <div class="nav-list">
+          <a href="/memory" class="nav-item {{if eq .Page "memory"}}active{{end}}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg>
+            <span>Memory</span>
+          </a>
+          <a href="/stickers" class="nav-item {{if eq .Page "stickers"}}active{{end}}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" x2="9.01" y1="9" y2="9"/><line x1="15" x2="15.01" y1="9" y2="9"/></svg>
+            <span>Stickers</span>
+          </a>
+          <a href="/config" class="nav-item {{if eq .Page "config"}}active{{end}}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>Config &amp; Policy</span>
+          </a>
+        </div>
+      </div>
+
+      <div>
+        <div class="nav-group-label">Autonomous</div>
+        <div class="nav-list">
+          <a href="/travel" class="nav-item {{if eq .Page "travel"}}active{{end}}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
+            <span>Travel</span>
+          </a>
+          <a href="/trading" class="nav-item {{if eq .Page "trading"}}active{{end}}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+            <span>Trading</span>
+          </a>
+        </div>
+      </div>
+    </nav>
+
+    <div class="sidebar-footer">
+      <div class="sidebar-status">
+        <span class="dot ok dot-pulse"></span>
+        <span>Online</span>
+      </div>
+      <div class="bar" style="gap:4px;">
+        <button type="button" class="btn-ghost btn-sm" onclick="fatfishToggleTheme()" title="Toggle Light/Dark theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <span data-theme-label>Light</span>
+        </button>
+        {{if not .ProxyAuth}}
+        <form method="POST" action="/logout" class="inline">
+          <button type="submit" class="btn-ghost btn-icon" title="Sign out">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
+          </button>
+        </form>
         {{end}}
-      </tbody>
-    </table>
-  </div>
-  <div class="card">
-    <h3>L1 Episodes</h3>
-    <table>
-      <thead><tr><th>Time</th><th>Topic</th><th>Summary</th></tr></thead>
-      <tbody>{{range .Episodes}}<tr><td class="muted">{{.StartTS.Format "2006-01-02 15:04"}}</td><td>{{.Topic}}</td><td>{{.Summary}}</td></tr>{{end}}</tbody>
-    </table>
-  </div>
-  <div class="card">
-    <h3>L2 Channel Lore</h3>
-    <table>
-      <thead><tr><th>Term</th><th>Meaning</th><th>Confidence</th></tr></thead>
-      <tbody>{{range .Lore}}<tr><td>{{.Term}}</td><td>{{.Meaning}}</td><td class="muted">{{printf "%.2f" .Confidence}}</td></tr>{{end}}</tbody>
-    </table>
-  </div>
-  <div class="card">
-    <div class="bar">
-      <h3 style="margin:0;">L2 Member Profiles</h3>
-      <form hx-post="/api/memory/profile/prune" hx-target="#profile-prune-status" class="inline">
-        <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
-        <button class="secondary" type="submit">Prune &amp; Refresh Tags</button>
-      </form>
-      <div id="profile-prune-status"></div>
+      </div>
     </div>
-    <table>
-      <thead><tr><th>Member</th><th>Summary / Meta</th><th>Facts</th><th>Jokes &amp; Events</th><th>Actions</th></tr></thead>
-      <tbody>{{range .Profiles}}{{$mid := .MemberID}}<tr>
-        <td>
-          <strong>{{index $.MemberNames $mid}}</strong>
-          <div class="muted">{{$mid}}</div>
-          {{if .BehaviorTag}}<span class="badge">{{.BehaviorTag}}</span>{{end}}
-          {{if .BoundaryNote}}<div><span class="badge warn">{{.BoundaryNote}}</span></div>{{end}}
-        </td>
-        <td>
-          {{if .Summary}}<div><strong>{{.Summary}}</strong></div>{{end}}
-          {{if .StyleNote}}<div class="muted">风格: {{.StyleNote}}</div>{{end}}
-          {{if .RelationNote}}<div class="muted">关系: {{.RelationNote}}</div>{{end}}
-        </td>
-        <td>{{range .Facts}}<div>
-          {{if .Slot}}<span class="badge">{{.Slot}}</span> {{end}}{{if .Tentative}}[tentative] {{end}}{{.Text}} <span class="muted">({{printf "%.2f" .Confidence}})</span>
-          <form hx-post="/api/memory/profile/delete-fact" hx-swap="outerHTML" class="inline">
-            <input type="hidden" name="channel" value="{{$.SelectedChannel}}" /><input type="hidden" name="member_id" value="{{$mid}}" /><input type="hidden" name="text" value="{{.Text}}" />
-            <button class="secondary" type="submit" style="padding:1px 6px;font-size:11px;">×</button>
-          </form>
-        </div>{{end}}</td>
-        <td class="muted">
-          {{range .RecentEvents}}<div>[近期] {{.Text}}</div>{{end}}
-          {{range .Jokes}}<div>{{.Text}}{{if gt .Hits 1}} (x{{.Hits}}){{end}}
-            <form hx-post="/api/memory/profile/delete-joke" hx-swap="outerHTML" class="inline">
-              <input type="hidden" name="channel" value="{{$.SelectedChannel}}" /><input type="hidden" name="member_id" value="{{$mid}}" /><input type="hidden" name="text" value="{{.Text}}" />
-              <button class="secondary" type="submit" style="padding:1px 6px;font-size:11px;">×</button>
-            </form>
-          </div>{{end}}
-        </td>
-        <td>
-          <form hx-post="/api/memory/profile/consolidate" hx-swap="outerHTML" class="inline">
-            <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
-            <input type="hidden" name="member_id" value="{{$mid}}" />
-            <button class="secondary" type="submit">Consolidate</button>
-          </form>
-          {{if .BoundaryNote}}<form hx-post="/api/memory/profile/clear-boundary" hx-swap="outerHTML" class="inline">
-            <input type="hidden" name="channel" value="{{$.SelectedChannel}}" />
-            <input type="hidden" name="member_id" value="{{$mid}}" />
-            <button class="secondary" type="submit">Clear Quiet</button>
-          </form>{{end}}
-        </td>
-      </tr>{{end}}</tbody>
-    </table>
-  </div>
-  {{end}}
+  </aside>
 
-{{else if eq .Page "stickers"}}
-  <div class="card">
-    <h2>Sticker Dual-Vector Search Lab</h2>
-    <form hx-get="/api/stickers/search" hx-target="#stk-results" class="row">
-      <input name="q" placeholder="Test query e.g. 无语摊手 / 摸鱼" required />
-      <label class="chk"><input type="checkbox" name="explicit" value="1" /> Explicit lookup (0.25/0.75)</label>
-      <button type="submit" class="fit">Search</button>
-    </form>
-    <div id="stk-results"></div>
-  </div>
-  <div class="card">
-    <h2>Needs Review Queue ({{len .ReviewStickers}})</h2>
-    <table>
-      <thead><tr><th>Preview</th><th>ID</th><th>Pack</th><th>Intent / Content</th><th>Action</th></tr></thead>
-      <tbody>
-        {{range .ReviewStickers}}
-        <tr>
-          <td><img src="/api/stickers/image?id={{.StickerID}}" alt="{{.StickerID}}" style="max-width:56px;max-height:56px;border-radius:4px;" /></td>
-          <td>{{.StickerID}}</td><td>{{.PackID}}</td>
-          <td>
-            <form hx-post="/api/stickers/approve" hx-swap="outerHTML" class="row">
-              <input type="hidden" name="id" value="{{.StickerID}}" />
-              <input name="ocr" value="{{.OCRText}}" placeholder="OCR text" />
-              <input name="intent" value="{{.IntentText}}" placeholder="Intent / scenes" />
-              <input name="content" value="{{.ContentText}}" placeholder="Visual content" />
-              <button type="submit" class="fit">Approve</button>
-            </form>
-          </td>
-          <td><form hx-post="/api/stickers/reject" hx-swap="outerHTML" class="inline"><input type="hidden" name="id" value="{{.StickerID}}" /><button class="secondary" type="submit">Reject</button></form></td>
-        </tr>
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="menu-toggle" type="button" class="btn-ghost btn-icon menu-btn" aria-label="Toggle navigation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
+        </button>
+        <div>
+          <h1 class="topbar-title">{{if .PageTitle}}{{.PageTitle}}{{else}}fatfish Console{{end}}</h1>
+        </div>
+        {{if .PageSub}}<span class="topbar-sub">· {{.PageSub}}</span>{{end}}
+      </div>
+      <div class="topbar-right">
+        {{if eq .Page "dashboard"}}
+        <div id="dash-poll-ctrl" class="seg" title="Auto-refresh interval">
+          <button type="button" data-poll="0">Off</button>
+          <button type="button" data-poll="5">5s</button>
+          <button type="button" data-poll="15">15s</button>
+        </div>
+        <button id="dash-refresh-now" type="button" class="btn-secondary btn-sm" title="Refresh telemetry now">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+          <span>Refresh</span>
+        </button>
+        {{else}}
+        <button type="button" class="btn-ghost btn-sm" data-open-cmdk title="Command palette">
+          <span class="kbd">⌘K</span>
+        </button>
         {{end}}
-      </tbody>
-    </table>
-  </div>
+      </div>
+    </header>
 
-{{else if eq .Page "travel"}}
-  {{if .Error}}<div class="card"><span class="badge err">{{.Error}}</span></div>{{end}}
-  {{if .Overview}}
-  {{$ov := .Overview}}
-  <div class="grid">
-    <div class="card"><div class="muted">Current Location</div><div class="kpi">{{$ov.CurrentCity.CountryZH}}·{{$ov.CurrentCity.NameZH}}</div><div class="muted">{{$ov.CurrentCity.Name}} ({{$ov.CurrentCity.AirportCode}}) · {{if $ov.Enabled}}<span class="badge ok">enabled</span>{{else}}<span class="badge warn">disabled</span>{{end}}</div></div>
-    <div class="card"><div class="muted">Local Clock &amp; Jet Lag</div><div class="kpi kpi-sm">{{$ov.LocalTimeStr}}</div><div class="muted">{{$ov.TimezoneDelta}}</div></div>
-    <div class="card"><div class="muted">Status &amp; Weather</div><div class="kpi kpi-sm">{{if eq $ov.State.Status "in_transit"}}In Transit{{if $ov.LayoverCity}} via {{$ov.LayoverCity.NameZH}}{{end}}{{if $ov.NextCity}} → {{$ov.NextCity.NameZH}}{{end}}{{else}}Staying (Day {{$ov.DaysOnRoad}}){{if $ov.PlannedNextCity}} · Next: {{$ov.PlannedNextCity.NameZH}}{{end}}{{end}}</div><div class="muted">{{if $ov.State.WeatherSummary}}{{$ov.State.WeatherSummary}}{{else}}Weather pending{{end}}</div></div>
-    <div class="card"><div class="muted">Footprints &amp; Distance</div><div class="kpi">{{$ov.CitiesVisited}} <span class="muted">cities / {{$ov.CountriesCount}} countries</span></div><div class="muted">{{printf "%.0f" $ov.State.TotalDistanceKm}} km · Leg #{{$ov.State.LegCount}}</div></div>
-  </div>
-  <div class="card">
-    <h2>Live Controls</h2>
-    <form hx-post="/api/travel/go" hx-target="#travel-action-status" class="row">
-      <input name="city" list="travel-cities" placeholder="Target city e.g. 里斯本 / Reykjavik / Tokyo" required />
-      <datalist id="travel-cities">{{range .Cities}}<option value="{{.NameZH}}">{{.CountryZH}}·{{.NameZH}} ({{.Name}} / {{.AirportCode}})</option>{{end}}</datalist>
-      <label class="chk"><input type="checkbox" name="instant" value="1" checked /> Instant arrive</label>
-      <button type="submit" class="fit">Go Now</button>
-    </form>
-    <div class="bar">
-      <button type="button" class="secondary" hx-post="/api/travel/diary" hx-target="#travel-action-status">Write Diary Now</button>
-      <button type="button" class="secondary" hx-post="/api/travel/weather" hx-target="#travel-action-status">Refresh Weather</button>
-      <div id="travel-action-status"></div>
-    </div>
-  </div>
-  <div class="grid grid-lg">
-    <div class="card"><h3>World Footprint Map (Live Day/Night)</h3><img src="/api/travel/map.png?t={{.CacheBust}}" alt="World Footprint Map" class="img-card" /></div>
-    <div class="card"><h3>Ticket / Travel Postcard</h3><img src="/api/travel/ticket.png?t={{.CacheBust}}" alt="Ticket or Postcard" class="img-card" /></div>
-  </div>
-  <div class="grid grid-lg">
-    <div class="card"><h3>Passport Entry Stamps</h3><img src="/api/travel/passport.png?t={{.CacheBust}}" alt="Passport Stamps" class="img-card" /></div>
-    <div class="card">
-      <h3>Current Stay Arc</h3>
-      {{if $ov.StayProfile}}
-        <p><strong>Base Area:</strong> {{$ov.StayProfile.BaseArea}}</p>
-        {{if $ov.StayProfile.LocalFX}}<p><strong>FX Reference:</strong> {{$ov.StayProfile.LocalFX}}</p>{{end}}
-        {{if $ov.StayProfile.LocalBuzz}}<p><strong>Local Buzz:</strong> {{$ov.StayProfile.LocalBuzz}}</p>{{end}}
-        {{if $ov.StayProfile.CarryStatus}}<p><strong>Carry Status:</strong> {{$ov.StayProfile.CarryStatus}}</p>{{end}}
-        {{if $ov.Luggage}}<p><strong>Luggage:</strong> {{range $i, $it := $ov.Luggage}}{{if $i}}、{{end}}{{$it}}{{end}}</p>{{end}}
-        {{if $ov.StayProfile.DayPlans}}<p class="muted"><strong>Loose Day Arc:</strong></p><ul>{{range $ov.StayProfile.DayPlans}}<li>{{.}}</li>{{end}}</ul>{{end}}
-      {{else}}
-        <p class="muted">No active stay profile yet.</p>
+    <main class="page-content">
+      {{if eq .Page "dashboard"}}{{template "page_dashboard" .}}
+      {{else if eq .Page "config"}}{{template "page_config" .}}
+      {{else if eq .Page "memory"}}{{template "page_memory" .}}
+      {{else if eq .Page "stickers"}}{{template "page_stickers" .}}
+      {{else if eq .Page "travel"}}{{template "page_travel" .}}
+      {{else if eq .Page "trading"}}{{template "page_trading" .}}
+      {{else if eq .Page "logs"}}{{template "page_logs" .}}
       {{end}}
-      {{if $ov.HasCachedPhoto}}
-        <p class="muted"><strong>Latest Snapshot:</strong> {{$ov.CachedPhotoCaption}}</p>
-        <img src="/api/travel/photo?t={{.CacheBust}}" alt="Latest Travel Snapshot" class="img-card" />
-      {{end}}
-    </div>
+    </main>
   </div>
-  <div class="card">
-    <h3>Segment-Pinned Snapshot Preview ([msg 1])</h3>
-    <pre class="prebox">{{if $ov.SnapshotPreview}}{{$ov.SnapshotPreview}}{{else}}(disabled or empty){{end}}</pre>
-  </div>
-  <div class="card">
-    <h3>Travel Micro-Journal</h3>
-    <table>
-      <thead><tr><th>Local Time</th><th>City</th><th>Kind</th><th>Weather</th><th>Entry</th></tr></thead>
-      <tbody>{{range $ov.Journal}}<tr><td class="muted">{{.LocalTime}}</td><td>{{.Country}}·{{.CityName}}</td><td><span class="badge ok">{{.Kind}}</span></td><td class="muted">{{.Weather}}</td><td>{{.Content}}</td></tr>{{end}}</tbody>
-    </table>
-  </div>
-  <div class="grid grid-lg">
-    <div class="card">
-      <h3>Visited Cities</h3>
-      <table>
-        <thead><tr><th>Arrived</th><th>City</th><th>Leg</th><th>Highlight</th></tr></thead>
-        <tbody>{{range $ov.Visits}}<tr><td class="muted">{{.ArrivedAt.Format "2006-01-02 15:04"}}</td><td>{{.Country}}·{{.CityName}}</td><td class="muted">{{if gt .DistanceKm 0.0}}{{.TransportMode}} {{printf "%.0f" .DistanceKm}}km{{else}}start{{end}}</td><td class="muted">{{.Highlight}}</td></tr>{{end}}</tbody>
-      </table>
-    </div>
-    <div class="card">
-      <h3>Suggestions &amp; Errands (Channel-Scoped)</h3>
-      <table>
-        <thead><tr><th>Kind</th><th>City</th><th>Member</th><th>Note</th><th>Status</th></tr></thead>
-        <tbody>{{range $ov.Suggestions}}<tr><td><span class="badge">{{.Kind}}</span></td><td>{{.CityName}}</td><td class="muted">{{.MemberName}}</td><td class="muted">{{.Note}}</td><td><span class="badge {{if eq .Status "selected"}}warn{{else}}ok{{end}}">{{.Status}}</span></td></tr>{{end}}</tbody>
-      </table>
-    </div>
-  </div>
-  {{else}}
-  <div class="card"><p class="muted">Travel service not initialized.</p></div>
-  {{end}}
+</div>
 
-{{else if eq .Page "trading"}}
-  {{if .Error}}<div class="card"><span class="badge err">{{.Error}}</span></div>{{end}}
-  {{if .Overview}}
-  {{$ov := .Overview}}
-  <div class="grid">
-    <div class="card"><div class="muted">Total NAV (Token)</div><div class="kpi">{{fmtTokens $ov.Valuation.NavTokens}}</div><div class="muted">Init {{fmtTokens $ov.Account.InitialTokens}} · {{if $ov.Enabled}}<span class="badge ok">enabled</span>{{else}}<span class="badge warn">disabled</span>{{end}}{{if $ov.DryRun}} <span class="badge warn">dry-run</span>{{end}}{{if $ov.Account.Paused}} <span class="badge err">paused</span>{{end}}{{if $ov.CircuitActive}} <span class="badge warn">circuit-breaker</span>{{end}}</div></div>
-    <div class="card"><div class="muted">Total Return</div><div class="kpi kpi-sm">{{printf "%+.2f%%" $ov.Valuation.ReturnPct}}</div><div class="muted">{{fmtSignedTok $ov.Valuation.ReturnTokens}} · Realized {{fmtSignedTok $ov.Account.RealizedPnL}}</div></div>
-    <div class="card"><div class="muted">Cash &amp; Exposure</div><div class="kpi kpi-sm">{{fmtTokens $ov.Valuation.CashTokens}}</div><div class="muted">Cash {{printf "%.1f%%" $ov.Valuation.CashPct}} · Holdings {{len $ov.Positions}} · Crypto {{printf "%.1f%%" $ov.Valuation.CryptoPct}}</div></div>
-    <div class="card"><div class="muted">Win Rate &amp; Max DD</div><div class="kpi kpi-sm">{{$ov.Account.WinTrades}}W / {{$ov.Account.LossTrades}}L</div><div class="muted">Max DD {{printf "%.2f%%" $ov.Account.MaxDrawdownPct}} · Style {{$ov.Style}}</div></div>
-  </div>
-  <div class="card">
-    <h2>Autonomous Controls</h2>
-    <div class="bar">
-      <button type="button" class="secondary" hx-post="/api/trading/refresh" hx-target="#trading-action-status">Refresh Quotes &amp; NAV</button>
-      <form hx-post="/api/trading/decide" hx-target="#trading-action-status" class="inline">
-        <label class="chk"><input type="checkbox" name="dry_run" value="1" /> Dry-Run</label>
-        <button type="submit">Run Autonomous Decision Now</button>
-      </form>
-      {{if $ov.Account.Paused}}
-        <button type="button" class="secondary" hx-post="/api/trading/pause" hx-vals='{"paused":"0"}' hx-target="#trading-action-status">Resume Trading</button>
-      {{else}}
-        <button type="button" class="secondary" hx-post="/api/trading/pause" hx-vals='{"paused":"1"}' hx-target="#trading-action-status">Pause Trading</button>
-      {{end}}
-      <button type="button" class="danger" hx-post="/api/trading/reset" hx-confirm="Reset all positions, orders, and NAV history back to initial Token capital?" hx-target="#trading-action-status">Reset Ledger</button>
-      <div id="trading-action-status"></div>
+<!-- Command Palette Modal -->
+<div id="cmdk-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Command palette">
+  <div class="cmdk-modal">
+    <div class="cmdk-head">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--text-muted);flex-shrink:0;"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input id="cmdk-input" type="text" placeholder="Jump to page or run action…" autocomplete="off" />
+      <span class="kbd">ESC</span>
     </div>
+    <div id="cmdk-list" class="cmdk-list"></div>
   </div>
-  <div class="grid grid-lg">
-    <div class="card"><h3>Portfolio Overview Card</h3><img src="/api/trading/card.png?t={{.CacheBust}}" alt="Portfolio Card" class="img-card" /></div>
-    <div class="card"><h3>Equity Curve vs Benchmarks</h3><img src="/api/trading/curve.png?t={{.CacheBust}}" alt="Equity Curve" class="img-card" /></div>
-  </div>
-  {{if $ov.QuantConfigured}}
-  <div class="card">
-    <h2>Quant Strategy Lab &amp; Isolated Coding Agent (agy)</h2>
-    <div class="bar">
-      <button type="button" class="secondary" hx-post="/api/trading/quant/sync" hx-target="#quant-action-status">Sync Historical Candles</button>
-      <form hx-post="/api/trading/quant/job" hx-target="#quant-action-status" class="inline">
-        <input type="text" name="owner_goal" placeholder="Optional owner research directive (authenticated admin only)" style="min-width:280px" />
-        <button type="submit">Dispatch Isolated agy Research Job</button>
-      </form>
-      <div id="quant-action-status"></div>
-    </div>
-    {{if $ov.Quant}}
-    <div class="grid grid-lg" style="margin-top:12px">
-      <div><img src="/api/trading/strategies.png?t={{.CacheBust}}" alt="Quant Strategy Matrix" class="img-card" /></div>
-      <div><img src="/api/trading/backtest.png?t={{.CacheBust}}" alt="Top Strategy Backtest Tear-Sheet" class="img-card" /></div>
-    </div>
-    <h3 style="margin-top:14px">Verified Strategies ({{len $ov.Quant.Strategies}})</h3>
-    <table>
-      <thead><tr><th>Strategy</th><th>Family</th><th>Status</th><th>Weight</th><th>Full Sharpe / CAGR</th><th>Lockbox OOS</th><th>MaxDD</th><th>Live Track</th><th>Control</th></tr></thead>
-      <tbody>{{range $ov.Quant.Strategies}}<tr>
-        <td><strong>{{.Name}}</strong> <span class="muted">{{.ID}}</span></td>
-        <td class="muted">{{.Family}}</td>
-        <td><span class="badge {{if eq .Status "active"}}ok{{else if eq .Status "shadow"}}warn{{else}}err{{end}}">{{.Status}}</span></td>
-        <td>{{fmtPct100 .AllocWeight}}</td>
-        <td>{{printf "%.2f / %+.1f%%" .FullSharpe .FullCagr}}</td>
-        <td>{{printf "%.2f (%+.1f%%)" .OOSSharpe .OOSCagr}}</td>
-        <td>{{printf "%.1f%%" .FullMaxDD}}</td>
-        <td class="muted">{{.Live.LiveDays}}d ({{printf "%+.1f%%" .Live.LiveReturnPct}})</td>
-        <td>
-          <a href="/api/trading/backtest.png?strategy={{.ID}}" target="_blank" class="muted">Tear-Sheet</a> ·
-          <form style="display:inline" hx-post="/api/trading/quant/status" hx-target="#quant-action-status">
-            <input type="hidden" name="slug" value="{{.ID}}">
-            <input type="hidden" name="status" value="{{if eq .Status "active"}}shadow{{else}}active{{end}}">
-            <button type="submit" class="secondary">{{if eq .Status "active"}}To Shadow{{else}}Promote{{end}}</button>
-          </form>
-        </td>
-      </tr>{{end}}</tbody>
-    </table>
-    {{if $ov.Quant.RecentJobs}}
-    <h3 style="margin-top:14px">Recent Isolated Coding Agent (agy) Jobs</h3>
-    <table>
-      <thead><tr><th>Job ID</th><th>Trigger / Action</th><th>Model</th><th>Outcome</th><th>Target</th><th>Conversation Handoff</th><th>Summary</th></tr></thead>
-      <tbody>{{range $ov.Quant.RecentJobs}}<tr>
-        <td class="muted">{{.JobID}}</td>
-        <td>{{.Trigger}} · {{.Action}}</td>
-        <td class="muted">{{.Model}}</td>
-        <td><span class="badge {{if eq .Status "verified_pass"}}ok{{else if eq .Status "running"}}warn{{else}}err{{end}}">{{.Status}}</span></td>
-        <td>{{.TargetSlug}}</td>
-        <td>{{if .ConversationID}}<code>agy -r {{.ConversationID}}</code>{{else}}-{{end}}</td>
-        <td class="muted">{{.Summary}}</td>
-      </tr>{{end}}</tbody>
-    </table>
-    {{end}}
-    {{else}}
-    <p class="muted" style="margin-top:10px">Quant engine configured but currently unreachable (graceful fallback active).</p>
-    {{end}}
-  </div>
-  {{end}}
-  <div class="grid grid-lg">
-    <div class="card"><h3>Latest Execution Receipt</h3><img src="/api/trading/receipt.png?t={{.CacheBust}}" alt="Latest Trade Receipt" class="img-card" /></div>
-    <div class="card">
-      <h3>Self-Reflection Lessons &amp; Snapshot ([msg 1])</h3>
-      {{if $ov.Lessons}}<ul>{{range $ov.Lessons}}<li>{{.}}</li>{{end}}</ul>{{else}}<p class="muted">No weekly lessons distilled yet.</p>{{end}}
-      <pre class="prebox">{{if $ov.SnapshotPreview}}{{$ov.SnapshotPreview}}{{else}}(disabled or empty){{end}}</pre>
-    </div>
-  </div>
-  <div class="card">
-    <h3>Open Positions ({{len $ov.Positions}})</h3>
-    <table>
-      <thead><tr><th>Symbol</th><th>Market</th><th>Qty</th><th>Cost → Last</th><th>Value (Token)</th><th>PnL %</th><th>SL / TP</th><th>Thesis</th></tr></thead>
-      <tbody>{{range $ov.Positions}}<tr><td><strong>{{.Name}}</strong> <span class="muted">{{.Symbol}}</span></td><td>{{mktLabel .Market}}</td><td>{{printf "%.4g" .Qty}}</td><td class="muted">{{printf "%.4g" .AvgCostLocal}} → {{printf "%.4g" .LastPrice}} {{.Currency}}</td><td>{{fmtTokens (posValTokens . $ov.Account.TokensPerCNY)}}</td><td>{{printf "%+.2f%%" (posPnLPct . $ov.Account.TokensPerCNY)}}</td><td class="muted">{{printf "%.4g" .StopLossPrice}} / {{printf "%.4g" .TakeProfitPrice}}</td><td class="muted">{{.Thesis}}</td></tr>{{end}}</tbody>
-    </table>
-  </div>
-  <div class="grid grid-lg">
-    <div class="card">
-      <h3>Filled Orders</h3>
-      <table>
-        <thead><tr><th>Time</th><th>Side</th><th>Symbol</th><th>Fill</th><th>Notional</th><th>Realized PnL</th><th>Source</th></tr></thead>
-        <tbody>{{range $ov.FilledOrders}}<tr><td class="muted">{{.FilledAt.Format "01-02 15:04"}}</td><td><span class="badge {{if eq .Side "buy"}}ok{{else}}warn{{end}}">{{.Side}}</span></td><td>{{.Name}} <span class="muted">{{.Symbol}}</span></td><td>{{printf "%.4g" .FillPrice}} {{.Currency}}</td><td>{{fmtTokens .NotionalTokens}}</td><td>{{if eq .Side "sell"}}{{fmtSignedTok .RealizedPnL}} ({{printf "%+.1f%%" .RealizedPnLPct}}){{else}}-{{end}}</td><td class="muted">{{trigSource .TriggerSource}}</td></tr>{{end}}</tbody>
-      </table>
-    </div>
-    <div class="card">
-      <h3>Member Pitches (Channel-Scoped)</h3>
-      <table>
-        <thead><tr><th>Symbol</th><th>Member</th><th>Note</th><th>Status</th><th>Decision</th></tr></thead>
-        <tbody>{{range $ov.Pitches}}<tr><td>{{.Name}} <span class="muted">{{.Symbol}}</span></td><td class="muted">{{.MemberName}}</td><td class="muted">{{.Note}}</td><td><span class="badge {{if eq .Status "adopted"}}ok{{else if eq .Status "pending"}}warn{{else}}err{{end}}">{{.Status}}</span></td><td class="muted">{{.DecisionNote}}</td></tr>{{end}}</tbody>
-      </table>
-    </div>
-  </div>
-  <div class="card">
-    <h3>Autonomous Decision Audit Journal</h3>
-    <table>
-      <thead><tr><th>Time</th><th>Kind</th><th>Market View</th><th>Diary</th><th>Risk Notes</th></tr></thead>
-      <tbody>{{range $ov.Journal}}<tr><td class="muted">{{.CreatedAt.Format "01-02 15:04"}}</td><td><span class="badge ok">{{.Kind}}</span></td><td class="muted">{{.MarketView}}</td><td>{{.Diary}}</td><td class="muted">{{.RiskNotes}}</td></tr>{{end}}</tbody>
-    </table>
-  </div>
-  {{else}}
-  <div class="card"><p class="muted">Trading service not initialized.</p></div>
-  {{end}}
+</div>
 
-{{else if eq .Page "logs"}}
-  <div class="card">
-    <h2>Live Structured Log Stream (SSE)</h2>
-    <pre id="logbox" class="logbox">{{range .RecentLogs}}{{.}}
-{{end}}</pre>
-    <script>
-      const box = document.getElementById('logbox');
-      const lines = box.textContent ? box.textContent.split('\n').filter(Boolean) : [];
-      const MAX_LINES = 600;
-      const es = new EventSource('/api/logs/stream');
-      es.onmessage = (e) => {
-        lines.push(e.data);
-        if (lines.length > MAX_LINES) lines.splice(0, lines.length - MAX_LINES);
-        box.textContent = lines.join('\n') + '\n';
-        box.scrollTop = box.scrollHeight;
-      };
-    </script>
+<!-- Image Lightbox Modal -->
+<div id="lightbox" class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Image preview">
+  <div class="lightbox-inner">
+    <img id="lightbox-img" src="" alt="" />
+    <div class="lightbox-caption">
+      <span id="lightbox-cap"></span>
+      <a id="lightbox-open" href="#" target="_blank" rel="noopener" class="btn btn-secondary btn-xs">Open Full</a>
+    </div>
   </div>
+</div>
 {{end}}
-</main>
+
+<div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 </body>
 </html>

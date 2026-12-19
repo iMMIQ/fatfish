@@ -1,0 +1,67 @@
+{{define "page_stickers"}}
+<div class="card">
+  <div class="card-head">
+    <div>
+      <h2 class="card-title">Sticker Dual-Vector Search Lab</h2>
+      <div class="muted">Inspect hybrid <code>v_intent</code> + <code>v_content</code> + FTS5 + RRF + Rerank + Anti-Repeat Decay scores live.</div>
+    </div>
+  </div>
+  <form hx-get="/api/stickers/search" hx-target="#stk-results" class="row">
+    <input name="q" placeholder="Test query e.g. 无语摊手 / 摸鱼 / 破防" required />
+    <label class="chk"><input type="checkbox" name="explicit" value="1" /> Explicit lookup (0.25 / 0.75)</label>
+    <button type="submit" class="fit">Search</button>
+  </form>
+  <div id="stk-results"></div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <h2 class="card-title">Needs Review Queue</h2>
+    <span class="badge {{if gt (len .ReviewStickers) 0}}warn{{else}}ok{{end}}">{{len .ReviewStickers}} pending</span>
+  </div>
+
+  {{if .ReviewStickers}}
+  <div class="sticker-grid">
+    {{range .ReviewStickers}}
+    <div class="sticker-card">
+      <div class="sticker-top">
+        <div class="sticker-thumb">
+          <img src="/api/stickers/image?id={{.StickerID}}" alt="{{.StickerID}}" data-lightbox loading="lazy" />
+        </div>
+        <div style="min-width:0;flex:1;">
+          <div class="mono" style="font-size:12px;font-weight:600;word-break:break-all;">{{.StickerID}}</div>
+          <div class="mt-sm"><span class="badge">{{.PackID}}</span></div>
+        </div>
+      </div>
+
+      <form hx-post="/api/stickers/approve" hx-target="closest .sticker-card" hx-swap="delete" class="stack-sm">
+        <input type="hidden" name="id" value="{{.StickerID}}" />
+        <div>
+          <label class="field-label">OCR Text</label>
+          <input name="ocr" value="{{.OCRText}}" placeholder="Detected text on sticker" />
+        </div>
+        <div>
+          <label class="field-label">Intent / Usage Scenes</label>
+          <input name="intent" value="{{.IntentText}}" placeholder="Mood / conversational intent" />
+        </div>
+        <div>
+          <label class="field-label">Visual Content</label>
+          <input name="content" value="{{.ContentText}}" placeholder="Subject / visual description" />
+        </div>
+        <div class="bar mt-sm" style="justify-content:space-between;">
+          <button type="submit" class="btn-sm">Approve &amp; Index</button>
+          <button type="button" class="danger btn-sm"
+                  hx-post="/api/stickers/reject"
+                  hx-include="closest .sticker-card input[name='id']"
+                  hx-target="closest .sticker-card"
+                  hx-swap="delete">Reject</button>
+        </div>
+      </form>
+    </div>
+    {{end}}
+  </div>
+  {{else}}
+  <div class="empty-state">All stickers reviewed! Queue is empty.</div>
+  {{end}}
+</div>
+{{end}}

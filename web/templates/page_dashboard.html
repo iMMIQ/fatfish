@@ -1,0 +1,206 @@
+{{define "page_dashboard"}}
+<div id="dashboard-live">
+  {{template "dashboard_partial" .}}
+</div>
+{{end}}
+
+{{define "dashboard_partial"}}
+<div class="grid">
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Process RSS / Go Heap</span>
+      <span class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg></span>
+    </div>
+    <div class="kpi">{{printf "%.1f" .RSSMiB}} <span class="muted" style="font-size:13px;font-weight:500;">MiB</span></div>
+    <div class="kpi-meta"><span>Heap {{printf "%.1f" .HeapMiB}} MiB</span></div>
+    <div class="meter"><div class="meter-fill {{if gtf .RSSMiB 280}}err{{else if gtf .RSSMiB 180}}warn{{else}}ok{{end}}" style="width:{{clampPct .HeapMiB .RSSMiB}}%;"></div></div>
+  </div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Goroutines</span>
+      <span class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></span>
+    </div>
+    <div class="kpi">{{.Goroutines}}</div>
+    <div class="kpi-meta"><span class="dot ok"></span><span>Active Go runtime threads</span></div>
+  </div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Active Rooms</span>
+      <span class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+    </div>
+    <div class="kpi">{{.ActiveRooms}}</div>
+    <div class="kpi-meta"><span>Per-channel actors online</span></div>
+  </div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">KV Prefix Cache Hit Rate</span>
+      <span class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
+    </div>
+    <div class="kpi {{if gtf .KVHitRate 80}}kpi-ok{{else if gtf .KVHitRate 50}}kpi-warn{{else if gtf .KVHitRate 0}}kpi-err{{else}}kpi-accent{{end}}">{{printf "%.1f%%" .KVHitRate}}</div>
+    <div class="kpi-meta"><span>Target ≥ 80% prefix stability</span></div>
+    <div class="meter"><div class="meter-fill {{if gtf .KVHitRate 80}}ok{{else if gtf .KVHitRate 50}}warn{{else}}err{{end}}" style="width:{{printf "%.0f" .KVHitRate}}%;"></div></div>
+  </div>
+</div>
+
+{{if or .GeminiCache .DecisionStats .PipelineStats}}
+<div class="card">
+  <div class="card-head">
+    <h2 class="card-title">Runtime Pipeline &amp; Cache Telemetry</h2>
+    {{if .UpdatedAt}}<span class="muted mono">{{.UpdatedAt}}</span>{{end}}
+  </div>
+  <div class="telemetry-grid">
+    {{with .GeminiCache}}
+    <div class="telemetry-box">
+      <div class="telemetry-box-title">
+        <span>Gemini Explicit Cache</span>
+        <span class="badge {{if gt .Failures 0}}warn{{else}}ok{{end}}">active {{.ActiveEntries}}</span>
+      </div>
+      <div class="metric-chips">
+        <span class="chip">creates <strong>{{.Creates}}</strong></span>
+        <span class="chip">hits <strong>{{.Hits}}</strong></span>
+        <span class="chip">failures <strong>{{.Failures}}</strong></span>
+        <span class="chip">invalidations <strong>{{.Invalidations}}</strong></span>
+        <span class="chip">backed_off <strong>{{.BackedOff}}</strong></span>
+      </div>
+      {{if .LastError}}<div class="muted mt-sm text-err">{{.LastError}}</div>{{end}}
+    </div>
+    {{end}}
+
+    {{with .DecisionStats}}
+    <div class="telemetry-box">
+      <div class="telemetry-box-title">
+        <span>Decisions API</span>
+        <span class="badge {{if gt .Errors 0}}warn{{else}}accent{{end}}">{{.AvgLatencyMs}}ms avg</span>
+      </div>
+      <div class="metric-chips">
+        <span class="chip">calls <strong>{{.Calls}}</strong></span>
+        <span class="chip">failovers <strong>{{.Fallbacks}}</strong></span>
+        <span class="chip">errors <strong>{{.Errors}}</strong></span>
+      </div>
+    </div>
+    {{end}}
+
+    {{with .PipelineStats}}
+    <div class="telemetry-box">
+      <div class="telemetry-box-title">
+        <span>Room Pipeline</span>
+        <span class="badge accent">early bubbles {{.EarlyBubbleSent}}</span>
+      </div>
+      <div class="metric-chips">
+        <span class="chip">quick_recall <strong>{{.QuickRecallCalls}}</strong> (timeout {{.QuickRecallEmbedTimeouts}})</span>
+        <span class="chip">proactive <strong>{{.ProactiveReplyDecided}}</strong> / react {{.ProactiveReacted}} / skip {{.ProactiveReplySkipped}}</span>
+        <span class="chip">sticker_collect <strong>{{.StickerAutoCollected}}</strong> (dedup {{.StickerDedupSkipped}})</span>
+      </div>
+    </div>
+    {{end}}
+  </div>
+</div>
+{{end}}
+
+<div class="grid-lg">
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title">Inference Circuit Breakers</h2>
+      <span class="muted">{{len .Breakers}} capabilities</span>
+    </div>
+    {{if .Breakers}}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Capability</th><th>State</th><th>Calls</th><th>Errors</th><th>Last Error</th></tr></thead>
+        <tbody>
+          {{range .Breakers}}
+          <tr>
+            <td class="mono"><strong>{{.Name}}</strong></td>
+            <td>
+              {{$st := printf "%s" .State}}
+              <span class="badge {{if eq $st "closed"}}ok{{else if eq $st "half_open"}}warn{{else}}err{{end}}">
+                <span class="dot {{if eq $st "closed"}}ok{{else if eq $st "half_open"}}warn{{else}}err{{end}}"></span>
+                {{$st}}
+              </span>
+            </td>
+            <td class="num">{{.TotalCalls}}</td>
+            <td class="num {{if gt .TotalErrors 0}}text-err{{end}}">{{.TotalErrors}}</td>
+            <td class="muted">{{if .LastError}}{{.LastError}}{{else}}—{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <div class="empty-state">No inference capabilities registered.</div>
+    {{end}}
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title">Tool Latency &amp; Errors</h2>
+      <span class="muted">{{len .ToolStats}} tools</span>
+    </div>
+    {{if .ToolStats}}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Tool</th><th>Calls</th><th>Errors</th><th>Avg Latency</th><th>Last Error</th></tr></thead>
+        <tbody>
+          {{range .ToolStats}}
+          <tr>
+            <td class="mono"><strong>{{.Name}}</strong></td>
+            <td class="num">{{.Calls}}</td>
+            <td class="num {{if gt .Errors 0}}text-err{{end}}">{{.Errors}}</td>
+            <td class="num">{{.AvgMs}}ms</td>
+            <td class="muted">{{if .LastErrStr}}{{.LastErrStr}}{{else}}—{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <div class="empty-state">No tool invocations recorded yet.</div>
+    {{end}}
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <h2 class="card-title">Recent KV Cache Telemetry</h2>
+    <span class="muted">Last {{len .KVMetrics}} turns</span>
+  </div>
+  {{if .KVMetrics}}
+  <div class="kv-chart-wrap">
+    <div class="kv-target-line"><span class="kv-target-label">80% target</span></div>
+    <div class="kvchart">
+      {{range .KVMetrics}}{{$p := pct .CachedTokens .PromptTokens}}
+      <div class="kvbar {{if gtf $p 80}}ok{{else if gtf $p 50}}warn{{else}}err{{end}}"
+           title="Segment #{{.SegmentID}} · {{printf "%.1f%%" $p}} ({{.CachedTokens}}/{{.PromptTokens}}) · {{.LatencyMs}}ms"
+           style="height:{{if gt .PromptTokens 0}}{{printf "%.0f%%" $p}}{{else}}3px{{end}};"></div>
+      {{end}}
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Channel</th><th>Segment</th><th>Prompt</th><th>Cached</th><th>Hit %</th><th>Latency</th></tr></thead>
+      <tbody>
+        {{range .KVMetrics}}{{$p := pct .CachedTokens .PromptTokens}}
+        <tr>
+          <td class="mono">{{.ChannelID}}</td>
+          <td class="mono">#{{.SegmentID}}</td>
+          <td class="num">{{.PromptTokens}}</td>
+          <td class="num">{{.CachedTokens}}</td>
+          <td class="num">
+            {{if gt .PromptTokens 0}}
+            <span class="badge {{if gtf $p 80}}ok{{else if gtf $p 50}}warn{{else}}err{{end}}">{{printf "%.1f%%" $p}}</span>
+            {{else}}<span class="muted">—</span>{{end}}
+          </td>
+          <td class="num muted">{{.LatencyMs}}ms</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <div class="empty-state">No KV cache telemetry recorded yet.</div>
+  {{end}}
+</div>
+{{end}}
