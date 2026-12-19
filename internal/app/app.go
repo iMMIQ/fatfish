@@ -26,6 +26,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/parser"
 	"github.com/iMMIQ/fatfish/internal/policy"
 	"github.com/iMMIQ/fatfish/internal/room"
+	"github.com/iMMIQ/fatfish/internal/steam"
 	"github.com/iMMIQ/fatfish/internal/sticker"
 	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/tool"
@@ -48,6 +49,7 @@ type App struct {
 	Travel   *travel.Service
 	Trading  *trading.Service
 	Gazette  *gazette.Service
+	Steam    *steam.Service
 	KB       *kb.Service
 	Registry *tool.Registry
 	MCP      *tool.MCPBridge
@@ -138,8 +140,46 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	a.Travel.SetBudgetHint(a.Trading)
 	a.Gazette = gazette.NewService(a.Store, a.Hub, cfg.Gazette, cfg.Location(), cfg.Tools.ChartFontPath, cfg.Policy.IgnoredBots, a.Logger)
 	a.Gazette.SetBotBillProviders(a.Travel.GazetteTravelBill, a.Trading.GazetteTradingBill)
+	a.Steam = steam.NewService(a.Store, cfg.Steam, cfg.Location(), cfg.Tools.ChartFontPath, cfg.Tools.SSRFAllowHosts, cfg.Tools.OverseasProxyURL, a.Logger)
+	linkParser.SetSteamLookup(func(ctx context.Context, appID int64) (*parser.Result, error) {
+		if a.Steam == nil || !a.Config.Get().Steam.IsEnabled() {
+			return nil, errors.New("steam disabled")
+		}
+		ev, err := a.Steam.LookupByAppID(ctx, appID, false)
+		if err != nil || ev == nil {
+			return nil, err
+		}
+		g := ev.Game
+		stats := ev.StatusLabel
+		if !g.IsFree && g.FinalFen > 0 {
+			if g.DiscountPct > 0 && g.InitialFen > g.FinalFen {
+				stats = fmt.Sprintf("%s %s (原%s -%d%%)", ev.StatusLabel, steam.FormatYuan(g.FinalFen), steam.FormatYuan(g.InitialFen), g.DiscountPct)
+			} else {
+				stats = fmt.Sprintf("%s %s", ev.StatusLabel, steam.FormatYuan(g.FinalFen))
+			}
+		}
+		if ev.EffLowFen > 0 {
+			stats += " | 史低 " + steam.FormatYuan(ev.EffLowFen)
+		}
+		if g.ReviewTotal > 0 {
+			stats += fmt.Sprintf(" | 好评 %d%% (%d篇)", g.ReviewPct, g.ReviewTotal)
+		}
+		res := &parser.Result{
+			Platform:    "steam",
+			Title:       g.NameCN,
+			PublishedAt: g.ReleaseDate,
+			Stats:       stats,
+			Summary:     g.ShortDesc,
+			RawText:     ev.TextSummary(),
+			CoverURL:    g.HeaderURL,
+		}
+		if g.HeaderURL != "" {
+			res.Images = []parser.MediaAsset{{Kind: parser.MediaImage, URL: g.HeaderURL}}
+		}
+		return res, nil
+	})
 	weatherTool := tool.NewWeatherTool(cfg.Tools.SSRFAllowHosts)
-	httpConfigUpdaters := []interface{ UpdateHTTPConfig([]string, string) }{webSearchTool, readSourceTool, quoteTool, weatherTool, a.Travel}
+	httpConfigUpdaters := []interface{ UpdateHTTPConfig([]string, string) }{webSearchTool, readSourceTool, quoteTool, weatherTool, a.Travel, a.Steam}
 	if u, ok := a.Trans.(interface{ UpdateHTTPConfig([]string, string) }); ok {
 		httpConfigUpdaters = append(httpConfigUpdaters, u)
 		if len(cfg.Tools.SSRFAllowHosts) > 0 && cfg.Tools.OverseasProxyURL == "" {
@@ -173,6 +213,9 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	}
 	if cfg.Gazette.IsEnabled() {
 		regErrs = append(regErrs, tool.Register[tool.GazetteArgs](a.Registry, tool.NewGazetteTool(a.Gazette)))
+	}
+	if cfg.Steam.IsEnabled() {
+		regErrs = append(regErrs, tool.Register[tool.SteamArgs](a.Registry, tool.NewSteamTool(a.Steam)))
 	}
 	var googleSearchTool *tool.GoogleSearchTool
 	if a.Hub.HasGemini() || strings.TrimSpace(cfg.Tools.GoogleSearchModel) != "" {
@@ -237,6 +280,8 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	a.Sched.SetTradingHooks(a.Trading)
 	a.Gazette.SetHooks(a.Rooms, a.Policy)
 	a.Sched.SetGazetteHooks(a.Gazette)
+	a.Steam.SetHooks(a.Rooms, a.Policy)
+	a.Sched.SetSteamHooks(a.Steam)
 	a.Sched.SetSegmentHooks(a.Rooms)
 
 	if cfg.Console.Enabled {
@@ -273,6 +318,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		a.Travel.SetSearchModel(newCfg.Tools.GoogleSearchModel)
 		a.Trading.UpdateConfig(newCfg.Trading, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath)
 		a.Gazette.UpdateConfig(newCfg.Gazette, newCfg.Location(), newCfg.Tools.ChartFontPath, newCfg.Policy.IgnoredBots)
+		a.Steam.UpdateConfig(newCfg.Steam, newCfg.Location(), newCfg.Tools.ChartFontPath)
 		if a.KB != nil {
 			a.KB.UpdatePath(newCfg.KB.Path)
 		}
@@ -442,6 +488,9 @@ func (a *App) closeErr() error {
 	}
 	if a.Gazette != nil {
 		a.Gazette.Close()
+	}
+	if a.Steam != nil {
+		a.Steam.Close()
 	}
 	if a.MCP != nil {
 		a.MCP.Close()

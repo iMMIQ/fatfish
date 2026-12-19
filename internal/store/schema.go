@@ -560,4 +560,62 @@ CREATE TABLE IF NOT EXISTS member_flags (
 CREATE INDEX IF NOT EXISTS idx_member_flags_chan_member ON member_flags(channel_id, member_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_member_flags_chan_status_ts ON member_flags(channel_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_member_flags_due ON member_flags(status, check_after_at ASC);
+
+CREATE TABLE IF NOT EXISTS steam_games (
+    app_id            INTEGER PRIMARY KEY,
+    itad_id           TEXT NOT NULL DEFAULT '',
+    name_cn           TEXT NOT NULL DEFAULT '',
+    name_en           TEXT NOT NULL DEFAULT '',
+    app_type          TEXT NOT NULL DEFAULT 'game',
+    header_url        TEXT NOT NULL DEFAULT '',
+    short_desc        TEXT NOT NULL DEFAULT '',
+    release_date      TEXT NOT NULL DEFAULT '',
+    currency          TEXT NOT NULL DEFAULT 'CNY',
+    is_free           INTEGER NOT NULL DEFAULT 0,
+    initial_fen       INTEGER NOT NULL DEFAULT 0,
+    final_fen         INTEGER NOT NULL DEFAULT 0,
+    discount_pct      INTEGER NOT NULL DEFAULT 0,
+    review_score_desc TEXT NOT NULL DEFAULT '',
+    review_pct        INTEGER NOT NULL DEFAULT 0,
+    review_total      INTEGER NOT NULL DEFAULT 0,
+    hist_low_fen      INTEGER NOT NULL DEFAULT 0,
+    hist_low_cut      INTEGER NOT NULL DEFAULT 0,
+    hist_low_at       INTEGER NOT NULL DEFAULT 0,
+    hist_low_source   TEXT NOT NULL DEFAULT '',
+    hist_updated_at   INTEGER NOT NULL DEFAULT 0,
+    observed_low_fen  INTEGER NOT NULL DEFAULT 0,
+    observed_low_at   INTEGER NOT NULL DEFAULT 0,
+    updated_at        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_steam_games_updated ON steam_games(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS steam_watches (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id              TEXT NOT NULL,
+    creator_id              TEXT NOT NULL,
+    creator_name            TEXT NOT NULL DEFAULT '',
+    app_id                  INTEGER NOT NULL,
+    game_name               TEXT NOT NULL DEFAULT '',
+    mode                    TEXT NOT NULL DEFAULT 'match_low',
+    target_price_fen        INTEGER NOT NULL DEFAULT 0,
+    min_discount_pct        INTEGER NOT NULL DEFAULT 0,
+    note                    TEXT NOT NULL DEFAULT '',
+    enabled                 INTEGER NOT NULL DEFAULT 1,
+    last_in_sale            INTEGER NOT NULL DEFAULT 0,
+    last_notified_price_fen INTEGER NOT NULL DEFAULT 0,
+    last_notified_at        INTEGER NOT NULL DEFAULT 0,
+    created_at              INTEGER NOT NULL,
+    updated_at              INTEGER NOT NULL,
+    UNIQUE (channel_id, app_id)
+);
+CREATE INDEX IF NOT EXISTS idx_steam_watches_active ON steam_watches(enabled, channel_id, app_id);
+
+CREATE TABLE IF NOT EXISTS steam_deal_dispatches (
+    channel_id  TEXT NOT NULL,
+    app_id      INTEGER NOT NULL,
+    price_fen   INTEGER NOT NULL DEFAULT 0,
+    notified_at INTEGER NOT NULL,
+    PRIMARY KEY (channel_id, app_id)
+);
+CREATE INDEX IF NOT EXISTS idx_steam_deal_dispatches_ts ON steam_deal_dispatches(notified_at DESC);
 `

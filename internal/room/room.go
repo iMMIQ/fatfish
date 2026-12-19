@@ -785,7 +785,7 @@ func (r *Room) onSystemTrigger(ev model.SystemTriggerEvent) bool {
 		r.mgr.Logger.Info("skipping scheduled trigger while muted", "channel", r.ch, "schedule_id", ev.ScheduleID)
 		return false
 	}
-	if (ev.Kind == "travel" || ev.Kind == "trading" || ev.Kind == "flag" || ev.Kind == "gazette") && r.isMentionOnly() {
+	if (ev.Kind == "travel" || ev.Kind == "trading" || ev.Kind == "flag" || ev.Kind == "gazette" || ev.Kind == "steam_deals") && r.isMentionOnly() {
 		r.mgr.Logger.Info("skipping proactive system trigger in mention-only channel", "channel", r.ch, "kind", ev.Kind)
 		return false
 	}
@@ -802,6 +802,10 @@ func (r *Room) onSystemTrigger(ev model.SystemTriggerEvent) bool {
 		prefix, trigKind = "[Flag Boomerang Event] ", "flag"
 	case "gazette":
 		prefix, trigKind = "[Weekly Gazette Event] ", "gazette"
+	case "steam_alert":
+		prefix, trigKind = "[Steam Watch Alert] ", "steam_alert"
+	case "steam_deals":
+		prefix, trigKind = "[Steam Historical-Low Deals] ", "steam_deals"
 	}
 	trigMsg := model.Message{ChannelID: r.ch, SenderID: "system", SenderName: "System", Parts: []model.Part{{Kind: model.PartText, Text: prefix + ev.Prompt}}, CreatedAt: ev.CreatedAt}
 	r.pushPending(trigMsg)

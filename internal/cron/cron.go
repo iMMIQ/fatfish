@@ -39,6 +39,9 @@ type (
 	GazetteHooks interface {
 		Tick(ctx context.Context, now time.Time) error
 	}
+	SteamHooks interface {
+		Tick(ctx context.Context, now time.Time) error
+	}
 	SegmentHooks interface {
 		PrecloseIdleSegments(ctx context.Context, now time.Time) int
 	}
@@ -54,6 +57,7 @@ type (
 		travelHooks                                                                                            TravelHooks
 		tradingHooks                                                                                           TradingHooks
 		gazetteHooks                                                                                           GazetteHooks
+		steamHooks                                                                                             SteamHooks
 		segHooks                                                                                               SegmentHooks
 		chanFilter                                                                                             ChannelFilter
 		loc                                                                                                    *time.Location
@@ -67,7 +71,7 @@ type (
 		nextSchedWake, nextSchedChecked, alertsCheckedAt, lastFlagExpireAt                                     time.Time
 		alertsKnownEmpty                                                                                       bool
 		bgGPUSem                                                                                               chan struct{}
-		distillBusy, digestBusy, maintBusy, alertBusy, flagBusy, travelBusy, tradingBusy, gazetteBusy, segBusy atomic.Bool
+		distillBusy, digestBusy, maintBusy, alertBusy, flagBusy, travelBusy, tradingBusy, gazetteBusy, steamBusy, segBusy atomic.Bool
 	}
 )
 
@@ -85,6 +89,7 @@ func (s *Scheduler) SetMemoryHooks(h MemoryHooks, f ChannelFilter) { s.memHooks,
 func (s *Scheduler) SetTravelHooks(h TravelHooks)                  { s.withLock(func() { s.travelHooks = h }) }
 func (s *Scheduler) SetTradingHooks(h TradingHooks)                { s.withLock(func() { s.tradingHooks = h }) }
 func (s *Scheduler) SetGazetteHooks(h GazetteHooks)                { s.withLock(func() { s.gazetteHooks = h }) }
+func (s *Scheduler) SetSteamHooks(h SteamHooks)                    { s.withLock(func() { s.steamHooks = h }) }
 func (s *Scheduler) SetSegmentHooks(h SegmentHooks)                { s.withLock(func() { s.segHooks = h }) }
 func (s *Scheduler) RunIncrementalDistill(ctx context.Context)     { _ = s.runIncrementalDistill(ctx) }
 func (s *Scheduler) SetMediaQuotas(roomMiB, totalMiB int) {
@@ -219,7 +224,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	maintBoot := time.NewTimer(maintDelay)
 	var maintTicker *time.Ticker
 	var maintCh <-chan time.Time
-	travelBoot, tradingBoot, distillRetryTimer := time.NewTimer(15*time.Second), time.NewTimer(25*time.Second), time.NewTimer(time.Hour)
+	travelBoot, tradingBoot, steamBoot, distillRetryTimer := time.NewTimer(15*time.Second), time.NewTimer(25*time.Second), time.NewTimer(35*time.Second), time.NewTimer(time.Hour)
 	distillRetryTimer.Stop()
 	defer func() {
 		for _, tk := range []*time.Ticker{ticker, alertTicker, travelTicker, distillTicker} {
@@ -231,6 +236,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 		maintBoot.Stop()
 		travelBoot.Stop()
 		tradingBoot.Stop()
+		steamBoot.Stop()
 		distillRetryTimer.Stop()
 	}()
 	var wg sync.WaitGroup
@@ -258,6 +264,15 @@ func (s *Scheduler) Start(ctx context.Context) {
 			})
 		}
 	}
+	runSteam := func(ts time.Time) {
+		if sh := rlockGet(&s.mu, &s.steamHooks); sh != nil {
+			spawn(&s.steamBusy, func() {
+				if err := sh.Tick(ctx, ts); err != nil && ctx.Err() == nil {
+					s.log.Warn("steam tick failed", "err", err)
+				}
+			})
+		}
+	}
 	distillRetrySig := make(chan struct{}, 1)
 	var distillRetryCh <-chan time.Time
 	distillRetriesInHour := 0
@@ -279,8 +294,11 @@ func (s *Scheduler) Start(ctx context.Context) {
 			runTravel(now)
 		case now := <-tradingBoot.C:
 			runTrading(now)
+		case now := <-steamBoot.C:
+			runSteam(now)
 		case now := <-travelTicker.C:
 			runTravel(now)
+			runSteam(now)
 			if gh := rlockGet(&s.mu, &s.gazetteHooks); gh != nil {
 				spawn(&s.gazetteBusy, func() {
 					if err := gh.Tick(ctx, now); err != nil && ctx.Err() == nil {

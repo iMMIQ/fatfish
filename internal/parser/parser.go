@@ -282,6 +282,9 @@ var platformSpecs = []platformSpec{
 		return (strings.TrimPrefix(h, "www.") == "huggingface.co" || strings.TrimPrefix(h, "www.") == "hf-mirror.com") && len(splitPathParts(p)) >= 2
 	}},
 	{"weixin", "公众号", "#07C160", false, func(h, _ string) bool { return h == "mp.weixin.qq.com" }},
+	{"steam", "Steam", "#1B2838", false, func(h, p string) bool {
+		return strings.TrimPrefix(h, "www.") == "store.steampowered.com" && steamAppPathRe.MatchString(p)
+	}},
 }
 
 func platformThemeOf(name string) (string, string) {
@@ -349,6 +352,8 @@ type svcState struct {
 	fastClient, deepClient, overseasClient *http.Client
 	cache                                  *ttlLRU
 }
+type SteamLookupFunc func(ctx context.Context, appID int64) (*Result, error)
+
 type Service struct {
 	st            atomic.Pointer[svcState]
 	sidecarClient *http.Client
@@ -356,6 +361,38 @@ type Service struct {
 	sf            singleflight.Group
 	blockedMu     sync.Mutex
 	blockedCache  *simplelru.LRU[string, time.Time]
+	steamLookup   atomic.Pointer[SteamLookupFunc]
+}
+
+// SetSteamLookup attaches an optional Steam store lookup provider for enriching store.steampowered.com/app/<id> URLs.
+func (s *Service) SetSteamLookup(fn SteamLookupFunc) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.steamLookup.Store(nil)
+		return
+	}
+	s.steamLookup.Store(&fn)
+}
+
+func (s *Service) extractSteam(ctx context.Context, cli *http.Client, targetURL string, u *url.URL, deep bool) (*Result, error) {
+	if m := steamAppPathRe.FindStringSubmatch(u.Path); len(m) == 2 {
+		if appID, err := strconv.ParseInt(m[1], 10, 64); err == nil && appID > 0 {
+			if fnPtr := s.steamLookup.Load(); fnPtr != nil && *fnPtr != nil {
+				if res, lerr := (*fnPtr)(ctx, appID); lerr == nil && res != nil {
+					res.Platform = "steam"
+					res.CanonicalURL = fmt.Sprintf("https://store.steampowered.com/app/%d/", appID)
+					return res, nil
+				}
+			}
+		}
+	}
+	res, err := s.extractGenericHTML(ctx, cli, targetURL, deep)
+	if err == nil && res != nil {
+		res.Platform = "steam"
+	}
+	return res, err
 }
 
 var defaultEndpoints = map[string]string{
@@ -635,6 +672,8 @@ func (s *Service) parseUncached(ctx context.Context, rawURL, normOrig string, po
 		res, err = s.extractHuggingFace(ctx, cli, u, popts.Deep)
 	case platformSpecs[i].name == "weixin":
 		res, err = s.extractWeixin(ctx, cli, targetURL, popts.Deep)
+	case platformSpecs[i].name == "steam":
+		res, err = s.extractSteam(ctx, cli, targetURL, u, popts.Deep)
 	}
 	if err != nil || res == nil {
 		if errors.Is(err, ErrBlockedBySite) {
@@ -699,6 +738,7 @@ var (
 	bvidRe           = regexp.MustCompile(`BV[0-9A-Za-z]{10}`)
 	avidRe           = regexp.MustCompile(`(?i)/(?:video/)?av(\d+)`)
 	arxivIDRe        = regexp.MustCompile(`(\d{4}\.\d{4,5})(v\d+)?`)
+	steamAppPathRe   = regexp.MustCompile(`(?i)^/app/(\d+)(?:/|$)`)
 	biliTSLineRe     = regexp.MustCompile(`\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]`)
 	biliHMSTimeRe    = regexp.MustCompile(`(?i)^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$`)
 	bareLinkPatterns = []struct {
@@ -808,6 +848,11 @@ func CanonicalizeURL(raw string) string {
 	if strings.Contains(host, "arxiv.org") {
 		if id := findSubmatch(arxivIDRe, u.Path); id != "" {
 			return "https://arxiv.org/abs/" + id
+		}
+	}
+	if strings.TrimPrefix(host, "www.") == "store.steampowered.com" {
+		if id := findSubmatch(steamAppPathRe, u.Path); id != "" {
+			return "https://store.steampowered.com/app/" + id + "/"
 		}
 	}
 	if u.RawQuery != "" {

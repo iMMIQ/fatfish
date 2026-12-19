@@ -42,6 +42,7 @@ type (
 		Trading                                           TradingConfig     `yaml:"trading"`
 		FlagCatcher                                       FlagCatcherConfig `yaml:"flag_catcher"`
 		Gazette                                           GazetteConfig     `yaml:"gazette"`
+		Steam                                             SteamConfig       `yaml:"steam"`
 		KB                                                KBConfig          `yaml:"kb"`
 		Tools                                             ToolsConfig       `yaml:"tools"`
 		MCP                                               MCPConfig         `yaml:"mcp"`
@@ -326,6 +327,26 @@ type (
 		Hour              int      `yaml:"hour" default:"20"`
 		Minute            int      `yaml:"minute" default:"30"`
 	}
+	SteamConfig struct {
+		Enabled             *bool    `yaml:"enabled,omitempty"` // Default true for on-demand tool & link enrichment
+		Country             string   `yaml:"country" default:"CN" pos:"1"`
+		Lang                string   `yaml:"lang" default:"schinese" pos:"1"`
+		ITADAPIKey          string   `yaml:"itad_api_key,omitempty"`
+		GGDealsAPIKey       string   `yaml:"ggdeals_api_key,omitempty"`
+		CheckIntervalMin    int      `yaml:"check_interval_min" default:"30" pos:"1" clamp:"5,360"`
+		MaxWatchesPerChan   int      `yaml:"max_watches_per_channel" default:"30" pos:"1" clamp:"1,100"`
+		ProactiveEnabled    bool     `yaml:"proactive_enabled"`    // Enable scheduled popular historical-low digests
+		ProactiveChannels   []string `yaml:"proactive_channels"`   // Explicit channel whitelist (or ["*"])
+		DealsHour           int      `yaml:"deals_hour" default:"20"`
+		DealsMinute         int      `yaml:"deals_minute" default:"0"`
+		QuietStartHour      int      `yaml:"quiet_start_hour" default:"23"`
+		QuietEndHour        int      `yaml:"quiet_end_hour" default:"9"`
+		DealsMinReviews     int      `yaml:"deals_min_reviews" default:"1000" nonneg:"1"`
+		DealsMinRatingPct   int      `yaml:"deals_min_rating_pct" default:"80" clamp:"0,100"`
+		DealsMinDiscountPct int      `yaml:"deals_min_discount_pct" default:"30" clamp:"1,99"`
+		DealsMaxItems       int      `yaml:"deals_max_items" default:"8" pos:"1" clamp:"1,15"`
+		SaleDedupDays       int      `yaml:"sale_dedup_days" default:"14" pos:"1" clamp:"1,60"`
+	}
 	KBConfig struct {
 		Enabled    bool   `yaml:"enabled"`
 		Path       string `yaml:"path"`
@@ -403,6 +424,7 @@ func (c LinkParserConfig) IsSendImagesEnabled() bool { return boolOr(c.SendImage
 func (t ToolsConfig) IsDeepResearchEnabled() bool    { return boolOr(t.DeepResearchEnabled, true) }
 func (f FlagCatcherConfig) IsEnabled() bool          { return boolOr(f.Enabled, true) }
 func (g GazetteConfig) IsEnabled() bool              { return boolOr(g.Enabled, true) }
+func (s SteamConfig) IsEnabled() bool                { return boolOr(s.Enabled, true) }
 func (c *Config) IsAdmin(userID string) bool {
 	return slices.Contains(c.Transport.OneBot.AdminIDs, userID)
 }
@@ -609,6 +631,14 @@ func validateBasic(cfg *Config) error {
 		return errors.New("config: gazette.hour must be in [0, 23]")
 	case cfg.Gazette.Minute < 0 || cfg.Gazette.Minute > 59:
 		return errors.New("config: gazette.minute must be in [0, 59]")
+	case cfg.Steam.DealsHour < 0 || cfg.Steam.DealsHour > 23:
+		return errors.New("config: steam.deals_hour must be in [0, 23]")
+	case cfg.Steam.DealsMinute < 0 || cfg.Steam.DealsMinute > 59:
+		return errors.New("config: steam.deals_minute must be in [0, 59]")
+	case cfg.Steam.QuietStartHour < 0 || cfg.Steam.QuietStartHour > 23:
+		return errors.New("config: steam.quiet_start_hour must be in [0, 23]")
+	case cfg.Steam.QuietEndHour < 0 || cfg.Steam.QuietEndHour > 23:
+		return errors.New("config: steam.quiet_end_hour must be in [0, 23]")
 	}
 	return nil
 }

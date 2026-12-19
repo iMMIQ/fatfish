@@ -303,6 +303,26 @@ gazette:
   hour: 20
   minute: 30
 
+steam:
+  enabled: true                  # On-demand lookup/deals/watchlist + Steam store link enrichment (works keyless out of the box)
+  country: "CN"                  # Steam store region (CN = CNY)
+  lang: "schinese"
+  itad_api_key: ""               # Optional IsThereAnyDeal API key (e.g. "${ITAD_API_KEY}"); keyless Augmented Steam + local ledger used when empty
+  ggdeals_api_key: ""            # Optional GG.deals API key (e.g. "${GGDEALS_API_KEY}")
+  check_interval_min: 30         # Pure-Go background watchlist polling interval (zero LLM calls unless triggered)
+  max_watches_per_channel: 30
+  proactive_enabled: false       # Enable daily scheduled popular historical-low digest
+  proactive_channels: []         # Explicit whitelist group IDs (or ["*"])
+  deals_hour: 20
+  deals_minute: 0
+  quiet_start_hour: 23           # Defer overnight alerts/digests until quiet_end_hour
+  quiet_end_hour: 9
+  deals_min_reviews: 1000
+  deals_min_rating_pct: 80
+  deals_min_discount_pct: 30
+  deals_max_items: 8
+  sale_dedup_days: 14            # Suppress repeat notifications for the same sale cycle
+
 tools:
   default_timeout_sec: 30
   allow_relay_channels: []

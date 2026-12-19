@@ -284,6 +284,7 @@ var overseasHostSuffixes = []string{
 	"reuters.com", "bloomberg.com", "wsj.com", "ft.com", "nytimes.com", "bbc.com", "cnbc.com", "yahoo.com",
 	"medium.com", "substack.com", "tiktok.com", "instagram.com", "threads.net", "vimeo.com",
 	"telegram.org", "t.me", "discord.com", "discord.gg",
+	"steampowered.com", "steamstatic.com", "isthereanydeal.com", "augmentedsteam.com", "gg.deals", "cheapshark.com",
 }
 
 // IsOverseasHost reports whether host is a known overseas public domain suitable for optional overseas proxy routing.

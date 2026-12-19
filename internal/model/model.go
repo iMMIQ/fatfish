@@ -812,3 +812,60 @@ type MemberFlag struct {
 	CreatedAt    time.Time `json:"created_at"`
 	TriggeredAt  time.Time `json:"triggered_at,omitempty"`
 }
+
+// SteamGame caches public Steam Store metadata, live regional pricing (CNY fen), and historical low info.
+// Global read-only game catalog cache (never stores channel-specific user data).
+type SteamGame struct {
+	AppID           int64     `json:"app_id" db:"app_id"`
+	ITADID          string    `json:"itad_id,omitempty" db:"itad_id"`
+	NameCN          string    `json:"name_cn" db:"name_cn"`
+	NameEN          string    `json:"name_en,omitempty" db:"name_en"`
+	AppType         string    `json:"app_type,omitempty" db:"app_type"` // "game" | "dlc" | "bundle" | ...
+	HeaderURL       string    `json:"header_url,omitempty" db:"header_url"`
+	ShortDesc       string    `json:"short_desc,omitempty" db:"short_desc"`
+	ReleaseDate     string    `json:"release_date,omitempty" db:"release_date"`
+	Currency        string    `json:"currency" db:"currency"` // "CNY"
+	IsFree          bool      `json:"is_free" db:"is_free"`
+	InitialFen      int64     `json:"initial_fen" db:"initial_fen"`
+	FinalFen        int64     `json:"final_fen" db:"final_fen"`
+	DiscountPct     int       `json:"discount_pct" db:"discount_pct"`
+	ReviewScoreDesc string    `json:"review_score_desc,omitempty" db:"review_score_desc"`
+	ReviewPct       int       `json:"review_pct" db:"review_pct"`
+	ReviewTotal     int       `json:"review_total" db:"review_total"`
+	HistLowFen      int64     `json:"hist_low_fen" db:"hist_low_fen"`
+	HistLowCut      int       `json:"hist_low_cut" db:"hist_low_cut"`
+	HistLowAt       time.Time `json:"hist_low_at,omitempty" db:"hist_low_at"`
+	HistLowSource   string    `json:"hist_low_source,omitempty" db:"hist_low_source"` // "itad" | "ggdeals" | "augmented_steam" | "cheapshark" | "observed"
+	HistUpdatedAt   time.Time `json:"hist_updated_at,omitempty" db:"hist_updated_at"`
+	ObservedLowFen  int64     `json:"observed_low_fen" db:"observed_low_fen"`
+	ObservedLowAt   time.Time `json:"observed_low_at,omitempty" db:"observed_low_at"`
+	UpdatedAt       time.Time `json:"updated_at" db:"updated_at"`
+}
+
+// SteamWatch persists a strictly channel-scoped Steam price/historical-low monitor entry.
+type SteamWatch struct {
+	ID                   int64     `json:"id" db:"id"`
+	ChannelID            ChannelID `json:"channel_id" db:"channel_id"`
+	CreatorID            string    `json:"creator_id" db:"creator_id"`
+	CreatorName          string    `json:"creator_name,omitempty" db:"creator_name"`
+	AppID                int64     `json:"app_id" db:"app_id"`
+	GameName             string    `json:"game_name" db:"game_name"`
+	Mode                 string    `json:"mode" db:"mode"` // "new_low" | "match_low" | "target_price" | "discount_pct"
+	TargetPriceFen       int64     `json:"target_price_fen" db:"target_price_fen"`
+	MinDiscountPct       int       `json:"min_discount_pct" db:"min_discount_pct"`
+	Note                 string    `json:"note,omitempty" db:"note"`
+	Enabled              bool      `json:"enabled" db:"enabled"`
+	LastInSale           bool      `json:"last_in_sale" db:"last_in_sale"`
+	LastNotifiedPriceFen int64     `json:"last_notified_price_fen" db:"last_notified_price_fen"`
+	LastNotifiedAt       time.Time `json:"last_notified_at,omitempty" db:"last_notified_at"`
+	CreatedAt            time.Time `json:"created_at" db:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at" db:"updated_at"`
+}
+
+// SteamDealDispatch deduplicates proactive popular historical-low pushes per channel & sale cycle.
+type SteamDealDispatch struct {
+	ChannelID  ChannelID `json:"channel_id" db:"channel_id"`
+	AppID      int64     `json:"app_id" db:"app_id"`
+	PriceFen   int64     `json:"price_fen" db:"price_fen"`
+	NotifiedAt time.Time `json:"notified_at" db:"notified_at"`
+}
