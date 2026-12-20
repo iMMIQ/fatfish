@@ -311,3 +311,52 @@ func TestMigrateMessagesFTSRespectsPrunedCursor(t *testing.T) {
 		t.Fatalf("expected older backfilled message before cursor NOT reindexed, got %+v err=%v", hits, err)
 	}
 }
+
+func TestMigrateV8ToV9CreatesTravelAndBillingTables(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fatfish.db")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open v8 db: %v", err)
+	}
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		t.Fatalf("init schema: %v", err)
+	}
+	if _, err := db.Exec(`
+		DROP TABLE poi_geo_cache;
+		DROP TABLE travel_poi_notes;
+		DROP TABLE api_usage_daily;
+		DROP TABLE billing_snapshots;
+		PRAGMA user_version = 8;
+	`); err != nil {
+		_ = db.Close()
+		t.Fatalf("simulate v8: %v", err)
+	}
+	_ = db.Close()
+
+	st, err := Open(dir, 1024, 5)
+	if err != nil {
+		t.Fatalf("Open v8 db failed: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	for _, tbl := range []string{"poi_geo_cache", "travel_poi_notes", "api_usage_daily", "billing_snapshots"} {
+		var exists int
+		if err := st.readDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&exists); err != nil || exists != 1 {
+			t.Fatalf("expected table %s created after v8->v9 migration, count=%d err=%v", tbl, exists, err)
+		}
+	}
+	if err := st.AddAPIUsage(ctx, APIUsageRow{DayKey: "2026-12-21", Provider: "gemini", Role: "primary", ModelID: "m", SKU: "chat", Calls: 1}); err != nil {
+		t.Fatalf("AddAPIUsage after migration: %v", err)
+	}
+	if err := st.SaveBillingSnapshot(ctx, BillingSnapshot{Provider: "zhipu", PeriodKey: "live", PayloadJSON: `{}`, FetchedAt: 1}); err != nil {
+		t.Fatalf("SaveBillingSnapshot after migration: %v", err)
+	}
+	var uv int
+	if err := st.readDB.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil || uv != currentSchemaVersion {
+		t.Fatalf("expected user_version=%d, got %d err=%v", currentSchemaVersion, uv, err)
+	}
+}
