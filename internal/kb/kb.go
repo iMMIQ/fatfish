@@ -29,6 +29,9 @@ type Chunk struct {
 	ID                                                      int64
 	Source, BookID, BookTitle, Entity, Breadcrumb, Category string
 	PubYear, Priority                                       int
+	SourceTier, VerifiedAt                                  string
+	TTLDays                                                 int
+	SpamScore                                               float64
 	Content                                                 string
 	Score                                                   float64
 }
@@ -52,6 +55,7 @@ type Service struct {
 	modTime time.Time
 	size    int64
 	hasVec  bool
+	hasV3   bool
 	vecDim  int
 }
 
@@ -62,7 +66,7 @@ func NewService(dbPath string, hub *infer.Hub, logger *slog.Logger) *Service {
 func (s *Service) closeLocked() (err error) {
 	if s.db != nil {
 		err, s.db = s.db.Close(), nil
-		s.hasVec, s.vecDim = false, 0
+		s.hasVec, s.hasV3, s.vecDim = false, false, 0
 	}
 	return err
 }
@@ -100,7 +104,7 @@ func (s *Service) Close() error {
 	return s.closeLocked()
 }
 
-func (s *Service) withDB(fn func(*sql.DB, bool, int) error) error {
+func (s *Service) withDB(fn func(*sql.DB, bool, bool, int) error) error {
 	s.mu.RLock()
 	p := s.path
 	if p == "" {
@@ -113,7 +117,7 @@ func (s *Service) withDB(fn func(*sql.DB, bool, int) error) error {
 		return fmt.Errorf("kb: database unavailable: %w", err)
 	}
 	if s.db != nil && fi.ModTime().Equal(s.modTime) && fi.Size() == s.size {
-		err := fn(s.db, s.hasVec, s.vecDim)
+		err := fn(s.db, s.hasVec, s.hasV3, s.vecDim)
 		s.mu.RUnlock()
 		return err
 	}
@@ -145,7 +149,8 @@ func (s *Service) withDB(fn func(*sql.DB, bool, int) error) error {
 			return fmt.Errorf("kb: ping sqlite: %w", perr)
 		}
 		hasVec, vecDim := detectKBVectors(db)
-		s.db, s.modTime, s.size, s.hasVec, s.vecDim = db, fi.ModTime(), fi.Size(), hasVec, vecDim
+		hasV3 := detectKBSchemaV3(db)
+		s.db, s.modTime, s.size, s.hasVec, s.hasV3, s.vecDim = db, fi.ModTime(), fi.Size(), hasVec, hasV3, vecDim
 	}
 	s.mu.Unlock()
 
@@ -154,7 +159,26 @@ func (s *Service) withDB(fn func(*sql.DB, bool, int) error) error {
 	if s.db == nil {
 		return fmt.Errorf("kb: database closed")
 	}
-	return fn(s.db, s.hasVec, s.vecDim)
+	return fn(s.db, s.hasVec, s.hasV3, s.vecDim)
+}
+
+func detectKBSchemaV3(db *sql.DB) bool {
+	rows, err := db.Query(`PRAGMA table_info(kb_chunks)`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	have := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+			have[name] = true
+		}
+	}
+	return have["source_tier"] && have["verified_at"] && have["ttl_days"] && have["spam_score"]
 }
 
 func detectKBVectors(db *sql.DB) (bool, int) {
@@ -179,7 +203,7 @@ func detectKBVectors(db *sql.DB) (bool, int) {
 // Meta returns key/value stats from kb_meta (e.g. total_books, total_chunks).
 func (s *Service) Meta(ctx context.Context) (map[string]string, error) {
 	var out map[string]string
-	err := s.withDB(func(db *sql.DB, _ bool, _ int) error {
+	err := s.withDB(func(db *sql.DB, _ bool, _ bool, _ int) error {
 		rows, err := db.QueryContext(ctx, `SELECT key, value FROM kb_meta`)
 		if err != nil {
 			return err
@@ -273,16 +297,17 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 	var (
 		cands  []Chunk
 		hasVec bool
+		hasV3  bool
 		vecDim int
 	)
 	seen := make(map[int64]struct{})
-	if err := s.withDB(func(db *sql.DB, hv bool, vd int) error {
-		hasVec, vecDim = hv, vd
+	if err := s.withDB(func(db *sql.DB, hv bool, v3 bool, vd int) error {
+		hasVec, hasV3, vecDim = hv, v3, vd
 		addStage := func(below int, expr, cat string) {
 			if len(cands) >= below || expr == "" {
 				return
 			}
-			rows, qerr := queryFTS(ctx, db, expr, cat, candLimit)
+			rows, qerr := queryFTS(ctx, db, expr, cat, candLimit, v3)
 			if qerr != nil {
 				return
 			}
@@ -324,7 +349,7 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 
 	rerankQ := strings.TrimSpace(entity + " " + rawQuery)
 	if !opts.SkipVector && hasVec && vecDim > 0 && s.hub != nil && rerankQ != "" {
-		cands = s.fuseWithLazyVectors(ctx, cands, category, rerankQ, vecDim, candLimit)
+		cands = s.fuseWithLazyVectors(ctx, cands, category, rerankQ, vecDim, candLimit, hasV3)
 	}
 
 	if !opts.SkipRerank && s.hub != nil && len(cands) > 1 && rerankQ != "" {
@@ -336,14 +361,15 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 			if c.PubYear > 0 {
 				yr = strconv.Itoa(c.PubYear)
 			}
-			docs[i] = fmt.Sprintf("[%s | cat=%s | year=%s | %s]\n%s", c.BookTitle, c.Category, yr, c.Breadcrumb, util.ClipRunes(c.Content, 550))
+			tier := cmp.Or(c.SourceTier, inferSourceTier(c.Source, c.PubYear))
+			docs[i] = fmt.Sprintf("[%s | tier=%s | cat=%s | year=%s | %s]\n%s", c.BookTitle, tier, c.Category, yr, c.Breadcrumb, util.ClipRunes(c.Content, 550))
 		}
 		rrCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		rres, rerr := s.hub.Rerank(rrCtx, rerankQ, docs)
 		cancel()
 		if rerr == nil && len(rres) > 0 {
 			reranked := vec.RerankItems(cands[:rrN], rres, func(r infer.RerankResult) (int, float64) { return r.Index, r.Score }, func(c *Chunk, sc float64) float64 {
-				c.Score = sc + chunkQualityBonus(c.Priority, c.PubYear)
+				c.Score = sc + chunkQualityBonusV3(c)
 				return c.Score
 			})
 			cands = append(reranked, cands[rrN:]...)
@@ -353,14 +379,62 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 	return selectDiverseChunks(cands, limit, category == ""), nil
 }
 
-// chunkQualityBonus applies a mild tie-breaker for newer editions / custom guides without overriding relevance.
+func inferSourceTier(source string, pubYear int) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "custom":
+		return "verified_custom"
+	case "official":
+		return "official"
+	case "wikivoyage":
+		return "wikivoyage"
+	case "community_verified":
+		return "community_recent"
+	default:
+		if pubYear >= 2023 {
+			return "recent_guide"
+		}
+		if pubYear > 0 && pubYear <= 2018 {
+			return "legacy_guide"
+		}
+		return "guide"
+	}
+}
+
 func chunkQualityBonus(priority, pubYear int) float64 {
-	bonus := float64(priority) / 100.0 * 0.035
+	return chunkQualityBonusV3(&Chunk{Priority: priority, PubYear: pubYear})
+}
+
+// chunkQualityBonusV3 applies mild tie-breakers for source authority, edition recency, and spam suppression.
+func chunkQualityBonusV3(c *Chunk) float64 {
+	if c == nil {
+		return 0
+	}
+	bonus := float64(c.Priority) / 100.0 * 0.035
+	tier := strings.ToLower(cmp.Or(c.SourceTier, inferSourceTier(c.Source, c.PubYear)))
+	switch tier {
+	case "verified_custom":
+		bonus += 0.045
+	case "official":
+		bonus += 0.040
+	case "community_recent":
+		bonus += 0.025
+	case "recent_guide":
+		bonus += 0.015
+	case "wikivoyage":
+		bonus += 0.008
+	case "legacy_guide":
+		bonus -= 0.035
+	case "social_promo":
+		bonus -= 0.080
+	}
 	switch {
-	case pubYear > 0 && pubYear <= 2018:
+	case c.PubYear > 0 && c.PubYear <= 2018:
 		bonus -= 0.06
-	case pubYear == 0:
+	case c.PubYear == 0:
 		bonus -= 0.02
+	}
+	if c.SpamScore > 0 {
+		bonus -= min(c.SpamScore, 1.0) * 0.12
 	}
 	return bonus
 }
@@ -406,11 +480,12 @@ func selectDiverseChunks(cands []Chunk, limit int, diversifyCats bool) []Chunk {
 	return out
 }
 
-// fuseWithLazyVectors loads int8_norm vectors strictly for the active candidate books/chunks
-// (zero persistent RAM overhead) and fuses vector similarity with FTS5 rank via WeightedRRF.
-func (s *Service) fuseWithLazyVectors(ctx context.Context, ftsCands []Chunk, category, query string, vecDim, candLimit int) []Chunk {
+// fuseWithLazyVectors streams int8_norm vectors across up to 6 active candidate books plus curated/official
+// sources (zero persistent RAM overhead, no premature LIMIT 400 truncation on large country guides)
+// and fuses vector similarity with FTS5 rank via WeightedRRF.
+func (s *Service) fuseWithLazyVectors(ctx context.Context, ftsCands []Chunk, category, query string, vecDim, candLimit int, hasV3 bool) []Chunk {
 	embCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	embs, err := s.hub.EmbedQuery(embCtx, []string{query})
+	embs, err := s.hub.EmbedKBQuery(embCtx, []string{query})
 	cancel()
 	if err != nil || len(embs) == 0 || len(embs[0]) != vecDim {
 		return ftsCands
@@ -420,12 +495,12 @@ func (s *Service) fuseWithLazyVectors(ctx context.Context, ftsCands []Chunk, cat
 		return ftsCands
 	}
 
-	bookIDs := make([]string, 0, 3)
-	bookSeen := make(map[string]bool, 3)
+	bookIDs := make([]string, 0, 6)
+	bookSeen := make(map[string]bool, 6)
 	candMap := make(map[int64]Chunk, len(ftsCands))
 	for _, c := range ftsCands {
 		candMap[c.ID] = c
-		if len(bookIDs) < 3 && c.BookID != "" && !bookSeen[c.BookID] {
+		if len(bookIDs) < 6 && c.BookID != "" && !bookSeen[c.BookID] {
 			bookSeen[c.BookID] = true
 			bookIDs = append(bookIDs, c.BookID)
 		}
@@ -436,21 +511,28 @@ func (s *Service) fuseWithLazyVectors(ctx context.Context, ftsCands []Chunk, cat
 	}
 	var vecHits []vecHit
 	extraIDs := make([]int64, 0, 32)
-	_ = s.withDB(func(db *sql.DB, hv bool, vd int) error {
-		if !hv || vd != vecDim || len(bookIDs) == 0 {
+	_ = s.withDB(func(db *sql.DB, hv bool, _ bool, vd int) error {
+		if !hv || vd != vecDim {
 			return nil
 		}
-		ph := strings.TrimSuffix(strings.Repeat("?,", len(bookIDs)), ",")
-		args := make([]any, 0, len(bookIDs)+2)
-		for _, b := range bookIDs {
-			args = append(args, b)
+		var args []any
+		var where string
+		if len(bookIDs) > 0 {
+			ph := strings.TrimSuffix(strings.Repeat("?,", len(bookIDs)), ",")
+			for _, b := range bookIDs {
+				args = append(args, b)
+			}
+			where = `(c.book_id IN (` + ph + `) OR c.source IN ('custom', 'official', 'community_verified'))`
+		} else {
+			where = `c.source IN ('custom', 'official', 'community_verified')`
 		}
-		q := `SELECT v.chunk_id, v.vec FROM kb_vecs v JOIN kb_chunks c ON c.id = v.chunk_id WHERE (c.book_id IN (` + ph + `) OR c.source = 'custom')`
 		if category != "" {
-			q += ` AND c.category = ?`
+			where += ` AND c.category = ?`
 			args = append(args, category)
 		}
-		q += ` LIMIT 400`
+		// Stream dot products row-by-row with a generous 3200 cap ordered by priority so large
+		// country books (Japan/Thailand/Indonesia/China/Wikivoyage hubs) never drop relevant chunks.
+		q := `SELECT v.chunk_id, v.vec FROM kb_vecs v JOIN kb_chunks c ON c.id = v.chunk_id WHERE ` + where + ` ORDER BY c.priority DESC, c.id ASC LIMIT 3200`
 		rows, qerr := db.QueryContext(ctx, q, args...)
 		if qerr != nil {
 			return qerr
@@ -483,12 +565,22 @@ func (s *Service) fuseWithLazyVectors(ctx context.Context, ftsCands []Chunk, cat
 			for i, id := range extraIDs {
 				eargs[i] = id
 			}
-			erows, eerr := db.QueryContext(ctx, `SELECT id, source, book_id, book_title, entity, breadcrumb, category, pub_year, priority, content FROM kb_chunks WHERE id IN (`+eph+`)`, eargs...)
+			cols := `id, source, book_id, book_title, entity, breadcrumb, category, pub_year, priority, content`
+			if hasV3 {
+				cols += `, source_tier, verified_at, ttl_days, spam_score`
+			}
+			erows, eerr := db.QueryContext(ctx, `SELECT `+cols+` FROM kb_chunks WHERE id IN (`+eph+`)`, eargs...)
 			if eerr == nil {
 				defer erows.Close()
 				for erows.Next() {
 					var c Chunk
-					if err := erows.Scan(&c.ID, &c.Source, &c.BookID, &c.BookTitle, &c.Entity, &c.Breadcrumb, &c.Category, &c.PubYear, &c.Priority, &c.Content); err == nil {
+					var serr error
+					if hasV3 {
+						serr = erows.Scan(&c.ID, &c.Source, &c.BookID, &c.BookTitle, &c.Entity, &c.Breadcrumb, &c.Category, &c.PubYear, &c.Priority, &c.Content, &c.SourceTier, &c.VerifiedAt, &c.TTLDays, &c.SpamScore)
+					} else {
+						serr = erows.Scan(&c.ID, &c.Source, &c.BookID, &c.BookTitle, &c.Entity, &c.Breadcrumb, &c.Category, &c.PubYear, &c.Priority, &c.Content)
+					}
+					if serr == nil {
 						candMap[c.ID] = c
 					}
 				}
@@ -555,7 +647,7 @@ func dotInt8Norm(unitQ []float32, blob []byte, dim int) (float64, bool) {
 	return acc * float64(scale), true
 }
 
-func queryFTS(ctx context.Context, db *sql.DB, matchExpr, category string, limit int) ([]Chunk, error) {
+func queryFTS(ctx context.Context, db *sql.DB, matchExpr, category string, limit int, hasV3 bool) ([]Chunk, error) {
 	// Fetch a wider bounded inner pool before applying weighted bm25(1.0, 2.5) so entity_tokens
 	// weight actually dominates before the top-K cutoff (inner ORDER BY rank uses default 1.0/1.0).
 	innerLimit := max(limit*12, 300)
@@ -570,11 +662,20 @@ func queryFTS(ctx context.Context, db *sql.DB, matchExpr, category string, limit
 		sub += ` WHERE c.category = ?`
 		args = append(args, category)
 	}
+	extraCols := ""
+	scoreExpr := `f.score - (c.priority * 0.035) + (CASE WHEN c.pub_year > 0 AND c.pub_year <= 2018 THEN 0.45 ELSE 0.0 END)`
+	outerScoreExpr := `top.score - (top.priority * 0.035) + (CASE WHEN top.pub_year > 0 AND top.pub_year <= 2018 THEN 0.45 ELSE 0.0 END)`
+	if hasV3 {
+		extraCols = `, c.source_tier, c.verified_at, c.ttl_days, c.spam_score`
+		scoreExpr += ` + (c.spam_score * 0.90)`
+		outerScoreExpr += ` + (top.spam_score * 0.90)`
+		sub = strings.Replace(sub, `SELECT c.id, f.score, c.priority, c.pub_year`, `SELECT c.id, f.score, c.priority, c.pub_year, c.spam_score`, 1)
+	}
 	// Defer fetching multi-KB c.content until after top-K ranking completes.
-	q := `SELECT c.id, c.source, c.book_id, c.book_title, c.entity, c.breadcrumb, c.category, c.pub_year, c.priority, c.content, top.score
-		FROM (` + sub + ` ORDER BY f.score - (c.priority * 0.035) + (CASE WHEN c.pub_year > 0 AND c.pub_year <= 2018 THEN 0.45 ELSE 0.0 END) ASC LIMIT ?) top
+	q := `SELECT c.id, c.source, c.book_id, c.book_title, c.entity, c.breadcrumb, c.category, c.pub_year, c.priority, c.content, top.score` + extraCols + `
+		FROM (` + sub + ` ORDER BY ` + scoreExpr + ` ASC LIMIT ?) top
 		JOIN kb_chunks c ON c.id = top.id
-		ORDER BY top.score - (top.priority * 0.035) + (CASE WHEN top.pub_year > 0 AND top.pub_year <= 2018 THEN 0.45 ELSE 0.0 END) ASC`
+		ORDER BY ` + outerScoreExpr + ` ASC`
 	rows, err := db.QueryContext(ctx, q, append(args, limit)...)
 	if err != nil {
 		return nil, err
@@ -583,9 +684,17 @@ func queryFTS(ctx context.Context, db *sql.DB, matchExpr, category string, limit
 	var out []Chunk
 	for rows.Next() {
 		var c Chunk
-		if err := rows.Scan(&c.ID, &c.Source, &c.BookID, &c.BookTitle, &c.Entity,
-			&c.Breadcrumb, &c.Category, &c.PubYear, &c.Priority, &c.Content, &c.Score); err != nil {
-			return nil, err
+		var serr error
+		if hasV3 {
+			serr = rows.Scan(&c.ID, &c.Source, &c.BookID, &c.BookTitle, &c.Entity,
+				&c.Breadcrumb, &c.Category, &c.PubYear, &c.Priority, &c.Content, &c.Score,
+				&c.SourceTier, &c.VerifiedAt, &c.TTLDays, &c.SpamScore)
+		} else {
+			serr = rows.Scan(&c.ID, &c.Source, &c.BookID, &c.BookTitle, &c.Entity,
+				&c.Breadcrumb, &c.Category, &c.PubYear, &c.Priority, &c.Content, &c.Score)
+		}
+		if serr != nil {
+			return nil, serr
 		}
 		out = append(out, c)
 	}
@@ -629,8 +738,18 @@ func FormatResults(chunks []Chunk) string {
 				staleTag = ", ⚠️旧版骨架:物价/营业/预约务必联网核验"
 			}
 		}
-		fmt.Fprintf(&b, "--- [%d] %s | %s (cat=%s, year=%s, src=%s%s) ---\n%s\n\n",
-			i+1, c.BookTitle, c.Breadcrumb, c.Category, yr, c.Source, staleTag, util.ClipRunes(c.Content, 750))
+		if c.TTLDays > 0 && c.VerifiedAt != "" {
+			if vt, err := time.Parse("2006-01-02", c.VerifiedAt); err == nil && time.Since(vt) > time.Duration(c.TTLDays)*24*time.Hour {
+				staleTag = ", ⚠️超核验周期(" + c.VerifiedAt + "):请联网复核"
+			}
+		}
+		tier := cmp.Or(c.SourceTier, inferSourceTier(c.Source, c.PubYear))
+		verPart := ""
+		if c.VerifiedAt != "" {
+			verPart = ", verified=" + c.VerifiedAt
+		}
+		fmt.Fprintf(&b, "--- [%d] %s | %s (cat=%s, tier=%s, year=%s%s, src=%s%s) ---\n%s\n\n",
+			i+1, c.BookTitle, c.Breadcrumb, c.Category, tier, yr, verPart, c.Source, staleTag, util.ClipRunes(c.Content, 750))
 	}
 	return strings.TrimSpace(b.String())
 }

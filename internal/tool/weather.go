@@ -17,6 +17,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/iMMIQ/fatfish/internal/netutil"
+	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/travel"
 	"github.com/iMMIQ/fatfish/internal/util"
 )
@@ -52,9 +53,12 @@ type cachedClimate struct {
 // WeatherTool queries real-time weather, 1-10 day forecasts, and historical monthly climate via Open-Meteo (SSRF-safe, read-only).
 type WeatherTool struct {
 	client                                                        *netutil.ClientBox
+	store                                                         *store.Store
 	geoBaseURL, nominatimBaseURL, forecastBaseURL, archiveBaseURL string
 	geoMu                                                         sync.Mutex
 	geoCache                                                      *simplelru.LRU[string, cachedGeoPlace]
+	nomMu                                                         sync.Mutex
+	nomLastAt                                                     time.Time
 	climateMu                                                     sync.Mutex
 	climateCache                                                  *simplelru.LRU[string, cachedClimate]
 }
@@ -73,6 +77,11 @@ func NewWeatherTool(allowHosts []string) *WeatherTool {
 	}
 }
 
+func (t *WeatherTool) SetStore(st *store.Store) {
+	if t != nil {
+		t.store = st
+	}
+}
 func (t *WeatherTool) UpdateAllowHosts(allowHosts []string) { t.client.UpdateAllowHosts(allowHosts) }
 func (t *WeatherTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
 	t.client.UpdateConfig(allowHosts, overseasProxyURL)
@@ -85,8 +94,57 @@ func (t *WeatherTool) Description() string {
 
 type geoPlace = GeoPlace
 
+func (t *WeatherTool) getGeoCache(ctx context.Context, cacheKey string) (GeoPlace, bool, bool) {
+	if cacheKey == "" {
+		return GeoPlace{}, false, false
+	}
+	now := time.Now()
+	if t.geoCache != nil {
+		t.geoMu.Lock()
+		ent, ok := t.geoCache.Get(cacheKey)
+		t.geoMu.Unlock()
+		if ok && now.Before(ent.expiresAt) {
+			return ent.place, ent.notFound, true
+		}
+	}
+	if t.store != nil {
+		if rec, err := t.store.GetPOIGeoCache(ctx, cacheKey, now); err == nil && rec != nil {
+			p := GeoPlace{Name: rec.Name, Region: rec.Region, Timezone: rec.Timezone, Lat: rec.Lat, Lon: rec.Lon}
+			if t.geoCache != nil {
+				t.geoMu.Lock()
+				t.geoCache.Add(cacheKey, cachedGeoPlace{place: p, notFound: rec.NotFound != 0, expiresAt: time.UnixMilli(rec.ExpiresAt)})
+				t.geoMu.Unlock()
+			}
+			return p, rec.NotFound != 0, true
+		}
+	}
+	return GeoPlace{}, false, false
+}
+
+func (t *WeatherTool) setGeoCache(ctx context.Context, cacheKey string, p GeoPlace, notFound bool, src string, ttl time.Duration) {
+	if cacheKey == "" {
+		return
+	}
+	exp := time.Now().Add(ttl)
+	if t.geoCache != nil {
+		t.geoMu.Lock()
+		t.geoCache.Add(cacheKey, cachedGeoPlace{place: p, notFound: notFound, expiresAt: exp})
+		t.geoMu.Unlock()
+	}
+	if t.store != nil {
+		nf := 0
+		if notFound {
+			nf = 1
+		}
+		_ = t.store.PutPOIGeoCache(ctx, store.POIGeoCacheRecord{
+			CacheKey: cacheKey, Name: p.Name, Region: p.Region, Timezone: p.Timezone,
+			Lat: p.Lat, Lon: p.Lon, Source: src, NotFound: nf, ExpiresAt: exp.UnixMilli(),
+		})
+	}
+}
+
 // ResolveGeo resolves a city or POI (optionally biased by cityBias) using the shared builtin table,
-// Open-Meteo geocoding, Nominatim, and LRU cache.
+// Open-Meteo geocoding, rate-limited Nominatim, in-memory LRU, and persistent SQLite poi_geo_cache.
 func (t *WeatherTool) ResolveGeo(ctx context.Context, query, cityBias string) (GeoPlace, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -99,30 +157,23 @@ func (t *WeatherTool) ResolveGeo(ctx context.Context, query, cityBias string) (G
 	// Try city-qualified Nominatim first for specific POIs (e.g. "清水寺" with city="京都") so we don't
 	// collapse to the city center coordinate when a builtin city entry matches only the prefix/suffix.
 	cacheKey := strings.ToLower(bias + "|" + q)
-	if t.geoCache != nil {
-		t.geoMu.Lock()
-		ent, ok := t.geoCache.Get(cacheKey)
-		t.geoMu.Unlock()
-		if ok && time.Now().Before(ent.expiresAt) {
-			if ent.notFound {
-				return GeoPlace{}, fmt.Errorf("geo: could not locate %q in %q", q, bias)
-			}
-			return ent.place, nil
+	if p, nf, ok := t.getGeoCache(ctx, cacheKey); ok {
+		if nf {
+			return GeoPlace{}, fmt.Errorf("geo: could not locate %q in %q", q, bias)
 		}
+		return p, nil
 	}
 	if p, ok := lookupBuiltinGeoExact(q); ok {
 		return p, nil
 	}
 	combined := bias + " " + q
 	if p, ok := t.geocodeNominatim(ctx, combined); ok {
-		if t.geoCache != nil {
-			t.geoMu.Lock()
-			t.geoCache.Add(cacheKey, cachedGeoPlace{place: GeoPlace{Name: q, Region: cmp.Or(p.Region, bias), Lat: p.Lat, Lon: p.Lon, Timezone: p.Timezone}, expiresAt: time.Now().Add(24 * time.Hour)})
-			t.geoMu.Unlock()
-		}
-		return GeoPlace{Name: q, Region: cmp.Or(p.Region, bias), Lat: p.Lat, Lon: p.Lon, Timezone: p.Timezone}, nil
+		out := GeoPlace{Name: q, Region: cmp.Or(p.Region, bias), Lat: p.Lat, Lon: p.Lon, Timezone: p.Timezone}
+		t.setGeoCache(ctx, cacheKey, out, false, "nominatim", 14*24*time.Hour)
+		return out, nil
 	}
 	if p, ok := t.geocodeOpenMeteo(ctx, q); ok {
+		t.setGeoCache(ctx, cacheKey, p, false, "open-meteo", 14*24*time.Hour)
 		return p, nil
 	}
 	return t.resolvePlace(ctx, combined)
@@ -242,23 +293,14 @@ func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace,
 		return p, nil
 	}
 	cacheKey := strings.ToLower(strings.TrimSpace(query))
-	if t.geoCache != nil && cacheKey != "" {
-		t.geoMu.Lock()
-		ent, ok := t.geoCache.Get(cacheKey)
-		t.geoMu.Unlock()
-		if ok && time.Now().Before(ent.expiresAt) {
-			if ent.notFound {
-				return geoPlace{}, fmt.Errorf("weather: could not locate %q (try standard city name or English/Pinyin)", query)
-			}
-			return ent.place, nil
+	if p, nf, ok := t.getGeoCache(ctx, cacheKey); ok {
+		if nf {
+			return geoPlace{}, fmt.Errorf("weather: could not locate %q (try standard city name or English/Pinyin)", query)
 		}
+		return p, nil
 	}
 	putCache := func(p geoPlace) (geoPlace, error) {
-		if t.geoCache != nil && cacheKey != "" {
-			t.geoMu.Lock()
-			t.geoCache.Add(cacheKey, cachedGeoPlace{place: p, expiresAt: time.Now().Add(24 * time.Hour)})
-			t.geoMu.Unlock()
-		}
+		t.setGeoCache(ctx, cacheKey, p, false, "geo", 14*24*time.Hour)
 		return p, nil
 	}
 	if p, ok := t.geocodeOpenMeteo(ctx, query); ok {
@@ -281,10 +323,8 @@ func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace,
 			return putCache(p)
 		}
 	}
-	if t.geoCache != nil && cacheKey != "" && ctx.Err() == nil {
-		t.geoMu.Lock()
-		t.geoCache.Add(cacheKey, cachedGeoPlace{notFound: true, expiresAt: time.Now().Add(10 * time.Minute)})
-		t.geoMu.Unlock()
+	if cacheKey != "" && ctx.Err() == nil {
+		t.setGeoCache(ctx, cacheKey, geoPlace{}, true, "miss", 10*time.Minute)
 	}
 	return geoPlace{}, fmt.Errorf("weather: could not locate %q (try standard city name or English/Pinyin)", query)
 }
@@ -314,8 +354,38 @@ func (t *WeatherTool) geocodeOpenMeteo(ctx context.Context, query string) (geoPl
 	}, true
 }
 
+func (t *WeatherTool) waitNominatimSlot(ctx context.Context) error {
+	// Skip artificial pacing when pointing at local httptest servers.
+	if strings.Contains(t.nominatimBaseURL, "127.0.0.1") || strings.Contains(t.nominatimBaseURL, "localhost") {
+		return nil
+	}
+	const minGap = 1100 * time.Millisecond
+	t.nomMu.Lock()
+	now := time.Now()
+	wait := time.Duration(0)
+	if !t.nomLastAt.IsZero() && now.Sub(t.nomLastAt) < minGap {
+		wait = minGap - now.Sub(t.nomLastAt)
+	}
+	t.nomLastAt = now.Add(wait)
+	t.nomMu.Unlock()
+	if wait <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (t *WeatherTool) geocodeNominatim(ctx context.Context, query string) (geoPlace, bool) {
-	gctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	if err := t.waitNominatimSlot(ctx); err != nil {
+		return geoPlace{}, false
+	}
+	gctx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
 	defer cancel()
 	root, err := t.fetchGJSON(gctx, t.nominatimBaseURL+"?format=json&limit=3&accept-language=zh-CN,en&q="+url.QueryEscape(query),
 		"fatfish-weather/1.0 (https://github.com/iMMIQ/fatfish)")

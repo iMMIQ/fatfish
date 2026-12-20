@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/iMMIQ/fatfish/internal/svgrender"
 )
@@ -50,6 +51,13 @@ type RouteMapHotel struct {
 	Name string  `json:"name"`
 	Lat  float64 `json:"lat"`
 	Lon  float64 `json:"lon"`
+}
+
+// RouteBasemap carries optional lightweight OSM vector features (lat, lon pairs) drawn beneath POI pins.
+type RouteBasemap struct {
+	WaterPolys [][][2]float64
+	Waterways  [][][2]float64
+	RailLines  [][][2]float64
 }
 
 // RenderItineraryWithStats renders a high-density, multi-day travel itinerary card via Pure SVG.
@@ -304,6 +312,11 @@ func (c *ChartRenderer) RenderItineraryWithStats(title, subtitle string, days []
 
 // RenderRouteMapWithStats renders a Mercator-projected schematic multi-day POI route map via Pure SVG.
 func (c *ChartRenderer) RenderRouteMapWithStats(title, subtitle string, stops []RouteMapStop, hotel *RouteMapHotel, footer string) ([]byte, RenderStats, error) {
+	return c.RenderRouteMapWithBasemap(title, subtitle, stops, hotel, nil, footer)
+}
+
+// RenderRouteMapWithBasemap renders a Mercator-projected route map with optional water/river/rail vector basemap layers.
+func (c *ChartRenderer) RenderRouteMapWithBasemap(title, subtitle string, stops []RouteMapStop, hotel *RouteMapHotel, bm *RouteBasemap, footer string) ([]byte, RenderStats, error) {
 	var stats RenderStats
 	valid := make([]RouteMapStop, 0, min(len(stops), 36))
 	for _, s := range stops {
@@ -400,8 +413,9 @@ func (c *ChartRenderer) RenderRouteMapWithStats(title, subtitle string, stops []
 		return px, py
 	}
 
-	// Map canvas + soft grid background.
+	// Map canvas + soft grid background + clipped optional vector basemap (water/rivers/rail).
 	b.Rect(mapLeft, mapTop, float64(mapW), float64(mapH), "#F8FAFC", "#CBD5E1", 1.2, 10)
+	b.Raw(fmt.Sprintf(`<defs><clipPath id="mapClip"><rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="10"/></clipPath></defs><g clip-path="url(#mapClip)">`, mapLeft, mapTop, float64(mapW), float64(mapH)))
 	for i := 1; i < 6; i++ {
 		gx := mapLeft + float64(mapW)*float64(i)/6.0
 		b.Line(gx, mapTop, gx, mapTop+float64(mapH), "#E2E8F0", 1, "4,4")
@@ -410,6 +424,56 @@ func (c *ChartRenderer) RenderRouteMapWithStats(title, subtitle string, stops []
 		gy := mapTop + float64(mapH)*float64(i)/5.0
 		b.Line(mapLeft, gy, mapLeft+float64(mapW), gy, "#E2E8F0", 1, "4,4")
 	}
+	if bm != nil {
+		var sb strings.Builder
+		for _, poly := range bm.WaterPolys {
+			if len(poly) < 3 {
+				continue
+			}
+			sb.Reset()
+			for i, pt := range poly {
+				px, py := project(pt[0], pt[1])
+				if i == 0 {
+					fmt.Fprintf(&sb, "M%.1f,%.1f", px, py)
+				} else {
+					fmt.Fprintf(&sb, " L%.1f,%.1f", px, py)
+				}
+			}
+			sb.WriteString(" Z")
+			b.Raw(fmt.Sprintf(`<path d="%s" fill="#DBEAFE" fill-opacity="0.55" stroke="#93C5FD" stroke-width="0.9"/>`, sb.String()))
+		}
+		for _, way := range bm.Waterways {
+			if len(way) < 2 {
+				continue
+			}
+			sb.Reset()
+			for i, pt := range way {
+				px, py := project(pt[0], pt[1])
+				if i == 0 {
+					fmt.Fprintf(&sb, "M%.1f,%.1f", px, py)
+				} else {
+					fmt.Fprintf(&sb, " L%.1f,%.1f", px, py)
+				}
+			}
+			b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#93C5FD" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.72"/>`, sb.String()))
+		}
+		for _, rl := range bm.RailLines {
+			if len(rl) < 2 {
+				continue
+			}
+			sb.Reset()
+			for i, pt := range rl {
+				px, py := project(pt[0], pt[1])
+				if i == 0 {
+					fmt.Fprintf(&sb, "M%.1f,%.1f", px, py)
+				} else {
+					fmt.Fprintf(&sb, " L%.1f,%.1f", px, py)
+				}
+			}
+			b.Raw(fmt.Sprintf(`<path d="%s" fill="none" stroke="#94A3B8" stroke-width="1.3" stroke-dasharray="4,3" stroke-opacity="0.60"/>`, sb.String()))
+		}
+	}
+	b.Raw(`</g>`)
 	// North arrow (top-right inside map).
 	nx, ny := mapLeft+float64(mapW)-34, mapTop+36
 	b.Circle(nx, ny, 16, "#FFFFFF", "#CBD5E1", 1)
@@ -463,10 +527,16 @@ func (c *ChartRenderer) RenderRouteMapWithStats(title, subtitle string, stops []
 		}
 	}
 
-	// Optional Hotel base pin.
+	// Optional Hotel base pin + dashed hotel-to-first-stop anchors.
 	var hotelX, hotelY float64
 	if hasHotel {
 		hotelX, hotelY = project(hotel.Lat, hotel.Lon)
+		for _, dk := range dayKeys {
+			if grp := daySet[dk]; len(grp) > 0 {
+				fx, fy := project(grp[0].Lat, grp[0].Lon)
+				b.Line(hotelX, hotelY, fx, fy, "#D97706", 1.2, "3,4")
+			}
+		}
 		b.Raw(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="24" height="24" rx="5" transform="rotate(45 %.1f %.1f)" fill="#F59E0B" stroke="#FFFFFF" stroke-width="2"/>`, hotelX-12, hotelY-12, hotelX, hotelY))
 		b.Text(hotelX-6, hotelY+4, 11, "#FFFFFF", "", "700", "住")
 	}

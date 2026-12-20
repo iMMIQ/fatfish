@@ -156,15 +156,12 @@ func Run(ctx context.Context, suite *Suite, opts Options) (*Report, error) {
 func runLiveCase(ctx context.Context, tc Case, trigKind string, dom room.AdvisoryDomain, opts Options, res *CaseResult) {
 	now := time.Now().In(opts.Config.Location())
 	userText := fmt.Sprintf("[%s] EvalUser(990001): %s", now.Format("15:04"), tc.Input)
-	switch dom {
-	case room.AdvisoryDomainTravel:
-		userText += "\n[模式: 旅游攻略]"
-	case room.AdvisoryDomainFinance:
-		userText += "\n[模式: 金融研判]"
-	case room.AdvisoryDomainTech:
-		userText += "\n[模式: 技术排错]"
-	case room.AdvisoryDomainGeneral:
-		userText += "\n[模式: 攻略咨询]"
+	if dom != room.AdvisoryDomainNone {
+		hasLink := strings.Contains(tc.Input, "http://") || strings.Contains(tc.Input, "https://")
+		liveVerify := dom == room.AdvisoryDomainTravel && room.NeedsLiveTravelVerify(tc.Input)
+		if tag := room.BuildAdvisoryModeTag(tc.Input, hasLink, dom, liveVerify); tag != "" {
+			userText += "\n" + tag
+		}
 	}
 	seg := &store.SegmentRecord{
 		ID:             900001,

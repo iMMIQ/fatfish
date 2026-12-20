@@ -204,7 +204,10 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		return res, nil
 	})
 	weatherTool := tool.NewWeatherTool(cfg.Tools.SSRFAllowHosts)
+	weatherTool.SetStore(a.Store)
+	holidayClient := tool.NewHolidayClient(cfg.Tools.SSRFAllowHosts, cfg.Tools.HolidaysBaseURL)
 	mapRouteTool := tool.NewMapRouteTool(weatherTool, cfg.Tools.SSRFAllowHosts, cfg.Tools.AMapAPIKey, cfg.Tools.OSRMBaseURL)
+	mapRouteTool.UpdateExtraConfig(cfg.Tools.GooglePlacesAPIKey, cfg.Tools.OverpassBaseURL)
 	httpConfigUpdaters := []interface{ UpdateHTTPConfig([]string, string) }{webSearchTool, readSourceTool, quoteTool, weatherTool, a.Travel, a.Steam}
 	if u, ok := a.Trans.(interface{ UpdateHTTPConfig([]string, string) }); ok {
 		httpConfigUpdaters = append(httpConfigUpdaters, u)
@@ -233,7 +236,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		tool.Register[tool.QuoteArgs](a.Registry, quoteTool),
 		tool.Register[tool.WeatherArgs](a.Registry, weatherTool),
 		tool.Register[tool.MapRouteArgs](a.Registry, mapRouteTool),
-		tool.Register[tool.TripArgs](a.Registry, tool.NewTripTool(a.Store, a.Compute.Renderer())),
+		tool.Register[tool.TripArgs](a.Registry, tool.NewTripToolWithDeps(a.Store, a.Compute.Renderer(), mapRouteTool, holidayClient)),
 		tool.Register[tool.ScheduleArgs](a.Registry, tool.NewScheduleTool(a.Sched, a.Store)),
 		tool.Register[tool.SendStickerArgs](a.Registry, tool.NewSendStickerTool(a.Stickers, a.Store)),
 		tool.Register[tool.InteractArgs](a.Registry, interactTool),
@@ -363,6 +366,8 @@ func New(configPath string, enableTransport bool) (*App, error) {
 			u.UpdateHTTPConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL)
 		}
 		mapRouteTool.UpdateConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL, newCfg.Tools.AMapAPIKey, newCfg.Tools.OSRMBaseURL)
+		mapRouteTool.UpdateExtraConfig(newCfg.Tools.GooglePlacesAPIKey, newCfg.Tools.OverpassBaseURL)
+		holidayClient.UpdateConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL, newCfg.Tools.HolidaysBaseURL)
 		if googleSearchTool != nil {
 			googleSearchTool.UpdateModel(newCfg.Tools.GoogleSearchModel)
 		}

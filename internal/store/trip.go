@@ -243,3 +243,177 @@ func FormatMemberTravelPref(p *MemberTravelPref) string {
 	}
 	return util.ClipRunes(strings.Join(parts, " | "), 160)
 }
+
+// POIGeoCacheRecord persists resolved WGS-84 POI coordinates and optional opening-hours/rating metadata.
+type POIGeoCacheRecord struct {
+	CacheKey  string  `db:"cache_key"`
+	Name      string  `db:"name"`
+	Region    string  `db:"region"`
+	Timezone  string  `db:"timezone"`
+	Lat       float64 `db:"lat"`
+	Lon       float64 `db:"lon"`
+	Source    string  `db:"source"`
+	ExtraJSON string  `db:"extra_json"`
+	NotFound  int     `db:"not_found"`
+	ExpiresAt int64   `db:"expires_at"`
+	UpdatedAt int64   `db:"updated_at"`
+}
+
+// GetPOIGeoCache returns a non-expired cached POI geo record (nil, nil when missing or expired).
+func (s *Store) GetPOIGeoCache(ctx context.Context, cacheKey string, now time.Time) (*POIGeoCacheRecord, error) {
+	if s == nil || strings.TrimSpace(cacheKey) == "" {
+		return nil, nil
+	}
+	var rec POIGeoCacheRecord
+	err := s.readDB.GetContext(ctx, &rec, `SELECT * FROM poi_geo_cache WHERE cache_key = ? AND expires_at > ?`, cacheKey, now.UnixMilli())
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// PutPOIGeoCache upserts a WGS-84 POI geo cache record.
+func (s *Store) PutPOIGeoCache(ctx context.Context, rec POIGeoCacheRecord) error {
+	if s == nil || strings.TrimSpace(rec.CacheKey) == "" {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	_, err := s.writeDB.ExecContext(ctx, `
+		INSERT INTO poi_geo_cache (cache_key, name, region, timezone, lat, lon, source, extra_json, not_found, expires_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(cache_key) DO UPDATE SET
+			name=excluded.name, region=excluded.region, timezone=excluded.timezone,
+			lat=excluded.lat, lon=excluded.lon, source=excluded.source, extra_json=excluded.extra_json,
+			not_found=excluded.not_found, expires_at=excluded.expires_at, updated_at=excluded.updated_at`,
+		rec.CacheKey, rec.Name, rec.Region, rec.Timezone, rec.Lat, rec.Lon, rec.Source, rec.ExtraJSON, rec.NotFound, rec.ExpiresAt, now)
+	return err
+}
+
+// TravelPOINote persists a channel-isolated community field report (tip/avoid/closed/hotel_review)
+// gated by pending -> approved review so unverified banter never pollutes itineraries.
+type TravelPOINote struct {
+	ID         int64           `db:"id" json:"id"`
+	ChannelID  model.ChannelID `db:"channel_id" json:"channel_id"`
+	City       string          `db:"city" json:"city"`
+	POIName    string          `db:"poi_name" json:"poi_name"`
+	Kind       string          `db:"kind" json:"kind"` // "tip" | "avoid" | "closed" | "hotel"
+	Note       string          `db:"note" json:"note"`
+	AuthorID   string          `db:"author_id" json:"author_id"`
+	Status     string          `db:"status" json:"status"` // "pending" | "approved" | "rejected"
+	VerifiedAt string          `db:"verified_at" json:"verified_at"`
+	CreatedAt  int64           `db:"created_at" json:"created_at"`
+	UpdatedAt  int64           `db:"updated_at" json:"updated_at"`
+}
+
+// AddTravelPOINote inserts a channel-scoped pending community POI note (capped at 200 per channel).
+func (s *Store) AddTravelPOINote(ctx context.Context, n TravelPOINote) (int64, error) {
+	if s == nil || n.ChannelID == "" || strings.TrimSpace(n.City) == "" || strings.TrimSpace(n.POIName) == "" || strings.TrimSpace(n.Note) == "" {
+		return 0, errors.New("store: travel poi note requires channel_id, city, poi_name, and note")
+	}
+	kind := strings.ToLower(strings.TrimSpace(n.Kind))
+	switch kind {
+	case "tip", "avoid", "closed", "hotel":
+	default:
+		kind = "tip"
+	}
+	status := "pending"
+	verifiedAt := strings.TrimSpace(n.VerifiedAt)
+	if n.Status == "approved" {
+		status = "approved"
+		if verifiedAt == "" {
+			verifiedAt = time.Now().Format("2006-01-02")
+		}
+	}
+	now := time.Now().UnixMilli()
+	var id int64
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var cnt int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM travel_poi_notes WHERE channel_id = ? AND status != 'rejected'`, n.ChannelID).Scan(&cnt); err != nil {
+			return err
+		}
+		if cnt >= 200 {
+			return errors.New("store: channel reached max 200 travel POI notes")
+		}
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO travel_poi_notes (channel_id, city, poi_name, kind, note, author_id, status, verified_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			n.ChannelID, util.ClipRunes(strings.TrimSpace(n.City), 32), util.ClipRunes(strings.TrimSpace(n.POIName), 48),
+			kind, util.ClipRunes(strings.TrimSpace(n.Note), 200), n.AuthorID, status, verifiedAt, now, now)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		return err
+	})
+	return id, err
+}
+
+// ListTravelPOINotes lists channel-scoped POI notes filtered by optional status and city substring.
+func (s *Store) ListTravelPOINotes(ctx context.Context, ch model.ChannelID, city, status string, limit int) ([]TravelPOINote, error) {
+	if s == nil || ch == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 30 {
+		limit = 10
+	}
+	q := `SELECT * FROM travel_poi_notes WHERE channel_id = ?`
+	args := []any{ch}
+	if st := strings.ToLower(strings.TrimSpace(status)); st != "" && st != "all" {
+		q += ` AND status = ?`
+		args = append(args, st)
+	}
+	if ct := strings.TrimSpace(city); ct != "" {
+		q += ` AND (city LIKE ? OR ? LIKE '%' || city || '%')`
+		args = append(args, "%"+ct+"%", ct)
+	}
+	q += ` ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END, updated_at DESC LIMIT ?`
+	args = append(args, limit)
+	var out []TravelPOINote
+	err := s.readDB.SelectContext(ctx, &out, q, args...)
+	return out, err
+}
+
+// ReviewTravelPOINote approves or rejects a channel-scoped pending community POI note.
+func (s *Store) ReviewTravelPOINote(ctx context.Context, ch model.ChannelID, id int64, approve bool) (bool, error) {
+	if s == nil || ch == "" || id <= 0 {
+		return false, nil
+	}
+	status := "rejected"
+	verified := ""
+	if approve {
+		status = "approved"
+		verified = time.Now().Format("2006-01-02")
+	}
+	res, err := s.writeDB.ExecContext(ctx, `UPDATE travel_poi_notes SET status = ?, verified_at = ?, updated_at = ? WHERE channel_id = ? AND id = ?`,
+		status, verified, time.Now().UnixMilli(), ch, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ApprovedPOINotesSummary formats up to 4 approved channel-scoped field notes for travel-turn grounding.
+func (s *Store) ApprovedPOINotesSummary(ctx context.Context, ch model.ChannelID, city string) string {
+	notes, err := s.ListTravelPOINotes(ctx, ch, city, "approved", 4)
+	if err != nil || len(notes) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, n := range notes {
+		tag := "实测"
+		switch n.Kind {
+		case "avoid":
+			tag = "避雷"
+		case "closed":
+			tag = "已关停/变动"
+		case "hotel":
+			tag = "住宿实测"
+		}
+		parts = append(parts, fmt.Sprintf("[%s:%s] %s (%s)", tag, n.POIName, util.ClipRunes(n.Note, 60), n.VerifiedAt))
+	}
+	return util.ClipRunes(strings.Join(parts, "；"), 260)
+}

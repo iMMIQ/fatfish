@@ -33,9 +33,9 @@ type TripPayload struct {
 	Notes       string         `json:"notes,omitempty"`
 }
 
-// TripArgs defines the flat, $ref-free parameters for persistent multi-turn trip drafts and member travel prefs.
+// TripArgs defines the flat, $ref-free parameters for persistent multi-turn trip drafts, validation, POI field notes, and member travel prefs.
 type TripArgs struct {
-	Action       string `json:"action" jsonschema:"required,enum=save,enum=patch,enum=list,enum=view,enum=delete,enum=render,enum=export,enum=pref_get,enum=pref_set"`
+	Action       string `json:"action" jsonschema:"required,enum=save,enum=patch,enum=list,enum=view,enum=validate,enum=delete,enum=render,enum=export,enum=pref_get,enum=pref_set,enum=note_add,enum=note_list,enum=note_review"`
 	Slug         string `json:"slug,omitempty" jsonschema_description:"Short trip ID e.g. kyoto-oct (defaults to latest active draft)"`
 	TripJSON     string `json:"trip_json,omitempty" jsonschema_description:"JSON for save/patch: {title,destination,start_date,end_date,pax,pace,budget,hotel_base,hotel_lat,hotel_lon,days:[{label,area,weather,budget,items:[{time,name,desc,transit,cost,tag,book,rain_alt,lat,lon}]}],checklist:[],notes}"`
 	DayIndex     int    `json:"day_index,omitempty" jsonschema_description:"1-based day index to replace/insert on patch"`
@@ -49,9 +49,16 @@ type TripArgs struct {
 	Dietary      string `json:"dietary,omitempty" jsonschema_description:"pref_set: food preferences/restrictions"`
 	Interests    string `json:"interests,omitempty" jsonschema_description:"pref_set: e.g. museum,coffee,hiking,onsen"`
 	Visas        string `json:"visas,omitempty" jsonschema_description:"pref_set: held visas e.g. Japan 5y"`
+	City         string `json:"city,omitempty" jsonschema_description:"note_add/note_list: target city name"`
+	POIName      string `json:"poi_name,omitempty" jsonschema_description:"note_add: place/restaurant/hotel name"`
+	NoteKind     string `json:"note_kind,omitempty" jsonschema:"enum=tip,enum=avoid,enum=closed,enum=hotel" jsonschema_description:"note_add: field report type"`
+	NoteText     string `json:"note_text,omitempty" jsonschema_description:"note_add: concise real-world feedback"`
+	NoteID       int64  `json:"note_id,omitempty" jsonschema_description:"note_review: ID of pending community note"`
+	Approve      *bool  `json:"approve,omitempty" jsonschema_description:"note_review: true to approve, false to reject (admin only)"`
 }
 
-// TripTool manages channel-isolated collaborative trip drafts (save/patch/render/export) and non-sensitive travel preferences.
+// TripTool manages channel-isolated collaborative trip drafts (save/patch/validate/render/export),
+// non-sensitive travel preferences, and gated community POI field notes.
 type TripTool struct {
 	dynFuncTool[TripArgs]
 }
@@ -74,11 +81,15 @@ func normalizeTripSlug(raw, fallback string) string {
 }
 
 func NewTripTool(st *store.Store, renderer *ChartRenderer) *TripTool {
+	return NewTripToolWithDeps(st, renderer, nil, nil)
+}
+
+func NewTripToolWithDeps(st *store.Store, renderer *ChartRenderer, mapRoute *MapRouteTool, holidays *HolidayClient) *TripTool {
 	return &TripTool{newDynTool("trip",
-		"Manage channel-scoped multi-turn trip drafts (save/patch/list/view/delete/render itinerary+map PNG/export markdown or .ics) and member travel preferences (pref_get/pref_set).",
+		"Manage channel-scoped multi-turn trip drafts (save/patch/validate/list/view/delete/render itinerary+map PNG/export markdown or .ics), member travel preferences (pref_get/pref_set), and gated community POI notes (note_add/note_list/note_review).",
 		func(a TripArgs) bool {
 			switch normAction(a.Action) {
-			case "list", "view", "render", "export", "pref_get":
+			case "list", "view", "validate", "render", "export", "pref_get", "note_list":
 				return true
 			default:
 				return false
@@ -137,7 +148,12 @@ func NewTripTool(st *store.Store, renderer *ChartRenderer) *TripTool {
 				if err != nil {
 					return ToolResult{}, err
 				}
-				return sideEffectRes(fmt.Sprintf("Saved trip draft %q (slug=%s, v%d, %d days).", p.Title, slug, ver, len(p.Days)), fmt.Sprintf("trip.save(%s@v%d)", slug, ver), nil)
+				rep := ValidateTrip(ctx, &p, holidays)
+				msg := fmt.Sprintf("Saved trip draft %q (slug=%s, v%d, %d days).", p.Title, slug, ver, len(p.Days))
+				if len(rep.Issues) > 0 {
+					msg += "\n" + FormatValidationReport(rep)
+				}
+				return sideEffectRes(msg, fmt.Sprintf("trip.save(%s@v%d)", slug, ver), nil)
 
 			case "patch":
 				rec, p, err := resolveActive()
@@ -180,7 +196,12 @@ func NewTripTool(st *store.Store, renderer *ChartRenderer) *TripTool {
 				if err != nil {
 					return ToolResult{}, err
 				}
-				return sideEffectRes(fmt.Sprintf("Updated trip draft %q (slug=%s, v%d, %d days).", p.Title, rec.Slug, ver, len(p.Days)), fmt.Sprintf("trip.patch(%s@v%d)", rec.Slug, ver), nil)
+				rep := ValidateTrip(ctx, p, holidays)
+				msg := fmt.Sprintf("Updated trip draft %q (slug=%s, v%d, %d days).", p.Title, rec.Slug, ver, len(p.Days))
+				if len(rep.Issues) > 0 {
+					msg += "\n" + FormatValidationReport(rep)
+				}
+				return sideEffectRes(msg, fmt.Sprintf("trip.patch(%s@v%d)", rec.Slug, ver), nil)
 
 			case "list":
 				list, err := st.ListTripDrafts(ctx, tc.ChannelID, 10)
@@ -205,6 +226,17 @@ func NewTripTool(st *store.Store, renderer *ChartRenderer) *TripTool {
 					return ToolResult{}, err
 				}
 				return ToolResult{TextForLLM: formatTripMarkdown(rec, p)}, nil
+
+			case "validate":
+				rec, p, err := resolveActive()
+				if err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return ToolResult{TextForLLM: "(no matching trip draft in this channel)"}, nil
+					}
+					return ToolResult{}, err
+				}
+				rep := ValidateTrip(ctx, p, holidays)
+				return ToolResult{TextForLLM: fmt.Sprintf("草稿 %q (slug=%s, v%d)\n%s", cmp.Or(p.Title, rec.Title), rec.Slug, rec.Version, FormatValidationReport(rep))}, nil
 
 			case "delete":
 				slug := strings.TrimSpace(a.Slug)
@@ -263,10 +295,22 @@ func NewTripTool(st *store.Store, renderer *ChartRenderer) *TripTool {
 				}
 				if len(stops) >= 2 {
 					var hotel *RouteMapHotel
+					minLat, maxLat := stops[0].Lat, stops[0].Lat
+					minLon, maxLon := stops[0].Lon, stops[0].Lon
+					for _, s := range stops[1:] {
+						minLat, maxLat = min(minLat, s.Lat), max(maxLat, s.Lat)
+						minLon, maxLon = min(minLon, s.Lon), max(maxLon, s.Lon)
+					}
 					if p.HotelBase != "" && (p.HotelLat != 0 || p.HotelLon != 0) {
 						hotel = &RouteMapHotel{Name: p.HotelBase, Lat: p.HotelLat, Lon: p.HotelLon}
+						minLat, maxLat = min(minLat, hotel.Lat), max(maxLat, hotel.Lat)
+						minLon, maxLon = min(minLon, hotel.Lon), max(maxLon, hotel.Lon)
 					}
-					if mapPNG, mrs, merr := rend.RenderRouteMapWithStats(cmp.Or(p.Title, rec.Title)+" · 动线图", subtitle, stops, hotel, "直线距离仅作空间聚簇参考，实际通勤时间以地图导航为准"); merr == nil {
+					var bm *RouteBasemap
+					if mapRoute != nil {
+						bm = mapRoute.FetchRouteBasemap(ctx, minLat, minLon, maxLat, maxLon)
+					}
+					if mapPNG, mrs, merr := rend.RenderRouteMapWithBasemap(cmp.Or(p.Title, rec.Title)+" · 动线图", subtitle, stops, hotel, bm, "直线距离仅作空间聚簇参考，实际通勤时间以地图导航为准"); merr == nil {
 						media = append(media, model.DirectMedia{Data: mapPNG, MimeType: "image/png", Filename: "route_map.png", Caption: p.Title + " 动线图"})
 						receipts = append(receipts, fmt.Sprintf("route_map.png (%d pins)", mrs.Items))
 					}
@@ -274,8 +318,13 @@ func NewTripTool(st *store.Store, renderer *ChartRenderer) *TripTool {
 				if len(media) == 0 {
 					return ToolResult{}, errors.New("trip.render: draft has no days/items to render")
 				}
+				rep := ValidateTrip(ctx, p, holidays)
+				outMsg := fmt.Sprintf("Rendered trip draft %q (v%d): %s. Keep your reply concise — images are queued for delivery.", rec.Slug, rec.Version, strings.Join(receipts, ", "))
+				if len(rep.Issues) > 0 {
+					outMsg += "\n" + FormatValidationReport(rep)
+				}
 				return ToolResult{
-					TextForLLM:  fmt.Sprintf("Rendered trip draft %q (v%d): %s. Keep your reply concise — images are queued for delivery.", rec.Slug, rec.Version, strings.Join(receipts, ", ")),
+					TextForLLM:  outMsg,
 					DirectMedia: media,
 				}, nil
 
@@ -324,6 +373,60 @@ func NewTripTool(st *store.Store, renderer *ChartRenderer) *TripTool {
 					return ToolResult{}, err
 				}
 				return sideEffectRes("Saved travel preferences: "+cmp.Or(store.FormatMemberTravelPref(cur), "(empty)"), "trip.pref_set", nil)
+
+			case "note_add":
+				city := strings.TrimSpace(a.City)
+				poi := strings.TrimSpace(a.POIName)
+				txt := strings.TrimSpace(a.NoteText)
+				if city == "" || poi == "" || txt == "" {
+					return ToolResult{}, errors.New("trip.note_add requires city, poi_name, and note_text")
+				}
+				initStatus := "pending"
+				if tc.IsAdmin {
+					initStatus = "approved"
+				}
+				id, err := st.AddTravelPOINote(ctx, store.TravelPOINote{
+					ChannelID: tc.ChannelID, City: city, POIName: poi, Kind: a.NoteKind,
+					Note: txt, AuthorID: tc.SenderID, Status: initStatus,
+				})
+				if err != nil {
+					return ToolResult{}, err
+				}
+				if initStatus == "approved" {
+					return sideEffectRes(fmt.Sprintf("已核准写入本群经验库 #%d：%s · %s", id, city, poi), fmt.Sprintf("trip.note_add(%d,approved)", id), nil)
+				}
+				return sideEffectRes(fmt.Sprintf("已提交本群待审经验 #%d：%s · %s（管理员可用 note_review 核准后用于本群后续规划）", id, city, poi), fmt.Sprintf("trip.note_add(%d,pending)", id), nil)
+
+			case "note_list":
+				statusFilter := "approved"
+				if tc.IsAdmin {
+					statusFilter = "all"
+				}
+				notes, err := st.ListTravelPOINotes(ctx, tc.ChannelID, a.City, statusFilter, 20)
+				if err != nil {
+					return ToolResult{}, err
+				}
+				if len(notes) == 0 {
+					return ToolResult{TextForLLM: "(no community POI notes recorded in this channel)"}, nil
+				}
+				var b strings.Builder
+				for _, n := range notes {
+					fmt.Fprintf(&b, "- #%d [%s|%s] %s·%s: %s\n", n.ID, n.Status, n.Kind, n.City, n.POIName, n.Note)
+				}
+				return ToolResult{TextForLLM: strings.TrimSpace(b.String())}, nil
+
+			case "note_review":
+				if !tc.IsAdmin {
+					return ToolResult{}, errors.New("trip.note_review requires admin privileges")
+				}
+				if a.NoteID <= 0 || a.Approve == nil {
+					return ToolResult{}, errors.New("trip.note_review requires note_id and approve")
+				}
+				ok, err := st.ReviewTravelPOINote(ctx, tc.ChannelID, a.NoteID, *a.Approve)
+				if err != nil {
+					return ToolResult{}, err
+				}
+				return textf(condStr(ok, "Reviewed travel POI note #%d.", "Travel POI note #%d not found in this channel."), a.NoteID)
 
 			default:
 				return ToolResult{}, fmt.Errorf("trip: unsupported action %q", a.Action)
@@ -446,9 +549,59 @@ func formatTripMarkdown(rec *store.TripDraftRecord, p *TripPayload) string {
 	return strings.TrimSpace(b.String())
 }
 
+func escapeICSText(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, ";", `\;`)
+	s = strings.ReplaceAll(s, ",", `\,`)
+	s = strings.ReplaceAll(s, "\r\n", `\n`)
+	return strings.ReplaceAll(s, "\n", `\n`)
+}
+
+func inferTripTimezone(dest string) string {
+	switch InferCountryCode(dest) {
+	case "JP":
+		return "Asia/Tokyo"
+	case "KR":
+		return "Asia/Seoul"
+	case "SG":
+		return "Asia/Singapore"
+	case "TH":
+		return "Asia/Bangkok"
+	case "MY":
+		return "Asia/Kuala_Lumpur"
+	case "VN":
+		return "Asia/Ho_Chi_Minh"
+	case "ID":
+		return "Asia/Makassar"
+	case "GB":
+		return "Europe/London"
+	case "PT":
+		return "Europe/Lisbon"
+	case "FR", "DE", "AT", "CH", "IT", "ES", "NL", "NO", "SE", "DK":
+		return "Europe/Paris"
+	case "FI", "GR":
+		return "Europe/Helsinki"
+	case "IS":
+		return "Atlantic/Reykjavik"
+	case "TR":
+		return "Europe/Istanbul"
+	case "AU":
+		return "Australia/Sydney"
+	case "NZ":
+		return "Pacific/Auckland"
+	case "US":
+		return "America/New_York"
+	case "CA":
+		return "America/Toronto"
+	default:
+		return "Asia/Shanghai"
+	}
+}
+
 func formatTripICS(rec *store.TripDraftRecord, p *TripPayload) string {
 	var b strings.Builder
-	b.WriteString("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fatfish//travel//ZH\r\n")
+	tzid := inferTripTimezone(p.Destination + " " + p.Title)
+	b.WriteString("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fatfish//travel//ZH\r\nX-WR-TIMEZONE:" + tzid + "\r\n")
 	baseDate, startErr := time.Parse("2006-01-02", strings.TrimSpace(p.StartDate))
 	for di, d := range p.Days {
 		if startErr != nil {
@@ -457,11 +610,25 @@ func formatTripICS(rec *store.TripDraftRecord, p *TripPayload) string {
 		dayDate := baseDate.AddDate(0, 0, di)
 		ds := dayDate.Format("20060102")
 		for si, it := range d.Items {
-			summary := strings.ReplaceAll(it.Name, "\n", " ")
-			desc := strings.ReplaceAll(strings.TrimSpace(it.Desc+optPrefixed(it.Transit, " | 交通: ")+optPrefixed(it.RainAlt, " | 雨天备选: ")), "\n", "\\n")
-			fmt.Fprintf(&b, "BEGIN:VEVENT\r\nUID:%s-d%d-s%d@fatfish\r\nDTSTART;VALUE=DATE:%s\r\nSUMMARY:%s\r\n", rec.Slug, di+1, si+1, ds, summary)
-			if desc != "" {
-				fmt.Fprintf(&b, "DESCRIPTION:%s\r\n", desc)
+			summary := escapeICSText(it.Name)
+			descRaw := strings.TrimSpace(it.Desc + optPrefixed(it.Transit, " | 交通: ") + optPrefixed(it.Cost, " | 费用: ") + optPrefixed(it.RainAlt, " | 雨天备选: "))
+			fmt.Fprintf(&b, "BEGIN:VEVENT\r\nUID:%s-d%d-s%d@fatfish\r\n", rec.Slug, di+1, si+1)
+			if startMin, endMin, ok := parseTimeSlotMinutes(it.Time); ok {
+				dtStart := fmt.Sprintf("%sT%02d%02d00", ds, startMin/60, startMin%60)
+				dtEnd := fmt.Sprintf("%sT%02d%02d00", ds, endMin/60, endMin%60)
+				fmt.Fprintf(&b, "DTSTART;TZID=%s:%s\r\nDTEND;TZID=%s:%s\r\n", tzid, dtStart, tzid, dtEnd)
+			} else {
+				fmt.Fprintf(&b, "DTSTART;VALUE=DATE:%s\r\n", ds)
+			}
+			fmt.Fprintf(&b, "SUMMARY:%s\r\n", summary)
+			if loc := strings.TrimSpace(cmp.Or(it.Area, d.Area, p.Destination)); loc != "" {
+				fmt.Fprintf(&b, "LOCATION:%s\r\n", escapeICSText(loc))
+			}
+			if it.Lat != 0 || it.Lon != 0 {
+				fmt.Fprintf(&b, "GEO:%.5f;%.5f\r\n", it.Lat, it.Lon)
+			}
+			if descRaw != "" {
+				fmt.Fprintf(&b, "DESCRIPTION:%s\r\n", escapeICSText(descRaw))
 			}
 			b.WriteString("END:VEVENT\r\n")
 		}

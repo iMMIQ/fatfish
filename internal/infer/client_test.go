@@ -820,6 +820,14 @@ func TestEmbedQueryPrefixAndMultimodal(t *testing.T) {
 		t.Fatalf("expected query_prefix applied, got %#v", seenInputs[0])
 	}
 
+	kbVecs, err := hub.EmbedKBQuery(context.Background(), []string{"kyoto itinerary"})
+	if err != nil || len(kbVecs) != 1 {
+		t.Fatalf("EmbedKBQuery failed: vecs=%+v err=%v", kbVecs, err)
+	}
+	if s, ok := seenInputs[2].(string); !ok || s != "kyoto itinerary" {
+		t.Fatalf("EmbedKBQuery must NOT reuse memory QueryPrefix when KBQueryPrefix is unset, got %#v", seenInputs[2])
+	}
+
 	mmVecs, err := hub.EmbedMultimodal(context.Background(), []EmbedInput{
 		{Text: "happy cat", Images: []string{"data:image/jpeg;base64,AAAA"}},
 		{Text: "text fallback"},
@@ -827,7 +835,7 @@ func TestEmbedQueryPrefixAndMultimodal(t *testing.T) {
 	if err != nil || len(mmVecs) != 2 || mmVecs[1][1] != 1 {
 		t.Fatalf("EmbedMultimodal failed: vecs=%+v err=%v", mmVecs, err)
 	}
-	m0, ok := seenInputs[2].(map[string]any)
+	m0, ok := seenInputs[3].(map[string]any)
 	if !ok || m0["text"] != "happy cat" {
 		t.Fatalf("expected multimodal object input, got %#v", seenInputs[2])
 	}

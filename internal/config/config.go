@@ -84,7 +84,8 @@ type (
 		APIKey              string   `yaml:"api_key"`
 		Model               string   `yaml:"model"`
 		Multimodal          bool     `yaml:"multimodal"`
-		QueryPrefix         string   `yaml:"query_prefix,omitempty"` // Optional query-only instruction prefix for asymmetric embed models
+		QueryPrefix         string   `yaml:"query_prefix,omitempty"`    // Optional query-only instruction prefix for asymmetric memory embed models
+		KBQueryPrefix       string   `yaml:"kb_query_prefix,omitempty"` // Optional query-only instruction prefix for KB retrieval (empty = no prefix, never falls back to memory prefix)
 		Temperature         *float64 `yaml:"temperature,omitempty"`
 		TopP                *float64 `yaml:"top_p,omitempty"`
 		PresencePenalty     *float64 `yaml:"presence_penalty,omitempty"`
@@ -365,7 +366,10 @@ type (
 		OverseasProxyURL        string   `yaml:"overseas_proxy_url,omitempty"`
 		GoogleSearchModel       string   `yaml:"google_search_model,omitempty"`
 		AMapAPIKey              string   `yaml:"amap_api_key,omitempty"`
+		GooglePlacesAPIKey      string   `yaml:"google_places_api_key,omitempty"`
 		OSRMBaseURL             string   `yaml:"osrm_base_url,omitempty"`
+		OverpassBaseURL         string   `yaml:"overpass_base_url,omitempty"`
+		HolidaysBaseURL         string   `yaml:"holidays_base_url,omitempty"`
 		ImageGenCooldownUserSec int      `yaml:"image_gen_cooldown_user_sec,omitempty" default:"60" nonneg:"1"`
 		ImageGenCooldownChanSec int      `yaml:"image_gen_cooldown_chan_sec,omitempty" default:"15" nonneg:"1"`
 		DeepResearchEnabled     *bool    `yaml:"deep_research_enabled,omitempty"`

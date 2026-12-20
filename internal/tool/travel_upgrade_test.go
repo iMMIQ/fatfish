@@ -212,9 +212,9 @@ print(r1, "|", r2)
 	if err != nil || len(rendRes.DirectMedia) != 2 {
 		t.Fatalf("expected 2 PNGs from trip.render, got %d err=%v", len(rendRes.DirectMedia), err)
 	}
-	// Export .ics.
+	// Export .ics (now emits exact TZID/DTSTART/DTEND + LOCATION + GEO when time is present).
 	icsRes, err := tt.Execute(context.Background(), tc1, TripArgs{Action: "export", Slug: "kyoto-autumn", ExportFormat: "ics"})
-	if err != nil || !strings.Contains(icsRes.TextForLLM, "BEGIN:VCALENDAR") || !strings.Contains(icsRes.TextForLLM, "DTSTART;VALUE=DATE:20261121") {
+	if err != nil || !strings.Contains(icsRes.TextForLLM, "BEGIN:VCALENDAR") || !strings.Contains(icsRes.TextForLLM, "DTSTART;TZID=Asia/Tokyo:20261121T090000") || !strings.Contains(icsRes.TextForLLM, "GEO:35.00940;135.66680") {
 		t.Fatalf("unexpected ICS export:\n%s err=%v", icsRes.TextForLLM, err)
 	}
 	// Travel prefs.
@@ -228,5 +228,127 @@ print(r1, "|", r2)
 	// Delete.
 	if _, err := tt.Execute(context.Background(), tc1, TripArgs{Action: "delete", Slug: "kyoto-autumn"}); err != nil {
 		t.Fatalf("trip.delete failed: %v", err)
+	}
+}
+
+func TestGeoCoordsBalancedClusterValidatorHolidaysAndPOINotes(t *testing.T) {
+	// 1. WGS-84 <-> GCJ-02 round-trip precision inside China & no-op overseas.
+	lat, lon := 30.2427, 120.1486 // West Lake, Hangzhou
+	gLat, gLon := wgs84ToGCJ02(lat, lon)
+	if haversineKm(lat, lon, gLat, gLon) < 0.25 {
+		t.Fatalf("expected GCJ-02 shift >= 250m inside China, got %.3fkm", haversineKm(lat, lon, gLat, gLon))
+	}
+	rLat, rLon := gcj02ToWGS84(gLat, gLon)
+	if haversineKm(lat, lon, rLat, rLon) > 0.005 {
+		t.Fatalf("expected WGS-84 round-trip <5m error, got %.4fkm", haversineKm(lat, lon, rLat, rLon))
+	}
+	tLat, tLon := wgs84ToGCJ02(35.6762, 139.6503) // Tokyo
+	if tLat != 35.6762 || tLon != 139.6503 {
+		t.Fatalf("expected overseas coords unchanged, got %v,%v", tLat, tLon)
+	}
+
+	// 2. Capacity-balanced clustering avoids degenerate 6-vs-1 split.
+	stops := []resolvedStop{
+		{Name: "E1", Lat: 35.000, Lon: 135.780},
+		{Name: "E2", Lat: 35.001, Lon: 135.781},
+		{Name: "E3", Lat: 35.002, Lon: 135.782},
+		{Name: "E4", Lat: 35.003, Lon: 135.783},
+		{Name: "E5", Lat: 35.004, Lon: 135.784},
+		{Name: "E6", Lat: 35.005, Lon: 135.785},
+		{Name: "W1", Lat: 35.009, Lon: 135.666},
+	}
+	cls := clusterStops(stops, 2)
+	if len(cls) != 2 || len(cls[0]) > 4 || len(cls[1]) > 4 {
+		t.Fatalf("expected balanced 2-day split (<=4 per day), got [%d, %d]", len(cls[0]), len(cls[1]))
+	}
+
+	// 3. Deterministic trip validator catches Monday museum, DE Sunday shop, public holiday,
+	// backtracking, missing booking checklist, missing rain_alt, pace overload, and budget mismatch.
+	holSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"date": "2026-10-05", "localName": "Tag der Einheit (mock)", "name": "Mock Holiday"}})
+	}))
+	defer holSrv.Close()
+	hc := NewHolidayClient([]string{"127.0.0.1"}, holSrv.URL)
+
+	badTrip := &TripPayload{
+		Title: "慕尼黑测试", Destination: "慕尼黑 德国", StartDate: "2026-10-04", // 2026-10-04 is Sunday, 10-05 Monday
+		Pace: "relaxed", Budget: "¥2000",
+		Days: []ItineraryDay{
+			{Label: "Day 1", Budget: "¥2500", Items: []ItineraryItem{
+				{Time: "10:00", Name: "DM 超市购物", Lat: 48.1351, Lon: 11.5820},
+				{Time: "12:00", Name: "宁芬堡宫", Lat: 48.1582, Lon: 11.5033},
+				{Time: "14:00", Name: "玛利亚广场", Lat: 48.1374, Lon: 11.5755},
+				{Time: "16:00", Name: "安联球场", Lat: 48.2188, Lon: 11.6247},
+			}},
+			{Label: "Day 2", Budget: "¥2500", Items: []ItineraryItem{
+				{Time: "10:00", Name: "老绘画陈列馆博物馆", Book: true, Lat: 48.1483, Lon: 11.5700},
+			}},
+		},
+	}
+	rep := ValidateTrip(context.Background(), badTrip, hc)
+	codes := map[string]bool{}
+	for _, is := range rep.Issues {
+		codes[is.Code] = true
+	}
+	for _, want := range []string{"sunday_closure", "monday_closure", "public_holiday", "pace_overload", "book_missing_checklist", "missing_rain_alt", "budget_mismatch"} {
+		if !codes[want] {
+			t.Fatalf("expected validator code %q, got issues: %+v", want, rep.Issues)
+		}
+	}
+
+	// 4. Community POI notes: member submission stays pending; admin approves; isolated per channel.
+	st, err := store.Open(t.TempDir(), 1280, 10)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	tt := NewTripToolWithDeps(st, nil, nil, hc)
+	ch1 := model.ChannelID("onebot:1:group:101")
+	ch2 := model.ChannelID("onebot:1:group:202")
+	res, err := tt.Execute(context.Background(), ToolContext{ChannelID: ch1, SenderID: "m1", IsAdmin: false}, TripArgs{
+		Action: "note_add", City: "京都", POIName: "某网红拉面", NoteKind: "avoid", NoteText: "排队1.5小时偏咸",
+	})
+	if err != nil || !strings.Contains(res.TextForLLM, "待审") {
+		t.Fatalf("expected pending note submission, got %+v err=%v", res, err)
+	}
+	if sum := st.ApprovedPOINotesSummary(context.Background(), ch1, "京都"); sum != "" {
+		t.Fatalf("pending note must not leak into approved summary: %q", sum)
+	}
+	approve := true
+	if _, err := tt.Execute(context.Background(), ToolContext{ChannelID: ch1, SenderID: "adm", IsAdmin: true}, TripArgs{
+		Action: "note_review", NoteID: 1, Approve: &approve,
+	}); err != nil {
+		t.Fatalf("admin note_review failed: %v", err)
+	}
+	if sum := st.ApprovedPOINotesSummary(context.Background(), ch1, "京都"); !strings.Contains(sum, "避雷:某网红拉面") {
+		t.Fatalf("expected approved note in ch1 summary, got %q", sum)
+	}
+	if sum := st.ApprovedPOINotesSummary(context.Background(), ch2, "京都"); sum != "" {
+		t.Fatalf("approved note leaked across channels: %q", sum)
+	}
+
+	// 5. Persistent SQLite POI geo cache survives a fresh WeatherTool instance.
+	var geoHits atomic.Int32
+	nomSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		geoHits.Add(1)
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"display_name": "Kiyomizu, Kyoto", "lat": "34.9949", "lon": "135.7850"}})
+	}))
+	defer nomSrv.Close()
+	wt1 := NewWeatherTool([]string{"127.0.0.1"})
+	wt1.nominatimBaseURL = nomSrv.URL
+	wt1.SetStore(st)
+	if _, err := wt1.ResolveGeo(context.Background(), "清水寺", "京都"); err != nil {
+		t.Fatalf("wt1 resolve failed: %v", err)
+	}
+	wt2 := NewWeatherTool([]string{"127.0.0.1"})
+	wt2.nominatimBaseURL = nomSrv.URL
+	wt2.SetStore(st)
+	if p, err := wt2.ResolveGeo(context.Background(), "清水寺", "京都"); err != nil || p.Lat != 34.9949 || geoHits.Load() != 1 {
+		t.Fatalf("expected wt2 SQLite geo cache hit (hits=1), got p=%+v err=%v hits=%d", p, err, geoHits.Load())
+	}
+
+	// 6. Travel deep_research auto-detection.
+	if !isTravelResearchTopic("帮我排东京5天行程", "", "") || isTravelResearchTopic("nginx 502排查", "", "") {
+		t.Fatalf("unexpected travel research detection")
 	}
 }

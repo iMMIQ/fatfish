@@ -965,7 +965,7 @@ func (h *Hub) IsEmbedMultimodal() bool {
 	return err == nil && ep.Multimodal
 }
 
-// EmbedQuery embeds retrieval queries, prepending models.embed.query_prefix when configured.
+// EmbedQuery embeds memory retrieval queries, prepending models.embed.query_prefix when configured.
 func (h *Hub) EmbedQuery(ctx context.Context, queries []string) ([][]float32, error) {
 	if len(queries) == 0 {
 		return nil, nil
@@ -974,12 +974,29 @@ func (h *Hub) EmbedQuery(ctx context.Context, queries []string) ([][]float32, er
 	if err != nil {
 		return nil, err
 	}
-	if ep.QueryPrefix == "" {
+	return h.embedWithPrefix(ctx, queries, ep.QueryPrefix)
+}
+
+// EmbedKBQuery embeds curated knowledge-base queries using models.embed.kb_query_prefix
+// (never reusing the group-chat memory episode QueryPrefix).
+func (h *Hub) EmbedKBQuery(ctx context.Context, queries []string) ([][]float32, error) {
+	if len(queries) == 0 {
+		return nil, nil
+	}
+	ep, _, err := h.endpoint("embed")
+	if err != nil {
+		return nil, err
+	}
+	return h.embedWithPrefix(ctx, queries, ep.KBQueryPrefix)
+}
+
+func (h *Hub) embedWithPrefix(ctx context.Context, queries []string, prefix string) ([][]float32, error) {
+	if prefix == "" {
 		return h.Embed(ctx, queries)
 	}
 	prefixed := make([]string, len(queries))
 	for i, q := range queries {
-		prefixed[i] = ep.QueryPrefix + q
+		prefixed[i] = prefix + q
 	}
 	return h.Embed(ctx, prefixed)
 }

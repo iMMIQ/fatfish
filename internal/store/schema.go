@@ -661,4 +661,34 @@ CREATE TABLE IF NOT EXISTS member_travel_prefs (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (channel_id, member_id)
 );
+
+CREATE TABLE IF NOT EXISTS poi_geo_cache (
+    cache_key  TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    region     TEXT NOT NULL DEFAULT '',
+    timezone   TEXT NOT NULL DEFAULT '',
+    lat        REAL NOT NULL,
+    lon        REAL NOT NULL,
+    source     TEXT NOT NULL DEFAULT '',
+    extra_json TEXT NOT NULL DEFAULT '',
+    not_found  INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_poi_geo_cache_exp ON poi_geo_cache(expires_at);
+
+CREATE TABLE IF NOT EXISTS travel_poi_notes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id  TEXT NOT NULL,
+    city        TEXT NOT NULL,
+    poi_name    TEXT NOT NULL,
+    kind        TEXT NOT NULL DEFAULT 'tip',
+    note        TEXT NOT NULL,
+    author_id   TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'pending',
+    verified_at TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_travel_poi_notes_chan_city ON travel_poi_notes(channel_id, status, city, updated_at DESC);
 `

@@ -198,6 +198,16 @@ func TestKBQualityDiversityExpansionAndVectors(t *testing.T) {
 	if !ok || sim < 0.99 || sim > 1.01 {
 		t.Fatalf("expected dotInt8Norm ~1.0, got %v ok=%v", sim, ok)
 	}
+	// 6. Schema v3 quality tier & spam scoring + TTL expiry warning.
+	high := Chunk{Source: "custom", SourceTier: "verified_custom", PubYear: 2026, Priority: 100, SpamScore: 0}
+	spam := Chunk{Source: "travel_guide", SourceTier: "social_promo", PubYear: 2025, Priority: 60, SpamScore: 0.8}
+	if chunkQualityBonusV3(&high) <= chunkQualityBonusV3(&spam) {
+		t.Fatalf("expected verified_custom bonus > social_promo spam penalty")
+	}
+	ttlFmt := FormatResults([]Chunk{{BookTitle: "Pass", Breadcrumb: "JR", Category: "tips", Source: "official", SourceTier: "official", PubYear: 2025, VerifiedAt: "2024-01-01", TTLDays: 90, Content: "old pass"}})
+	if !strings.Contains(ttlFmt, "超核验周期") || !strings.Contains(ttlFmt, "tier=official") {
+		t.Fatalf("expected TTL stale tag & tier in FormatResults, got:\n%s", ttlFmt)
+	}
 }
 
 func TestKBConcurrentSearchHotReloadAndClose(t *testing.T) {

@@ -1,11 +1,14 @@
 package tool
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -13,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"github.com/tidwall/gjson"
 
 	"github.com/iMMIQ/fatfish/internal/netutil"
@@ -21,31 +25,58 @@ import (
 
 // MapRouteArgs defines the flat, $ref-free schema for POI geocoding, leg-by-leg route planning, and day clustering.
 type MapRouteArgs struct {
-	Action string   `json:"action" jsonschema:"required,enum=geocode,enum=route,enum=cluster" jsonschema_description:"geocode(get coords+links)|route(ordered legs duration/distance)|cluster(group POIs into contiguous days)"`
+	Action string   `json:"action" jsonschema:"required,enum=geocode,enum=route,enum=cluster" jsonschema_description:"geocode(get coords+hours+links)|route(ordered legs duration/distance)|cluster(balanced contiguous days)"`
 	Stops  []string `json:"stops" jsonschema:"required" jsonschema_description:"1-20 place/POI names in order (for route) or unordered (for cluster)"`
 	City   string   `json:"city,omitempty" jsonschema_description:"City bias for disambiguation (e.g. 京都, 杭州)"`
+	Anchor string   `json:"anchor,omitempty" jsonschema_description:"Optional hotel/station base to report daily start/end distance"`
 	Mode   string   `json:"mode,omitempty" jsonschema:"enum=transit,enum=driving,enum=walking,enum=cycling" jsonschema_description:"default transit"`
 	Days   int      `json:"days,omitempty" jsonschema_description:"Number of days for cluster (default 1, max 7)"`
 }
 
-// MapRouteTool resolves POI coordinates, computes real travel durations (AMap when keyed for CN, OSRM globally,
-// haversine fallback), generates clickable map links, and clusters multi-stop itineraries to minimize backtracking.
+// MapRouteTool resolves WGS-84 POI coordinates (converting AMap GCJ-02 at boundaries),
+// checks optional Google Places / Overpass opening hours & status, computes travel times,
+// generates clickable map links, and clusters multi-stop itineraries into balanced daily loops.
 type MapRouteTool struct {
-	weather *WeatherTool
-	client  *netutil.ClientBox
-	mu      sync.RWMutex
-	amapKey string
-	amapURL string
-	osrmURL string
+	weather         *WeatherTool
+	client          *netutil.ClientBox
+	mu              sync.RWMutex
+	amapKey         string
+	googlePlacesKey string
+	amapURL         string
+	osrmURL         string
+	overpassURL     string
+	gPlacesURL      string
+	gRoutesURL      string
+	basemapMu       sync.Mutex
+	basemapCache    *simplelru.LRU[string, cachedBasemap]
+	hoursMu         sync.Mutex
+	hoursCache      *simplelru.LRU[string, cachedHours]
+}
+
+type cachedBasemap struct {
+	bm        *RouteBasemap
+	expiresAt time.Time
+}
+
+type cachedHours struct {
+	hours     string
+	expiresAt time.Time
 }
 
 func NewMapRouteTool(weather *WeatherTool, allowHosts []string, amapAPIKey, osrmBaseURL string) *MapRouteTool {
+	bc, _ := simplelru.NewLRU[string, cachedBasemap](64, nil)
+	hc, _ := simplelru.NewLRU[string, cachedHours](256, nil)
 	return &MapRouteTool{
-		weather: weather,
-		client:  netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 12 * time.Second, AllowHosts: allowHosts}),
-		amapKey: strings.TrimSpace(amapAPIKey),
-		amapURL: "https://restapi.amap.com/v3",
-		osrmURL: cmp.Or(strings.TrimRight(strings.TrimSpace(osrmBaseURL), "/"), "https://router.project-osrm.org"),
+		weather:      weather,
+		client:       netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 12 * time.Second, AllowHosts: allowHosts}),
+		amapKey:      strings.TrimSpace(amapAPIKey),
+		amapURL:      "https://restapi.amap.com/v3",
+		osrmURL:      cmp.Or(strings.TrimRight(strings.TrimSpace(osrmBaseURL), "/"), "https://router.project-osrm.org"),
+		overpassURL:  "https://overpass-api.de/api/interpreter",
+		gPlacesURL:   "https://places.googleapis.com/v1/places:searchText",
+		gRoutesURL:   "https://routes.googleapis.com/directions/v2:computeRoutes",
+		basemapCache: bc,
+		hoursCache:   hc,
 	}
 }
 
@@ -57,21 +88,33 @@ func (t *MapRouteTool) UpdateConfig(allowHosts []string, overseasProxyURL, amapA
 	t.mu.Unlock()
 }
 
+func (t *MapRouteTool) UpdateExtraConfig(googlePlacesKey, overpassBaseURL string) {
+	t.mu.Lock()
+	t.googlePlacesKey = strings.TrimSpace(googlePlacesKey)
+	if u := strings.TrimRight(strings.TrimSpace(overpassBaseURL), "/"); u != "" {
+		t.overpassURL = u
+	}
+	t.mu.Unlock()
+}
+
 func (t *MapRouteTool) Name() string           { return "map_route" }
 func (t *MapRouteTool) ReadOnly() bool         { return true }
-func (t *MapRouteTool) Timeout() time.Duration { return 30 * time.Second }
+func (t *MapRouteTool) Timeout() time.Duration { return 40 * time.Second }
 func (t *MapRouteTool) Description() string {
-	return "Geocode POIs, estimate/fetch real leg-by-leg travel times (transit/driving/walking/cycling), cluster POIs into contiguous daily loops (minimizing backtracking), and emit AMap/Google Maps links."
+	return "Geocode POIs (WGS-84 + hours/status when available), estimate/fetch real leg-by-leg travel times (AMap CN / Google Routes / OSRM / rail-aware fallback), cluster POIs into capacity-balanced daily loops, and emit map links."
 }
 
 type resolvedStop struct {
-	Query  string
-	Name   string
-	Region string
-	Lat    float64
-	Lon    float64
-	InCN   bool
-	Source string
+	Query        string
+	Name         string
+	Region       string
+	Lat          float64 // strictly WGS-84 internally
+	Lon          float64 // strictly WGS-84 internally
+	InCN         bool
+	Source       string
+	OpeningHours string
+	StatusNote   string
+	RatingNote   string
 }
 
 func (t *MapRouteTool) Execute(ctx context.Context, _ ToolContext, args MapRouteArgs) (ToolResult, error) {
@@ -97,6 +140,13 @@ func (t *MapRouteTool) Execute(ctx context.Context, _ ToolContext, args MapRoute
 	}
 	city := strings.TrimSpace(args.City)
 
+	var anchorStop *resolvedStop
+	if anc := strings.TrimSpace(args.Anchor); anc != "" {
+		if st, err := t.resolveStop(ctx, anc, city); err == nil {
+			anchorStop = &st
+		}
+	}
+
 	resolved := make([]resolvedStop, 0, len(stops))
 	var failed []string
 	for _, q := range stops {
@@ -104,6 +154,11 @@ func (t *MapRouteTool) Execute(ctx context.Context, _ ToolContext, args MapRoute
 		if err != nil {
 			failed = append(failed, q)
 			continue
+		}
+		if action == "geocode" && st.OpeningHours == "" && !st.InCN {
+			if oh := t.lookupOverpassOpeningHours(ctx, st.Lat, st.Lon); oh != "" {
+				st.OpeningHours = oh
+			}
 		}
 		resolved = append(resolved, st)
 	}
@@ -114,10 +169,19 @@ func (t *MapRouteTool) Execute(ctx context.Context, _ ToolContext, args MapRoute
 	var b strings.Builder
 	switch action {
 	case "geocode":
-		b.WriteString("地点坐标与地图链接:\n")
+		b.WriteString("地点坐标与地图链接 (WGS-84):\n")
 		for i, s := range resolved {
-			fmt.Fprintf(&b, "%d. %s | lat=%.4f, lon=%.4f | %s | 地图: %s\n",
-				i+1, s.Name, s.Lat, s.Lon, cmp.Or(s.Region, s.Source), mapSearchLink(s))
+			fmt.Fprintf(&b, "%d. %s | lat=%.4f, lon=%.4f | %s", i+1, s.Name, s.Lat, s.Lon, cmp.Or(s.Region, s.Source))
+			if s.StatusNote != "" {
+				b.WriteString(" | " + s.StatusNote)
+			}
+			if s.RatingNote != "" {
+				b.WriteString(" | " + s.RatingNote)
+			}
+			if s.OpeningHours != "" {
+				b.WriteString(" | 营业:" + util.ClipRunes(s.OpeningHours, 80))
+			}
+			fmt.Fprintf(&b, " | 地图: %s\n", mapSearchLink(s))
 		}
 	case "route":
 		if len(resolved) < 2 {
@@ -126,6 +190,10 @@ func (t *MapRouteTool) Execute(ctx context.Context, _ ToolContext, args MapRoute
 		}
 		fmt.Fprintf(&b, "顺路动线测算 (mode=%s, city=%s):\n", mode, cmp.Or(city, "auto"))
 		var totalKm, totalMin float64
+		if anchorStop != nil {
+			leg0 := t.computeLeg(ctx, *anchorStop, resolved[0], mode, city)
+			fmt.Fprintf(&b, "- [住处]%s -> %s: %.1f km / 约 %.0f 分钟 (%s)\n", anchorStop.Name, resolved[0].Name, leg0.distKm, math.Max(leg0.durMin, 1), leg0.note)
+		}
 		for i := range len(resolved) - 1 {
 			a, c := resolved[i], resolved[i+1]
 			leg := t.computeLeg(ctx, a, c, mode, city)
@@ -133,29 +201,53 @@ func (t *MapRouteTool) Execute(ctx context.Context, _ ToolContext, args MapRoute
 			totalMin += leg.durMin
 			fmt.Fprintf(&b, "- %s -> %s: %.1f km / 约 %.0f 分钟 (%s)\n", a.Name, c.Name, leg.distKm, math.Max(leg.durMin, 1), leg.note)
 		}
-		fmt.Fprintf(&b, "总计: %.1f km / 约 %.0f 分钟 (不含游览与排队时间)\n\n", totalKm, math.Max(totalMin, 1))
-		b.WriteString("各站点坐标 (可直接传给 chart.route_map 或 trip):\n")
+		if anchorStop != nil {
+			last := resolved[len(resolved)-1]
+			legEnd := t.computeLeg(ctx, last, *anchorStop, mode, city)
+			fmt.Fprintf(&b, "- %s -> [住处]%s: %.1f km / 约 %.0f 分钟 (%s)\n", last.Name, anchorStop.Name, legEnd.distKm, math.Max(legEnd.durMin, 1), legEnd.note)
+		}
+		chord := haversineKm(resolved[0].Lat, resolved[0].Lon, resolved[len(resolved)-1].Lat, resolved[len(resolved)-1].Lon)
+		straightSum := 0.0
+		for i := range len(resolved) - 1 {
+			straightSum += haversineKm(resolved[i].Lat, resolved[i].Lon, resolved[i+1].Lat, resolved[i+1].Lon)
+		}
+		backtrackHint := ""
+		if len(resolved) >= 3 && chord > 0.5 && straightSum/chord > 2.2 {
+			backtrackHint = fmt.Sprintf(" | ⚠️折返度偏高(路径/起终直线=%.1fx)，建议用 cluster 重排", straightSum/chord)
+		}
+		fmt.Fprintf(&b, "总计(景点间): %.1f km / 约 %.0f 分钟 (不含游览与排队时间)%s\n\n", totalKm, math.Max(totalMin, 1), backtrackHint)
+		b.WriteString("各站点坐标 (WGS-84，可直接传给 chart.route_map 或 trip):\n")
 		for i, s := range resolved {
 			fmt.Fprintf(&b, "%d. %s: lat=%.4f, lon=%.4f | %s\n", i+1, s.Name, s.Lat, s.Lon, mapSearchLink(s))
 		}
 	case "cluster":
 		days := min(max(cmp.Or(args.Days, 1), 1), min(7, len(resolved)))
 		clusters := clusterStops(resolved, days)
-		fmt.Fprintf(&b, "按地理位置聚类重排 (%d 天, %d 个站点，最小化折返):\n", len(clusters), len(resolved))
+		fmt.Fprintf(&b, "按地理位置均衡聚类重排 (%d 天, %d 个站点，最小化折返):\n", len(clusters), len(resolved))
 		for di, grp := range clusters {
 			ordered := optimizeStopOrder(grp)
 			var dayKm float64
 			for i := range len(ordered) - 1 {
 				dayKm += haversineKm(ordered[i].Lat, ordered[i].Lon, ordered[i+1].Lat, ordered[i+1].Lon)
 			}
-			fmt.Fprintf(&b, "\nDay %d (直线合计 %.1f km):\n", di+1, dayKm)
+			ancInfo := ""
+			if anchorStop != nil && len(ordered) > 0 {
+				dStart := haversineKm(anchorStop.Lat, anchorStop.Lon, ordered[0].Lat, ordered[0].Lon)
+				dEnd := haversineKm(ordered[len(ordered)-1].Lat, ordered[len(ordered)-1].Lon, anchorStop.Lat, anchorStop.Lon)
+				ancInfo = fmt.Sprintf(", 距住处 首%.1fkm/末%.1fkm", dStart, dEnd)
+			}
+			fmt.Fprintf(&b, "\nDay %d (%d站, 直线合计 %.1f km%s):\n", di+1, len(ordered), dayKm, ancInfo)
 			for si, s := range ordered {
 				legHint := ""
 				if si > 0 {
 					d := haversineKm(ordered[si-1].Lat, ordered[si-1].Lon, s.Lat, s.Lon)
 					legHint = fmt.Sprintf(" (距上站 %.1fkm)", d)
 				}
-				fmt.Fprintf(&b, "  %d. %s [%.4f, %.4f]%s | %s\n", si+1, s.Name, s.Lat, s.Lon, legHint, mapSearchLink(s))
+				extra := ""
+				if s.StatusNote != "" {
+					extra = " [" + s.StatusNote + "]"
+				}
+				fmt.Fprintf(&b, "  %d. %s [%.4f, %.4f]%s%s | %s\n", si+1, s.Name, s.Lat, s.Lon, legHint, extra, mapSearchLink(s))
 			}
 		}
 	default:
@@ -170,10 +262,16 @@ func (t *MapRouteTool) Execute(ctx context.Context, _ ToolContext, args MapRoute
 func (t *MapRouteTool) resolveStop(ctx context.Context, query, city string) (resolvedStop, error) {
 	t.mu.RLock()
 	amapKey, amapURL := t.amapKey, t.amapURL
+	gKey, gPlacesURL := t.googlePlacesKey, t.gPlacesURL
 	t.mu.RUnlock()
 
 	if amapKey != "" && (looksChineseQuery(query) || looksChineseQuery(city)) {
 		if st, ok := t.resolveAMap(ctx, query, city, amapKey, amapURL); ok {
+			return st, nil
+		}
+	}
+	if gKey != "" && (!looksChineseQuery(city) || amapKey == "") {
+		if st, ok := t.resolveGooglePlaces(ctx, query, city, gKey, gPlacesURL); ok {
 			return st, nil
 		}
 	}
@@ -191,7 +289,7 @@ func (t *MapRouteTool) resolveStop(ctx context.Context, query, city string) (res
 func (t *MapRouteTool) resolveAMap(ctx context.Context, query, city, key, baseURL string) (resolvedStop, bool) {
 	gctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	u := baseURL + "/place/text?key=" + url.QueryEscape(key) + "&keywords=" + url.QueryEscape(query) + "&offset=1&page=1"
+	u := baseURL + "/place/text?key=" + url.QueryEscape(key) + "&keywords=" + url.QueryEscape(query) + "&extensions=all&offset=1&page=1"
 	if city != "" {
 		u += "&city=" + url.QueryEscape(city) + "&citylimit=false"
 	}
@@ -205,13 +303,208 @@ func (t *MapRouteTool) resolveAMap(ctx context.Context, query, city, key, baseUR
 	if !ok {
 		return resolvedStop{}, false
 	}
-	lon, e1 := strconv.ParseFloat(lonS, 64)
-	lat, e2 := strconv.ParseFloat(latS, 64)
+	gcjLon, e1 := strconv.ParseFloat(lonS, 64)
+	gcjLat, e2 := strconv.ParseFloat(latS, 64)
 	if e1 != nil || e2 != nil {
 		return resolvedStop{}, false
 	}
+	// Convert AMap GCJ-02 -> canonical internal WGS-84.
+	wLat, wLon := gcj02ToWGS84(gcjLat, gcjLon)
 	region := strings.TrimSpace(poi.Get("cityname").String() + " " + poi.Get("adname").String())
-	return resolvedStop{Query: query, Name: cmp.Or(poi.Get("name").String(), query), Region: region, Lat: lat, Lon: lon, InCN: true, Source: "amap"}, true
+	ratingNote := ""
+	if r := strings.TrimSpace(poi.Get("biz_ext.rating").String()); r != "" && r != "[]" {
+		ratingNote = "评分:" + r
+	}
+	return resolvedStop{
+		Query: query, Name: cmp.Or(poi.Get("name").String(), query), Region: region,
+		Lat: wLat, Lon: wLon, InCN: true, Source: "amap", RatingNote: ratingNote,
+		OpeningHours: strings.TrimSpace(poi.Get("biz_ext.open_time").String()),
+	}, true
+}
+
+func (t *MapRouteTool) resolveGooglePlaces(ctx context.Context, query, city, apiKey, endpoint string) (resolvedStop, bool) {
+	cli := t.client.Get()
+	if cli == nil || apiKey == "" || endpoint == "" {
+		return resolvedStop{}, false
+	}
+	textQ := strings.TrimSpace(city + " " + query)
+	body, _ := json.Marshal(map[string]any{"textQuery": textQ, "languageCode": "zh-CN", "maxResultCount": 1})
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return resolvedStop{}, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Goog-Api-Key", apiKey)
+	req.Header.Set("X-Goog-FieldMask", "places.displayName,places.formattedAddress,places.location,places.businessStatus,places.rating,places.userRatingCount,places.regularOpeningHours.weekdayDescriptions")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return resolvedStop{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return resolvedStop{}, false
+	}
+	var rawBuf bytes.Buffer
+	_, _ = rawBuf.ReadFrom(http.MaxBytesReader(nil, resp.Body, 256<<10))
+	p := gjson.GetBytes(rawBuf.Bytes(), "places.0")
+	if !p.Exists() {
+		return resolvedStop{}, false
+	}
+	lat := p.Get("location.latitude").Float()
+	lon := p.Get("location.longitude").Float()
+	if lat == 0 && lon == 0 {
+		return resolvedStop{}, false
+	}
+	statusNote := ""
+	switch p.Get("businessStatus").String() {
+	case "CLOSED_PERMANENTLY":
+		statusNote = "⚠️已永久停业"
+	case "CLOSED_TEMPORARILY":
+		statusNote = "⚠️暂停营业"
+	}
+	ratingNote := ""
+	if r := p.Get("rating").Float(); r > 0 {
+		ratingNote = fmt.Sprintf("评分:%.1f(%d)", r, p.Get("userRatingCount").Int())
+	}
+	var hrs []string
+	for _, h := range p.Get("regularOpeningHours.weekdayDescriptions").Array() {
+		hrs = append(hrs, h.String())
+		if len(hrs) >= 3 {
+			break
+		}
+	}
+	return resolvedStop{
+		Query: query, Name: cmp.Or(p.Get("displayName.text").String(), query),
+		Region: p.Get("formattedAddress").String(), Lat: lat, Lon: lon,
+		InCN: isInChinaBounds(lat, lon, p.Get("formattedAddress").String()), Source: "google_places",
+		StatusNote: statusNote, RatingNote: ratingNote, OpeningHours: strings.Join(hrs, "; "),
+	}, true
+}
+
+func (t *MapRouteTool) lookupOverpassOpeningHours(ctx context.Context, lat, lon float64) string {
+	t.mu.RLock()
+	ep := t.overpassURL
+	t.mu.RUnlock()
+	if ep == "" || ep == "disabled" {
+		return ""
+	}
+	key := fmt.Sprintf("%.4f,%.4f", lat, lon)
+	if t.hoursCache != nil {
+		t.hoursMu.Lock()
+		ent, ok := t.hoursCache.Get(key)
+		t.hoursMu.Unlock()
+		if ok && time.Now().Before(ent.expiresAt) {
+			return ent.hours
+		}
+	}
+	q := fmt.Sprintf(`[out:json][timeout:4];(node(around:120,%.5f,%.5f)["opening_hours"];way(around:120,%.5f,%.5f)["opening_hours"];);out tags 3;`, lat, lon, lat, lon)
+	octx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	u := ep + "?data=" + url.QueryEscape(q)
+	raw, _, code, err := netutil.FetchLimited(octx, t.client.Get(), u, 64<<10, map[string]string{"User-Agent": "fatfish-map-route/1.0"})
+	oh := ""
+	ttl := 7 * 24 * time.Hour
+	if err != nil || code >= 400 || !gjson.ValidBytes(raw) {
+		ttl = 30 * time.Minute
+	} else {
+		for _, el := range gjson.GetBytes(raw, "elements").Array() {
+			if v := strings.TrimSpace(el.Get("tags.opening_hours").String()); v != "" {
+				oh = v
+				break
+			}
+		}
+	}
+	if t.hoursCache != nil {
+		t.hoursMu.Lock()
+		t.hoursCache.Add(key, cachedHours{hours: oh, expiresAt: time.Now().Add(ttl)})
+		t.hoursMu.Unlock()
+	}
+	return oh
+}
+
+// FetchRouteBasemap retrieves lightweight OSM water/river/rail lines via Overpass for route_map.png.
+// Returns nil quickly on large bboxes (>55km), disabled Overpass, or upstream errors so rendering never blocks.
+func (t *MapRouteTool) FetchRouteBasemap(ctx context.Context, minLat, minLon, maxLat, maxLon float64) *RouteBasemap {
+	if t == nil {
+		return nil
+	}
+	t.mu.RLock()
+	ep := t.overpassURL
+	t.mu.RUnlock()
+	if ep == "" || ep == "disabled" {
+		return nil
+	}
+	if haversineKm(minLat, minLon, maxLat, maxLon) > 55.0 {
+		return nil
+	}
+	padLat := max(0.008, (maxLat-minLat)*0.18)
+	padLon := max(0.008, (maxLon-minLon)*0.18)
+	s, w, n, e := minLat-padLat, minLon-padLon, maxLat+padLat, maxLon+padLon
+	cacheKey := fmt.Sprintf("%.2f,%.2f,%.2f,%.2f", s, w, n, e)
+	if t.basemapCache != nil {
+		t.basemapMu.Lock()
+		ent, ok := t.basemapCache.Get(cacheKey)
+		t.basemapMu.Unlock()
+		if ok && time.Now().Before(ent.expiresAt) {
+			return ent.bm
+		}
+	}
+	q := fmt.Sprintf(`[out:json][timeout:4];(way["waterway"~"river|canal"](%.4f,%.4f,%.4f,%.4f);way["natural"="water"]["water"~"river|lake|harbour"](%.4f,%.4f,%.4f,%.4f);way["railway"~"subway|rail"](%.4f,%.4f,%.4f,%.4f););out geom 80;`,
+		s, w, n, e, s, w, n, e, s, w, n, e)
+	bctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	raw, _, code, err := netutil.FetchLimited(bctx, t.client.Get(), ep+"?data="+url.QueryEscape(q), 512<<10, map[string]string{"User-Agent": "fatfish-map-route/1.0"})
+	if err != nil || code >= 400 || !gjson.ValidBytes(raw) {
+		if t.basemapCache != nil {
+			t.basemapMu.Lock()
+			t.basemapCache.Add(cacheKey, cachedBasemap{bm: nil, expiresAt: time.Now().Add(15 * time.Minute)})
+			t.basemapMu.Unlock()
+		}
+		return nil
+	}
+	bm := &RouteBasemap{}
+	for _, el := range gjson.GetBytes(raw, "elements").Array() {
+		geom := el.Get("geometry").Array()
+		if len(geom) < 2 {
+			continue
+		}
+		step := 1
+		if len(geom) > 36 {
+			step = len(geom) / 24
+		}
+		pts := make([][2]float64, 0, 28)
+		for i := 0; i < len(geom); i += step {
+			pts = append(pts, [2]float64{geom[i].Get("lat").Float(), geom[i].Get("lon").Float()})
+		}
+		if last := geom[len(geom)-1]; len(geom)%step != 1 {
+			pts = append(pts, [2]float64{last.Get("lat").Float(), last.Get("lon").Float()})
+		}
+		switch {
+		case el.Get("tags.natural").String() == "water":
+			if len(pts) >= 3 && len(bm.WaterPolys) < 25 {
+				bm.WaterPolys = append(bm.WaterPolys, pts)
+			}
+		case el.Get("tags.waterway").Exists():
+			if len(bm.Waterways) < 30 {
+				bm.Waterways = append(bm.Waterways, pts)
+			}
+		case el.Get("tags.railway").Exists():
+			if len(bm.RailLines) < 35 {
+				bm.RailLines = append(bm.RailLines, pts)
+			}
+		}
+	}
+	if len(bm.WaterPolys) == 0 && len(bm.Waterways) == 0 && len(bm.RailLines) == 0 {
+		bm = nil
+	}
+	if t.basemapCache != nil {
+		t.basemapMu.Lock()
+		t.basemapCache.Add(cacheKey, cachedBasemap{bm: bm, expiresAt: time.Now().Add(7 * 24 * time.Hour)})
+		t.basemapMu.Unlock()
+	}
+	return bm
 }
 
 type routeLeg struct {
@@ -223,10 +516,16 @@ type routeLeg struct {
 func (t *MapRouteTool) computeLeg(ctx context.Context, a, b resolvedStop, mode, city string) routeLeg {
 	t.mu.RLock()
 	amapKey, amapURL, osrmURL := t.amapKey, t.amapURL, t.osrmURL
+	gKey, gRoutesURL := t.googlePlacesKey, t.gRoutesURL
 	t.mu.RUnlock()
 
 	if amapKey != "" && a.InCN && b.InCN {
 		if leg, ok := t.routeAMap(ctx, a, b, mode, city, amapKey, amapURL); ok {
+			return leg
+		}
+	}
+	if mode == "transit" && gKey != "" && !(a.InCN && b.InCN) {
+		if leg, ok := t.routeGoogleTransit(ctx, a, b, gKey, gRoutesURL); ok {
 			return leg
 		}
 	}
@@ -235,7 +534,7 @@ func (t *MapRouteTool) computeLeg(ctx context.Context, a, b resolvedStop, mode, 
 			return leg
 		}
 	}
-	// Graceful haversine + urban detour estimate fallback.
+	// Graceful haversine + corridor-aware estimate fallback.
 	straight := haversineKm(a.Lat, a.Lon, b.Lat, b.Lon)
 	detour := straight * 1.32
 	var speedKmh, overheadMin float64
@@ -247,25 +546,92 @@ func (t *MapRouteTool) computeLeg(ctx context.Context, a, b resolvedStop, mode, 
 		speedKmh, overheadMin = 13.0, 2
 	case "driving":
 		speedKmh, overheadMin = 28.0, 4
-	default: // transit
-		speedKmh, overheadMin = 20.0, 8
-		if amapKey == "" && a.InCN {
-			label = "估算(未配高德Key)"
-		} else {
-			label = "公共交通估算"
+		if detour > 30 {
+			speedKmh = 68.0
+		}
+	default: // distance-tiered transit heuristic distinguishing urban metro vs regional/HSR rail
+		switch {
+		case detour < 4:
+			speedKmh, overheadMin, label = 16.0, 8, "市区公交/步行估算"
+		case detour < 25:
+			speedKmh, overheadMin, label = 28.0, 10, "市区地铁/电车估算"
+		case detour < 110:
+			speedKmh, overheadMin, label = 58.0, 18, "城际/机场快线估算"
+		default:
+			speedKmh, overheadMin, label = 155.0, 30, "高铁/新干线/特急估算"
+		}
+		if amapKey == "" && a.InCN && b.InCN {
+			label += "(未配高德Key)"
 		}
 	}
-	if detour > 30 && (mode == "driving" || mode == "transit") {
-		speedKmh = 60.0
-	}
 	return routeLeg{distKm: detour, durMin: detour/speedKmh*60.0 + overheadMin, note: label}
+}
+
+func (t *MapRouteTool) routeGoogleTransit(ctx context.Context, a, b resolvedStop, apiKey, endpoint string) (routeLeg, bool) {
+	cli := t.client.Get()
+	if cli == nil || apiKey == "" || endpoint == "" {
+		return routeLeg{}, false
+	}
+	payload := map[string]any{
+		"origin":      map[string]any{"location": map[string]any{"latLng": map[string]float64{"latitude": a.Lat, "longitude": a.Lon}}},
+		"destination": map[string]any{"location": map[string]any{"latLng": map[string]float64{"latitude": b.Lat, "longitude": b.Lon}}},
+		"travelMode":  "TRANSIT",
+		"languageCode": "zh-CN",
+	}
+	body, _ := json.Marshal(payload)
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return routeLeg{}, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Goog-Api-Key", apiKey)
+	req.Header.Set("X-Goog-FieldMask", "routes.distanceMeters,routes.duration,routes.legs.steps.transitDetails.transitLine.nameShort")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return routeLeg{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return routeLeg{}, false
+	}
+	var rawBuf bytes.Buffer
+	_, _ = rawBuf.ReadFrom(http.MaxBytesReader(nil, resp.Body, 256<<10))
+	rt := gjson.GetBytes(rawBuf.Bytes(), "routes.0")
+	if !rt.Exists() {
+		return routeLeg{}, false
+	}
+	distM := rt.Get("distanceMeters").Float()
+	durStr := strings.TrimSuffix(rt.Get("duration").String(), "s")
+	durS, _ := strconv.ParseFloat(durStr, 64)
+	if durS <= 0 {
+		return routeLeg{}, false
+	}
+	var lines []string
+	for _, st := range rt.Get("legs.0.steps").Array() {
+		if nm := strings.TrimSpace(st.Get("transitDetails.transitLine.nameShort").String()); nm != "" {
+			lines = append(lines, nm)
+		}
+		if len(lines) >= 3 {
+			break
+		}
+	}
+	note := "Google公交/轨交"
+	if len(lines) > 0 {
+		note = "Google: " + strings.Join(lines, "→")
+	}
+	return routeLeg{distKm: distM / 1000.0, durMin: durS / 60.0, note: note}, true
 }
 
 func (t *MapRouteTool) routeAMap(ctx context.Context, a, b resolvedStop, mode, city, key, baseURL string) (routeLeg, bool) {
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	orig := fmt.Sprintf("%.6f,%.6f", a.Lon, a.Lat)
-	dest := fmt.Sprintf("%.6f,%.6f", b.Lon, b.Lat)
+	// Convert canonical internal WGS-84 -> GCJ-02 exclusively at the AMap API boundary.
+	aLat, aLon := wgs84ToGCJ02(a.Lat, a.Lon)
+	bLat, bLon := wgs84ToGCJ02(b.Lat, b.Lon)
+	orig := fmt.Sprintf("%.6f,%.6f", aLon, aLat)
+	dest := fmt.Sprintf("%.6f,%.6f", bLon, bLat)
 	var path string
 	switch mode {
 	case "walking":
@@ -377,12 +743,15 @@ func looksChineseQuery(s string) bool {
 
 func mapSearchLink(s resolvedStop) string {
 	if s.InCN {
-		return "https://uri.amap.com/marker?position=" + fmt.Sprintf("%.5f,%.5f", s.Lon, s.Lat) + "&name=" + url.QueryEscape(s.Name)
+		// Convert canonical WGS-84 -> GCJ-02 so uri.amap.com pin lands accurately inside China.
+		gLat, gLon := wgs84ToGCJ02(s.Lat, s.Lon)
+		return "https://uri.amap.com/marker?position=" + fmt.Sprintf("%.5f,%.5f", gLon, gLat) + "&name=" + url.QueryEscape(s.Name) + "&coordinate=gaode"
 	}
 	return "https://www.google.com/maps/search/?api=1&query=" + url.QueryEscape(fmt.Sprintf("%.5f,%.5f", s.Lat, s.Lon))
 }
 
-// clusterStops partitions stops into k geographically compact clusters via deterministic farthest-first k-means.
+// clusterStops partitions stops into k geographically compact, capacity-balanced clusters
+// (preventing degenerate 6-vs-1 splits) via farthest-first k-means plus bounded rebalance swaps.
 func clusterStops(stops []resolvedStop, k int) [][]resolvedStop {
 	n := len(stops)
 	if k <= 1 || n <= 1 {
@@ -396,7 +765,6 @@ func clusterStops(stops []resolvedStop, k int) [][]resolvedStop {
 		return out
 	}
 	type pt struct{ lat, lon float64 }
-	// Deterministic farthest-first seed initialization.
 	seeds := []pt{{stops[0].Lat, stops[0].Lon}}
 	for len(seeds) < k {
 		bestIdx, bestDist := 0, -1.0
@@ -414,6 +782,19 @@ func clusterStops(stops []resolvedStop, k int) [][]resolvedStop {
 		seeds = append(seeds, pt{stops[bestIdx].Lat, stops[bestIdx].Lon})
 	}
 	assign := make([]int, n)
+	recompute := func() {
+		sumLat, sumLon, cnt := make([]float64, k), make([]float64, k), make([]int, k)
+		for i, c := range assign {
+			sumLat[c] += stops[i].Lat
+			sumLon[c] += stops[i].Lon
+			cnt[c]++
+		}
+		for c := range k {
+			if cnt[c] > 0 {
+				seeds[c] = pt{sumLat[c] / float64(cnt[c]), sumLon[c] / float64(cnt[c])}
+			}
+		}
+	}
 	for range 12 {
 		changed := false
 		for i, s := range stops {
@@ -431,23 +812,71 @@ func clusterStops(stops []resolvedStop, k int) [][]resolvedStop {
 		if !changed {
 			break
 		}
-		sumLat, sumLon, cnt := make([]float64, k), make([]float64, k), make([]int, k)
-		for i, c := range assign {
-			sumLat[c] += stops[i].Lat
-			sumLon[c] += stops[i].Lon
-			cnt[c]++
-		}
+		recompute()
+	}
+	// Capacity rebalance: keep every day within [floor(n/k), ceil(n/k)+1] (or strictly balanced <= ceil(n/k) when n >= 2k).
+	counts := make([]int, k)
+	for _, c := range assign {
+		counts[c]++
+	}
+	maxCap := (n + k - 1) / k
+	if n < k*2 {
+		maxCap = max(maxCap, 2)
+	}
+	for range n * 2 {
+		recompute()
+		over, under := -1, -1
 		for c := range k {
-			if cnt[c] > 0 {
-				seeds[c] = pt{sumLat[c] / float64(cnt[c]), sumLon[c] / float64(cnt[c])}
+			if counts[c] > maxCap && (over < 0 || counts[c] > counts[over]) {
+				over = c
+			}
+			if counts[c] < (n/k) && (under < 0 || counts[c] < counts[under]) {
+				under = c
 			}
 		}
+		if over < 0 && under < 0 {
+			break
+		}
+		if over < 0 {
+			for c := range k {
+				if counts[c] > (n/k) && (over < 0 || counts[c] > counts[over]) {
+					over = c
+				}
+			}
+		}
+		if under < 0 {
+			for c := range k {
+				if counts[c] < maxCap && (under < 0 || counts[c] < counts[under]) {
+					under = c
+				}
+			}
+		}
+		if over < 0 || under < 0 || over == under {
+			break
+		}
+		// Move the boundary point from `over` with smallest marginal distance penalty to `under`.
+		bestIdx, bestCost := -1, math.MaxFloat64
+		for i, c := range assign {
+			if c != over {
+				continue
+			}
+			cost := haversineKm(stops[i].Lat, stops[i].Lon, seeds[under].lat, seeds[under].lon) -
+				haversineKm(stops[i].Lat, stops[i].Lon, seeds[over].lat, seeds[over].lon)
+			if cost < bestCost {
+				bestCost, bestIdx = cost, i
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		assign[bestIdx] = under
+		counts[over]--
+		counts[under]++
 	}
 	groups := make([][]resolvedStop, k)
 	for i, c := range assign {
 		groups[c] = append(groups[c], stops[i])
 	}
-	// Drop empty groups if any.
 	out := make([][]resolvedStop, 0, k)
 	for _, g := range groups {
 		if len(g) > 0 {
@@ -463,7 +892,6 @@ func optimizeStopOrder(stops []resolvedStop) []resolvedStop {
 	if n <= 2 {
 		return slices.Clone(stops)
 	}
-	// Start from the westernmost/southernmost stop (tie-broken stably) for consistent route direction.
 	start := 0
 	for i := 1; i < n; i++ {
 		if stops[i].Lon < stops[start].Lon || (stops[i].Lon == stops[start].Lon && stops[i].Lat < stops[start].Lat) {
@@ -496,7 +924,6 @@ func optimizeStopOrder(stops []resolvedStop) []resolvedStop {
 		}
 		return sum
 	}
-	// 2-opt refinement for open route path.
 	for improved := true; improved; {
 		improved = false
 		base := pathDist(order)

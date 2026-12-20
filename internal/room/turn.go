@@ -369,7 +369,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			userPayload.Text = trig.flagBustNote
 		}
 	}
-	// Inject active trip draft summary and sender's travel prefs strictly on travel turns
+	// Inject active trip draft summary, sender's travel prefs, and approved channel POI notes strictly on travel turns
 	// so casual chat turns keep 100% byte-identical [msg 0..1] KV cache prefixes.
 	if advisoryDomain == AdvisoryDomainTravel && r.mgr.Store != nil {
 		var travelCtx []string
@@ -380,6 +380,13 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			if pSum := store.FormatMemberTravelPref(pref); pSum != "" {
 				travelCtx = append(travelCtx, "[提问者旅行偏好] "+pSum)
 			}
+		}
+		cityHint := trig.msg.TextOnly()
+		if drafts, derr := r.mgr.Store.ListTripDrafts(ctx, r.ch, 1); derr == nil && len(drafts) > 0 && drafts[0].Destination != "" {
+			cityHint = drafts[0].Destination
+		}
+		if poiSum := r.mgr.Store.ApprovedPOINotesSummary(ctx, r.ch, cityHint); poiSum != "" {
+			travelCtx = append(travelCtx, "[本群已核准实测/避雷] "+poiSum)
 		}
 		if len(travelCtx) > 0 {
 			block := strings.Join(travelCtx, "\n")
@@ -702,6 +709,15 @@ func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
 	return buildTurnModeTagWithVerify(trig, advisoryDomain, false)
 }
 
+// BuildAdvisoryModeTag returns the production mode tag for an advisory domain (reused by eval harness).
+func BuildAdvisoryModeTag(text string, hasLink bool, domain AdvisoryDomain, liveVerify bool) string {
+	parts := []model.Part{{Kind: model.PartText, Text: text}}
+	if hasLink {
+		parts = append(parts, model.Part{Kind: model.PartLink})
+	}
+	return buildTurnModeTagWithVerify(triggerState{kind: "mention", msg: model.Message{Parts: parts}}, domain, liveVerify)
+}
+
 func buildTurnModeTagWithVerify(trig triggerState, advisoryDomain AdvisoryDomain, liveVerify bool) string {
 	advisoryMode := advisoryDomain != AdvisoryDomainNone
 	var tag string
@@ -725,9 +741,9 @@ func buildTurnModeTagWithVerify(trig triggerState, advisoryDomain AdvisoryDomain
 		case TravelSubAdaptLink:
 			tag = "[模式: 攻略链接重排] 先用 read_source 抽出原攻略景点餐厅清单，再调 map_route(action='cluster'/'route') 聚簇重排顺路动线，补 weather 与预约/停业避坑；输出可用 trip(action='save'+'render') 或 compute chart.itinerary/route_map。"
 		case TravelSubItinerary:
-			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：留意出发地/日期/预算/同行人(顺手可用 trip pref_set 记录长期偏好)；多日/跨城/多酒店横评优先委派 deep_research，否则并发查 kb_search+web_search_prime(海外并发 google_search)+weather(超10天传 month=1..12 查历史气候)+map_route(geocode/route/cluster 拿真坐标耗时)+quote(实时汇率)；先甩结论再按片区排顺路动线与1~2条避坑；多日行程建议 trip(save+render) 或 compute chart.itinerary/route_map，高密度纯文本禁 Markdown #/**。"
+			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：缺预算/同行人/日期时先用1行声明默认假设并给出完整可走方案(最多附1~2个分叉选项，别盘问一串)；多日/跨城/多酒店横评优先委派 deep_research(mode='travel')，否则并发查 kb_search+web_search_prime(海外务必并发 google_search 并混用英文/本地语查 Tabelog/Google Maps 定休日与 Reddit 真实避坑)+weather(超10天传 month=1..12 查历史气候)+map_route(geocode/route/cluster 拿 WGS-84 坐标与耗时，可传 anchor)+quote(实时汇率)；解释关键取舍(为什么住这片区/为什么早去)并附雨天室内备选；多日行程调 trip(save) 自动跑硬规则校验(修正折返/闭馆日/预算偏差/缺checklist后再 render 或 compute chart.itinerary/route_map 出图)，未查实的票价/营业明确标“待核验”，高密度纯文本禁 Markdown #/**。"
 		default:
-			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：按需并发查 kb_search+web_search_prime/google_search、weather(支持 month=1..12 查历史气候)、map_route(坐标/通勤/聚类)、quote(汇率)，复杂多源对比优先 deep_research；先甩结论与带条件取舍再补避坑，高密度纯文本禁 Markdown #/**。"
+			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：按需并发查 kb_search+web_search_prime/google_search(海外混用英文/本地语查闭馆与真实差评)、weather(支持 month=1..12 查历史气候)、map_route(坐标/通勤/均衡聚类)、quote(汇率)，复杂多源对比优先 deep_research(mode='travel')；先甩结论与带条件取舍(附为什么选它)再补避坑与Plan B，未核实数字标“待核验”，高密度纯文本禁 Markdown #/**。"
 		}
 		if liveVerify || NeedsLiveTravelVerify(txt) {
 			tag += "\n[核验要求: 本问涉及价格/营业/预约/签证/通票等强时效事实，严禁凭记忆裸答，先联网查证最新规则后再给数字。]"
