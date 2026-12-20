@@ -33,6 +33,12 @@ type MapRouteArgs struct {
 	Days   int      `json:"days,omitempty" jsonschema_description:"Number of days for cluster (default 1, max 7)"`
 }
 
+// MapsUsageGuard enforces optional monthly free-tier caps and records AMap / Google Maps API calls.
+type MapsUsageGuard interface {
+	AllowMapsSKU(provider, sku string) bool
+	RecordMapsSKU(provider, sku string, ok bool, latencyMs int64)
+}
+
 // MapRouteTool resolves WGS-84 POI coordinates (converting AMap GCJ-02 at boundaries),
 // checks optional Google Places / Overpass opening hours & status, computes travel times,
 // generates clickable map links, and clusters multi-stop itineraries into balanced daily loops.
@@ -47,6 +53,7 @@ type MapRouteTool struct {
 	overpassURL     string
 	gPlacesURL      string
 	gRoutesURL      string
+	usageGuard      MapsUsageGuard
 	basemapMu       sync.Mutex
 	basemapCache    *simplelru.LRU[string, cachedBasemap]
 	hoursMu         sync.Mutex
@@ -95,6 +102,28 @@ func (t *MapRouteTool) UpdateExtraConfig(googlePlacesKey, overpassBaseURL string
 		t.overpassURL = u
 	}
 	t.mu.Unlock()
+}
+
+func (t *MapRouteTool) SetUsageGuard(g MapsUsageGuard) {
+	t.mu.Lock()
+	t.usageGuard = g
+	t.mu.Unlock()
+}
+
+func (t *MapRouteTool) allowMaps(provider, sku string) bool {
+	t.mu.RLock()
+	g := t.usageGuard
+	t.mu.RUnlock()
+	return g == nil || g.AllowMapsSKU(provider, sku)
+}
+
+func (t *MapRouteTool) recordMaps(provider, sku string, ok bool, start time.Time) {
+	t.mu.RLock()
+	g := t.usageGuard
+	t.mu.RUnlock()
+	if g != nil {
+		g.RecordMapsSKU(provider, sku, ok, time.Since(start).Milliseconds())
+	}
 }
 
 func (t *MapRouteTool) Name() string           { return "map_route" }
@@ -287,6 +316,10 @@ func (t *MapRouteTool) resolveStop(ctx context.Context, query, city string) (res
 }
 
 func (t *MapRouteTool) resolveAMap(ctx context.Context, query, city, key, baseURL string) (resolvedStop, bool) {
+	if !t.allowMaps("amap", "place_text") {
+		return resolvedStop{}, false
+	}
+	start := time.Now()
 	gctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	u := baseURL + "/place/text?key=" + url.QueryEscape(key) + "&keywords=" + url.QueryEscape(query) + "&extensions=all&offset=1&page=1"
@@ -295,8 +328,10 @@ func (t *MapRouteTool) resolveAMap(ctx context.Context, query, city, key, baseUR
 	}
 	raw, _, code, err := netutil.FetchLimited(gctx, t.client.Get(), u, 256<<10, nil)
 	if err != nil || code >= 400 || !gjson.ValidBytes(raw) {
+		t.recordMaps("amap", "place_text", false, start)
 		return resolvedStop{}, false
 	}
+	t.recordMaps("amap", "place_text", true, start)
 	poi := gjson.GetBytes(raw, "pois.0")
 	loc := poi.Get("location").String()
 	lonS, latS, ok := strings.Cut(loc, ",")
@@ -324,9 +359,10 @@ func (t *MapRouteTool) resolveAMap(ctx context.Context, query, city, key, baseUR
 
 func (t *MapRouteTool) resolveGooglePlaces(ctx context.Context, query, city, apiKey, endpoint string) (resolvedStop, bool) {
 	cli := t.client.Get()
-	if cli == nil || apiKey == "" || endpoint == "" {
+	if cli == nil || apiKey == "" || endpoint == "" || !t.allowMaps("google", "place_text") {
 		return resolvedStop{}, false
 	}
+	start := time.Now()
 	textQ := strings.TrimSpace(city + " " + query)
 	body, _ := json.Marshal(map[string]any{"textQuery": textQ, "languageCode": "zh-CN", "maxResultCount": 1})
 	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -340,12 +376,15 @@ func (t *MapRouteTool) resolveGooglePlaces(ctx context.Context, query, city, api
 	req.Header.Set("X-Goog-FieldMask", "places.displayName,places.formattedAddress,places.location,places.businessStatus,places.rating,places.userRatingCount,places.regularOpeningHours.weekdayDescriptions")
 	resp, err := cli.Do(req)
 	if err != nil {
+		t.recordMaps("google", "place_text", false, start)
 		return resolvedStop{}, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
+		t.recordMaps("google", "place_text", false, start)
 		return resolvedStop{}, false
 	}
+	t.recordMaps("google", "place_text", true, start)
 	var rawBuf bytes.Buffer
 	_, _ = rawBuf.ReadFrom(http.MaxBytesReader(nil, resp.Body, 256<<10))
 	p := gjson.GetBytes(rawBuf.Bytes(), "places.0")
@@ -569,9 +608,10 @@ func (t *MapRouteTool) computeLeg(ctx context.Context, a, b resolvedStop, mode, 
 
 func (t *MapRouteTool) routeGoogleTransit(ctx context.Context, a, b resolvedStop, apiKey, endpoint string) (routeLeg, bool) {
 	cli := t.client.Get()
-	if cli == nil || apiKey == "" || endpoint == "" {
+	if cli == nil || apiKey == "" || endpoint == "" || !t.allowMaps("google", "route") {
 		return routeLeg{}, false
 	}
+	start := time.Now()
 	payload := map[string]any{
 		"origin":      map[string]any{"location": map[string]any{"latLng": map[string]float64{"latitude": a.Lat, "longitude": a.Lon}}},
 		"destination": map[string]any{"location": map[string]any{"latLng": map[string]float64{"latitude": b.Lat, "longitude": b.Lon}}},
@@ -590,12 +630,15 @@ func (t *MapRouteTool) routeGoogleTransit(ctx context.Context, a, b resolvedStop
 	req.Header.Set("X-Goog-FieldMask", "routes.distanceMeters,routes.duration,routes.legs.steps.transitDetails.transitLine.nameShort")
 	resp, err := cli.Do(req)
 	if err != nil {
+		t.recordMaps("google", "route", false, start)
 		return routeLeg{}, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
+		t.recordMaps("google", "route", false, start)
 		return routeLeg{}, false
 	}
+	t.recordMaps("google", "route", true, start)
 	var rawBuf bytes.Buffer
 	_, _ = rawBuf.ReadFrom(http.MaxBytesReader(nil, resp.Body, 256<<10))
 	rt := gjson.GetBytes(rawBuf.Bytes(), "routes.0")
@@ -625,6 +668,10 @@ func (t *MapRouteTool) routeGoogleTransit(ctx context.Context, a, b resolvedStop
 }
 
 func (t *MapRouteTool) routeAMap(ctx context.Context, a, b resolvedStop, mode, city, key, baseURL string) (routeLeg, bool) {
+	if !t.allowMaps("amap", "route") {
+		return routeLeg{}, false
+	}
+	start := time.Now()
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	// Convert canonical internal WGS-84 -> GCJ-02 exclusively at the AMap API boundary.
@@ -646,8 +693,10 @@ func (t *MapRouteTool) routeAMap(ctx context.Context, a, b resolvedStop, mode, c
 	}
 	raw, _, code, err := netutil.FetchLimited(rctx, t.client.Get(), baseURL+path, 256<<10, nil)
 	if err != nil || code >= 400 || !gjson.ValidBytes(raw) {
+		t.recordMaps("amap", "route", false, start)
 		return routeLeg{}, false
 	}
+	t.recordMaps("amap", "route", true, start)
 	root := gjson.ParseBytes(raw)
 	switch mode {
 	case "transit":

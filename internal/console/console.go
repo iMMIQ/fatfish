@@ -31,6 +31,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/iMMIQ/fatfish/internal/billing"
 	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/memory"
@@ -65,6 +66,7 @@ type (
 		Stickers                                         *sticker.Engine
 		Travel                                           *travel.Service
 		Trading                                          *trading.Service
+		Billing                                          *billing.Service
 		Logs                                             *LogBroadcaster
 	}
 	loginFailEntry struct {
@@ -94,6 +96,7 @@ var pageMeta = map[string][2]string{
 	"stickers":  {"Stickers", "Dual-vector search lab & review queue"},
 	"travel":    {"Travel", "Footprint map, boarding pass & micro-journal"},
 	"trading":   {"Trading", "Autonomous portfolio, quant lab & audit ledger"},
+	"usage":     {"Usage & Billing", "Unified API ledger, Zhipu quota, Maps caps & BigQuery bills"},
 	"logs":      {"Live Logs", "Real-time structured JSON stream (SSE)"},
 }
 
@@ -144,6 +147,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 		"fmtPct100":    func(v float64) string { return fmt.Sprintf("%.1f%%", v*100) },
 		"fmtTokens":    trading.FormatTokens,
 		"fmtSignedTok": trading.FormatSignedTokens,
+		"fmtComma":     fmtCommaInt64,
 		"mktLabel":     trading.MarketLabelZH,
 		"trigSource":   trading.TriggerSourceZH,
 		"posValTokens": trading.PositionValueTokens,
@@ -623,6 +627,35 @@ func (s *Server) routes() http.Handler {
 		}
 		return "Account reset to " + trading.FormatTokens(acct.InitialTokens), nil
 	}))
+	p.HandleFunc("GET /usage", func(w http.ResponseWriter, r *http.Request) {
+		days := 7
+		if r.URL.Query().Get("days") == "30" {
+			days = 30
+		}
+		data := map[string]any{"UsageReady": d.Billing != nil}
+		if d.Billing != nil {
+			if sum, err := d.Billing.Summary(r.Context(), days); err == nil {
+				data["Usage"] = sum
+			}
+		}
+		s.render(w, r, "usage", data)
+	})
+	p.HandleFunc("GET /api/usage/summary", require(d.Billing != nil, "billing", func(w http.ResponseWriter, r *http.Request) {
+		days := 7
+		if r.URL.Query().Get("days") == "30" {
+			days = 30
+		}
+		sum, err := d.Billing.Summary(r.Context(), days)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(sum)
+	}))
+	p.HandleFunc("POST /api/usage/sync", badgeActionRefresh(d.Billing != nil, "billing", http.StatusBadGateway, "", func(r *http.Request) (string, error) {
+		return d.Billing.SyncNow(r.Context())
+	}))
 	p.HandleFunc("GET /logs", func(w http.ResponseWriter, r *http.Request) {
 		var recent []string
 		if d.Logs != nil {
@@ -689,6 +722,38 @@ func (s *Server) sessionCookieValue() string {
 func (s *Server) sessionCookieMatch(cand string) bool {
 	want := s.sessionCookieValue()
 	return want != "" && cand != "" && subtle.ConstantTimeCompare([]byte(cand), []byte(want)) == 1
+}
+
+func fmtCommaInt64(v int64) string {
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	s := strconv.FormatInt(v, 10)
+	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var out strings.Builder
+	if neg {
+		out.WriteByte('-')
+	}
+	rem := len(s) % 3
+	if rem > 0 {
+		out.WriteString(s[:rem])
+		if len(s) > rem {
+			out.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			out.WriteByte(',')
+		}
+		out.WriteString(s[i : i+3])
+	}
+	return out.String()
 }
 
 func parseTrustedProxies(raw []string) ([]netip.Prefix, error) {

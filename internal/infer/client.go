@@ -201,6 +201,38 @@ type Hub struct {
 	rerankCache      *lru.Cache[string, rerankCacheEntry]
 	gemCache         *geminiCacheManager
 	errorSink        atomic.Pointer[func(ErrorEvent)]
+	usageSink        atomic.Pointer[func(UsageEvent)]
+}
+
+// UsageEvent captures a single inference/tool API call across all hub roles (including background jobs,
+// deep_research, travel, trading, Decisions API, google_search grounding, and image generation).
+type UsageEvent struct {
+	Provider         string
+	Role             string
+	ModelID          string
+	SKU              string // "chat" | "search_grounding" | "image_gen" | "decision" | "rerank" | "embed" | "asr"
+	PromptTokens     int64
+	CachedTokens     int64
+	CompletionTokens int64
+	LatencyMs        int64
+	IsError          bool
+	CreatedAt        time.Time
+}
+
+// InferProviderFromURL classifies an upstream base URL into a canonical billing provider key.
+func InferProviderFromURL(baseURL string) string {
+	low := strings.ToLower(strings.TrimSpace(baseURL))
+	switch {
+	case strings.Contains(low, "googleapis.com"):
+		return "google"
+	case strings.Contains(low, "bigmodel.cn") || strings.Contains(low, "zhipuai"):
+		return "zhipu"
+	case strings.Contains(low, "127.0.0.1") || strings.Contains(low, "localhost") ||
+		strings.Contains(low, "192.168.") || strings.Contains(low, "10.") || strings.Contains(low, "172."):
+		return "local"
+	default:
+		return "other"
+	}
 }
 
 // ErrorEvent describes an upstream inference failure or primary->fallback transition.
@@ -252,6 +284,32 @@ func (h *Hub) SetErrorSink(fn func(ErrorEvent)) {
 		return
 	}
 	h.errorSink.Store(&fn)
+}
+
+// SetUsageSink registers a lock-free observer invoked on every completed or failed Hub API call.
+func (h *Hub) SetUsageSink(fn func(UsageEvent)) {
+	if h == nil {
+		return
+	}
+	if fn == nil {
+		h.usageSink.Store(nil)
+		return
+	}
+	h.usageSink.Store(&fn)
+}
+
+func (h *Hub) emitUsage(ev UsageEvent) {
+	if h == nil {
+		return
+	}
+	ptr := h.usageSink.Load()
+	if ptr == nil || *ptr == nil {
+		return
+	}
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = time.Now()
+	}
+	(*ptr)(ev)
 }
 
 func (h *Hub) emitError(role, modelID string, err error, fallbackUsed bool, latencyMs int64) {
@@ -768,19 +826,34 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 		parsed, err = execChat(req, false)
 	}
 	if err != nil {
+		h.emitUsage(UsageEvent{
+			Provider: InferProviderFromURL(ep.BaseURL), Role: role, ModelID: req.Model, SKU: "chat",
+			LatencyMs: time.Since(start).Milliseconds(), IsError: true,
+		})
 		return nil, err
 	}
 	if len(parsed.Choices) == 0 {
 		err := errors.New("infer: empty choices in chat response")
 		cb.Record(err)
+		h.emitUsage(UsageEvent{
+			Provider: InferProviderFromURL(ep.BaseURL), Role: role, ModelID: req.Model, SKU: "chat",
+			LatencyMs: time.Since(start).Milliseconds(), IsError: true,
+		})
 		return nil, err
 	}
 	cb.Record(nil)
 	ch, u := parsed.Choices[0], parsed.Usage
+	cachedTok := cmp.Or(u.PromptTokensDetails.CachedTokens, max(0, u.PromptCacheHitTok))
+	lat := time.Since(start).Milliseconds()
+	h.emitUsage(UsageEvent{
+		Provider: InferProviderFromURL(ep.BaseURL), Role: role, ModelID: req.Model, SKU: "chat",
+		PromptTokens: int64(u.PromptTokens), CachedTokens: int64(cachedTok), CompletionTokens: int64(u.CompletionTokens),
+		LatencyMs: lat,
+	})
 	return &ChatResponse{
 		Content: ch.Message.Content, ReasoningContent: ch.Message.ReasoningContent, ExtraContent: ch.Message.ExtraContent, ToolCalls: ch.Message.ToolCalls,
-		FinishReason: ch.FinishReason, ModelUsed: req.Model, LatencyMs: time.Since(start).Milliseconds(),
-		Usage: ChatUsage{u.PromptTokens, cmp.Or(u.PromptTokensDetails.CachedTokens, max(0, u.PromptCacheHitTok)), u.CompletionTokens, u.TotalTokens},
+		FinishReason: ch.FinishReason, ModelUsed: req.Model, LatencyMs: lat,
+		Usage: ChatUsage{u.PromptTokens, cachedTok, u.CompletionTokens, u.TotalTokens},
 	}, nil
 }
 

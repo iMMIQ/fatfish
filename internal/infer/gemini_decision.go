@@ -492,6 +492,11 @@ func (h *Hub) decideOnce(ctx context.Context, role string, req DecisionRequest) 
 	}
 	out.ModelUsed = modelName
 	out.LatencyMs = time.Since(start).Milliseconds()
+	h.emitUsage(UsageEvent{
+		Provider: InferProviderFromURL(ep.BaseURL), Role: role, ModelID: modelName, SKU: "decision",
+		PromptTokens: int64(out.Usage.TotalInputTokens), CompletionTokens: int64(out.Usage.TotalOutputTokens),
+		LatencyMs: out.LatencyMs,
+	})
 	return &out, nil
 }
 

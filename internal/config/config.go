@@ -44,6 +44,7 @@ type (
 		Gazette                                           GazetteConfig     `yaml:"gazette"`
 		Steam                                             SteamConfig       `yaml:"steam"`
 		KB                                                KBConfig          `yaml:"kb"`
+		Billing                                           BillingConfig     `yaml:"billing"`
 		Tools                                             ToolsConfig       `yaml:"tools"`
 		MCP                                               MCPConfig         `yaml:"mcp"`
 		Console                                           ConsoleConfig     `yaml:"console"`
@@ -354,6 +355,39 @@ type (
 		Path       string `yaml:"path"`
 		MaxResults int    `yaml:"max_results" default:"4"`
 	}
+	BillingConfig struct {
+		Enabled             *bool                 `yaml:"enabled,omitempty"`
+		USDCNYRate          float64               `yaml:"usd_cny_rate" default:"7.20" pos:"1"`
+		Prices              []ModelPriceConfig    `yaml:"prices,omitempty"`
+		MapsLimits          MapsQuotaConfig       `yaml:"maps_limits,omitempty"`
+		ZhipuMonitorEnabled *bool                 `yaml:"zhipu_monitor_enabled,omitempty"`
+		ZhipuMonitorURL     string                `yaml:"zhipu_monitor_url,omitempty"`
+		ZhipuAPIKey         string                `yaml:"zhipu_api_key,omitempty"`
+		BigQuery            BigQueryBillingConfig `yaml:"bigquery,omitempty"`
+	}
+	ModelPriceConfig struct {
+		Model       string  `yaml:"model"`
+		InputPer1M  float64 `yaml:"input_per_1m,omitempty"`
+		CachedPer1M float64 `yaml:"cached_per_1m,omitempty"`
+		OutputPer1M float64 `yaml:"output_per_1m,omitempty"`
+		PerCallUSD  float64 `yaml:"per_call_usd,omitempty"`
+		Currency    string  `yaml:"currency,omitempty"` // "USD" (default) | "CNY"
+	}
+	MapsQuotaConfig struct {
+		AMapSearchMonthly   int   `yaml:"amap_search_monthly" default:"4800" nonneg:"1"`
+		AMapRouteMonthly    int   `yaml:"amap_route_monthly" default:"140000" nonneg:"1"`
+		GooglePlacesMonthly int   `yaml:"google_places_monthly" default:"950" nonneg:"1"`
+		GoogleRoutesMonthly int   `yaml:"google_routes_monthly" default:"9000" nonneg:"1"`
+		EnforceHardCap      *bool `yaml:"enforce_hard_cap,omitempty"`
+	}
+	BigQueryBillingConfig struct {
+		Enabled             bool   `yaml:"enabled"`
+		CredentialsFile     string `yaml:"credentials_file,omitempty"`
+		ProjectID           string `yaml:"project_id,omitempty"`
+		Table               string `yaml:"table,omitempty"` // project.dataset.gcp_billing_export_v1_XXXXXX
+		Location            string `yaml:"location,omitempty"`
+		SyncIntervalMinutes int    `yaml:"sync_interval_minutes" default:"180" pos:"1" clamp:"15,1440"`
+	}
 	ToolsConfig struct {
 		DefaultTimeoutSec       int      `yaml:"default_timeout_sec" default:"30" pos:"1"`
 		AllowRelayChannels      []string `yaml:"allow_relay_channels"`
@@ -433,6 +467,9 @@ func (t ToolsConfig) IsDeepResearchEnabled() bool    { return boolOr(t.DeepResea
 func (f FlagCatcherConfig) IsEnabled() bool          { return boolOr(f.Enabled, true) }
 func (g GazetteConfig) IsEnabled() bool              { return boolOr(g.Enabled, true) }
 func (s SteamConfig) IsEnabled() bool                { return boolOr(s.Enabled, true) }
+func (b BillingConfig) IsEnabled() bool              { return boolOr(b.Enabled, true) }
+func (b BillingConfig) IsZhipuMonitorEnabled() bool  { return boolOr(b.ZhipuMonitorEnabled, true) }
+func (m MapsQuotaConfig) IsEnforceHardCap() bool     { return boolOr(m.EnforceHardCap, true) }
 func (c *Config) IsAdmin(userID string) bool {
 	return slices.Contains(c.Transport.OneBot.AdminIDs, userID)
 }

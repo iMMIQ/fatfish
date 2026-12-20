@@ -149,6 +149,7 @@
   const COMMANDS = [
     { label: 'Dashboard', desc: 'Runtime telemetry, breakers & KV cache', url: '/' },
     { label: 'Live Logs', desc: 'Real-time SSE structured log stream', url: '/logs' },
+    { label: 'Usage & Billing', desc: 'API tokens, estimated cost, Zhipu quota, Maps caps & BigQuery bills', url: '/usage' },
     { label: 'Memory Explorer', desc: 'Pinned notes, L1 episodes, L2 profiles & lore', url: '/memory' },
     { label: 'Stickers', desc: 'Dual-vector search lab & review queue', url: '/stickers' },
     { label: 'Config & Policy', desc: 'Persona markdown & live YAML/expr editor', url: '/config' },

@@ -58,6 +58,10 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
             <span>Live Logs</span>
           </a>
+          <a href="/usage" class="nav-item {{if eq .Page "usage"}}active{{end}}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="2" x2="12" y2="22"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+            <span>Usage &amp; Billing</span>
+          </a>
         </div>
       </div>
 
@@ -153,6 +157,7 @@
       {{else if eq .Page "travel"}}{{template "page_travel" .}}
       {{else if eq .Page "trading"}}{{template "page_trading" .}}
       {{else if eq .Page "logs"}}{{template "page_logs" .}}
+      {{else if eq .Page "usage"}}{{template "page_usage" .}}
       {{end}}
     </main>
   </div>

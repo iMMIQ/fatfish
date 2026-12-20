@@ -277,12 +277,19 @@ func (h *Hub) GoogleSearch(ctx context.Context, modelOverride, query string) (*G
 	start := time.Now()
 	status, raw, err := h.doGeminiNativePOST(ctx, ep, "/models/"+url.PathEscape(modelName)+":generateContent", body, 25*time.Second, 4<<20)
 	if err != nil {
+		h.emitUsage(UsageEvent{Provider: "google", Role: "google_search", ModelID: modelName, SKU: "search_grounding", LatencyMs: time.Since(start).Milliseconds(), IsError: true})
 		return nil, fmt.Errorf("infer: google_search: %w", err)
 	}
 	if status < 200 || status >= 300 {
+		h.emitUsage(UsageEvent{Provider: "google", Role: "google_search", ModelID: modelName, SKU: "search_grounding", LatencyMs: time.Since(start).Milliseconds(), IsError: true})
 		return nil, fmt.Errorf("infer: google_search HTTP %d: %s", status, util.ClipRunes(string(raw), 320))
 	}
 	var parsed struct {
+		UsageMetadata struct {
+			PromptTokenCount        int64 `json:"promptTokenCount"`
+			CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+			CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+		} `json:"usageMetadata"`
 		Candidates []struct {
 			Content struct {
 				Parts []struct {
@@ -332,8 +339,14 @@ func (h *Hub) GoogleSearch(ctx context.Context, modelOverride, query string) (*G
 		})
 	}
 	if out.Answer == "" && len(out.Sources) == 0 {
+		h.emitUsage(UsageEvent{Provider: "google", Role: "google_search", ModelID: modelName, SKU: "search_grounding",
+			PromptTokens: parsed.UsageMetadata.PromptTokenCount, CachedTokens: parsed.UsageMetadata.CachedContentTokenCount,
+			CompletionTokens: parsed.UsageMetadata.CandidatesTokenCount, LatencyMs: out.LatencyMs, IsError: true})
 		return nil, errors.New("infer: google_search returned empty result")
 	}
+	h.emitUsage(UsageEvent{Provider: "google", Role: "google_search", ModelID: modelName, SKU: "search_grounding",
+		PromptTokens: parsed.UsageMetadata.PromptTokenCount, CachedTokens: parsed.UsageMetadata.CachedContentTokenCount,
+		CompletionTokens: parsed.UsageMetadata.CandidatesTokenCount, LatencyMs: out.LatencyMs})
 	return out, nil
 }
 
@@ -393,6 +406,7 @@ func (h *Hub) GenerateImage(ctx context.Context, prompt string, inputs []ImageIn
 				cb.Record(err)
 			}
 		}
+		h.emitUsage(UsageEvent{Provider: InferProviderFromURL(ep.BaseURL), Role: "image", ModelID: ep.Model, SKU: "image_gen", LatencyMs: time.Since(start).Milliseconds(), IsError: true})
 		return nil, fmt.Errorf("infer: generate_image: %w", err)
 	}
 	if status < 200 || status >= 300 {
@@ -405,9 +419,15 @@ func (h *Hub) GenerateImage(ctx context.Context, prompt string, inputs []ImageIn
 				cb.Record(apiErr)
 			}
 		}
+		h.emitUsage(UsageEvent{Provider: InferProviderFromURL(ep.BaseURL), Role: "image", ModelID: ep.Model, SKU: "image_gen", LatencyMs: time.Since(start).Milliseconds(), IsError: true})
 		return nil, apiErr
 	}
 	var parsed struct {
+		UsageMetadata struct {
+			PromptTokenCount        int64 `json:"promptTokenCount"`
+			CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+			CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+		} `json:"usageMetadata"`
 		Candidates []struct {
 			FinishReason string `json:"finishReason"`
 			Content      struct {
@@ -454,6 +474,10 @@ func (h *Hub) GenerateImage(ctx context.Context, prompt string, inputs []ImageIn
 		recorded = true
 		cb.Record(nil)
 	}
+	latMs := time.Since(start).Milliseconds()
+	h.emitUsage(UsageEvent{Provider: InferProviderFromURL(ep.BaseURL), Role: "image", ModelID: ep.Model, SKU: "image_gen",
+		PromptTokens: parsed.UsageMetadata.PromptTokenCount, CachedTokens: parsed.UsageMetadata.CachedContentTokenCount,
+		CompletionTokens: parsed.UsageMetadata.CandidatesTokenCount, LatencyMs: latMs})
 	return &GeneratedImage{
 		Data:      imgBytes,
 		MimeType:  imgMime,

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/iMMIQ/fatfish/internal/agent"
+	"github.com/iMMIQ/fatfish/internal/billing"
 	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/console"
 	"github.com/iMMIQ/fatfish/internal/cron"
@@ -52,6 +53,7 @@ type App struct {
 	Gazette  *gazette.Service
 	Steam    *steam.Service
 	KB       *kb.Service
+	Billing  *billing.Service
 	Registry *tool.Registry
 	MCP      *tool.MCPBridge
 	Runner   *agent.Runner
@@ -120,6 +122,8 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		default:
 		}
 	})
+	a.Billing = billing.NewService(a.Store, cfg.Billing, cfg.Models, cfg.Location(), a.Logger)
+	a.Hub.SetUsageSink(a.Billing.Record)
 	a.Frames = frame.NewBuilder(a.Store, cfg.Frame)
 	a.Memory = memory.NewService(a.Store, a.Hub, cfg.Models.Embed.Dim, a.Logger)
 	a.Memory.SetIgnoredBots(cfg.Policy.IgnoredBots)
@@ -208,6 +212,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	holidayClient := tool.NewHolidayClient(cfg.Tools.SSRFAllowHosts, cfg.Tools.HolidaysBaseURL)
 	mapRouteTool := tool.NewMapRouteTool(weatherTool, cfg.Tools.SSRFAllowHosts, cfg.Tools.AMapAPIKey, cfg.Tools.OSRMBaseURL)
 	mapRouteTool.UpdateExtraConfig(cfg.Tools.GooglePlacesAPIKey, cfg.Tools.OverpassBaseURL)
+	mapRouteTool.SetUsageGuard(a.Billing)
 	httpConfigUpdaters := []interface{ UpdateHTTPConfig([]string, string) }{webSearchTool, readSourceTool, quoteTool, weatherTool, a.Travel, a.Steam}
 	if u, ok := a.Trans.(interface{ UpdateHTTPConfig([]string, string) }); ok {
 		httpConfigUpdaters = append(httpConfigUpdaters, u)
@@ -324,7 +329,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 			TrustedProxies:  cfg.Console.TrustedProxies,
 			Config:          a.Config, Store: a.Store,
 			Hub: a.Hub, Rooms: a.Rooms, Memory: a.Memory, Registry: a.Registry, Stickers: a.Stickers,
-			Travel: a.Travel, Trading: a.Trading, Logs: a.Logs,
+			Travel: a.Travel, Trading: a.Trading, Billing: a.Billing, Logs: a.Logs,
 		}); err != nil {
 			return nil, err
 		}
@@ -353,6 +358,9 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		a.Steam.UpdateConfig(newCfg.Steam, newCfg.Location(), newCfg.Tools.ChartFontPath)
 		if a.KB != nil {
 			a.KB.UpdatePath(newCfg.KB.Path)
+		}
+		if a.Billing != nil {
+			a.Billing.UpdateConfig(newCfg.Billing, newCfg.Models, newCfg.Location())
 		}
 		a.Sched.SetMediaQuotas(newCfg.Frame.RoomMediaMiB, newCfg.Frame.TotalMediaMiB)
 		a.Sched.SetFTSRetentionDays(newCfg.Frame.FTSRetentionDays)
@@ -459,6 +467,9 @@ func (a *App) Serve(ctx context.Context) error {
 		}
 	}
 
+	if a.Billing != nil {
+		a.Billing.Start()
+	}
 	a.Logger.Info("fatfish started", "tools", len(a.Registry.Definitions()), "boot_ms", time.Since(bootStart).Milliseconds())
 	<-ctx.Done()
 	runCancel()
@@ -583,6 +594,10 @@ func (a *App) closeErr() error {
 	}
 	if a.Hub != nil {
 		a.Hub.SetErrorSink(nil)
+		a.Hub.SetUsageSink(nil)
+	}
+	if a.Billing != nil {
+		a.Billing.Close()
 	}
 	a.inferErrOnce.Do(func() {
 		if a.inferErrCh != nil {

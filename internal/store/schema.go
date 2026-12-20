@@ -691,4 +691,30 @@ CREATE TABLE IF NOT EXISTS travel_poi_notes (
     updated_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_travel_poi_notes_chan_city ON travel_poi_notes(channel_id, status, city, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS api_usage_daily (
+    day_key           TEXT NOT NULL,
+    provider          TEXT NOT NULL,
+    role              TEXT NOT NULL,
+    model_id          TEXT NOT NULL,
+    sku               TEXT NOT NULL,
+    calls             INTEGER NOT NULL DEFAULT 0,
+    errors            INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    cached_tokens     INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    latency_ms        INTEGER NOT NULL DEFAULT 0,
+    updated_at        INTEGER NOT NULL,
+    PRIMARY KEY (day_key, provider, role, model_id, sku)
+);
+CREATE INDEX IF NOT EXISTS idx_api_usage_daily_day ON api_usage_daily(day_key DESC);
+
+CREATE TABLE IF NOT EXISTS billing_snapshots (
+    provider     TEXT NOT NULL,
+    period_key   TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    error_text   TEXT NOT NULL DEFAULT '',
+    fetched_at   INTEGER NOT NULL,
+    PRIMARY KEY (provider, period_key)
+);
 `

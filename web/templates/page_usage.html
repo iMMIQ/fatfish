@@ -1,0 +1,254 @@
+{{define "page_usage"}}
+<div id="usage-view">
+  {{if not .UsageReady}}
+  <div class="card">
+    <div class="card-head"><h2 class="card-title">Usage &amp; Billing</h2></div>
+    <p class="muted">Billing tracker is not initialized.</p>
+  </div>
+  {{else}}
+  {{$s := .Usage}}
+  <div class="bar" style="justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px;">
+    <div class="seg">
+      <a href="/usage?days=7" class="{{if eq $s.Days 7}}active{{end}}" style="padding:6px 12px;text-decoration:none;color:inherit;">近 7 天</a>
+      <a href="/usage?days=30" class="{{if eq $s.Days 30}}active{{end}}" style="padding:6px 12px;text-decoration:none;color:inherit;">近 30 天</a>
+    </div>
+    <div class="bar" style="gap:8px;align-items:center;">
+      <span class="muted mono" style="font-size:12px;">统计区间: {{$s.FromDay}} ~ {{$s.ToDay}} · 汇率 {{printf "%.2f" $s.USDCNYRate}}</span>
+      <button type="button" class="btn-secondary btn-sm"
+              hx-post="/api/usage/sync" hx-target="#usage-sync-msg" hx-swap="innerHTML">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+        <span>立即同步</span>
+      </button>
+    </div>
+  </div>
+  <div id="usage-sync-msg" style="margin-bottom:10px;"></div>
+
+  <div class="grid">
+    <div class="card kpi-card">
+      <div class="kpi-top">
+        <span class="kpi-label">今日预估费用（全链路）</span>
+        <span class="badge accent">Est</span>
+      </div>
+      <div class="kpi">{{printf "$%.3f" $s.TodayEstUSD}}</div>
+      <div class="kpi-meta"><span>约 {{printf "¥%.2f" $s.TodayEstCNY}}</span></div>
+    </div>
+
+    <div class="card kpi-card">
+      <div class="kpi-top">
+        <span class="kpi-label">本月预估费用（累计）</span>
+        <span class="badge accent">MTD</span>
+      </div>
+      <div class="kpi">{{printf "$%.2f" $s.MonthEstUSD}}</div>
+      <div class="kpi-meta"><span>约 {{printf "¥%.2f" $s.MonthEstCNY}} · 含后台/搜索/生图</span></div>
+    </div>
+
+    <div class="card kpi-card">
+      <div class="kpi-top">
+        <span class="kpi-label">Gemini 主对话缓存命中率</span>
+        <span class="badge {{if gtf $s.GeminiCachePct 75}}ok{{else if gtf $s.GeminiCachePct 45}}warn{{else}}accent{{end}}">{{$s.GeminiCalls}} calls</span>
+      </div>
+      <div class="kpi {{if gtf $s.GeminiCachePct 75}}kpi-ok{{else if gtf $s.GeminiCachePct 45}}kpi-warn{{else}}kpi-accent{{end}}">{{printf "%.1f%%" $s.GeminiCachePct}}</div>
+      <div class="kpi-meta"><span>{{fmtComma $s.GeminiCachedTok}} / {{fmtComma $s.GeminiPromptTok}} tokens</span></div>
+      <div class="meter"><div class="meter-fill {{if gtf $s.GeminiCachePct 75}}ok{{else if gtf $s.GeminiCachePct 45}}warn{{else}}err{{end}}" style="width:{{printf "%.0f" $s.GeminiCachePct}}%;"></div></div>
+    </div>
+
+    <div class="card kpi-card">
+      <div class="kpi-top">
+        <span class="kpi-label">Google 官方出账净额（BigQuery）</span>
+        <span class="badge {{if and $s.BigQuery $s.BigQuery.Configured}}{{if $s.BigQuery.Error}}warn{{else}}ok{{end}}{{else}}muted{{end}}">
+          {{if and $s.BigQuery $s.BigQuery.Configured}}{{$s.BigQuery.Month}}{{else}}未启用{{end}}
+        </span>
+      </div>
+      {{if and $s.BigQuery $s.BigQuery.Configured}}
+        <div class="kpi">{{printf "$%.2f" $s.BigQuery.NetCost}}</div>
+        <div class="kpi-meta"><span>总费用 {{printf "$%.2f" $s.BigQuery.GrossCost}} · 抵扣 {{printf "$%.2f" $s.BigQuery.Credits}}</span></div>
+      {{else}}
+        <div class="kpi muted" style="font-size:20px;">未接入</div>
+        <div class="kpi-meta"><span>配置 billing.bigquery 后自动对账</span></div>
+      {{end}}
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title">地图 API 月度免费额度 &amp; 本地硬熔断</h2>
+      <span class="muted" style="font-size:12px;">超限自动降级回 OSM/估算，避免产生账单</span>
+    </div>
+    <div class="telemetry-grid">
+      {{range $s.MapsQuotas}}
+      <div class="telemetry-box">
+        <div class="telemetry-box-title">
+          <span>{{.Label}}</span>
+          <span class="badge {{if .Capped}}err{{else if ge .Pct 80}}warn{{else}}ok{{end}}">
+            {{if .Capped}}已熔断{{else}}{{.Pct}}%{{end}}
+          </span>
+        </div>
+        <div class="mono" style="font-size:13px;margin:4px 0 8px;">{{fmtComma .Used}} / {{fmtComma .Limit}} 次</div>
+        <div class="meter"><div class="meter-fill {{if .Capped}}err{{else if ge .Pct 80}}warn{{else}}ok{{end}}" style="width:{{.Pct}}%;"></div></div>
+      </div>
+      {{end}}
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title">智谱 BigModel / Coding Plan 实时额度</h2>
+      {{if and $s.Zhipu $s.Zhipu.FetchedAt}}<span class="muted mono" style="font-size:12px;">同步于 {{$s.Zhipu.FetchedAt}}</span>{{end}}
+    </div>
+    {{if not $s.ZhipuConfigured}}
+      <p class="muted">未检测到智谱 Key（自动复用 bigmodel.cn 端点或 billing.zhipu_api_key）。</p>
+    {{else if not $s.Zhipu}}
+      <p class="muted">等待首次拉取，点击上方「立即同步」。</p>
+    {{else if $s.Zhipu.Error}}
+      <p class="text-err">拉取失败：{{$s.Zhipu.Error}}</p>
+    {{else}}
+      <div class="telemetry-grid">
+        {{range $s.Zhipu.Limits}}
+        <div class="telemetry-box">
+          <div class="telemetry-box-title">
+            <span>{{.Label}}</span>
+            <span class="badge {{if gtf .Percentage 85}}err{{else if gtf .Percentage 65}}warn{{else}}ok{{end}}">{{printf "%.0f%%" .Percentage}}</span>
+          </div>
+          <div class="mono" style="font-size:13px;margin:4px 0 6px;">已用 {{printf "%.0f" .Used}} / {{printf "%.0f" .Limit}}{{if .NextResetText}} · 重置 {{.NextResetText}}{{end}}</div>
+          <div class="meter"><div class="meter-fill {{if gtf .Percentage 85}}err{{else if gtf .Percentage 65}}warn{{else}}ok{{end}}" style="width:{{printf "%.0f" .Percentage}}%;"></div></div>
+        </div>
+        {{end}}
+        <div class="telemetry-box">
+          <div class="telemetry-box-title"><span>MCP 工具累计调用</span><span class="badge accent">Tool Usage</span></div>
+          <div class="metric-chips">
+            <span class="chip">联网搜索 <strong>{{fmtComma $s.Zhipu.SearchHits}}</strong></span>
+            <span class="chip">网页读取/MCP <strong>{{fmtComma $s.Zhipu.ToolCalls}}</strong></span>
+          </div>
+        </div>
+      </div>
+    {{end}}
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title">全链路模型 &amp; SKU 明细（近 {{$s.Days}} 天，自本次部署起精确记账）</h2>
+      <span class="muted" style="font-size:12px;">覆盖主对话 / deep_research / 旅行 / 交易 / Decisions / Search / 生图 / 地图</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Provider</th>
+            <th>Role / SKU</th>
+            <th>Model</th>
+            <th style="text-align:right;">Calls (Err)</th>
+            <th style="text-align:right;">Input Tok</th>
+            <th style="text-align:right;">Cached %</th>
+            <th style="text-align:right;">Output Tok</th>
+            <th style="text-align:right;">Avg ms</th>
+            <th style="text-align:right;">Est USD</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{if not $s.Rows}}
+          <tr><td colspan="9" class="muted" style="text-align:center;padding:20px;">新账本刚启用，待下一次模型/搜索/地图调用后自动出现（下方可见历史 30 天主对话数据）。</td></tr>
+          {{end}}
+          {{range $s.Rows}}
+          <tr>
+            <td><span class="badge">{{.Provider}}</span></td>
+            <td class="mono">{{.Role}} / {{.SKU}}</td>
+            <td class="mono">{{.ModelID}}</td>
+            <td style="text-align:right;" class="mono">{{fmtComma .Calls}}{{if gt .Errors 0}} <span class="text-err">({{.Errors}})</span>{{end}}</td>
+            <td style="text-align:right;" class="mono">{{fmtComma .PromptTokens}}</td>
+            <td style="text-align:right;" class="mono">{{if gt .PromptTokens 0}}{{printf "%.1f%%" .CacheHitPct}}{{else}}-{{end}}</td>
+            <td style="text-align:right;" class="mono">{{fmtComma .CompletionTokens}}</td>
+            <td style="text-align:right;" class="mono">{{.AvgLatencyMs}}</td>
+            <td style="text-align:right;" class="mono">{{if gtf .EstUSD 0}}{{printf "$%.4f" .EstUSD}}{{else}}-{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:8px;">
+      注：预估费用采用默认参考单价（可在 <code>fatfish.yaml</code> 的 <code>billing.prices</code> 中覆盖）；本地 GPU、智谱包月与高德个人免费额度计 $0。
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title">Google Cloud 官方账单（BigQuery Billing Export）</h2>
+      {{if and $s.BigQuery $s.BigQuery.FetchedAt}}<span class="muted mono" style="font-size:12px;">同步于 {{$s.BigQuery.FetchedAt}}</span>{{end}}
+    </div>
+    {{if not (and $s.BigQuery $s.BigQuery.Configured)}}
+      <div class="muted" style="font-size:13px;line-height:1.7;">
+        启用官方精确对账仅需 3 步（个人查询量远低于 BigQuery 免费额度）：
+        <ol style="margin:6px 0 0 18px;">
+          <li>在 Google Cloud Console 开启 <strong>Billing Export → BigQuery</strong>（Standard usage cost）。</li>
+          <li>创建一个只读 Service Account（授予 <code>BigQuery Data Viewer</code> + <code>BigQuery Job User</code>），导出 JSON 密钥放到 <code>/lzcsys/data/appvar/io.github.immiq.fatfish/gcp-billing-sa.json</code>（chmod 600）。</li>
+          <li>在 <code>fatfish.yaml</code> 中填写 <code>billing.bigquery.enabled: true</code>、<code>credentials_file</code> 与 <code>table: project.dataset.gcp_billing_export_v1_XXXXXX</code>。</li>
+        </ol>
+      </div>
+    {{else if $s.BigQuery.Error}}
+      <p class="text-err">同步失败：{{$s.BigQuery.Error}}</p>
+    {{else if not $s.BigQuery.TopSKUs}}
+      <p class="muted">已连接 BigQuery，本月尚无已出账行（Billing Export 通常延迟数小时至 24h）。</p>
+    {{else}}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Service</th>
+              <th>SKU</th>
+              <th style="text-align:right;">Gross ({{$s.BigQuery.Currency}})</th>
+              <th style="text-align:right;">Credits</th>
+              <th style="text-align:right;">Net Cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range $s.BigQuery.TopSKUs}}
+            <tr>
+              <td>{{.Service}}</td>
+              <td class="mono">{{.SKU}}</td>
+              <td style="text-align:right;" class="mono">{{printf "%.4f" .Cost}}</td>
+              <td style="text-align:right;" class="mono">{{printf "%.4f" .Credits}}</td>
+              <td style="text-align:right;" class="mono"><strong>{{printf "%.4f" .NetCost}}</strong></td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    {{end}}
+  </div>
+
+  {{if $s.LegacyKV}}
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title">历史 30 天主对话参考（kv_metrics 旧账本）</h2>
+      <span class="muted" style="font-size:12px;">过渡期对照，不含后台/搜索/生图</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th style="text-align:right;">Calls</th>
+            <th style="text-align:right;">Prompt Tokens</th>
+            <th style="text-align:right;">Cached Tokens</th>
+            <th style="text-align:right;">Hit %</th>
+            <th style="text-align:right;">Completion</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range $s.LegacyKV}}
+          <tr>
+            <td class="mono">{{.ModelID}}</td>
+            <td style="text-align:right;" class="mono">{{fmtComma .Calls}}</td>
+            <td style="text-align:right;" class="mono">{{fmtComma .PromptTokens}}</td>
+            <td style="text-align:right;" class="mono">{{fmtComma .CachedTokens}}</td>
+            <td style="text-align:right;" class="mono">{{printf "%.1f%%" .CacheHitPct}}</td>
+            <td style="text-align:right;" class="mono">{{fmtComma .CompletionTokens}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {{end}}
+  {{end}}
+</div>
+{{end}}
