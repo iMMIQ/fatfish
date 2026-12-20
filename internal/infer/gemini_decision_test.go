@@ -339,14 +339,17 @@ func TestHubRerankSystemOneChoiceCalibrationCacheAndProbe(t *testing.T) {
 			return
 		}
 		if len(qs) != 1 {
-			t.Errorf("expected single-pass 1x choice question, got %d questions", len(qs))
+			t.Errorf("expected single-doc 1x score question, got %d questions", len(qs))
 		}
 		state, _ := body["state"].(string)
-		if strings.Contains(state, "quantum") {
-			_, _ = w.Write([]byte(`{"answers":{"best":{"type":"choice","choice":"none","probabilities":{"0":0.005,"1":0.005,"none":0.99}}}}`))
-			return
+		switch {
+		case strings.Contains(state, "quantum"):
+			_, _ = w.Write([]byte(`{"answers":{"rel":{"type":"score","score":0.03}}}`))
+		case strings.Contains(state, "tonkotsu ramen"):
+			_, _ = w.Write([]byte(`{"answers":{"rel":{"type":"score","score":2.7}}}`))
+		default:
+			_, _ = w.Write([]byte(`{"answers":{"rel":{"type":"score","score":1.08}}}`))
 		}
-		_, _ = w.Write([]byte(`{"answers":{"best":{"type":"choice","choice":"1","probabilities":{"0":0.24,"1":0.60,"none":0.06}}}}`))
 	}))
 	defer srv.Close()
 
@@ -366,9 +369,9 @@ func TestHubRerankSystemOneChoiceCalibrationCacheAndProbe(t *testing.T) {
 
 	res, err := hub.Rerank(context.Background(), "ramen shop", []string{"sushi place", "tonkotsu ramen guide"})
 	if err != nil {
-		t.Fatalf("SystemOne choice Rerank failed: %v", err)
+		t.Fatalf("SystemOne score Rerank failed: %v", err)
 	}
-	if len(res) != 2 || res[1].Score != 1.0 || res[0].Score < 0.39 || res[0].Score > 0.41 {
+	if len(res) != 2 || res[1].Score < 0.89 || res[1].Score > 0.91 || res[0].Score < 0.35 || res[0].Score > 0.37 {
 		t.Fatalf("unexpected calibrated scores: %+v", res)
 	}
 

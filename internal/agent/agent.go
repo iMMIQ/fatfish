@@ -202,7 +202,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	)
 	maxWebSearches := 3
 	if in.AdvisoryMode {
-		maxWebSearches = 5
+		maxWebSearches = 7
 	}
 	seenReadOnly, maxIter := make(map[string]struct{}), cmp.Or(max(in.MaxToolIterations, 0), maxToolIterations)
 	var seenSearchQueries []string

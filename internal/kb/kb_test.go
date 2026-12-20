@@ -160,6 +160,46 @@ func TestKBSearchEntityScopingPriorityAndHotReload(t *testing.T) {
 	}
 }
 
+func TestKBQualityDiversityExpansionAndVectors(t *testing.T) {
+	// 1. Query expansion adds synonyms for natural travel intents.
+	exp := expandKBQuery("带爸妈去京都雨天逛啥")
+	if !strings.Contains(exp, "慢游") || !strings.Contains(exp, "博物馆") {
+		t.Fatalf("expected intent expansion, got %q", exp)
+	}
+	// 2. Old edition bonus penalty vs newer edition.
+	if chunkQualityBonus(84, 2024) <= chunkQualityBonus(56, 2014) {
+		t.Fatalf("expected 2024 chunk bonus > 2014 chunk bonus")
+	}
+	// 3. Diverse category selection picks distinct competitive categories first.
+	cands := []Chunk{
+		{ID: 1, BookID: "b1", Breadcrumb: "a", Category: "itinerary", Score: 0.90},
+		{ID: 2, BookID: "b1", Breadcrumb: "b", Category: "itinerary", Score: 0.88},
+		{ID: 3, BookID: "b1", Breadcrumb: "c", Category: "neighborhood", Score: 0.80},
+		{ID: 4, BookID: "b1", Breadcrumb: "d", Category: "transport", Score: 0.75},
+		{ID: 5, BookID: "b1", Breadcrumb: "e", Category: "food", Score: 0.40}, // below cutoff
+	}
+	got := selectDiverseChunks(cands, 3, true)
+	if len(got) != 3 || got[0].ID != 1 || got[1].ID != 3 || got[2].ID != 4 {
+		t.Fatalf("expected diverse ids [1,3,4], got %+v", got)
+	}
+	// 4. Stale marker appears for <=2018 guides.
+	formatted := FormatResults([]Chunk{{BookTitle: "Old (2014)", Breadcrumb: "X", Category: "sights", PubYear: 2014, Source: "travel_guide", Content: "old sight"}})
+	if !strings.Contains(formatted, "旧版骨架") {
+		t.Fatalf("expected stale warning tag in FormatResults, got:\n%s", formatted)
+	}
+	// 5. int8_norm dot product matches expected cosine.
+	blob := make([]byte, 4+4)
+	// scale = 1.0/127.0 -> float32 bits
+	bits := uint32(0x3c010204) // ~0.007874
+	blob[0], blob[1], blob[2], blob[3] = byte(bits), byte(bits>>8), byte(bits>>16), byte(bits>>24)
+	blob[4], blob[5], blob[6], blob[7] = 127, 0, 0, 0
+	q := normalizeVec([]float32{1, 0, 0, 0})
+	sim, ok := dotInt8Norm(q, blob, 4)
+	if !ok || sim < 0.99 || sim > 1.01 {
+		t.Fatalf("expected dotInt8Norm ~1.0, got %v ok=%v", sim, ok)
+	}
+}
+
 func TestKBConcurrentSearchHotReloadAndClose(t *testing.T) {
 	dir := t.TempDir()
 	dbPath1 := filepath.Join(dir, "kb1.db")

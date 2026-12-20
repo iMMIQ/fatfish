@@ -364,6 +364,8 @@ type (
 		SSRFAllowHosts          []string `yaml:"ssrf_allow_hosts"`
 		OverseasProxyURL        string   `yaml:"overseas_proxy_url,omitempty"`
 		GoogleSearchModel       string   `yaml:"google_search_model,omitempty"`
+		AMapAPIKey              string   `yaml:"amap_api_key,omitempty"`
+		OSRMBaseURL             string   `yaml:"osrm_base_url,omitempty"`
 		ImageGenCooldownUserSec int      `yaml:"image_gen_cooldown_user_sec,omitempty" default:"60" nonneg:"1"`
 		ImageGenCooldownChanSec int      `yaml:"image_gen_cooldown_chan_sec,omitempty" default:"15" nonneg:"1"`
 		DeepResearchEnabled     *bool    `yaml:"deep_research_enabled,omitempty"`

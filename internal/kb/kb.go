@@ -4,10 +4,13 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,10 +38,11 @@ type SearchOptions struct {
 	Query, Entity, Category string
 	Limit                   int
 	SkipRerank              bool
+	SkipVector              bool
 }
 
-// Service provides zero-RAM read-only FTS5 retrieval + optional local Rerank against kb.db,
-// automatically hot-reopening when kb.db is atomically replaced on disk.
+// Service provides zero-RAM read-only FTS5 retrieval + optional lazy int8 vector fusion & local Rerank
+// against kb.db, automatically hot-reopening when kb.db is atomically replaced on disk.
 type Service struct {
 	hub     *infer.Hub
 	log     *slog.Logger
@@ -47,6 +51,8 @@ type Service struct {
 	db      *sql.DB
 	modTime time.Time
 	size    int64
+	hasVec  bool
+	vecDim  int
 }
 
 func NewService(dbPath string, hub *infer.Hub, logger *slog.Logger) *Service {
@@ -56,6 +62,7 @@ func NewService(dbPath string, hub *infer.Hub, logger *slog.Logger) *Service {
 func (s *Service) closeLocked() (err error) {
 	if s.db != nil {
 		err, s.db = s.db.Close(), nil
+		s.hasVec, s.vecDim = false, 0
 	}
 	return err
 }
@@ -93,7 +100,7 @@ func (s *Service) Close() error {
 	return s.closeLocked()
 }
 
-func (s *Service) withDB(fn func(*sql.DB) error) error {
+func (s *Service) withDB(fn func(*sql.DB, bool, int) error) error {
 	s.mu.RLock()
 	p := s.path
 	if p == "" {
@@ -106,7 +113,7 @@ func (s *Service) withDB(fn func(*sql.DB) error) error {
 		return fmt.Errorf("kb: database unavailable: %w", err)
 	}
 	if s.db != nil && fi.ModTime().Equal(s.modTime) && fi.Size() == s.size {
-		err := fn(s.db)
+		err := fn(s.db, s.hasVec, s.vecDim)
 		s.mu.RUnlock()
 		return err
 	}
@@ -137,7 +144,8 @@ func (s *Service) withDB(fn func(*sql.DB) error) error {
 			s.mu.Unlock()
 			return fmt.Errorf("kb: ping sqlite: %w", perr)
 		}
-		s.db, s.modTime, s.size = db, fi.ModTime(), fi.Size()
+		hasVec, vecDim := detectKBVectors(db)
+		s.db, s.modTime, s.size, s.hasVec, s.vecDim = db, fi.ModTime(), fi.Size(), hasVec, vecDim
 	}
 	s.mu.Unlock()
 
@@ -146,13 +154,32 @@ func (s *Service) withDB(fn func(*sql.DB) error) error {
 	if s.db == nil {
 		return fmt.Errorf("kb: database closed")
 	}
-	return fn(s.db)
+	return fn(s.db, s.hasVec, s.vecDim)
+}
+
+func detectKBVectors(db *sql.DB) (bool, int) {
+	var tbl string
+	if err := db.QueryRow(`SELECT COALESCE(name, '') FROM sqlite_master WHERE type='table' AND name='kb_vecs'`).Scan(&tbl); err != nil || tbl == "" {
+		return false, 0
+	}
+	var dimStr, quant string
+	_ = db.QueryRow(`SELECT value FROM kb_meta WHERE key='vec_dim'`).Scan(&dimStr)
+	_ = db.QueryRow(`SELECT value FROM kb_meta WHERE key='vec_quant'`).Scan(&quant)
+	dim, _ := strconv.Atoi(dimStr)
+	if dim <= 0 || quant != "int8_norm" {
+		return false, 0
+	}
+	var cnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM kb_vecs LIMIT 1`).Scan(&cnt); err != nil || cnt == 0 {
+		return false, 0
+	}
+	return true, dim
 }
 
 // Meta returns key/value stats from kb_meta (e.g. total_books, total_chunks).
 func (s *Service) Meta(ctx context.Context) (map[string]string, error) {
 	var out map[string]string
-	err := s.withDB(func(db *sql.DB) error {
+	err := s.withDB(func(db *sql.DB, _ bool, _ int) error {
 		rows, err := db.QueryContext(ctx, `SELECT key, value FROM kb_meta`)
 		if err != nil {
 			return err
@@ -171,18 +198,55 @@ func (s *Service) Meta(ctx context.Context) (map[string]string, error) {
 	return out, err
 }
 
-// Search performs progressive entity-scoped FTS5 recall, optional local Rerank, and section deduplication.
+var kbIntentExpansions = []struct {
+	cues   []string
+	expand string
+}{
+	{[]string{"带爸妈", "带老人", "长辈", "父母", "不累", "少走路", "轻松"}, "慢游 轻松 交通 接驳 休息 缆车"},
+	{[]string{"带娃", "亲子", "小孩", "儿童"}, "亲子 室内 体验 公园 博物馆"},
+	{[]string{"躺平", "慢逛", "不赶", "佛系"}, "漫步 咖啡 街区 休闲"},
+	{[]string{"雨天", "下雨", "室内", "备选"}, "博物馆 美术馆 室内 市场 地下街"},
+	{[]string{"小众", "避开人流", "冷门", "不挤"}, "另辟蹊径 清晨 周边 小众"},
+	{[]string{"住哪", "住哪里", "哪片区", "住宿选址"}, "住宿 片区 街区 区域 地铁 换乘"},
+	{[]string{"吃什么", "吃啥", "必吃", "宵夜"}, "美食 餐饮 就餐 餐厅 小吃 夜市"},
+	{[]string{"通票", "周游券", "怎么坐车", "交通卡"}, "交通 通票 地铁 火车 巴士 机场"},
+}
+
+// expandKBQuery appends light intent synonyms for FTS recall without distorting the rerank query.
+func expandKBQuery(q string) string {
+	low := strings.ToLower(strings.TrimSpace(q))
+	if low == "" {
+		return ""
+	}
+	var extras []string
+	for _, rule := range kbIntentExpansions {
+		for _, cue := range rule.cues {
+			if strings.Contains(low, cue) {
+				extras = append(extras, rule.expand)
+				break
+			}
+		}
+	}
+	if len(extras) == 0 {
+		return q
+	}
+	return q + " " + strings.Join(extras, " ")
+}
+
+// Search performs progressive entity-scoped FTS5 recall, optional zero-RAM int8 vector fusion (RRF),
+// independent local/cloud Rerank, year/priority calibration, and category-diverse deduplication.
 func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, error) {
 	limit := min(cmp.Or(max(opts.Limit, 0), 4), 8)
-	candLimit := min(max(limit*5, 20), 32)
-	query, entity := strings.TrimSpace(opts.Query), strings.TrimSpace(opts.Entity)
+	candLimit := min(max(limit*6, 24), 36)
+	rawQuery, entity := strings.TrimSpace(opts.Query), strings.TrimSpace(opts.Entity)
 	category := strings.ToLower(strings.TrimSpace(opts.Category))
 	if category == "all" {
 		category = ""
 	}
-	if query == "" && entity == "" {
+	if rawQuery == "" && entity == "" {
 		return nil, fmt.Errorf("kb: query or entity is required")
 	}
+	query := expandKBQuery(rawQuery)
 
 	buildQ := func(raw string, requireAll bool) (string, int) {
 		if qf, n := store.BuildFTSQueryFiltered(raw, requireAll); qf != "" {
@@ -190,10 +254,10 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 		}
 		return store.BuildFTSQuery(raw, requireAll), 0
 	}
-	qAnd, qAndN := buildQ(query, true)
+	qAnd, qAndN := buildQ(rawQuery, true)
 	qExpr, _ := buildQ(query, false)
 	eExpr, _ := buildQ(entity, false)
-	combAnd, combAndN := buildQ(strings.TrimSpace(entity+" "+query), true)
+	combAnd, combAndN := buildQ(strings.TrimSpace(entity+" "+rawQuery), true)
 	combExpr, _ := buildQ(strings.TrimSpace(entity+" "+query), false)
 	var entOnly, entAndQStrict, entAndQ string
 	if eExpr != "" {
@@ -206,9 +270,14 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 		}
 	}
 
-	var cands []Chunk
+	var (
+		cands  []Chunk
+		hasVec bool
+		vecDim int
+	)
 	seen := make(map[int64]struct{})
-	if err := s.withDB(func(db *sql.DB) error {
+	if err := s.withDB(func(db *sql.DB, hv bool, vd int) error {
+		hasVec, vecDim = hv, vd
 		addStage := func(below int, expr, cat string) {
 			if len(cands) >= below || expr == "" {
 				return
@@ -224,9 +293,9 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 				}
 			}
 		}
-		// Progressive fallback: strict AND entity+query -> OR entity+query -> entity-only -> relax category -> global FTS (AND then OR).
+		// Progressive fallback: strict AND entity+query -> OR entity+expanded -> entity-only -> relax category -> global FTS.
 		addStage(1, entAndQStrict, category)
-		addStage(1, entAndQ, category)
+		addStage(limit, entAndQ, category)
 		addStage(limit, entOnly, category)
 		if category != "" {
 			addStage(limit, cmp.Or(entAndQStrict, entAndQ, entOnly), "")
@@ -253,44 +322,247 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) ([]Chunk, erro
 	}
 	cands = cands[:min(len(cands), candLimit)]
 
-	if rerankQ := strings.TrimSpace(entity + " " + query); !opts.SkipRerank && s.hub != nil && len(cands) > 1 && rerankQ != "" {
-		rrN := min(len(cands), 16)
+	rerankQ := strings.TrimSpace(entity + " " + rawQuery)
+	if !opts.SkipVector && hasVec && vecDim > 0 && s.hub != nil && rerankQ != "" {
+		cands = s.fuseWithLazyVectors(ctx, cands, category, rerankQ, vecDim, candLimit)
+	}
+
+	if !opts.SkipRerank && s.hub != nil && len(cands) > 1 && rerankQ != "" {
+		rrN := min(len(cands), 12)
 		docs := make([]string, rrN)
 		for i := range rrN {
 			c := cands[i]
-			docs[i] = fmt.Sprintf("[%s | %s]\n%s", c.BookTitle, c.Breadcrumb, util.ClipRunes(c.Content, 600))
+			yr := "unknown"
+			if c.PubYear > 0 {
+				yr = strconv.Itoa(c.PubYear)
+			}
+			docs[i] = fmt.Sprintf("[%s | cat=%s | year=%s | %s]\n%s", c.BookTitle, c.Category, yr, c.Breadcrumb, util.ClipRunes(c.Content, 550))
 		}
-		rrCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		rrCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		rres, rerr := s.hub.Rerank(rrCtx, rerankQ, docs)
 		cancel()
 		if rerr == nil && len(rres) > 0 {
 			reranked := vec.RerankItems(cands[:rrN], rres, func(r infer.RerankResult) (int, float64) { return r.Index, r.Score }, func(c *Chunk, sc float64) float64 {
-				c.Score = sc + float64(c.Priority)/100.0*0.06
+				c.Score = sc + chunkQualityBonus(c.Priority, c.PubYear)
 				return c.Score
 			})
 			cands = append(reranked, cands[rrN:]...)
 		}
 	}
 
-	out, bcCount := make([]Chunk, 0, limit), make(map[string]int)
-	for _, c := range cands {
-		if key := c.BookID + "|" + c.Breadcrumb; bcCount[key] < 2 {
-			bcCount[key]++
-			if out = append(out, c); len(out) >= limit {
+	return selectDiverseChunks(cands, limit, category == ""), nil
+}
+
+// chunkQualityBonus applies a mild tie-breaker for newer editions / custom guides without overriding relevance.
+func chunkQualityBonus(priority, pubYear int) float64 {
+	bonus := float64(priority) / 100.0 * 0.035
+	switch {
+	case pubYear > 0 && pubYear <= 2018:
+		bonus -= 0.06
+	case pubYear == 0:
+		bonus -= 0.02
+	}
+	return bonus
+}
+
+// selectDiverseChunks balances top relevance with category diversity on multi-aspect ("all") queries,
+// preventing all 4 returned chunks from coming from the same book chapter.
+func selectDiverseChunks(cands []Chunk, limit int, diversifyCats bool) []Chunk {
+	out := make([]Chunk, 0, limit)
+	picked := make(map[int64]bool, limit)
+	bcCount := make(map[string]int, limit)
+	if diversifyCats && len(cands) > limit {
+		topScore := cands[0].Score
+		seenCat := make(map[string]bool, limit)
+		for _, c := range cands {
+			if len(out) >= limit {
 				break
+			}
+			// Only swap in a distinct category if it remains competitive with the top hit.
+			if seenCat[c.Category] || (len(out) > 0 && topScore > 0 && c.Score < topScore-0.25) {
+				continue
+			}
+			if key := c.BookID + "|" + c.Breadcrumb; bcCount[key] < 2 {
+				seenCat[c.Category] = true
+				picked[c.ID] = true
+				bcCount[key]++
+				out = append(out, c)
 			}
 		}
 	}
-	return out, nil
+	for _, c := range cands {
+		if len(out) >= limit {
+			break
+		}
+		if picked[c.ID] {
+			continue
+		}
+		if key := c.BookID + "|" + c.Breadcrumb; bcCount[key] < 2 {
+			bcCount[key]++
+			picked[c.ID] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// fuseWithLazyVectors loads int8_norm vectors strictly for the active candidate books/chunks
+// (zero persistent RAM overhead) and fuses vector similarity with FTS5 rank via WeightedRRF.
+func (s *Service) fuseWithLazyVectors(ctx context.Context, ftsCands []Chunk, category, query string, vecDim, candLimit int) []Chunk {
+	embCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	embs, err := s.hub.EmbedQuery(embCtx, []string{query})
+	cancel()
+	if err != nil || len(embs) == 0 || len(embs[0]) != vecDim {
+		return ftsCands
+	}
+	qVec := normalizeVec(embs[0])
+	if qVec == nil {
+		return ftsCands
+	}
+
+	bookIDs := make([]string, 0, 3)
+	bookSeen := make(map[string]bool, 3)
+	candMap := make(map[int64]Chunk, len(ftsCands))
+	for _, c := range ftsCands {
+		candMap[c.ID] = c
+		if len(bookIDs) < 3 && c.BookID != "" && !bookSeen[c.BookID] {
+			bookSeen[c.BookID] = true
+			bookIDs = append(bookIDs, c.BookID)
+		}
+	}
+	type vecHit struct {
+		id  int64
+		sim float64
+	}
+	var vecHits []vecHit
+	extraIDs := make([]int64, 0, 32)
+	_ = s.withDB(func(db *sql.DB, hv bool, vd int) error {
+		if !hv || vd != vecDim || len(bookIDs) == 0 {
+			return nil
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(bookIDs)), ",")
+		args := make([]any, 0, len(bookIDs)+2)
+		for _, b := range bookIDs {
+			args = append(args, b)
+		}
+		q := `SELECT v.chunk_id, v.vec FROM kb_vecs v JOIN kb_chunks c ON c.id = v.chunk_id WHERE (c.book_id IN (` + ph + `) OR c.source = 'custom')`
+		if category != "" {
+			q += ` AND c.category = ?`
+			args = append(args, category)
+		}
+		q += ` LIMIT 400`
+		rows, qerr := db.QueryContext(ctx, q, args...)
+		if qerr != nil {
+			return qerr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var blob []byte
+			if err := rows.Scan(&id, &blob); err != nil {
+				continue
+			}
+			if sim, ok := dotInt8Norm(qVec, blob, vecDim); ok {
+				vecHits = append(vecHits, vecHit{id: id, sim: sim})
+			}
+		}
+		slices.SortFunc(vecHits, func(a, b vecHit) int {
+			return cmp.Compare(b.sim, a.sim)
+		})
+		if len(vecHits) > candLimit {
+			vecHits = vecHits[:candLimit]
+		}
+		for _, h := range vecHits {
+			if _, ok := candMap[h.id]; !ok {
+				extraIDs = append(extraIDs, h.id)
+			}
+		}
+		if len(extraIDs) > 0 {
+			eph := strings.TrimSuffix(strings.Repeat("?,", len(extraIDs)), ",")
+			eargs := make([]any, len(extraIDs))
+			for i, id := range extraIDs {
+				eargs[i] = id
+			}
+			erows, eerr := db.QueryContext(ctx, `SELECT id, source, book_id, book_title, entity, breadcrumb, category, pub_year, priority, content FROM kb_chunks WHERE id IN (`+eph+`)`, eargs...)
+			if eerr == nil {
+				defer erows.Close()
+				for erows.Next() {
+					var c Chunk
+					if err := erows.Scan(&c.ID, &c.Source, &c.BookID, &c.BookTitle, &c.Entity, &c.Breadcrumb, &c.Category, &c.PubYear, &c.Priority, &c.Content); err == nil {
+						candMap[c.ID] = c
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if len(vecHits) == 0 {
+		return ftsCands
+	}
+	ftsList := make([]vec.Hit, len(ftsCands))
+	for i, c := range ftsCands {
+		ftsList[i] = vec.Hit{ID: strconv.FormatInt(c.ID, 10), Score: float32(len(ftsCands) - i)}
+	}
+	vecList := make([]vec.Hit, len(vecHits))
+	for i, h := range vecHits {
+		vecList[i] = vec.Hit{ID: strconv.FormatInt(h.id, 10), Score: float32(h.sim)}
+	}
+	fused := vec.WeightedRRF([][]vec.Hit{ftsList, vecList}, []float32{1.0, 0.9}, 60, candLimit)
+	out := make([]Chunk, 0, len(fused))
+	for _, h := range fused {
+		id, _ := strconv.ParseInt(h.ID, 10, 64)
+		if c, ok := candMap[id]; ok {
+			c.Score = float64(h.Score)
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		return ftsCands
+	}
+	return out
+}
+
+func normalizeVec(v []float32) []float32 {
+	var sum float64
+	for _, x := range v {
+		sum += float64(x) * float64(x)
+	}
+	n := math.Sqrt(sum)
+	if n <= 1e-12 {
+		return nil
+	}
+	inv := float32(1.0 / n)
+	out := make([]float32, len(v))
+	for i, x := range v {
+		out[i] = x * inv
+	}
+	return out
+}
+
+func dotInt8Norm(unitQ []float32, blob []byte, dim int) (float64, bool) {
+	if len(blob) != 4+dim {
+		return 0, false
+	}
+	scale := math.Float32frombits(binary.LittleEndian.Uint32(blob[:4]))
+	if scale <= 0 {
+		return 0, false
+	}
+	var acc float64
+	qBytes := blob[4:]
+	for i := range dim {
+		acc += float64(unitQ[i]) * float64(int8(qBytes[i]))
+	}
+	return acc * float64(scale), true
 }
 
 func queryFTS(ctx context.Context, db *sql.DB, matchExpr, category string, limit int) ([]Chunk, error) {
-	// Bound inner FTS5 posting scan via rank LIMIT before joining kb_chunks to avoid huge OR scans.
-	innerLimit := max(limit*6, 150)
+	// Fetch a wider bounded inner pool before applying weighted bm25(1.0, 2.5) so entity_tokens
+	// weight actually dominates before the top-K cutoff (inner ORDER BY rank uses default 1.0/1.0).
+	innerLimit := max(limit*12, 300)
 	if category != "" {
-		innerLimit = max(limit*10, 220)
+		innerLimit = max(limit*16, 420)
 	}
-	sub := `SELECT c.id, f.score, c.priority
+	sub := `SELECT c.id, f.score, c.priority, c.pub_year
 		FROM (SELECT rowid, bm25(kb_chunks_fts, 1.0, 2.5) AS score FROM kb_chunks_fts WHERE kb_chunks_fts MATCH ? ORDER BY rank LIMIT ?) f
 		JOIN kb_chunks c ON c.id = f.rowid`
 	args := []any{matchExpr, innerLimit}
@@ -300,9 +572,9 @@ func queryFTS(ctx context.Context, db *sql.DB, matchExpr, category string, limit
 	}
 	// Defer fetching multi-KB c.content until after top-K ranking completes.
 	q := `SELECT c.id, c.source, c.book_id, c.book_title, c.entity, c.breadcrumb, c.category, c.pub_year, c.priority, c.content, top.score
-		FROM (` + sub + ` ORDER BY f.score - (c.priority * 0.05) ASC LIMIT ?) top
+		FROM (` + sub + ` ORDER BY f.score - (c.priority * 0.035) + (CASE WHEN c.pub_year > 0 AND c.pub_year <= 2018 THEN 0.45 ELSE 0.0 END) ASC LIMIT ?) top
 		JOIN kb_chunks c ON c.id = top.id
-		ORDER BY top.score - (top.priority * 0.05) ASC`
+		ORDER BY top.score - (top.priority * 0.035) + (CASE WHEN top.pub_year > 0 AND top.pub_year <= 2018 THEN 0.45 ELSE 0.0 END) ASC`
 	rows, err := db.QueryContext(ctx, q, append(args, limit)...)
 	if err != nil {
 		return nil, err
@@ -350,11 +622,15 @@ func FormatResults(chunks []Chunk) string {
 	}
 	for i, c := range chunks {
 		yr := "unknown"
+		staleTag := ""
 		if c.PubYear > 0 {
 			yr = strconv.Itoa(c.PubYear)
+			if c.PubYear <= 2018 {
+				staleTag = ", ⚠️旧版骨架:物价/营业/预约务必联网核验"
+			}
 		}
-		fmt.Fprintf(&b, "--- [%d] %s | %s (cat=%s, year=%s, src=%s) ---\n%s\n\n",
-			i+1, c.BookTitle, c.Breadcrumb, c.Category, yr, c.Source, util.ClipRunes(c.Content, 750))
+		fmt.Fprintf(&b, "--- [%d] %s | %s (cat=%s, year=%s, src=%s%s) ---\n%s\n\n",
+			i+1, c.BookTitle, c.Breadcrumb, c.Category, yr, c.Source, staleTag, util.ClipRunes(c.Content, 750))
 	}
 	return strings.TrimSpace(b.String())
 }

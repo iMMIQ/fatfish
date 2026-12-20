@@ -369,7 +369,28 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			userPayload.Text = trig.flagBustNote
 		}
 	}
-	if modeTag := buildTurnModeTag(trig, advisoryDomain); modeTag != "" {
+	// Inject active trip draft summary and sender's travel prefs strictly on travel turns
+	// so casual chat turns keep 100% byte-identical [msg 0..1] KV cache prefixes.
+	if advisoryDomain == AdvisoryDomainTravel && r.mgr.Store != nil {
+		var travelCtx []string
+		if tripSum := r.mgr.Store.ActiveTripSummary(ctx, r.ch); tripSum != "" {
+			travelCtx = append(travelCtx, "[本群进行中行程草稿] "+tripSum)
+		}
+		if pref, perr := r.mgr.Store.GetMemberTravelPref(ctx, r.ch, trig.msg.SenderID); perr == nil {
+			if pSum := store.FormatMemberTravelPref(pref); pSum != "" {
+				travelCtx = append(travelCtx, "[提问者旅行偏好] "+pSum)
+			}
+		}
+		if len(travelCtx) > 0 {
+			block := strings.Join(travelCtx, "\n")
+			if strings.TrimSpace(userPayload.Text) != "" {
+				userPayload.Text += "\n" + block
+			} else {
+				userPayload.Text = block
+			}
+		}
+	}
+	if modeTag := buildTurnModeTagWithVerify(trig, advisoryDomain, decRoute.needsLiveVerify >= 0.60); modeTag != "" {
 		if strings.TrimSpace(userPayload.Text) != "" {
 			userPayload.Text += "\n" + modeTag
 		} else {
@@ -578,7 +599,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	fwdMin := pick(len(out.DirectMedia) > 0 && cfg.Policy.Advisory.ForwardMinChars > 0, max(cfg.Policy.Advisory.ForwardMinChars*2, 700), cfg.Policy.Advisory.ForwardMinChars)
 	if earlySent == nil && r.ch.IsGroup() && fwdMin > 0 && ((advisoryMode && cleanRuneLen >= fwdMin) ||
 		(!advisoryMode && len(out.DirectMedia) == 0 && cleanRuneLen >= max(fwdMin+170, 550) && IsStructuredReply(cleanOutText))) {
-		if lead, fnodes := BuildForwardGuide(cleanOutText, r.botDisplayName(cfg), r.selfID()); len(fnodes) >= 2 {
+		if lead, fnodes := BuildForwardGuideWithMedia(cleanOutText, r.botDisplayName(cfg), r.selfID(), len(out.DirectMedia) > 0); len(fnodes) >= 2 {
 			forwardLead = lead
 			for _, fn := range fnodes {
 				forwardNodeTexts = append(forwardNodeTexts, fn.Text)
@@ -678,6 +699,10 @@ func buildQuickRecallQuery(trig triggerState, batch []model.Message) string {
 // buildTurnModeTag returns an immutable mode/trigger directive committed inside the user frame
 // so Turn N and Turn N+1 share 100% byte-identical KV prefixes while keeping [msg 0] lean.
 func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
+	return buildTurnModeTagWithVerify(trig, advisoryDomain, false)
+}
+
+func buildTurnModeTagWithVerify(trig triggerState, advisoryDomain AdvisoryDomain, liveVerify bool) string {
 	advisoryMode := advisoryDomain != AdvisoryDomainNone
 	var tag string
 	switch {
@@ -690,7 +715,23 @@ func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
 	case trig.kind == "proactive" && !advisoryMode:
 		tag = "[触发: 主动插话] 未点名你，最多1条3~18字短句接明显梗点，不说教拱火或抢答双人对话，多余直接 [[skip]] 或 [[react: 表情名]]。"
 	case advisoryDomain == AdvisoryDomainTravel:
-		tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：留意出发地/日期/预算，多日路线并发查 kb_search+web_search_prime(海外可并发 google_search)、weather、quote 核验价格营业预约；先甩结论再按片区排顺路动线并补1~2条避坑，多日/对比可用 compute chart.card/table，高密度纯文本禁 Markdown #/**。"
+		txt := trig.msg.TextOnly()
+		hasLink := hasPartKind(trig.msg.Parts, model.PartLink, model.PartCard, model.PartForward)
+		switch DetectTravelSubIntent(txt, hasLink) {
+		case TravelSubLoyalty:
+			tag = "[模式: 常旅客/酒旅积分] 懂行老哥口吻：优先调 kb_search(category='loyalty') + 并发 web_search_prime/google_search 核验官方最新等级/促销/税费与条款(汇率查 quote)；按结论->回血值与现金价对比->条款避坑输出，高密度纯文本禁 Markdown #/**。"
+		case TravelSubRevise:
+			tag = "[模式: 行程草稿改稿] 先用 trip(action='view') 看当前草稿(若无再 save)，增量用 trip(action='patch') 改对应天或清单，涉及地点换序先调 map_route(route/cluster) 核验耗时，改完可 trip(action='render') 出图或 export(markdown/ics)。"
+		case TravelSubAdaptLink:
+			tag = "[模式: 攻略链接重排] 先用 read_source 抽出原攻略景点餐厅清单，再调 map_route(action='cluster'/'route') 聚簇重排顺路动线，补 weather 与预约/停业避坑；输出可用 trip(action='save'+'render') 或 compute chart.itinerary/route_map。"
+		case TravelSubItinerary:
+			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：留意出发地/日期/预算/同行人(顺手可用 trip pref_set 记录长期偏好)；多日/跨城/多酒店横评优先委派 deep_research，否则并发查 kb_search+web_search_prime(海外并发 google_search)+weather(超10天传 month=1..12 查历史气候)+map_route(geocode/route/cluster 拿真坐标耗时)+quote(实时汇率)；先甩结论再按片区排顺路动线与1~2条避坑；多日行程建议 trip(save+render) 或 compute chart.itinerary/route_map，高密度纯文本禁 Markdown #/**。"
+		default:
+			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：按需并发查 kb_search+web_search_prime/google_search、weather(支持 month=1..12 查历史气候)、map_route(坐标/通勤/聚类)、quote(汇率)，复杂多源对比优先 deep_research；先甩结论与带条件取舍再补避坑，高密度纯文本禁 Markdown #/**。"
+		}
+		if liveVerify || NeedsLiveTravelVerify(txt) {
+			tag += "\n[核验要求: 本问涉及价格/营业/预约/签证/通票等强时效事实，严禁凭记忆裸答，先联网查证最新规则后再给数字。]"
+		}
 	case advisoryDomain == AdvisoryDomainFinance:
 		tag = "[模式: 金融研判] 数据说话交易老哥口吻：并发查 quote(多标的逗号批量、kline/fundamentals/news，对比可 chart_mode=kline/compare) 与 web_search_prime/google_search；按核心判断->关键数字估值->催化风险展开，禁编造数字和喊单承诺，高密度纯文本。"
 	case advisoryDomain == AdvisoryDomainTech:

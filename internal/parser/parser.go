@@ -285,6 +285,15 @@ var platformSpecs = []platformSpec{
 	{"steam", "Steam", "#1B2838", false, func(h, p string) bool {
 		return strings.TrimPrefix(h, "www.") == "store.steampowered.com" && steamAppPathRe.MatchString(p)
 	}},
+	{"amap", "高德地图", "#0091FF", true, func(h, _ string) bool {
+		return hostDomain(h, "surl.amap.com", "uri.amap.com", "ditu.amap.com")
+	}},
+	{"google_maps", "Google Maps", "#34A853", true, func(h, p string) bool {
+		return h == "maps.app.goo.gl" || (hostDomain(h, "google.com") && strings.HasPrefix(strings.ToLower(p), "/maps"))
+	}},
+	{"travel_guide", "旅行攻略", "#0EA5E9", true, func(h, _ string) bool {
+		return hostDomain(h, "mafengwo.cn", "ctrip.com", "trip.com", "dianping.com", "tabelog.com", "booking.com", "agoda.com")
+	}},
 }
 
 func platformThemeOf(name string) (string, string) {
@@ -756,7 +765,7 @@ var (
 	githubSkipSet        = wordSet("search explore topics trending collections events sponsors settings notifications login signup features pricing about orgs marketplace")
 	builtInIgnoreHosts   = wordSet("gchat.qpic.cn multimedia.nt.qq.com.cn c2cpicdw.qpic.cn p.qpic.cn qlogo.cn q1.qlogo.cn q2.qlogo.cn q4.qlogo.cn thirdqq.qlogo.cn vip.qq.com zb.vip.qq.com club.vip.qq.com gxh.vip.qq.com qun.qq.com ti.qq.com qm.qq.com jq.qq.com im.qq.com i0.hdslb.com i1.hdslb.com i2.hdslb.com mmbiz.qpic.cn wx.qlogo.cn pbs.twimg.com avatars.githubusercontent.com")
 	staticFileExts       = wordSet(".jpg .jpeg .png .gif .webp .bmp .ico .svg .avif .mp4 .mov .webm .mkv .avi .flv .m3u8 .mp3 .wav .ogg .flac .amr .silk .m4a .zip .rar .7z .tar .gz .xz .bz2 .apk .exe .msi .dmg .deb .rpm .iso .css .js .woff .woff2 .ttf")
-	shortenerHosts       = wordSet("b23.tv bili2233.cn t.co t.cn bit.ly tinyurl.com u.nu is.gd youtu.be dwz.cn 163cn.tv xhslink.com xhslink.cn v.douyin.com v.kuaishou.com")
+	shortenerHosts       = wordSet("b23.tv bili2233.cn t.co t.cn bit.ly tinyurl.com u.nu is.gd youtu.be dwz.cn 163cn.tv xhslink.com xhslink.cn v.douyin.com v.kuaishou.com surl.amap.com maps.app.goo.gl")
 	mobileShortenerHosts = wordSet("v.douyin.com xhslink.com xhslink.cn v.kuaishou.com")
 	trackingQueryParams  = wordSet("spm_id_from vd_source buvid is_story_h5 mid p_id plat_id share_from share_medium share_plat share_session_id share_source share_tag spmid timestamp unique_k up_id bbid ts fbclid gclid si s feature from isappinstalled chksm mpshare scene srcid sharer_shareinfo sharer_shareinfo_first poc_token xsec_token xsec_source")
 )

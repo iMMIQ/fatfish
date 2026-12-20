@@ -1022,6 +1022,46 @@ class SidecarTestCase(unittest.TestCase):
             self.assertEqual(mv.call_args_list[0].args[4], 0)
             self.assertEqual(mv.call_args_list[1].args[4], 0)
 
+    def test_travel_links_amap_google_maps_and_jsonld(self) -> None:
+        r_amap = self.extractor._extract_amap(
+            "https://surl.amap.com/abc",
+            "https://uri.amap.com/marker?position=120.1486,30.2427&name=%E8%A5%BF%E6%B9%96%E6%96%AD%E6%A1%A5",
+            se._Ctx(),
+            {},
+        )
+        self.assertEqual(r_amap["platform"], "amap")
+        self.assertEqual(r_amap["title"], "西湖断桥")
+        self.assertIn("lat=30.2427", r_amap["summary"])
+
+        r_gm = self.extractor._extract_google_maps(
+            "https://maps.app.goo.gl/xyz",
+            "https://www.google.com/maps/place/Kiyomizu-dera/@34.9949,135.7850,17z",
+            se._Ctx(),
+            {},
+        )
+        self.assertEqual(r_gm["platform"], "google_maps")
+        self.assertEqual(r_gm["title"], "Kiyomizu-dera")
+        self.assertIn("lat=34.9949", r_gm["summary"])
+
+        sample_html = (
+            '<html><head><title>某拉面馆</title>'
+            '<meta property="og:title" content="京都超人气拉面" />'
+            '<meta property="og:description" content="浓郁豚骨汤底，建议早去排队" />'
+            '<script type="application/ld+json">'
+            '{"@type":"Restaurant","address":{"addressRegion":"京都府","addressLocality":"京都市","streetAddress":"东山区1-2"},'
+            '"openingHours":"11:00-21:00","geo":{"latitude":35.001,"longitude":135.772},'
+            '"aggregateRating":{"ratingValue":4.5,"reviewCount":120}}'
+            '</script></head></html>'
+        )
+        from unittest import mock as _mock
+        c = se._Ctx()
+        with _mock.patch.object(se._Ctx, "html", return_value=sample_html):
+            r_tg = self.extractor._extract_travel_guide("https://tabelog.com/kyoto/test", "https://tabelog.com/kyoto/test", c, {})
+        self.assertEqual(r_tg["platform"], "travel_guide")
+        self.assertIn("京都超人气拉面", r_tg["title"])
+        self.assertIn("营业时间: 11:00-21:00", r_tg["raw_text"])
+        self.assertIn("评分: 4.5", r_tg["raw_text"])
+
 
 if __name__ == "__main__":
     unittest.main()

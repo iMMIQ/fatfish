@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/iMMIQ/fatfish/internal/config"
 	"github.com/iMMIQ/fatfish/internal/util"
 )
@@ -512,9 +514,10 @@ func normalizeDecisionResponse(out *DecisionResponse) {
 }
 
 // rerankViaDecisionRole scores candidate documents against query on a specific decision/rerank role.
-// For local System One endpoints, it uses a single-pass multi-way choice question (with a "none" abstain
-// option) so all candidates are ranked in one prefill (~0.68s) with [0,1] relevance-calibrated scores.
-// For Gemini Decisions API endpoints, it uses parallel per-doc 0..3 ScoreQ questions in one cloud pass.
+// For local System One endpoints, it runs bounded-concurrency (4x) per-document ScoreQ calls so
+// every candidate receives an independent [0,1]-calibrated relevance score without single-choice
+// softmax collapse (which crushes ranks #2..#K). For Gemini Decisions API endpoints, it uses
+// parallel per-doc 0..3 ScoreQ questions in one cloud pass.
 func (h *Hub) rerankViaDecisionRole(ctx context.Context, role string, ep config.ModelEndpointConfig, query string, docs []string) ([]RerankResult, error) {
 	if len(docs) == 0 {
 		return nil, nil
@@ -528,7 +531,7 @@ func (h *Hub) rerankViaDecisionRole(ctx context.Context, role string, ep config.
 		var part []RerankResult
 		var err error
 		if proto == "systemone" {
-			part, err = h.rerankBatchSystemOneChoice(ctx, role, ep, query, batch, offset)
+			part, err = h.rerankBatchSystemOneScore(ctx, role, ep, query, batch, offset)
 		} else {
 			part, err = h.rerankBatchDecisionScore(ctx, role, ep, query, batch, offset)
 		}
@@ -540,47 +543,51 @@ func (h *Hub) rerankViaDecisionRole(ctx context.Context, role string, ep config.
 	return all, nil
 }
 
-func (h *Hub) rerankBatchSystemOneChoice(ctx context.Context, role string, ep config.ModelEndpointConfig, query string, docs []string, offset int) ([]RerankResult, error) {
-	var b strings.Builder
-	b.WriteString("Query: ")
-	b.WriteString(util.ClipRunes(strings.TrimSpace(query), 300))
-	b.WriteString("\n\nCandidate documents:\n")
-	criteria := make(map[string]string, len(docs)+1)
-	for i, doc := range docs {
-		idx := strconv.Itoa(i)
-		fmt.Fprintf(&b, "[%s] %s\n", idx, util.ClipRunes(strings.TrimSpace(doc), 300))
-		criteria[idx] = "Candidate document [" + idx + "]"
+func (h *Hub) rerankBatchSystemOneScore(ctx context.Context, role string, ep config.ModelEndpointConfig, query string, docs []string, offset int) ([]RerankResult, error) {
+	rubric := []string{
+		"Irrelevant or unrelated to the query.",
+		"Weakly or tangentially related.",
+		"Moderately relevant with partial useful match.",
+		"Highly relevant and directly answers or matches the query.",
 	}
-	criteria["none"] = "None of the candidate documents are relevant to the Query."
-	resp, err := h.decideOnce(ctx, role, DecisionRequest{
-		InputText: b.String(),
-		Questions: map[string]DecisionQuestion{
-			"best": ChoiceQ("Select the candidate document [i] that is most directly relevant and useful for answering the Query, or 'none' if none is relevant.", criteria),
-		},
-		Timeout:         endpointTimeout(ep, 10*time.Second),
-		FallbackTimeout: endpointTimeout(ep, 10*time.Second),
-	})
-	if err != nil {
+	clippedQ := util.ClipRunes(strings.TrimSpace(query), 300)
+	to := endpointTimeout(ep, 10*time.Second)
+	out := make([]RerankResult, len(docs))
+	scoreOne := func(callCtx context.Context, i int, doc string) error {
+		state := "Query: " + clippedQ + "\n\nDocument:\n" + util.ClipRunes(strings.TrimSpace(doc), 550)
+		resp, err := h.decideOnce(callCtx, role, DecisionRequest{
+			InputText: state,
+			Questions: map[string]DecisionQuestion{
+				"rel": ScoreQ("Rate how directly and usefully this Document answers the Query.", rubric),
+			},
+			Timeout:         to,
+			FallbackTimeout: to,
+		})
+		if err != nil {
+			return err
+		}
+		sc, _, _, ok := resp.Score("rel")
+		if !ok {
+			return fmt.Errorf("infer: %s score rerank returned missing score", role)
+		}
+		out[i] = RerankResult{Index: offset + i, Score: min(max(sc/3.0, 0.0), 1.0)}
+		return nil
+	}
+	// Score doc[0] first so an unavailable local endpoint fails over after 1 HTTP call instead of fanning out 4x.
+	if err := scoreOne(ctx, 0, docs[0]); err != nil {
 		return nil, err
 	}
-	_, probs, _, ok := resp.Choice("best")
-	if !ok || len(probs) == 0 {
-		return nil, fmt.Errorf("infer: %s choice rerank returned empty probabilities", role)
+	if len(docs) == 1 {
+		return out, nil
 	}
-	noneProb := probs["none"]
-	maxDocProb := 0.0
-	rawProbs := make([]float64, len(docs))
-	for i := range docs {
-		p := probs[strconv.Itoa(i)]
-		rawProbs[i] = p
-		if p > maxDocProb {
-			maxDocProb = p
-		}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(4)
+	for i := 1; i < len(docs); i++ {
+		doc := docs[i]
+		g.Go(func() error { return scoreOne(gctx, i, doc) })
 	}
-	denom := max(maxDocProb, noneProb, 1e-9)
-	out := make([]RerankResult, len(docs))
-	for i, p := range rawProbs {
-		out[i] = RerankResult{Index: offset + i, Score: p / denom}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

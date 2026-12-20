@@ -44,7 +44,7 @@ BOT_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.htm
 BILI_REF = {"Referer": "https://www.bilibili.com/"}
 DEFAULT_MAX_MEDIA_BYTES, LOOPBACK = 20 << 20, {"127.0.0.1", "localhost", "::1"}
 WBI_MIXIN_TAB = (46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13)
-SHORTENERS = {"b23.tv", "bili2233.cn", "v.douyin.com", "xhslink.com", "xhslink.cn", "v.kuaishou.com"}
+SHORTENERS = {"b23.tv", "bili2233.cn", "v.douyin.com", "xhslink.com", "xhslink.cn", "v.kuaishou.com", "surl.amap.com", "maps.app.goo.gl"}
 LOW_REPLIES = {"第一", "沙发", "前排", "热乎", "热乎的", "打卡", "来了", "围观", "好耶", "666", "草", "哈哈", "哈哈哈"}
 BLOCKED_TITLES = ("登录", "验证码", "安全验证", "访问受限", "just a moment", "attention required", "access denied", "page not found", "404")
 PLATFORM_HOSTS = (
@@ -52,6 +52,9 @@ PLATFORM_HOSTS = (
     ("xiaohongshu", ("xhslink.com", "xhslink.cn", "xiaohongshu.com")), ("weibo", ("weibo.com", "weibo.cn")),
     ("kuaishou", ("kuaishou.com", "chenzhongtech.com")), ("netease", ("music.163.com",)),
     ("twitter", ("x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com")),
+    ("amap", ("surl.amap.com", "uri.amap.com", "ditu.amap.com", "amap.com")),
+    ("google_maps", ("maps.app.goo.gl", "goo.gl", "google.com")),
+    ("travel_guide", ("mafengwo.cn", "ctrip.com", "trip.com", "dianping.com", "tabelog.com", "booking.com", "agoda.com")),
 )
 RE_BVID, RE_TS_LINE = re.compile(r"BV[0-9A-Za-z]{10}"), re.compile(r"\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]")
 RE_EMOTE, RE_XHS_TOPIC = re.compile(r"\[[^\[\]]{1,12}\]"), re.compile(r"\[话题\]#?")
@@ -666,7 +669,7 @@ class Extractor:
         c = _Ctx(float(req.get("timeout_sec") or 12.0), (req.get("proxy_url") or "").strip(), req.get("cookies") if isinstance(req.get("cookies"), dict) else {})
         target = expand_short_url(orig, min(c.to, 6.0), c.proxy)
         plat = (req.get("platform") or "").strip().lower() or detect_platform(orig) or detect_platform(target)
-        fn = getattr(self, f"_extract_{plat}", None) if plat in {"bilibili", "douyin", "xiaohongshu", "weibo", "kuaishou", "netease", "twitter"} else None
+        fn = getattr(self, f"_extract_{plat}", None) if plat in {"bilibili", "douyin", "xiaohongshu", "weibo", "kuaishou", "netease", "twitter", "amap", "google_maps", "travel_guide"} else None
         err: Exception | None = None
         if fn:
             try: return fn(orig, target, c, req)
@@ -683,6 +686,85 @@ class Extractor:
                 raise
             except Exception as yexc: err = err or (yexc if fn else UnsupportedError(str(yexc)))
         raise err or UnsupportedError(f"unsupported platform: {plat or 'unknown'}")
+
+    # --- Travel Links (AMap / Google Maps / Vertical Travel Sites) ---
+    def _extract_amap(self, orig: str, target: str, c: _Ctx, req: dict[str, Any]) -> dict[str, Any]:
+        u = up.urlparse(target)
+        qs = up.parse_qs(u.query)
+        name = first(*(qs.get("name") or []), *(qs.get("keyword") or []), *(qs.get("q") or []))
+        lat, lon = "", ""
+        if pos := first(*(qs.get("position") or []), *(qs.get("location") or [])):
+            parts = [x.strip() for x in pos.split(",")]
+            if len(parts) == 2:
+                lon, lat = parts[0], parts[1]
+        if (m := re.search(r"[?&]p=([^&]+)", target)) and not (lat and lon):
+            seg = up.unquote(m.group(1)).split(",")
+            if len(seg) >= 4:
+                lat, lon = seg[1], seg[2]
+                name = name or seg[3]
+        if not name and not (lat and lon):
+            raise UnsupportedError("amap url missing poi name or coordinates")
+        summary = f"高德地图地点: {name}" if name else "高德地图分享点位"
+        if lat and lon:
+            summary += f"\n坐标: lat={lat}, lon={lon}"
+        return make_result("amap", orig, canonical_url=target, title=name or "高德地图地点", summary=summary, raw_text=summary)
+
+    def _extract_google_maps(self, orig: str, target: str, c: _Ctx, req: dict[str, Any]) -> dict[str, Any]:
+        u = up.urlparse(target)
+        if not (u.hostname or "").lower().endswith(("google.com", "goo.gl")) or ("/maps" not in u.path.lower() and (u.hostname or "").lower() != "maps.app.goo.gl"):
+            raise UnsupportedError("not a google maps url")
+        qs = up.parse_qs(u.query)
+        name = first(*(qs.get("q") or []), *(qs.get("query") or []))
+        if not name and (pm := re.search(r"/maps/place/([^/]+)", u.path)):
+            name = up.unquote_plus(pm.group(1))
+        lat, lon = "", ""
+        if cm := re.search(r"@(-?\d+\.\d+),(-?\d+\.\d+)", target):
+            lat, lon = cm.group(1), cm.group(2)
+        elif qm := re.search(r"query=(-?\d+\.\d+)(?:%2C|,)(-?\d+\.\d+)", target, re.I):
+            lat, lon = qm.group(1), qm.group(2)
+        if not name and not (lat and lon):
+            raise UnsupportedError("google maps url missing place or coordinates")
+        summary = f"Google Maps: {name}" if name else "Google Maps Pin"
+        if lat and lon:
+            summary += f"\n坐标: lat={lat}, lon={lon}"
+        return make_result("google_maps", orig, canonical_url=target, title=name or "Google Maps 地点", summary=summary, raw_text=summary)
+
+    def _extract_travel_guide(self, orig: str, target: str, c: _Ctx, req: dict[str, Any]) -> dict[str, Any]:
+        body = c.html(target, {"User-Agent": BROWSER_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
+        meta, head_title, _ = parse_html(body)
+        title = first(meta.get("og:title", ""), meta.get("twitter:title", ""), head_title)
+        if not title or any(bt in title.lower() for bt in BLOCKED_TITLES):
+            raise UpstreamError("travel site blocked or gated")
+        desc = first(meta.get("og:description", ""), meta.get("description", ""))
+        ld_lines: list[str] = []
+        for jm in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', body, re.I | re.S):
+            try:
+                ld = json.loads(jm.group(1).strip())
+                objs = ld if isinstance(ld, list) else [ld]
+                for obj in objs[:3]:
+                    if not isinstance(obj, dict):
+                        continue
+                    addr = obj.get("address")
+                    if isinstance(addr, dict):
+                        addr_s = " ".join(str(addr.get(k) or "") for k in ("addressRegion", "addressLocality", "streetAddress")).strip()
+                        if addr_s:
+                            ld_lines.append(f"地址: {addr_s}")
+                    if oh := obj.get("openingHours"):
+                        ld_lines.append(f"营业时间: {oh if isinstance(oh, str) else ', '.join(map(str, oh[:3]))}")
+                    if geo := obj.get("geo"):
+                        if isinstance(geo, dict) and geo.get("latitude") and geo.get("longitude"):
+                            ld_lines.append(f"坐标: lat={geo['latitude']}, lon={geo['longitude']}")
+                    if rt := obj.get("aggregateRating"):
+                        if isinstance(rt, dict) and rt.get("ratingValue"):
+                            ld_lines.append(f"评分: {rt['ratingValue']} ({rt.get('reviewCount', '')})")
+            except Exception:
+                pass
+        raw_text = raw_doc(title, desc, *ld_lines)
+        return make_result(
+            "travel_guide", orig, canonical_url=target,
+            title=clip(title, 120), summary=clip(raw_doc(desc, *ld_lines), 600),
+            raw_text=clip(raw_text, 2400), cover_url=norm_https(meta.get("og:image", "")),
+        )
 
     # --- Bilibili ---
     def _extract_bilibili(self, orig: str, target: str, c: _Ctx, req: dict[str, Any]) -> dict[str, Any]:

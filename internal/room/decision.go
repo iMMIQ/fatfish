@@ -57,15 +57,16 @@ var stickerMoodChoiceCriteria = map[string]string{
 }
 
 type turnDecisionRoute struct {
-	ok          bool
-	domain      AdvisoryDomain
-	domainProb  float64
-	tier        string
-	tierProb    float64
-	needRecall  float64
-	seriousness float64
-	hasImage    bool
-	latencyMs   int64
+	ok              bool
+	domain          AdvisoryDomain
+	domainProb      float64
+	tier            string
+	tierProb        float64
+	needRecall      float64
+	needsLiveVerify float64
+	seriousness     float64
+	hasImage        bool
+	latencyMs       int64
 }
 
 type linkExpandAction int
@@ -404,7 +405,8 @@ func (r *Room) routeTurnWithDecision(ctx context.Context, trig triggerState, bat
 				"medium": "深度思考：多天行程规划、多维度产品/方案横评、复杂代码/报错排查、金融财报研判或多步联网检索。",
 			}),
 			"need_memory_recall": infer.NoulQ("准确回答最新消息是否需要检索过往群聊历史、群友个人画像/背景、群内黑话老梗或之前群里聊过/推荐过的事？"),
-			"seriousness": infer.ScoreQ("评估最新触发消息的认真求助程度：", []string{
+			"needs_live_verify":  infer.NoulQ("准确回答最新消息是否涉及强时效事实（门票/机酒现价、营业时间/闭馆、预约放票、签证退税新规、实时汇率、航班高铁车次或最新参数）必须联网核验？"),
+			"seriousness":        infer.ScoreQ("评估最新触发消息的认真求助程度：", []string{
 				"纯玩梗、反串、开玩笑、吐槽发泄或随口打招呼。",
 				"轻松日常闲聊或随口一问，简短回复即可。",
 				"认真求助、需要准确详尽的专业建议、排查或方案。",
@@ -419,6 +421,7 @@ func (r *Room) routeTurnWithDecision(ctx context.Context, trig triggerState, bat
 	rawDom, _, _, _ := resp.Choice("advisory_domain")
 	tier, _, _, _ := resp.Choice("reasoning_tier")
 	pRecall, _, _ := resp.Noul("need_memory_recall")
+	pLiveVerify, _, _ := resp.Noul("needs_live_verify")
 	serious, _, _, _ := resp.Score("seriousness")
 
 	var dom AdvisoryDomain
@@ -438,10 +441,11 @@ func (r *Room) routeTurnWithDecision(ctx context.Context, trig triggerState, bat
 		ok:          true,
 		domain:      dom,
 		domainProb:  resp.ChoiceProb("advisory_domain", rawDom),
-		tier:        tier,
-		tierProb:    resp.ChoiceProb("reasoning_tier", tier),
-		needRecall:  pRecall,
-		seriousness: serious,
+		tier:            tier,
+		tierProb:        resp.ChoiceProb("reasoning_tier", tier),
+		needRecall:      pRecall,
+		needsLiveVerify: pLiveVerify,
+		seriousness:     serious,
 		hasImage:    len(imgBytes) > 0,
 		latencyMs:   resp.LatencyMs,
 	}

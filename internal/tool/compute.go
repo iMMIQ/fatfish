@@ -38,7 +38,7 @@ var (
 
 type (
 	ComputeArgs struct {
-		Code string `json:"code" jsonschema:"required" jsonschema_description:"Starlark script (no f-strings/import/class/try). Modules: math, json, time, stats, finance, chart. chart API: line/bar/scatter/compare(title,labels,data); pie(title,labels,values); kline(title,candles=[[lbl,o,h,l,c,vol?]],subtitle=''); table(title,headers,rows,subtitle='',highlight_col=-1); card(title,sections=[{'heading','items'}],subtitle='',footer=''); tree/org(title,root={'label','sub','children'},subtitle=''); flow(title,nodes=[{'id','label','shape','group'}],edges=[['A','B','lbl']],direction='TB|LR'); mermaid(code,title=''); timeline(title,events=[{'date','title','desc'}]). Use print() for text."`
+		Code string `json:"code" jsonschema:"required" jsonschema_description:"Starlark script (no f-strings/import/class/try). Modules: math, json, time, stats, finance, chart. chart API: line/bar/scatter/compare(title,labels,data); pie(title,labels,values); kline(title,candles); table(title,headers,rows,subtitle='',highlight_col=-1); card(title,sections=[{'heading','items'}],subtitle='',footer=''); itinerary(title,days=[{'label','area','weather','budget','items':[{'time','name','desc','transit','cost','tag','book','rain_alt'}]}],subtitle='',checklist=[],footer=''); route_map(title,stops=[{'day','order','name','lat','lon'}],hotel={'name','lat','lon'},subtitle='',footer=''); tree/org; flow; mermaid; timeline. Use print() for text."`
 	}
 	ComputeTool struct {
 		mu       sync.RWMutex
@@ -72,7 +72,7 @@ func (t *ComputeTool) Renderer() *ChartRenderer {
 func (t *ComputeTool) Name() string   { return "compute" }
 func (t *ComputeTool) ReadOnly() bool { return true }
 func (t *ComputeTool) Description() string {
-	return "Run Starlark calculations (math/json/time/stats/finance) and render PNG charts (line/bar/pie/scatter/kline/compare), tables/cards, and diagrams (tree/org/flow/mermaid/timeline)."
+	return "Run Starlark calculations (math/json/time/stats/finance) and render PNG charts (line/bar/pie/scatter/kline/compare), tables/cards, travel itinerary/route_map, and diagrams (tree/org/flow/mermaid/timeline)."
 }
 func identName(e syntax.Expr) string {
 	if id, ok := e.(*syntax.Ident); ok {
@@ -614,6 +614,10 @@ type chartPayload struct {
 	Nodes                                    []FlowNode
 	Edges                                    []FlowEdge
 	Events                                   []TimelineEvent
+	Days                                     []ItineraryDay
+	Checklist                                []string
+	Stops                                    []RouteMapStop
+	Hotel                                    *RouteMapHotel
 }
 
 func (t *ComputeTool) chartModule(ctx context.Context, makeChart starlark.Callable, charts *[]model.DirectMedia, summaries *[]string, inRender *atomic.Bool) (starlark.Value, error) {
@@ -715,6 +719,12 @@ func (t *ComputeTool) dispatchRender(ctx context.Context, kind string, p *chartP
 	case "timeline":
 		pngBytes, ds, err = rend.RenderTimelineWithStats(p.Title, p.Subtitle, p.Events)
 		filename, receipt, trunc, warnMsg = filePrefix+"timeline.png", fmt.Sprintf("rendered %stimeline (%d bytes, %d events)", prefix, len(pngBytes), ds.Events), ds.Truncated, tlWarn
+	case "itinerary":
+		pngBytes, rs, err = rend.RenderItineraryWithStats(p.Title, p.Subtitle, p.Days, p.Checklist, p.Footer)
+		filename, receipt, trunc, warnMsg = "itinerary.png", fmt.Sprintf("rendered itinerary card (%d bytes, %d days, %d stops)", len(pngBytes), rs.Sections, rs.Items), rs.Truncated, "some days or stops were truncated"
+	case "route_map":
+		pngBytes, rs, err = rend.RenderRouteMapWithStats(p.Title, p.Subtitle, p.Stops, p.Hotel, p.Footer)
+		filename, receipt, trunc, warnMsg = "route_map.png", fmt.Sprintf("rendered route map (%d bytes, %d days, %d pins)", len(pngBytes), rs.Sections, rs.Items), rs.Truncated, "some pins were truncated"
 	default:
 		return nil, "", "", fmt.Errorf("chart: unknown render kind %q", kind)
 	}
@@ -1080,7 +1090,61 @@ def _make_chart(_go_render):
                for it in evs if type(it) == "dict" or (_is_seq(it) and len(it) >= 2)]
         if not out: fail("chart.timeline: events must be non-empty")
         return _render("timeline", {"title": title, "subtitle": subtitle, "events": out})
+    def _itinerary(title, days=None, subtitle="", checklist=None, footer=""):
+        _chk_str("chart.itinerary", title=title, subtitle=subtitle, footer=footer)
+        ds = _req_seq(_req(days, "chart.itinerary: missing required argument 'days'"), "chart.itinerary: days must be a list")
+        out_days = []
+        for d in ds:
+            if type(d) != "dict": fail("chart.itinerary: each day must be a dict")
+            items = []
+            for it in _req_seq(_pick(d, ("items", "stops", "spots")) or [], "chart.itinerary: day.items must be a list"):
+                if type(it) == "string" and it.strip(): items.append({"name": it.strip()})
+                elif type(it) == "dict":
+                    items.append({
+                        "time": _ps(it, ("time", "slot", "when")),
+                        "name": _ps(it, ("name", "title", "place", "spot")),
+                        "desc": _ps(it, ("desc", "description", "note", "detail")),
+                        "transit": _ps(it, ("transit", "move", "transport")),
+                        "cost": _ps(it, ("cost", "budget", "price")),
+                        "area": _ps(it, ("area", "district", "zone")),
+                        "tag": _ps(it, ("tag", "kind", "label")),
+                        "book": bool(it.get("book", False)),
+                        "rain_alt": _ps(it, ("rain_alt", "rain", "indoor_alt")),
+                        "lat": _opt(it.get("lat"), 0.0),
+                        "lon": _opt(it.get("lon"), 0.0),
+                    })
+            if items:
+                out_days.append({
+                    "label": _ps(d, ("label", "day", "title", "heading")),
+                    "area": _ps(d, ("area", "district", "zone")),
+                    "weather": _ps(d, ("weather", "climate")),
+                    "budget": _ps(d, ("budget", "cost")),
+                    "items": items,
+                })
+        if not out_days: fail("chart.itinerary: days must contain at least one item")
+        return _render("itinerary", {"title": title, "subtitle": subtitle, "days": out_days, "checklist": _strs(checklist) if checklist != None else [], "footer": footer})
+    def _route_map(title, stops=None, hotel=None, subtitle="", footer=""):
+        _chk_str("chart.route_map", title=title, subtitle=subtitle, footer=footer)
+        ss = _req_seq(_req(stops, "chart.route_map: missing required argument 'stops'"), "chart.route_map: stops must be a list")
+        out_stops = []
+        for s in ss:
+            if type(s) != "dict": fail("chart.route_map: each stop must be a dict with name/lat/lon")
+            out_stops.append({
+                "day": int(_opt(s.get("day"), 1)),
+                "order": int(_opt(s.get("order"), 0)),
+                "name": _ps(s, ("name", "title", "label", "place")),
+                "lat": _num(_req(s.get("lat"), "chart.route_map: stop missing 'lat'")),
+                "lon": _num(_req(s.get("lon"), "chart.route_map: stop missing 'lon'")),
+                "area": _ps(s, ("area", "district")),
+                "type": _ps(s, ("type", "kind")),
+            })
+        h_obj = None
+        if hotel != None:
+            if type(hotel) != "dict": fail("chart.route_map: hotel must be a dict with name/lat/lon")
+            h_obj = {"name": _ps(hotel, ("name", "title", "label")), "lat": _num(hotel.get("lat")), "lon": _num(hotel.get("lon"))}
+        return _render("route_map", {"title": title, "subtitle": subtitle, "stops": out_stops, "hotel": h_obj, "footer": footer})
     return module("chart", line=_mk_series("line"), bar=_mk_series("bar"), scatter=_mk_series("scatter"),
         pie=_pie, kline=_kline, compare=_mk_series("compare"), table=_table, card=_card,
+        itinerary=_itinerary, route_map=_route_map,
         tree=_tree, org=_tree, flow=_flow, mermaid=_mermaid, timeline=_timeline)
 `

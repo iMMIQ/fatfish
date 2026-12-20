@@ -31,28 +31,45 @@ func loadCachedLocation(tz string) (*time.Location, error) {
 	return util.LoadLocationCached(tz)
 }
 
-// WeatherArgs defines the flat, $ref-free schema for global destination weather & forecast lookup.
+// WeatherArgs defines the flat, $ref-free schema for global destination weather, forecast, and historical monthly climate lookup.
 type WeatherArgs struct {
-	City string `json:"city" jsonschema:"required" jsonschema_description:"City or scenic spot (ZH or EN)"`
-	Days int    `json:"days,omitempty" jsonschema_description:"Forecast days including today (default 5, max 10)"`
+	City  string `json:"city" jsonschema:"required" jsonschema_description:"City or scenic spot (ZH or EN)"`
+	Days  int    `json:"days,omitempty" jsonschema_description:"Forecast days including today (default 5, max 10)"`
+	Month int    `json:"month,omitempty" jsonschema_description:"Optional month 1-12 for 3-year historical climate normals (avg temp, rain days, daylight) instead of 10-day forecast"`
 }
 
-// WeatherTool queries real-time weather and 1-10 day forecasts via Open-Meteo (SSRF-safe, read-only).
+// GeoPlace represents a resolved geographic coordinate and display metadata.
+type GeoPlace struct {
+	Name, Region, Timezone string
+	Lat, Lon               float64
+}
+
+type cachedClimate struct {
+	summary   string
+	expiresAt time.Time
+}
+
+// WeatherTool queries real-time weather, 1-10 day forecasts, and historical monthly climate via Open-Meteo (SSRF-safe, read-only).
 type WeatherTool struct {
-	client                                        *netutil.ClientBox
-	geoBaseURL, nominatimBaseURL, forecastBaseURL string
-	geoMu                                         sync.Mutex
-	geoCache                                      *simplelru.LRU[string, cachedGeoPlace]
+	client                                                        *netutil.ClientBox
+	geoBaseURL, nominatimBaseURL, forecastBaseURL, archiveBaseURL string
+	geoMu                                                         sync.Mutex
+	geoCache                                                      *simplelru.LRU[string, cachedGeoPlace]
+	climateMu                                                     sync.Mutex
+	climateCache                                                  *simplelru.LRU[string, cachedClimate]
 }
 
 func NewWeatherTool(allowHosts []string) *WeatherTool {
-	gc, _ := simplelru.NewLRU[string, cachedGeoPlace](256, nil)
+	gc, _ := simplelru.NewLRU[string, cachedGeoPlace](512, nil)
+	cc, _ := simplelru.NewLRU[string, cachedClimate](256, nil)
 	return &WeatherTool{
 		client:           netutil.NewClientBox(netutil.SafeClientOptions{Timeout: 12 * time.Second, AllowHosts: allowHosts}),
 		geoBaseURL:       "https://geocoding-api.open-meteo.com/v1/search",
 		nominatimBaseURL: "https://nominatim.openstreetmap.org/search",
 		forecastBaseURL:  "https://api.open-meteo.com/v1/forecast",
+		archiveBaseURL:   "https://archive-api.open-meteo.com/v1/archive",
 		geoCache:         gc,
+		climateCache:     cc,
 	}
 }
 
@@ -63,12 +80,52 @@ func (t *WeatherTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL str
 func (t *WeatherTool) Name() string   { return "weather" }
 func (t *WeatherTool) ReadOnly() bool { return true }
 func (t *WeatherTool) Description() string {
-	return "Realtime weather, local time, and 1-10 day forecast (temp, rain, UV, sunrise/sunset) for any city."
+	return "Realtime weather, local time, 1-10 day forecast, or historical monthly climate normals (set month=1..12 for trip planning beyond 10 days)."
 }
 
-type geoPlace struct {
-	Name, Region, Timezone string
-	Lat, Lon               float64
+type geoPlace = GeoPlace
+
+// ResolveGeo resolves a city or POI (optionally biased by cityBias) using the shared builtin table,
+// Open-Meteo geocoding, Nominatim, and LRU cache.
+func (t *WeatherTool) ResolveGeo(ctx context.Context, query, cityBias string) (GeoPlace, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return GeoPlace{}, errors.New("geo: empty place query")
+	}
+	bias := strings.TrimSpace(cityBias)
+	if bias == "" {
+		return t.resolvePlace(ctx, q)
+	}
+	// Try city-qualified Nominatim first for specific POIs (e.g. "清水寺" with city="京都") so we don't
+	// collapse to the city center coordinate when a builtin city entry matches only the prefix/suffix.
+	cacheKey := strings.ToLower(bias + "|" + q)
+	if t.geoCache != nil {
+		t.geoMu.Lock()
+		ent, ok := t.geoCache.Get(cacheKey)
+		t.geoMu.Unlock()
+		if ok && time.Now().Before(ent.expiresAt) {
+			if ent.notFound {
+				return GeoPlace{}, fmt.Errorf("geo: could not locate %q in %q", q, bias)
+			}
+			return ent.place, nil
+		}
+	}
+	if p, ok := lookupBuiltinGeoExact(q); ok {
+		return p, nil
+	}
+	combined := bias + " " + q
+	if p, ok := t.geocodeNominatim(ctx, combined); ok {
+		if t.geoCache != nil {
+			t.geoMu.Lock()
+			t.geoCache.Add(cacheKey, cachedGeoPlace{place: GeoPlace{Name: q, Region: cmp.Or(p.Region, bias), Lat: p.Lat, Lon: p.Lon, Timezone: p.Timezone}, expiresAt: time.Now().Add(24 * time.Hour)})
+			t.geoMu.Unlock()
+		}
+		return GeoPlace{Name: q, Region: cmp.Or(p.Region, bias), Lat: p.Lat, Lon: p.Lon, Timezone: p.Timezone}, nil
+	}
+	if p, ok := t.geocodeOpenMeteo(ctx, q); ok {
+		return p, nil
+	}
+	return t.resolvePlace(ctx, combined)
 }
 
 // extraGeoSpec supplements travel.AllCities() with popular CN/Asia travel destinations.
@@ -280,13 +337,20 @@ func (t *WeatherTool) Execute(ctx context.Context, _ ToolContext, args WeatherAr
 	if city == "" {
 		return ToolResult{}, errors.New("weather: city is required")
 	}
-	days := min(cmp.Or(args.Days, 5), 10)
-	if days < 1 {
-		days = 5
-	}
 	place, err := t.resolvePlace(ctx, city)
 	if err != nil {
 		return ToolResult{}, err
+	}
+	if args.Month >= 1 && args.Month <= 12 {
+		summary, err := t.fetchMonthlyClimate(ctx, place, args.Month)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		return ToolResult{TextForLLM: netutil.WrapExternalData("weather_climate:"+place.Name, summary)}, nil
+	}
+	days := min(cmp.Or(args.Days, 5), 10)
+	if days < 1 {
+		days = 5
 	}
 	u := fmt.Sprintf("%s?latitude=%.4f&longitude=%.4f&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset,uv_index_max&timezone=auto&forecast_days=%d",
 		t.forecastBaseURL, place.Lat, place.Lon, days)
@@ -346,4 +410,135 @@ func shortClockTime(iso string) string {
 		return after[:5]
 	}
 	return ""
+}
+
+func (t *WeatherTool) fetchMonthlyClimate(ctx context.Context, place GeoPlace, month int) (string, error) {
+	cacheKey := fmt.Sprintf("%.2f,%.2f:%02d", place.Lat, place.Lon, month)
+	if t.climateCache != nil {
+		t.climateMu.Lock()
+		ent, ok := t.climateCache.Get(cacheKey)
+		t.climateMu.Unlock()
+		if ok && time.Now().Before(ent.expiresAt) {
+			return ent.summary, nil
+		}
+	}
+	now := time.Now().UTC()
+	var years []int
+	for y := now.Year(); len(years) < 3 && y >= 2018; y-- {
+		// Only pick completed calendar months in the archive.
+		endOfMonth := time.Date(y, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC)
+		if now.Sub(endOfMonth) > 10*24*time.Hour {
+			years = append(years, y)
+		}
+	}
+	if len(years) == 0 {
+		years = []int{now.Year() - 1, now.Year() - 2, now.Year() - 3}
+	}
+	var (
+		tMaxList, tMinList, windList, dayLenH []float64
+		totalDays, rainDays, heavyRainDays    int
+		totalPrecipMm                         float64
+	)
+	for _, y := range years {
+		startDate := fmt.Sprintf("%04d-%02d-01", y, month)
+		lastDay := time.Date(y, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
+		endDate := fmt.Sprintf("%04d-%02d-%02d", y, month, lastDay)
+		u := fmt.Sprintf("%s?latitude=%.4f&longitude=%.4f&start_date=%s&end_date=%s&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,wind_speed_10m_max,daylight_duration&timezone=auto",
+			t.archiveBaseURL, place.Lat, place.Lon, startDate, endDate)
+		root, err := t.fetchGJSON(ctx, u, "fatfish-weather/1.0")
+		if err != nil {
+			continue
+		}
+		daily := root.Get("daily")
+		times := daily.Get("time").Array()
+		for i := range times {
+			at := func(key string) gjson.Result { return daily.Get(key + "." + strconv.Itoa(i)) }
+			if mx, mn := at("temperature_2m_max"), at("temperature_2m_min"); mx.Exists() && mn.Exists() {
+				tMaxList = append(tMaxList, mx.Float())
+				tMinList = append(tMinList, mn.Float())
+			}
+			p := at("precipitation_sum").Float()
+			totalPrecipMm += p
+			if p >= 1.0 {
+				rainDays++
+			}
+			if p >= 10.0 {
+				heavyRainDays++
+			}
+			if w := at("wind_speed_10m_max"); w.Exists() {
+				windList = append(windList, w.Float())
+			}
+			if dl := at("daylight_duration"); dl.Exists() && dl.Float() > 0 {
+				dayLenH = append(dayLenH, dl.Float()/3600.0)
+			}
+			totalDays++
+		}
+	}
+	if totalDays == 0 || len(tMaxList) == 0 {
+		return "", fmt.Errorf("weather: historical climate unavailable for %s month %d", place.Name, month)
+	}
+	avg := func(xs []float64) float64 {
+		if len(xs) == 0 {
+			return 0
+		}
+		sum := 0.0
+		for _, v := range xs {
+			sum += v
+		}
+		return sum / float64(len(xs))
+	}
+	slices.Sort(tMinList)
+	slices.Sort(tMaxList)
+	p10Min := tMinList[max(0, int(float64(len(tMinList)-1)*0.10))]
+	p90Max := tMaxList[min(len(tMaxList)-1, int(float64(len(tMaxList)-1)*0.90))]
+	avgMax, avgMin := avg(tMaxList), avg(tMinList)
+	nYears := max(float64(len(years)), 1)
+	rainPerMo := float64(rainDays) / nYears
+	heavyPerMo := float64(heavyRainDays) / nYears
+	precipPerMo := totalPrecipMm / nYears
+	avgDay := avg(dayLenH)
+	avgWind := avg(windList)
+
+	locLabel := place.Name
+	if place.Region != "" {
+		locLabel += " (" + place.Region + ")"
+	}
+	tip := climatePackingTip(avgMin, avgMax, rainPerMo, avgWind)
+	summary := fmt.Sprintf("目的地: %s | 坐标: %.2f, %.2f\n%d月历史同期气候（近%d年实测均值）:\n- 日均气温: %.1f°C ~ %.1f°C (常见波动 P10~P90: %.0f°C ~ %.0f°C)\n- 降雨频率: 月均约 %.1f 个雨天(>=1mm), 其中中大雨约 %.1f 天(>=10mm), 月均累计 %.0fmm\n- 平均日照时长: %.1f 小时/天 | 平均日最大风速: %.0f km/h\n- 穿衣/行程提示: %s\n(注：历史气候仅作选季参考，临行前 10 天请再查实时预报)",
+		locLabel, place.Lat, place.Lon, month, len(years), avgMin, avgMax, math.Round(p10Min), math.Round(p90Max),
+		rainPerMo, heavyPerMo, precipPerMo, avgDay, math.Round(avgWind), tip)
+	if t.climateCache != nil {
+		t.climateMu.Lock()
+		t.climateCache.Add(cacheKey, cachedClimate{summary: summary, expiresAt: time.Now().Add(7 * 24 * time.Hour)})
+		t.climateMu.Unlock()
+	}
+	return summary, nil
+}
+
+func climatePackingTip(avgMin, avgMax, rainDays, avgWind float64) string {
+	var parts []string
+	switch {
+	case avgMax <= 5:
+		parts = append(parts, "严寒，羽绒服+防风外层+保暖内搭/手套")
+	case avgMax <= 14:
+		parts = append(parts, "偏凉，薄羽绒/大衣+叠穿")
+	case avgMax <= 22:
+		parts = append(parts, "舒适，早晚加薄外套/卫衣")
+	case avgMax <= 29:
+		parts = append(parts, "温暖，夏装为主+防晒")
+	default:
+		parts = append(parts, "炎热，注意防暑降温、午间安排室内")
+	}
+	if avgMax-avgMin >= 10 {
+		parts = append(parts, "昼夜温差大")
+	}
+	if rainDays >= 14 {
+		parts = append(parts, "雨季/多雨，务必备雨具和室内备选")
+	} else if rainDays >= 8 {
+		parts = append(parts, "间歇有雨，建议随身带伞")
+	}
+	if avgWind >= 28 {
+		parts = append(parts, "风大注意防风")
+	}
+	return strings.Join(parts, "；")
 }

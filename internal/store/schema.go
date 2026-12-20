@@ -630,4 +630,35 @@ CREATE TABLE IF NOT EXISTS steam_deal_dispatches (
     PRIMARY KEY (channel_id, app_id)
 );
 CREATE INDEX IF NOT EXISTS idx_steam_deal_dispatches_ts ON steam_deal_dispatches(notified_at DESC);
+
+CREATE TABLE IF NOT EXISTS trip_drafts (
+    channel_id   TEXT NOT NULL,
+    slug         TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    destination  TEXT NOT NULL DEFAULT '',
+    start_date   TEXT NOT NULL DEFAULT '',
+    end_date     TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'active',
+    version      INTEGER NOT NULL DEFAULT 1,
+    payload_json TEXT NOT NULL,
+    updated_by   TEXT NOT NULL DEFAULT '',
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (channel_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_trip_drafts_chan_updated ON trip_drafts(channel_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS member_travel_prefs (
+    channel_id TEXT NOT NULL,
+    member_id  TEXT NOT NULL,
+    home_city  TEXT NOT NULL DEFAULT '',
+    loyalty    TEXT NOT NULL DEFAULT '',
+    companions TEXT NOT NULL DEFAULT '',
+    pace       TEXT NOT NULL DEFAULT '',
+    dietary    TEXT NOT NULL DEFAULT '',
+    interests  TEXT NOT NULL DEFAULT '',
+    visas      TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (channel_id, member_id)
+);
 `

@@ -43,6 +43,10 @@ var (
 	emptyBracketOnlyRe          = regexp.MustCompile(`^[\[\]【】\(\)\s]+$`)
 
 	travelStrongKeywords    = append(strings.Fields("旅游攻略 旅行攻略 打卡攻略 旅游规划 自由行 自驾游 懒人游 跟团游 怎么玩 行程怎么排 路线怎么排 玩几天 玩两天 玩三天 玩四天 玩五天 玩2天 玩3天 玩4天 玩5天 玩6天 玩7天 几天游 一日游 两日游 二日游 三日游 四日游 五日游 去哪玩 去哪里玩 去哪儿玩 去哪里合适 去哪儿合适 适合去哪 适合去哪儿 住哪 住哪里 住哪片区 推荐去的地方 有什么好玩 有啥好玩 有什么好吃 有啥好吃 刷段 捡漏票 甩尾 连程航班 联程航班 里程票 常旅客 itinerary"), "travel guide")
+	travelLoyaltyKeywords   = strings.Fields("凯悦 万豪 希尔顿 洲际 茂悦 君悦 柏悦 丽思 康莱德 华尔道夫 房晚 积分房 会籍 环球客 白金 钻卡 里程票 刷段 甩尾 连程航班 联程航班 常旅客 c4 c5 c6 c7 c8 loyalty")
+	travelReviseKeywords    = strings.Fields("改一下 换掉 换一个 换一家 去掉 删掉 加一个 再加 改住 第1天 第2天 第3天 第4天 第5天 第一天 第二天 第三天 d1 d2 d3 d4 d5 导出 清单 日历 ics 重新排 重排 渲染")
+	travelAdaptLinkKeywords = strings.Fields("帮我改 改成顺路 优化一下 按这个排 把这条 去掉雷店 避雷 重排一下")
+	travelLiveVerifyCues    = strings.Fields("多少钱 什么价 门票 票价 营业时间 几点开 几点关 周几闭馆 闭馆 预约 放票 签证 免签 电子签 落地签 过境签 退税 新规 政策 通票 jrpass jr pass 新干线 高铁 航班 机票 酒店 价格 还在不在 开不开 倒闭")
 	travelTopicKeywords     = strings.Fields("旅游 旅行 出游 行程 路线 攻略 景点 景区 打卡 特种兵 酒店 民宿 房晚 青旅 度假村 温泉 洗浴 汤泉 水疗 凯悦 万豪 希尔顿 洲际 茂悦 君悦 柏悦 丽思 康莱德 华尔道夫 美食 好吃的 必吃 必吃榜 餐厅 饭店 餐馆 馆子 苍蝇馆子 探店 夜市 小吃 宵夜 早茶 特产 到店 机票 航班 航司 转机 连程 联程 延误险 高铁站 火车站 机场 签证 免签 落地签 过境签 退税 周游券 通票 西瓜卡 租车 自驾 极光 红叶 滑雪 海岛 邮轮 赶海 露营 古镇 博物馆")
 	travelAskCues           = strings.Fields("推荐 点评 锐评 评价 测评 避坑 踩坑 防坑 注意事项 哪家 哪个 哪里 哪儿 有什么 有啥 怎么 怎样 如何 咋 合适 划算 值得 强 好不好 怎么样 靠谱 还是 没想好 多少钱 开销 预算 费用 花费 价格 成本 规划 安排 计划 排 政策 手续费 规定 规则 可以吗 行不行 能不能 能吗 帮我 帮看 帮查 请问 求 ? ？")
 	advisoryStrongKeywords  = append(strings.Fields("攻略 路线 行程 怎么玩 怎么选 选哪个 买哪个 推荐个 推荐一款 求推荐 选购 选购指南 值不值得 值得买 性价比 横评 对比一下 哪个好 帮我选 帮我挑 避坑 踩坑 防坑 注意事项 配装 配置单 装机 出装 加点 阵容 怎么打 过关 打法 教程 步骤 怎么搞 怎么搭 怎么配 怎么装 怎么解决 怎么修 排查 报错 故障 优化方案 架构 方案 建议 规划 清单 预算 财报 前瞻 基本面 估值 市盈率 盈利能力 分析下 分析一下 看涨还是看跌 抄底 总结一下 recommend guide itinerary compare troubleshoot"), "which one")
@@ -253,14 +257,60 @@ func IsStructuredReply(text string) bool {
 	return hits >= 2 || (len([]rune(text)) > 120 && len(lines) >= 4)
 }
 
+// TravelSubIntent refines an active travel advisory request so buildTurnModeTag can pick the right tools.
+type TravelSubIntent string
+
+const (
+	TravelSubItinerary TravelSubIntent = "itinerary"
+	TravelSubLoyalty   TravelSubIntent = "loyalty"
+	TravelSubRevise    TravelSubIntent = "revise_trip"
+	TravelSubAdaptLink TravelSubIntent = "adapt_link"
+	TravelSubGeneral   TravelSubIntent = "general"
+)
+
+// DetectTravelSubIntent classifies travel sub-intent for sharper SOP/tool selection.
+func DetectTravelSubIntent(text string, hasLinkOrForward bool) TravelSubIntent {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" {
+		return TravelSubGeneral
+	}
+	if util.ContainsAny(low, travelLoyaltyKeywords...) {
+		return TravelSubLoyalty
+	}
+	if hasLinkOrForward && util.ContainsAny(low, travelAdaptLinkKeywords...) {
+		return TravelSubAdaptLink
+	}
+	if util.ContainsAny(low, travelReviseKeywords...) {
+		return TravelSubRevise
+	}
+	if util.ContainsAny(low, travelStrongKeywords...) || strings.Contains(low, "行程") || strings.Contains(low, "路线") || strings.Contains(low, "攻略") {
+		return TravelSubItinerary
+	}
+	return TravelSubGeneral
+}
+
+// NeedsLiveTravelVerify reports whether a travel question touches volatile facts (prices, hours, visas, bookings).
+func NeedsLiveTravelVerify(text string) bool {
+	return util.ContainsAny(strings.ToLower(strings.TrimSpace(text)), travelLiveVerifyCues...)
+}
+
 // BuildForwardGuide packages a long group guide/advice reply into a crisp lead-in plus forward nodes.
 func BuildForwardGuide(text, botName, botID string) (leadIn string, nodes []transport.ForwardNode) {
+	return BuildForwardGuideWithMedia(text, botName, botID, false)
+}
+
+// BuildForwardGuideWithMedia packages a long group guide/advice reply while acknowledging attached charts/maps.
+func BuildForwardGuideWithMedia(text, botName, botID string, hasMedia bool) (leadIn string, nodes []transport.ForwardNode) {
 	if text = SanitizeReplyMarkdown(text); text == "" {
 		return "", nil
 	}
 	botName, sections := cmp.Or(strings.TrimSpace(botName), "fatfish"), splitGuideSections(text)
 	firstLine, _, _ := strings.Cut(sections[0], "\n")
-	leadIn = util.ClipRunes(strings.TrimSpace(firstLine), 85) + "\n（详细攻略整理在上面转发卡片里了，点开看）"
+	suffix := "\n（详细攻略整理在上面转发卡片里了，点开看）"
+	if hasMedia {
+		suffix = "\n（配套示意图已随消息发出，详细时间表/避坑在上面转发卡片里，点开看）"
+	}
+	leadIn = util.ClipRunes(strings.TrimSpace(firstLine), 85) + suffix
 	if len(sections) > 10 {
 		sections = append(sections[:9], strings.Join(sections[9:], "\n\n"))
 	}

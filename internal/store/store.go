@@ -42,7 +42,7 @@ func escapeLike(s string) string {
 	return likeEscaper.Replace(s)
 }
 
-const currentSchemaVersion = 7
+const currentSchemaVersion = 8
 
 // Open initializes SQLite WAL databases, runs schema migrations, and initializes BlobStore.
 func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
