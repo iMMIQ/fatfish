@@ -104,7 +104,7 @@ func (s *Service) SyncZhipu(ctx context.Context) error {
 			if num > 0 && unit == 3 {
 				label = fmt.Sprintf("%d小时 Token 窗口", num)
 			} else if num > 0 && unit == 6 {
-				label = fmt.Sprintf("%d天周 Token 窗口", num)
+				label = fmt.Sprintf("%d周 Token 窗口", num)
 			} else {
 				label = "Token 滚动窗口"
 			}
