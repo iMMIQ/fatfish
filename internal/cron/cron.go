@@ -654,6 +654,9 @@ func (s *Scheduler) runMaintenance(ctx context.Context, now time.Time) {
 	if n, err := s.store.PruneExpiredMedia(ctx, now); err == nil && n > 0 {
 		s.log.Info("pruned expired media assets", "count", n)
 	}
+	if _, err := s.store.PruneRoomRuntimeStates(ctx, now.Add(-24*time.Hour)); err != nil && ctx.Err() == nil {
+		s.log.Warn("prune room runtime states failed", "err", err)
+	}
 	s.mu.RLock()
 	roomBytes, totalBytes := int64(s.roomMediaMiB)<<20, int64(s.totalMediaMiB)<<20
 	s.mu.RUnlock()

@@ -222,6 +222,78 @@ func TestRunnerExhaustedToolIterationsSynthesizesReply(t *testing.T) {
 	}
 }
 
+func TestRunnerExhaustedToolsGeminiPreservesToolsWithoutToolChoiceNone(t *testing.T) {
+	var calls atomic.Int32
+	var synthHadTools bool
+	var synthToolChoice any
+	var synthLastMsg string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		var req infer.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if n <= maxToolIterations {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{
+							{"id": "c", "type": "function", "function": map[string]any{"name": "read_a", "arguments": `{"x":"loop"}`}},
+						},
+					},
+				}},
+			})
+			return
+		}
+		synthHadTools = len(req.Tools) > 0
+		synthToolChoice = req.ToolChoice
+		if len(req.Messages) > 0 {
+			synthLastMsg, _ = req.Messages[len(req.Messages)-1].Content.(string)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "gemini cached synthesis"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	st, _ := store.Open(t.TempDir(), 512, 5)
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary: config.ModelEndpointConfig{BaseURL: srv.URL + "/v1beta/openai", Model: "gemini-helium", TimeoutSec: 5},
+	})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, TrimHighWater: 0.8, TrimLowWater: 0.5, SegmentIdleMinutes: 30, MaxImagesPerRequest: 6, ImageTokenReserve: 1600})
+	reg := tool.NewRegistry(5 * time.Second)
+	var running, maxConc atomic.Int32
+	_ = tool.Register[stubArgs](reg, &stubReadTool{name: "read_a", running: &running, maxConc: &maxConc})
+	reg.Freeze()
+
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "33")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, frame.ScopeHash("p", reg.Hash(), "gemini-helium"), nil)
+
+	out, err := NewRunner(hub, st, fb, reg, nil).Run(context.Background(), TurnInput{
+		ChannelID:   ch,
+		Epoch:       1,
+		Segment:     seg,
+		PersonaText: "persona",
+		UserPayload: frame.StoredFramePayload{Role: "user", Text: "loop"},
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run: %v", err)
+	}
+	if out.Text != "gemini cached synthesis" {
+		t.Fatalf("expected gemini synthesis reply, got %q", out.Text)
+	}
+	if !synthHadTools || synthToolChoice != nil {
+		t.Fatalf("expected Gemini synthesis to keep tools intact without tool_choice=none, got hasTools=%v choice=%v", synthHadTools, synthToolChoice)
+	}
+	if !strings.Contains(synthLastMsg, "tool call budget reached") {
+		t.Fatalf("expected synthesis directive appended for Gemini, got %q", synthLastMsg)
+	}
+}
+
 func TestExtractSkipMarker(t *testing.T) {
 	clean, skip := ExtractSkipMarker("[[skip]]")
 	if !skip || clean != "" {

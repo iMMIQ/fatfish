@@ -77,6 +77,7 @@ type Manager struct {
 	mu                                                   sync.RWMutex
 	rooms                                                map[model.ChannelID]*Room
 	draining                                             atomic.Bool
+	actorWG                                              sync.WaitGroup
 	wg                                                   sync.WaitGroup
 	bgMu                                                 sync.Mutex
 	bgClosed                                             bool
@@ -275,7 +276,8 @@ func (m *Manager) CancelStickers() {
 	}
 }
 
-// Drain stops accepting new events, cancels background summarization immediately, and waits up to timeout for in-flight turns to finish.
+// Drain stops accepting new events, waits for in-flight turns while room actors are still alive
+// to apply outcomes, then snapshots ephemeral room runtime state to SQLite before stopping actors.
 func (m *Manager) Drain(timeout time.Duration) {
 	m.mu.Lock()
 	m.draining.Store(true)
@@ -288,14 +290,26 @@ func (m *Manager) Drain(timeout time.Duration) {
 
 	m.bgCancel()
 	for _, r := range rooms {
-		r.stop()
+		r.post(r.stopDebounce)
 	}
-	timedOut := !util.WaitGroupTimeout(&m.wg, timeout)
-	m.shutdownCancel()
+	workerBudget := timeout
+	if timeout > 2*time.Second {
+		workerBudget = max(timeout-1500*time.Millisecond, (timeout*3)/4)
+	}
+	timedOut := !util.WaitGroupTimeout(&m.wg, workerBudget)
 	if timedOut {
-		m.Logger.Warn("room drain timed out, cancelling remaining workers", "timeout", timeout)
+		m.shutdownCancel()
+		m.Logger.Warn("room drain timed out, cancelling remaining workers", "timeout", workerBudget)
 		util.WaitGroupTimeout(&m.wg, 500*time.Millisecond)
 	}
+	for _, r := range rooms {
+		r.stop()
+	}
+	actorBudget := min(max(timeout/4, 1500*time.Millisecond), 2500*time.Millisecond)
+	if !util.WaitGroupTimeout(&m.actorWG, actorBudget) {
+		m.Logger.Warn("room actor drain timed out", "timeout", actorBudget)
+	}
+	m.shutdownCancel()
 	util.WaitGroupTimeout(&m.bgWG, 500*time.Millisecond)
 }
 
@@ -321,7 +335,7 @@ func (m *Manager) getOrCreate(ch model.ChannelID) *Room {
 	}
 	r := newRoom(m, ch)
 	m.rooms[ch] = r
-	m.wg.Go(r.run)
+	m.actorWG.Go(r.run)
 	return r
 }
 

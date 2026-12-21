@@ -183,6 +183,21 @@ func TestResolveTurnRouteHybridBehavior(t *testing.T) {
 		t.Fatalf("expected tech advisory upgrade: dom=%q eff=%q recall=%v", dom, eff, recall)
 	}
 
+	// 2b. Light advisory with casualEffort="minimal" stays pinned to "medium" to avoid a 3rd KV shard,
+	// whereas casualEffort="low" may downgrade to "low" to share the casual shard.
+	dom, eff, _ = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{
+		ok: true, domain: AdvisoryDomainTravel, domainProb: 0.85, tier: "low", tierProb: 0.80, seriousness: 1.30,
+	}, adv, "minimal")
+	if dom != AdvisoryDomainTravel || eff != "medium" {
+		t.Fatalf("expected advisory effort pinned to medium under casual=minimal, got dom=%q eff=%q", dom, eff)
+	}
+	dom, eff, _ = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{
+		ok: true, domain: AdvisoryDomainTravel, domainProb: 0.85, tier: "low", tierProb: 0.80, seriousness: 1.30,
+	}, adv, "low")
+	if dom != AdvisoryDomainTravel || eff != "low" {
+		t.Fatalf("expected advisory effort to share low shard under casual=low, got dom=%q eff=%q", dom, eff)
+	}
+
 	// 3. Casual moderate factual question upgrades "none" -> "low", while keeping "minimal" pinned
 	// so Gemini 4 / Helium implicit KV prefix cache stays warm across casual turns.
 	dom, eff, recall = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{

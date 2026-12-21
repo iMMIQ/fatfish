@@ -360,3 +360,100 @@ func TestMigrateV8ToV9CreatesTravelAndBillingTables(t *testing.T) {
 		t.Fatalf("expected user_version=%d, got %d err=%v", currentSchemaVersion, uv, err)
 	}
 }
+
+func TestMigrateV9ToV10AddsCommittedSeqAndRoomRuntimeState(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fatfish.db")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open v9 db: %v", err)
+	}
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		t.Fatalf("init schema: %v", err)
+	}
+	// Simulate a v9 DB lacking room_runtime_state and last_committed_seq on channels/segments.
+	if _, err := db.Exec(`
+		DROP TABLE room_runtime_state;
+		CREATE TABLE channels_v9 (
+			channel_id TEXT PRIMARY KEY,
+			epoch INTEGER NOT NULL DEFAULT 1,
+			active_segment_id INTEGER NOT NULL DEFAULT 0,
+			mute_until INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL
+		);
+		DROP TABLE channels;
+		ALTER TABLE channels_v9 RENAME TO channels;
+		CREATE TABLE segments_v9 (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			channel_id TEXT NOT NULL,
+			epoch INTEGER NOT NULL,
+			scope_hash TEXT NOT NULL,
+			pinned_snapshot TEXT NOT NULL,
+			summary_text TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			last_active_at INTEGER NOT NULL,
+			closed_at INTEGER NOT NULL DEFAULT 0
+		);
+		DROP TABLE frames;
+		DROP TABLE segments;
+		ALTER TABLE segments_v9 RENAME TO segments;
+		PRAGMA user_version = 9;
+	`); err != nil {
+		_ = db.Close()
+		t.Fatalf("simulate v9: %v", err)
+	}
+	_ = db.Close()
+
+	st, err := Open(dir, 1024, 5)
+	if err != nil {
+		t.Fatalf("Open v9 db failed: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "999")
+	if _, err := st.EnsureChannel(ctx, ch); err != nil {
+		t.Fatalf("EnsureChannel: %v", err)
+	}
+	seg := &SegmentRecord{ChannelID: ch, Epoch: 1, ScopeHash: "s1", PinnedSnapshot: "snap"}
+	if err := st.CreateSegment(ctx, seg); err != nil {
+		t.Fatalf("CreateSegment: %v", err)
+	}
+	if err := st.CommitTurnFramesWithSeq(ctx, seg.ID, -1, 42, []FrameRecord{{
+		SegmentID: seg.ID, ChannelID: ch, Role: "user", PayloadJSON: `{"role":"user","text":"hi"}`, EstTokens: 5,
+	}}, time.Now()); err != nil {
+		t.Fatalf("CommitTurnFramesWithSeq: %v", err)
+	}
+	chState, err := st.EnsureChannel(ctx, ch)
+	if err != nil || chState.LastCommittedSeq != 42 {
+		t.Fatalf("expected channel last_committed_seq=42, got %+v err=%v", chState, err)
+	}
+	gotSeg, err := st.GetSegment(ctx, seg.ID)
+	if err != nil || gotSeg.LastCommittedSeq != 42 {
+		t.Fatalf("expected segment last_committed_seq=42, got %+v err=%v", gotSeg, err)
+	}
+	if err := st.UpdateSegmentScope(ctx, seg.ID, "s2", time.Now()); err != nil {
+		t.Fatalf("UpdateSegmentScope: %v", err)
+	}
+	gotSeg2, _ := st.GetSegment(ctx, seg.ID)
+	if gotSeg2.ScopeHash != "s2" {
+		t.Fatalf("expected updated scope_hash=s2, got %q", gotSeg2.ScopeHash)
+	}
+	if err := st.SaveRoomRuntimeState(ctx, ch, 1, `{"v":1}`, time.Now()); err != nil {
+		t.Fatalf("SaveRoomRuntimeState: %v", err)
+	}
+	ep, raw, updatedAt, ok, err := st.LoadRoomRuntimeState(ctx, ch)
+	if err != nil || !ok || ep != 1 || raw != `{"v":1}` || updatedAt.IsZero() {
+		t.Fatalf("unexpected LoadRoomRuntimeState: ep=%d raw=%q ts=%v ok=%v err=%v", ep, raw, updatedAt, ok, err)
+	}
+	// BumpChannelEpoch must wipe room_runtime_state and advance last_committed_seq watermark.
+	_ = st.AppendMessage(ctx, &model.Message{ChannelID: ch, SenderID: "u1", SenderName: "A", Parts: []model.Part{{Kind: model.PartText, Text: "m1"}}, CreatedAt: time.Now()})
+	if _, err := st.BumpChannelEpoch(ctx, ch); err != nil {
+		t.Fatalf("BumpChannelEpoch: %v", err)
+	}
+	if _, _, _, ok, err := st.LoadRoomRuntimeState(ctx, ch); err != nil || ok {
+		t.Fatalf("expected room_runtime_state deleted on BumpChannelEpoch, ok=%v err=%v", ok, err)
+	}
+}

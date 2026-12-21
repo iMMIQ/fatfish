@@ -236,8 +236,9 @@ func TestKVCacheMultiImageTrimAndCalibratorNoCompounding(t *testing.T) {
 		if imgCount > cfg.MaxImagesPerRequest {
 			t.Fatalf("turn %d exceeded max images: got %d > %d", turn, imgCount, cfg.MaxImagesPerRequest)
 		}
-		// Every surviving user frame [2..] must still carry its multimodal ContentPart slice intact!
-		for i := 2; i < len(msgs); i++ {
+		// Every surviving user frame [4..] (after system, shared cache anchor, and PinnedSnapshot)
+		// must still carry its multimodal ContentPart slice intact!
+		for i := 4; i < len(msgs); i++ {
 			if msgs[i].Role == "user" {
 				if _, ok := msgs[i].Content.([]infer.ContentPart); !ok {
 					t.Fatalf("turn %d msg[%d] mutated from multimodal to plain text!", turn, i)
@@ -382,5 +383,133 @@ func TestKVCacheMultiImageTrimAndCalibratorNoCompounding(t *testing.T) {
 	})
 	if !strings.Contains(snap, "张三(10009)") || strings.Contains(snap, "AAA路人") {
 		t.Fatalf("expected trigger sender 张三 preserved over alphabetical AAA路人 under tight budget, got %q", snap)
+	}
+}
+
+func TestSharedCacheAnchorIdenticalAcrossChannels(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+	builder := NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, SegmentIdleMinutes: 30})
+	ctx := context.Background()
+	ch1 := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "10001")
+	ch2 := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "20002")
+	seg1, _, err := builder.EnsureActiveSegment(ctx, ch1, 1, "scope-v1", func(context.Context) (SnapshotInput, error) {
+		return SnapshotInput{SessionTime: "T1", MemberCards: []string{"u1(Alice): group A"}}, nil
+	})
+	if err != nil {
+		t.Fatalf("seg1: %v", err)
+	}
+	seg2, _, err := builder.EnsureActiveSegment(ctx, ch2, 1, "scope-v1", func(context.Context) (SnapshotInput, error) {
+		return SnapshotInput{SessionTime: "T2", MemberCards: []string{"u2(Bob): group B"}}, nil
+	})
+	if err != nil {
+		t.Fatalf("seg2: %v", err)
+	}
+	up := StoredFramePayload{Role: "user", Text: "hello"}
+	m1, _, _, _, err := builder.Assemble(ctx, seg1, "shared persona", &up, "primary|g|m")
+	if err != nil {
+		t.Fatalf("Assemble ch1: %v", err)
+	}
+	m2, _, _, _, err := builder.Assemble(ctx, seg2, "shared persona", &up, "primary|g|m")
+	if err != nil {
+		t.Fatalf("Assemble ch2: %v", err)
+	}
+	if len(m1) != 5 || len(m2) != 5 {
+		t.Fatalf("expected 5 messages [sys, anchor_u, anchor_a, snap, cur], got %d and %d", len(m1), len(m2))
+	}
+	b1, _ := json.Marshal(m1[:3])
+	b2, _ := json.Marshal(m2[:3])
+	if !bytes.Equal(b1, b2) {
+		t.Fatalf("expected [msg 0..2] (system + shared anchor) bit-for-bit identical across channels!\nch1=%s\nch2=%s", b1, b2)
+	}
+	if m1[1].Role != "user" || m1[1].Content != SharedCacheAnchorUser || m1[2].Role != "assistant" || m1[2].Content != SharedCacheAnchorAssistant {
+		t.Fatalf("unexpected shared anchor messages: %+v %+v", m1[1], m1[2])
+	}
+	if m1[3].Content == m2[3].Content {
+		t.Fatalf("expected distinct channel PinnedSnapshots at msg[3]")
+	}
+}
+
+func TestSoftScopeMigrationPreservesHistoryUnlessToolRemoved(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+	builder := NewBuilder(st, config.FrameConfig{InputTokenBudget: 32768, SegmentIdleMinutes: 30})
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "33333")
+
+	seg1, _, err := builder.EnsureActiveSegment(ctx, ch, 1, ScopeHash("p1", "t1", "m1"), func(context.Context) (SnapshotInput, error) {
+		return SnapshotInput{SessionTime: "initial"}, nil
+	})
+	if err != nil {
+		t.Fatalf("create seg1: %v", err)
+	}
+	if err := builder.AppendFrozenFrames(ctx, seg1,
+		StoredFramePayload{Role: "user", Text: "check weather"},
+		StoredFramePayload{
+			Role: "assistant",
+			ToolCalls: []infer.ToolCall{{
+				ID: "tc1", Type: "function",
+				Function: infer.ToolCallFunction{Name: "weather", Arguments: `{"city":"Hangzhou"}`},
+			}},
+		},
+		StoredFramePayload{Role: "tool", ToolCallID: "tc1", Name: "weather", Text: "sunny"},
+		StoredFramePayload{Role: "assistant", Text: "晴天"},
+	); err != nil {
+		t.Fatalf("AppendFrozenFrames: %v", err)
+	}
+
+	// 1. Persona/tool-description/model change while "weather" still exists -> soft in-place migration!
+	closedCalled := 0
+	seg2, closedSeg, err := builder.EnsureActiveSegmentWithOptions(ctx, ch, 1, ScopeHash("p2", "t2", "m2"),
+		func(context.Context) (SnapshotInput, error) {
+			t.Fatal("snapshotFn must not run on soft scope migration")
+			return SnapshotInput{}, nil
+		},
+		func(context.Context, *store.SegmentRecord) string {
+			closedCalled++
+			return "should not close"
+		},
+		SegmentOptions{HasTool: func(name string) bool { return name == "weather" || name == "new_tool" }},
+	)
+	if err != nil {
+		t.Fatalf("soft migrate: %v", err)
+	}
+	if seg2.ID != seg1.ID || closedSeg != nil || closedCalled != 0 {
+		t.Fatalf("expected soft migration to keep seg %d, got seg=%d closed=%v calls=%d", seg1.ID, seg2.ID, closedSeg, closedCalled)
+	}
+	if frames, ferr := st.ListFrames(ctx, seg2.ID); ferr != nil || len(frames) != 4 {
+		t.Fatalf("expected all 4 historical frames preserved, got %d err=%v", len(frames), ferr)
+	}
+
+	// 2. Removing an already-invoked tool ("weather") MUST rotate the segment cleanly.
+	seg3, closedSeg3, err := builder.EnsureActiveSegmentWithOptions(ctx, ch, 1, ScopeHash("p2", "t3_removed", "m2"),
+		func(context.Context) (SnapshotInput, error) { return SnapshotInput{SessionTime: "rotated"}, nil },
+		func(context.Context, *store.SegmentRecord) string {
+			closedCalled++
+			return "weather checked"
+		},
+		SegmentOptions{HasTool: func(name string) bool { return name != "weather" }},
+	)
+	if err != nil {
+		t.Fatalf("rotate on removed tool: %v", err)
+	}
+	if seg3.ID == seg1.ID || closedSeg3 == nil || closedCalled != 1 {
+		t.Fatalf("expected rotation when invoked tool removed, got seg3=%d closed=%v calls=%d", seg3.ID, closedSeg3, closedCalled)
+	}
+
+	// 3. Epoch bump (/reset) MUST always rotate even with identical scopeHash.
+	seg4, closedSeg4, err := builder.EnsureActiveSegmentWithOptions(ctx, ch, 2, seg3.ScopeHash,
+		func(context.Context) (SnapshotInput, error) { return SnapshotInput{SessionTime: "after reset"}, nil },
+		nil,
+		SegmentOptions{HasTool: func(string) bool { return true }},
+	)
+	if err != nil || seg4.ID == seg3.ID || closedSeg4 == nil {
+		t.Fatalf("expected epoch bump to force rotation, got seg4=%d closed=%v err=%v", seg4.ID, closedSeg4, err)
 	}
 }

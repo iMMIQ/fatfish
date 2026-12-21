@@ -411,11 +411,12 @@ policy:
 	if r2.ReasoningEffort != "medium" || r2.Temperature == nil || *r2.Temperature != 0.55 || r2.PresencePenalty == nil || *r2.PresencePenalty != 0.0 {
 		t.Fatalf("turn 2 should use advisory params, got effort=%q temp=%v pp=%v", r2.ReasoningEffort, r2.Temperature, r2.PresencePenalty)
 	}
-	// KV Cache invariant: every message sent in Turn 2 must remain bit-for-bit identical in Turn 3!
-	b1, _ := json.Marshal(r1.Messages[:2])
-	b2, _ := json.Marshal(r2.Messages[:2])
+	// KV Cache invariant: [msg 0..3] (system, shared cache anchor, PinnedSnapshot) and every
+	// message sent in Turn 2 must remain bit-for-bit identical in Turn 3!
+	b1, _ := json.Marshal(r1.Messages[:4])
+	b2, _ := json.Marshal(r2.Messages[:4])
 	if string(b1) != string(b2) {
-		t.Fatalf("KV prefix [msg 0..1] mutated between casual and advisory turns!\n1: %s\n2: %s", b1, b2)
+		t.Fatalf("KV prefix [msg 0..3] mutated between casual and advisory turns!\n1: %s\n2: %s", b1, b2)
 	}
 	b2Full, _ := json.Marshal(r2.Messages)
 	b3Prefix, _ := json.Marshal(r3.Messages[:len(r2.Messages)])

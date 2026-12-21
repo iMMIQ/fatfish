@@ -385,15 +385,27 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	}
 
 	if exhaustedTools && finalText == "" && ctx.Err() == nil {
-		synthReq := in.chatReq(msgs, defs, preencodedTools, toolsHash)
+		synthMsgs := msgs
+		synthReq := in.chatReq(synthMsgs, defs, preencodedTools, toolsHash)
 		if strings.EqualFold(synthReq.ReasoningEffort, "none") {
 			synthReq.ReasoningEffort = "low"
 		}
 		if len(defs) > 0 {
-			synthReq.ToolChoice = "none"
+			if r.hub != nil && r.hub.IsGeminiRole(activeRole) {
+				// Gemini OpenAI-compat strips `tools` when tool_choice="none", busting the entire
+				// implicit KV prefix cache on the heaviest synthesis turn. Keep `tools` intact and
+				// append a compact directive instead.
+				synthMsgs = append(slices.Clone(msgs), infer.ChatMessage{
+					Role:    "user",
+					Content: "[System: tool call budget reached; do not invoke any more tools, output your final reply directly using the information already gathered above.]",
+				})
+				synthReq.Messages = synthMsgs
+			} else {
+				synthReq.ToolChoice = "none"
+			}
 		}
 		resp, err := r.hub.Chat(ctx, activeRole, synthReq)
-		if err != nil && len(defs) > 0 {
+		if (err != nil || (resp != nil && strings.TrimSpace(resp.Content) == "")) && len(defs) > 0 {
 			fallbackReq := in.chatReq(msgs, nil, nil, "")
 			if strings.EqualFold(fallbackReq.ReasoningEffort, "none") {
 				fallbackReq.ReasoningEffort = "low"

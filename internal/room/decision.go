@@ -513,7 +513,10 @@ func resolveTurnRoute(regexDomain AdvisoryDomain, regexRecall bool, route turnDe
 
 	if domain != AdvisoryDomainNone {
 		reasoningEffort = advCfg.ReasoningEffort
-		if route.ok && route.tier == "low" && route.tierProb >= 0.70 && route.seriousness < 1.50 && strings.EqualFold(reasoningEffort, "medium") {
+		// Gemini implicit KV cache partitions strictly by reasoning_effort (minimal / low / medium).
+		// Only downgrade medium -> low when casual turns already use "low" (sharing 2 shards instead of splitting into 3).
+		if route.ok && route.tier == "low" && route.tierProb >= 0.70 && route.seriousness < 1.50 &&
+			strings.EqualFold(reasoningEffort, "medium") && strings.EqualFold(strings.TrimSpace(casualEffort), "low") {
 			reasoningEffort = "low"
 		}
 	} else {

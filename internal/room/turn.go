@@ -68,7 +68,7 @@ func (r *Room) startTurn(trig triggerState) {
 				r.pendingSysTriggers = r.pendingSysTriggers[1:]
 				r.onSystemTrigger(nextEv)
 			}
-			if r.pendingTrigger != nil && !r.debounceArmed {
+			if r.pendingTrigger != nil && !r.debounceArmed && !r.mgr.draining.Load() {
 				r.armDebounce(10 * time.Millisecond)
 			}
 		})
@@ -140,6 +140,7 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 				r.threadAdvisoryDomain, r.threadLastAt = out.advisoryDomain, now
 			}
 		}
+		r.saveRuntimeStateAsync()
 		return
 	}
 	if len(out.uncommittedBatch) > 0 && r.epoch.Load() == out.epoch {
@@ -241,16 +242,34 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	if r.mgr.Registry != nil {
 		toolsHash = r.mgr.Registry.Hash()
 	}
+	var batchMaxSeq int64
+	for _, m := range batch {
+		if m.Seq > batchMaxSeq {
+			batchMaxSeq = m.Seq
+		}
+	}
+	if trig.msg.Seq > batchMaxSeq {
+		batchMaxSeq = trig.msg.Seq
+	}
 	trigMsgs := append(slices.Clone(trig.extraTriggers), trig.msg)
 	referencedTargets := r.referencedHumanIDs(ctx, trigMsgs, 2)
 	activeMembers := prioritizedMembers(trigMsgs, referencedTargets, batch)
-	seg, closedSeg, err := r.mgr.Frames.EnsureActiveSegmentWithClose(
+	seg, closedSeg, err := r.mgr.Frames.EnsureActiveSegmentWithOptions(
 		ctx, r.ch, startEpoch, frame.ScopeHash(cfg.PersonaHash, toolsHash, cfg.Models.Primary.Model),
 		func(sctx context.Context) (frame.SnapshotInput, error) {
 			return r.buildSegmentSnapshot(sctx, activeMembers, cfg)
 		},
 		func(sctx context.Context, closed *store.SegmentRecord) string {
-			return withTimeout(sctx, 2*time.Second, func(c context.Context) string { return r.mgr.generateSegmentSummary(c, closed) })
+			return withTimeout(sctx, 4*time.Second, func(c context.Context) string { return r.mgr.generateSegmentSummary(c, closed) })
+		},
+		frame.SegmentOptions{
+			HasTool: func(name string) bool {
+				if r.mgr.Registry == nil {
+					return true
+				}
+				_, ok := r.mgr.Registry.Lookup(name)
+				return ok
+			},
 		},
 	)
 	if err != nil {
@@ -514,7 +533,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			}
 		}
 		if r.epoch.Load() == startEpoch && r.mgr.Frames != nil {
-			_ = r.mgr.Frames.AppendFrozenFramesWithTrim(cCtx, seg, -1, userPayload, frame.StoredFramePayload{Role: "assistant", Text: es.Text})
+			_ = r.mgr.Frames.AppendFrozenFramesWithSeq(cCtx, seg, -1, batchMaxSeq, userPayload, frame.StoredFramePayload{Role: "assistant", Text: es.Text})
 			outcome.committed, outcome.uncommittedBatch, outcome.botPhrases = true, nil, []string{es.Text}
 		}
 		r.mgr.statEarlyBubbleSent.Add(1)
@@ -632,7 +651,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		commitEarlyOnly("phase_cas_or_canceled")
 		return outcome
 	}
-	if r.deliverPlanWithEarly(ctx, seg, plan, out.NewFrames, out.TrimUpToIndex, out.ContentFilterRecovered, out.Stats, trig, cfg, earlySent) {
+	if r.deliverPlanWithSeq(ctx, seg, plan, out.NewFrames, out.TrimUpToIndex, batchMaxSeq, out.ContentFilterRecovered, out.Stats, trig, cfg, earlySent) {
 		outcome.committed, outcome.uncommittedBatch, outcome.botPhrases = true, nil, plan.Bubbles
 		if plan.ReactEmoji != "" && trig.msg.PlatformMsgID != "" {
 			outcome.proactiveReactEmoji, outcome.proactiveReactTarget = plan.ReactEmoji, trig.msg.SenderName

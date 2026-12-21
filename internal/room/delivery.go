@@ -25,10 +25,14 @@ import (
 )
 
 func (r *Room) deliverPlan(ctx context.Context, seg *store.SegmentRecord, plan model.TurnPlan, newFrames []frame.StoredFramePayload, trimUpToIdx int, contentFilterRecovered bool, stats agent.TurnStats, trig triggerState, cfg *config.Config) bool {
-	return r.deliverPlanWithEarly(ctx, seg, plan, newFrames, trimUpToIdx, contentFilterRecovered, stats, trig, cfg, nil)
+	return r.deliverPlanWithSeq(ctx, seg, plan, newFrames, trimUpToIdx, 0, contentFilterRecovered, stats, trig, cfg, nil)
 }
 
 func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecord, plan model.TurnPlan, newFrames []frame.StoredFramePayload, trimUpToIdx int, contentFilterRecovered bool, stats agent.TurnStats, trig triggerState, cfg *config.Config, earlySent *model.SentItem) bool {
+	return r.deliverPlanWithSeq(ctx, seg, plan, newFrames, trimUpToIdx, 0, contentFilterRecovered, stats, trig, cfg, earlySent)
+}
+
+func (r *Room) deliverPlanWithSeq(ctx context.Context, seg *store.SegmentRecord, plan model.TurnPlan, newFrames []frame.StoredFramePayload, trimUpToIdx int, lastCommittedSeq int64, contentFilterRecovered bool, stats agent.TurnStats, trig triggerState, cfg *config.Config, earlySent *model.SentItem) bool {
 	initStatus := pick(r.mgr.Transport != nil, model.DeliverySending, model.DeliveryPlanned)
 	delID, _ := r.mgr.Store.CreateDeliveryWithStatus(ctx, plan, initStatus)
 	var sent []model.SentItem
@@ -323,7 +327,7 @@ func (r *Room) deliverPlanWithEarly(ctx context.Context, seg *store.SegmentRecor
 			newFrames[len(newFrames)-1].Text = "[已发送图片]"
 		}
 	}
-	_ = r.mgr.Frames.AppendFrozenFramesWithTrim(commitCtx, seg, trimUpToIdx, newFrames...)
+	_ = r.mgr.Frames.AppendFrozenFramesWithSeq(commitCtx, seg, trimUpToIdx, lastCommittedSeq, newFrames...)
 	return true
 }
 

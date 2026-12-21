@@ -2,12 +2,21 @@ package store
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS channels (
-    channel_id        TEXT PRIMARY KEY,
-    epoch             INTEGER NOT NULL DEFAULT 1,
-    active_segment_id INTEGER NOT NULL DEFAULT 0,
-    mute_until        INTEGER NOT NULL DEFAULT 0,
-    updated_at        INTEGER NOT NULL
+    channel_id         TEXT PRIMARY KEY,
+    epoch              INTEGER NOT NULL DEFAULT 1,
+    active_segment_id  INTEGER NOT NULL DEFAULT 0,
+    mute_until         INTEGER NOT NULL DEFAULT 0,
+    last_committed_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at         INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS room_runtime_state (
+    channel_id TEXT PRIMARY KEY,
+    epoch      INTEGER NOT NULL DEFAULT 1,
+    state_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_room_runtime_state_ts ON room_runtime_state(updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS members (
     channel_id   TEXT NOT NULL,
@@ -74,15 +83,16 @@ CREATE INDEX IF NOT EXISTS idx_media_expires ON media_assets(expires_at);
 CREATE INDEX IF NOT EXISTS idx_media_sha256 ON media_assets(sha256);
 
 CREATE TABLE IF NOT EXISTS segments (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    channel_id      TEXT NOT NULL,
-    epoch           INTEGER NOT NULL,
-    scope_hash      TEXT NOT NULL,
-    pinned_snapshot TEXT NOT NULL,
-    summary_text    TEXT NOT NULL DEFAULT '',
-    created_at      INTEGER NOT NULL,
-    last_active_at  INTEGER NOT NULL,
-    closed_at       INTEGER NOT NULL DEFAULT 0
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id         TEXT NOT NULL,
+    epoch              INTEGER NOT NULL,
+    scope_hash         TEXT NOT NULL,
+    pinned_snapshot    TEXT NOT NULL,
+    summary_text       TEXT NOT NULL DEFAULT '',
+    last_committed_seq INTEGER NOT NULL DEFAULT 0,
+    created_at         INTEGER NOT NULL,
+    last_active_at     INTEGER NOT NULL,
+    closed_at          INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_segments_chan ON segments(channel_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_segments_open_idle ON segments(closed_at, last_active_at);

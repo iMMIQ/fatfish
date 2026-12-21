@@ -42,7 +42,7 @@ func escapeLike(s string) string {
 	return likeEscaper.Replace(s)
 }
 
-const currentSchemaVersion = 9
+const currentSchemaVersion = 10
 
 // Open initializes SQLite WAL databases, runs schema migrations, and initializes BlobStore.
 func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
@@ -118,6 +118,8 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 			`ALTER TABLE travel_state ADD COLUMN carry_status_ttl INTEGER NOT NULL DEFAULT 0`,
 			`ALTER TABLE travel_visits ADD COLUMN highlight TEXT NOT NULL DEFAULT ''`,
 			`ALTER TABLE travel_suggestions ADD COLUMN kind TEXT NOT NULL DEFAULT 'next_city'`,
+			`ALTER TABLE channels ADD COLUMN last_committed_seq INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE segments ADD COLUMN last_committed_seq INTEGER NOT NULL DEFAULT 0`,
 			`CREATE INDEX IF NOT EXISTS idx_deliveries_chan_status_ts_user ON deliveries(channel_id, status, created_at DESC, trigger_user_id)`,
 			`CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(created_at, id)`,
 			`CREATE INDEX IF NOT EXISTS idx_episodes_embed_len ON episodes(COALESCE(length(embed_f16), 0), id DESC)`,
@@ -277,22 +279,23 @@ func (s *Store) Close() error {
 // --- Channel & Epoch State ---
 
 type ChannelState struct {
-	ChannelID       model.ChannelID `db:"channel_id"`
-	Epoch           int64           `db:"epoch"`
-	ActiveSegmentID int64           `db:"active_segment_id"`
-	MuteUntil       time.Time       `db:"mute_until"`
-	UpdatedAt       time.Time       `db:"updated_at"`
+	ChannelID        model.ChannelID `db:"channel_id"`
+	Epoch            int64           `db:"epoch"`
+	ActiveSegmentID  int64           `db:"active_segment_id"`
+	MuteUntil        time.Time       `db:"mute_until"`
+	LastCommittedSeq int64           `db:"last_committed_seq"`
+	UpdatedAt        time.Time       `db:"updated_at"`
 }
 
 const (
-	channelSelect    = `SELECT channel_id, epoch, active_segment_id, mute_until, updated_at FROM channels`
-	insertChanSQL    = `INSERT OR IGNORE INTO channels (channel_id, epoch, active_segment_id, mute_until, updated_at) VALUES (?, 1, 0, 0, ?)`
+	channelSelect    = `SELECT channel_id, epoch, active_segment_id, mute_until, last_committed_seq, updated_at FROM channels`
+	insertChanSQL    = `INSERT OR IGNORE INTO channels (channel_id, epoch, active_segment_id, mute_until, last_committed_seq, updated_at) VALUES (?, 1, 0, 0, 0, ?)`
 	upsertAliasSQL   = `INSERT INTO member_aliases (channel_id, member_id, alias, first_seen, last_seen) VALUES (?, ?, ?, ?, ?) ON CONFLICT(channel_id, member_id, alias) DO UPDATE SET first_seen = MIN(first_seen, excluded.first_seen), last_seen = MAX(last_seen, excluded.last_seen)`
 	msgSelect        = `SELECT id, channel_id, seq, platform_msg_id, sender_id, sender_name, from_bot, parts_json, created_at FROM messages`
 	msgAliasCols     = `m.id, m.channel_id, m.seq, m.platform_msg_id, m.sender_id, m.sender_name, m.from_bot, m.parts_json, m.created_at`
 	insertMsgSQL     = `INSERT INTO messages (channel_id, seq, platform_msg_id, sender_id, sender_name, from_bot, parts_json, plain_text, dedup_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	insertMsgFTSSQL  = `INSERT INTO messages_fts (rowid, tokens, ch_key, channel_id, sender_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`
-	segmentSelect    = `SELECT id, channel_id, epoch, scope_hash, pinned_snapshot, summary_text, created_at, last_active_at, closed_at FROM segments`
+	segmentSelect    = `SELECT id, channel_id, epoch, scope_hash, pinned_snapshot, summary_text, last_committed_seq, created_at, last_active_at, closed_at FROM segments`
 	episodeCols      = `id, channel_id, start_seq, end_seq, start_ts, end_ts, topic, summary, participants_json, notable_json, created_at`
 	episodeSelect    = `SELECT ` + episodeCols + ` FROM episodes`
 	profileSelect    = `SELECT channel_id, member_id, summary, facts_json, jokes_json, events_json, style_note, style_history_json, relation_note, relation_history_json, boundary_note, dismiss_count, last_dismissed_at, quiet_until, behavior_tag, pending_obs, last_consolidated_at, updated_at FROM profiles`
@@ -321,7 +324,50 @@ func (s *Store) LatestHumanMessageTime(ctx context.Context, ch model.ChannelID) 
 	return queryNullableTime(ctx, s.readDB, `SELECT MAX(created_at) FROM messages WHERE channel_id = ? AND from_bot = 0`, string(ch))
 }
 func (s *Store) BumpChannelEpoch(ctx context.Context, ch model.ChannelID) (int64, error) {
-	return queryScalar[int64](ctx, s.writeDB, `INSERT INTO channels (channel_id, epoch, active_segment_id, mute_until, updated_at) VALUES (?, 2, 0, 0, ?) ON CONFLICT(channel_id) DO UPDATE SET epoch = epoch + 1, active_segment_id = 0, updated_at = excluded.updated_at RETURNING epoch`, string(ch), nowMs())
+	var ep int64
+	err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		maxSeq, _ := queryScalarOrZero[int64](ctx, tx, `SELECT COALESCE(MAX(seq), 0) FROM messages WHERE channel_id = ?`, string(ch))
+		var qerr error
+		ep, qerr = queryScalar[int64](ctx, tx,
+			`INSERT INTO channels (channel_id, epoch, active_segment_id, mute_until, last_committed_seq, updated_at) VALUES (?, 2, 0, 0, ?, ?) ON CONFLICT(channel_id) DO UPDATE SET epoch = epoch + 1, active_segment_id = 0, last_committed_seq = MAX(last_committed_seq, excluded.last_committed_seq), updated_at = excluded.updated_at RETURNING epoch`,
+			string(ch), maxSeq, nowMs())
+		if qerr != nil {
+			return qerr
+		}
+		_, qerr = tx.ExecContext(ctx, `DELETE FROM room_runtime_state WHERE channel_id = ?`, string(ch))
+		return qerr
+	})
+	return ep, err
+}
+
+func (s *Store) SaveRoomRuntimeState(ctx context.Context, ch model.ChannelID, epoch int64, stateJSON string, updatedAt time.Time) error {
+	return s.exec(ctx,
+		`INSERT INTO room_runtime_state (channel_id, epoch, state_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(channel_id) DO UPDATE SET epoch = excluded.epoch, state_json = excluded.state_json, updated_at = excluded.updated_at`,
+		string(ch), epoch, stateJSON, tsOrNow(updatedAt))
+}
+
+func (s *Store) LoadRoomRuntimeState(ctx context.Context, ch model.ChannelID) (epoch int64, stateJSON string, updatedAt time.Time, ok bool, err error) {
+	type roomStateRow struct {
+		Epoch     int64     `db:"epoch"`
+		StateJSON string    `db:"state_json"`
+		UpdatedAt time.Time `db:"updated_at"`
+	}
+	row, err := selectOne[roomStateRow](ctx, s.readDB, `SELECT epoch, state_json, updated_at FROM room_runtime_state WHERE channel_id = ?`, string(ch))
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", time.Time{}, false, nil
+	}
+	if err != nil {
+		return 0, "", time.Time{}, false, err
+	}
+	return row.Epoch, row.StateJSON, row.UpdatedAt, true, nil
+}
+
+func (s *Store) DeleteRoomRuntimeState(ctx context.Context, ch model.ChannelID) error {
+	return s.exec(ctx, `DELETE FROM room_runtime_state WHERE channel_id = ?`, string(ch))
+}
+
+func (s *Store) PruneRoomRuntimeStates(ctx context.Context, cutoff time.Time) (int64, error) {
+	return execRowsAffected(ctx, s.writeDB, `DELETE FROM room_runtime_state WHERE updated_at < ?`, cutoff.UnixMilli())
 }
 func (s *Store) SetChannelActiveSegment(ctx context.Context, ch model.ChannelID, segID int64) error {
 	return s.exec(ctx, `UPDATE channels SET active_segment_id = ?, updated_at = ? WHERE channel_id = ?`, segID, nowMs(), string(ch))
@@ -785,15 +831,16 @@ func (s *Store) PruneOrphanBlobs(ctx context.Context, minAge time.Duration) (int
 
 type (
 	SegmentRecord struct {
-		ID             int64           `db:"id"`
-		ChannelID      model.ChannelID `db:"channel_id"`
-		Epoch          int64           `db:"epoch"`
-		ScopeHash      string          `db:"scope_hash"`
-		PinnedSnapshot string          `db:"pinned_snapshot"`
-		SummaryText    string          `db:"summary_text"`
-		CreatedAt      time.Time       `db:"created_at"`
-		LastActiveAt   time.Time       `db:"last_active_at"`
-		ClosedAt       time.Time       `db:"closed_at"`
+		ID               int64           `db:"id"`
+		ChannelID        model.ChannelID `db:"channel_id"`
+		Epoch            int64           `db:"epoch"`
+		ScopeHash        string          `db:"scope_hash"`
+		PinnedSnapshot   string          `db:"pinned_snapshot"`
+		SummaryText      string          `db:"summary_text"`
+		LastCommittedSeq int64           `db:"last_committed_seq"`
+		CreatedAt        time.Time       `db:"created_at"`
+		LastActiveAt     time.Time       `db:"last_active_at"`
+		ClosedAt         time.Time       `db:"closed_at"`
 	}
 	FrameRecord struct {
 		ID          int64           `db:"id"`
@@ -872,7 +919,16 @@ func (s *Store) DeleteFramesUpToIndex(ctx context.Context, segID int64, maxFrame
 	return s.exec(ctx, `DELETE FROM frames WHERE segment_id = ? AND frame_index <= ?`, segID, maxFrameIndex)
 }
 
+func (s *Store) UpdateSegmentScope(ctx context.Context, segID int64, scopeHash string, touchAt time.Time) error {
+	touchAt = pick(touchAt.IsZero(), time.Now(), touchAt)
+	return s.exec(ctx, `UPDATE segments SET scope_hash = ?, last_active_at = ? WHERE id = ?`, scopeHash, touchAt.UnixMilli(), segID)
+}
+
 func (s *Store) CommitTurnFrames(ctx context.Context, segID int64, trimUpToIdx int, recs []FrameRecord, touchAt time.Time) error {
+	return s.CommitTurnFramesWithSeq(ctx, segID, trimUpToIdx, 0, recs, touchAt)
+}
+
+func (s *Store) CommitTurnFramesWithSeq(ctx context.Context, segID int64, trimUpToIdx int, lastCommittedSeq int64, recs []FrameRecord, touchAt time.Time) error {
 	touchAt = pick(touchAt.IsZero(), time.Now(), touchAt)
 	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
 		if trimUpToIdx >= 0 {
@@ -884,14 +940,32 @@ func (s *Store) CommitTurnFrames(ctx context.Context, segID int64, trimUpToIdx i
 		if err != nil {
 			return err
 		}
+		var chID model.ChannelID
 		for i, rec := range recs {
+			if chID == "" && rec.ChannelID != "" {
+				chID = rec.ChannelID
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO frames (segment_id, channel_id, frame_index, role, payload_json, est_tokens, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 				segID, string(rec.ChannelID), maxIdx+1+i, rec.Role, rec.PayloadJSON, rec.EstTokens, pick(rec.CreatedAt.IsZero(), touchAt, rec.CreatedAt).UnixMilli()); err != nil {
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE segments SET last_active_at = ? WHERE id = ?`, touchAt.UnixMilli(), segID)
-		return err
+		if _, err := tx.ExecContext(ctx, `UPDATE segments SET last_active_at = ?, last_committed_seq = MAX(last_committed_seq, ?) WHERE id = ?`, touchAt.UnixMilli(), lastCommittedSeq, segID); err != nil {
+			return err
+		}
+		if lastCommittedSeq > 0 {
+			if chID == "" {
+				if rawCh, qerr := queryScalarOrZero[string](ctx, tx, `SELECT channel_id FROM segments WHERE id = ?`, segID); qerr == nil {
+					chID = model.ChannelID(rawCh)
+				}
+			}
+			if chID != "" {
+				if _, err := tx.ExecContext(ctx, `UPDATE channels SET last_committed_seq = MAX(last_committed_seq, ?), updated_at = ? WHERE channel_id = ?`, lastCommittedSeq, touchAt.UnixMilli(), string(chID)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 }
 

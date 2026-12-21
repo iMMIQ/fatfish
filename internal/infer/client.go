@@ -492,6 +492,15 @@ func (h *Hub) HasPrimaryFallback() bool {
 	_, _, err := h.endpoint("primary_fallback")
 	return err == nil
 }
+
+// IsGeminiRole reports whether the configured endpoint for role targets the Gemini API.
+func (h *Hub) IsGeminiRole(role string) bool {
+	if h == nil {
+		return false
+	}
+	ep, _, err := h.endpoint(role)
+	return err == nil && isGeminiOpenAICompat(ep.BaseURL, ep.Model)
+}
 func endpointTimeout(ep config.ModelEndpointConfig, fallback time.Duration) time.Duration {
 	return cmp.Or(max(time.Duration(ep.TimeoutSec)*time.Second, 0), fallback)
 }

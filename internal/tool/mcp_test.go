@@ -209,3 +209,22 @@ func TestMCPInvokeWebReaderSoftErrorNoDoubleWrapAndCloseRace(t *testing.T) {
 	}
 	bridge.Close()
 }
+
+func TestCanonicalizeCachedMCPToolsDeterministic(t *testing.T) {
+	a := canonicalizeCachedMCPTools([]CachedMCPTool{
+		{RemoteName: "z_tool", FullName: "mcp_s_z", Description: "  desc z \n", Parameters: json.RawMessage(`{"type":"object","title":"Z","properties":{"b":{"type":"string"},"a":{"type":"integer"}}}`)},
+		{RemoteName: "a_tool", FullName: "mcp_s_a", Description: "desc a", Parameters: json.RawMessage(`{"properties":{"x":{"type":"string"}},"type":"object"}`)},
+	})
+	b := canonicalizeCachedMCPTools([]CachedMCPTool{
+		{RemoteName: "a_tool", FullName: "mcp_s_a", Description: " desc a ", Parameters: json.RawMessage(`{"type":"object","properties":{"x":{"type":"string"}}}`)},
+		{RemoteName: "z_tool", FullName: "mcp_s_z", Description: "desc z", Parameters: json.RawMessage(`{"properties":{"a":{"type":"integer"},"b":{"type":"string"}},"type":"object"}`)},
+	})
+	rawA, _ := json.Marshal(a)
+	rawB, _ := json.Marshal(b)
+	if string(rawA) != string(rawB) {
+		t.Fatalf("expected canonicalized MCP tools identical regardless of order/whitespace/meta:\nA=%s\nB=%s", rawA, rawB)
+	}
+	if a[0].FullName != "mcp_s_a" || a[1].FullName != "mcp_s_z" {
+		t.Fatalf("expected lexicographical sort by FullName, got %+v", a)
+	}
+}

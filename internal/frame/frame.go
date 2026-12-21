@@ -38,6 +38,23 @@ const CoreBehaviorContract = `
 - [当前触发消息] 含 [@你]/[@了你] 且无 [触发: 防刷屏极简] 时绝不 [[skip]]（空 @ 可简短追问或发表情包）；非点名续聊或插话若对方已自然收尾，可直接 [[skip]] 或仅发 [[sticker:...]] / [[react:...]]。
 - 若本轮末尾附带 [模式: ...] 或 [触发: ...] 指示，严格按该条要求执行。`
 
+// SharedCacheAnchorUser and SharedCacheAnchorAssistant form a tiny (~6 token), globally constant
+// [msg 1..2] prefix placed immediately after [msg 0] (system) and before [msg 3] (per-channel PinnedSnapshot).
+// Gemini implicit prefix cache routing keys on msg[1]; anchoring msg[1..2] to a global constant lets all
+// channels and newly created segments share the cached ~11k system+tools prefix on turn 1.
+const (
+	SharedCacheAnchorUser      = "[Session Ready]"
+	SharedCacheAnchorAssistant = "OK"
+)
+
+// SegmentOptions configures soft scope migration behavior when ScopeHash changes across deploys.
+type SegmentOptions struct {
+	// HasTool reports whether a previously called tool name still exists in the active tool registry.
+	// When nil, ScopeHash changes migrate softly in-place. When set, rotation occurs only if an existing
+	// FrozenFrame invoked a tool that was removed from the active registry.
+	HasTool func(name string) bool
+}
+
 type MediaRef struct {
 	MediaID  string `json:"media_id"`
 	SHA256   string `json:"sha256"`
@@ -168,6 +185,13 @@ func (b *Builder) EnsureActiveSegment(ctx context.Context, ch model.ChannelID, e
 // EnsureActiveSegmentWithClose rotates idle/stale segments and optionally invokes onClose
 // BEFORE freezing the new segment's PinnedSnapshot so Segment N+1 receives Segment N's summary immediately.
 func (b *Builder) EnsureActiveSegmentWithClose(ctx context.Context, ch model.ChannelID, epoch int64, scopeHash string, snapshotFn func(context.Context) (SnapshotInput, error), onClose func(context.Context, *store.SegmentRecord) string) (*store.SegmentRecord, *store.SegmentRecord, error) {
+	return b.EnsureActiveSegmentWithOptions(ctx, ch, epoch, scopeHash, snapshotFn, onClose, SegmentOptions{})
+}
+
+// EnsureActiveSegmentWithOptions preserves active segments across ScopeHash changes (persona edits,
+// tool schema tweaks, model switches) via in-place scope migration unless an invoked tool was removed,
+// the channel epoch changed (/reset), or the segment exceeded SegmentIdleMinutes.
+func (b *Builder) EnsureActiveSegmentWithOptions(ctx context.Context, ch model.ChannelID, epoch int64, scopeHash string, snapshotFn func(context.Context) (SnapshotInput, error), onClose func(context.Context, *store.SegmentRecord) string, opts SegmentOptions) (*store.SegmentRecord, *store.SegmentRecord, error) {
 	chState, err := b.store.EnsureChannel(ctx, ch)
 	if err != nil {
 		return nil, nil, err
@@ -176,8 +200,18 @@ func (b *Builder) EnsureActiveSegmentWithClose(ctx context.Context, ch model.Cha
 	var oldSeg *store.SegmentRecord
 	if chState.ActiveSegmentID > 0 {
 		if seg, err := b.store.GetSegment(ctx, chState.ActiveSegmentID); err == nil && seg.ClosedAt.IsZero() {
-			if seg.Epoch == epoch && seg.ScopeHash == scopeHash && time.Since(seg.LastActiveAt) <= idleLimit {
-				return seg, nil, nil
+			if seg.Epoch == epoch && time.Since(seg.LastActiveAt) <= idleLimit {
+				if seg.ScopeHash == scopeHash {
+					return seg, nil, nil
+				}
+				if b.canSoftMigrateSegment(ctx, seg.ID, opts.HasTool) {
+					now := time.Now()
+					if uerr := b.store.UpdateSegmentScope(ctx, seg.ID, scopeHash, now); uerr == nil {
+						seg.ScopeHash = scopeHash
+						seg.LastActiveAt = now
+						return seg, nil, nil
+					}
+				}
 			}
 			oldSeg = seg
 		}
@@ -209,6 +243,31 @@ func (b *Builder) EnsureActiveSegmentWithClose(ctx context.Context, ch model.Cha
 		return nil, oldSeg, err
 	}
 	return seg, oldSeg, nil
+}
+
+func (b *Builder) canSoftMigrateSegment(ctx context.Context, segID int64, hasTool func(string) bool) bool {
+	if hasTool == nil || b.store == nil {
+		return true
+	}
+	frames, err := b.store.ListFrames(ctx, segID)
+	if err != nil {
+		return false
+	}
+	for _, f := range frames {
+		if f.Role != "assistant" || !strings.Contains(f.PayloadJSON, `"tool_calls"`) {
+			continue
+		}
+		var p StoredFramePayload
+		if json.Unmarshal([]byte(f.PayloadJSON), &p) != nil {
+			continue
+		}
+		for _, tc := range p.ToolCalls {
+			if name := strings.TrimSpace(tc.Function.Name); name != "" && !hasTool(name) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Assemble builds OpenAI messages: [msg 0] system, [msg 1] PinnedSnapshot, [msg 2..k] FrozenFrames, [msg k+1] current turn.
@@ -273,7 +332,7 @@ func (b *Builder) AssemblePlan(ctx context.Context, seg *store.SegmentRecord, pe
 	// 2. Check 80% -> 50% token batch trim threshold BEFORE assembling so prefix stabilizes.
 	budget := cmp.Or(max(cfg.InputTokenBudget, 0), 32768)
 	sysPrompt, sysTokens := b.cachedSystemPrompt(personaText)
-	baseRawText := sysTokens + EstimateTextTokens(seg.PinnedSnapshot) + toolTokens
+	baseRawText := sysTokens + 8 + EstimateTextTokens(seg.PinnedSnapshot) + toolTokens
 	curRawText, curImgs := 0, 0
 	if hasCur {
 		curRawText, curImgs = estimatePayloadTextTokens(curCopy), len(curCopy.Images)
@@ -287,8 +346,11 @@ func (b *Builder) AssemblePlan(ctx context.Context, seg *store.SegmentRecord, pe
 		applyTrim(findTurnTrimCutoff(frames, func(i int) int { return meta[i].budget }, totalBudgetTok-int(float64(budget)*cfg.TrimLowWater), false))
 	}
 
-	msgs := make([]infer.ChatMessage, 2, len(frames)+3)
-	msgs[0], msgs[1] = infer.ChatMessage{Role: "system", Content: sysPrompt}, infer.ChatMessage{Role: "user", Content: seg.PinnedSnapshot}
+	msgs := make([]infer.ChatMessage, 4, len(frames)+5)
+	msgs[0] = infer.ChatMessage{Role: "system", Content: sysPrompt}
+	msgs[1] = infer.ChatMessage{Role: "user", Content: SharedCacheAnchorUser}
+	msgs[2] = infer.ChatMessage{Role: "assistant", Content: SharedCacheAnchorAssistant}
+	msgs[3] = infer.ChatMessage{Role: "user", Content: seg.PinnedSnapshot}
 	estTextTokens, imageCount := baseRawText, 0
 	for i := range frames {
 		cm, nImg := b.rehydratePayload(meta[i].payload, true)
@@ -308,9 +370,12 @@ func (b *Builder) AssemblePlan(ctx context.Context, seg *store.SegmentRecord, pe
 }
 
 func (b *Builder) AppendFrozenFrames(ctx context.Context, seg *store.SegmentRecord, payloads ...StoredFramePayload) error {
-	return b.AppendFrozenFramesWithTrim(ctx, seg, -1, payloads...)
+	return b.AppendFrozenFramesWithSeq(ctx, seg, -1, 0, payloads...)
 }
 func (b *Builder) AppendFrozenFramesWithTrim(ctx context.Context, seg *store.SegmentRecord, trimUpToIdx int, payloads ...StoredFramePayload) error {
+	return b.AppendFrozenFramesWithSeq(ctx, seg, trimUpToIdx, 0, payloads...)
+}
+func (b *Builder) AppendFrozenFramesWithSeq(ctx context.Context, seg *store.SegmentRecord, trimUpToIdx int, lastCommittedSeq int64, payloads ...StoredFramePayload) error {
 	imgReserve, now := cmp.Or(max(b.getConfig().ImageTokenReserve, 0), 1600), time.Now()
 	recs := make([]store.FrameRecord, 0, len(payloads))
 	for _, p := range payloads {
@@ -323,7 +388,7 @@ func (b *Builder) AppendFrozenFramesWithTrim(ctx context.Context, seg *store.Seg
 			EstTokens: estimatePayloadTextTokens(p) + len(p.Images)*imgReserve, CreatedAt: now,
 		})
 	}
-	return b.store.CommitTurnFrames(ctx, seg.ID, trimUpToIdx, recs, now)
+	return b.store.CommitTurnFramesWithSeq(ctx, seg.ID, trimUpToIdx, lastCommittedSeq, recs, now)
 }
 func hashCanonicalPrefixRaw(sysPrompt, pinnedSnapshot string, frames []store.FrameRecord) string {
 	h := sha256.New()

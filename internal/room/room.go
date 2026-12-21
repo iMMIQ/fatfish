@@ -440,6 +440,9 @@ func (r *Room) translateAsync(text string, onDone func(string, error)) {
 // --- Room Actor Event Loop ---
 
 func (r *Room) armDebounce(d time.Duration) {
+	if r.mgr != nil && r.mgr.draining.Load() {
+		return
+	}
 	d = max(d, 10*time.Millisecond)
 	r.debounceArmed, r.debounceAt = true, time.Now().Add(d)
 	if r.debounceTimer != nil {
@@ -483,14 +486,7 @@ func (r *Room) launchPendingTurn() {
 }
 
 func (r *Room) run() {
-	if r.mgr.Store != nil {
-		if st, err := r.mgr.Store.EnsureChannel(r.mgr.shutdownCtx, r.ch); err == nil {
-			r.epoch.Store(st.Epoch)
-			if !st.MuteUntil.IsZero() {
-				r.muteUntilNano.Store(st.MuteUntil.UnixNano())
-			}
-		}
-	}
+	r.hydrateOnStart(r.mgr.shutdownCtx)
 	r.debounceTimer = time.NewTimer(time.Hour)
 	r.debounceTimer.Stop()
 	defer r.debounceTimer.Stop()
@@ -498,6 +494,15 @@ func (r *Room) run() {
 		select {
 		case <-r.stopCh:
 			r.stopDebounce()
+			for draining := true; draining; {
+				select {
+				case fn := <-r.actorCh:
+					fn()
+				default:
+					draining = false
+				}
+			}
+			r.saveRuntimeStateSync(1500 * time.Millisecond)
 			return
 		case ev := <-r.mailbox:
 			switch {

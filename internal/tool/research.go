@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -227,16 +228,32 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 	}
 
 	if finalBrief == "" && subCtx.Err() == nil {
-		resp, err := t.hub.Chat(subCtx, "primary", infer.ChatRequest{
+		synthReq := infer.ChatRequest{
 			Messages:        msgs,
 			Tools:           defs,
 			PreencodedTools: preencTools,
 			ToolsHash:       toolsHash,
-			ToolChoice:      "none",
 			Temperature:     &temp,
 			ReasoningEffort: "low",
 			MaxTokens:       maxTok,
-		})
+		}
+		if t.hub != nil && t.hub.IsGeminiRole("primary") {
+			// Gemini OpenAI-compat strips `tools` when tool_choice="none", invalidating the implicit KV cache.
+			synthReq.Messages = append(slices.Clone(msgs), infer.ChatMessage{
+				Role:    "user",
+				Content: "[System: research tool budget reached; do not call any more tools, output the final synthesis brief directly.]",
+			})
+		} else {
+			synthReq.ToolChoice = "none"
+		}
+		resp, err := t.hub.Chat(subCtx, "primary", synthReq)
+		if (err != nil || resp == nil || strings.TrimSpace(resp.Content) == "") && t.hub != nil && t.hub.IsGeminiRole("primary") {
+			synthReq.Messages = msgs
+			synthReq.Tools = nil
+			synthReq.PreencodedTools = nil
+			synthReq.ToolsHash = ""
+			resp, err = t.hub.Chat(subCtx, "primary", synthReq)
+		}
 		if err == nil && resp != nil {
 			finalBrief = strings.TrimSpace(resp.Content)
 		}

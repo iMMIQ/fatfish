@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -196,8 +197,14 @@ func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPSer
 					b.cached[scfg.Name] = slices.Clone(tools)
 					b.mu.Unlock()
 					if b.store != nil {
-						if raw, merr := json.Marshal(tools); merr == nil {
-							_ = b.store.SaveMCPToolCache(rctx, scfg.Name, string(raw))
+						oldNorm := canonicalizeCachedMCPTools(cachedTools)
+						newNorm := canonicalizeCachedMCPTools(tools)
+						oldRaw, _ := json.Marshal(oldNorm)
+						newRaw, merr := json.Marshal(newNorm)
+						if merr == nil && !bytes.Equal(oldRaw, newRaw) {
+							b.log.Warn("mcp tool manifest changed on background refresh; will take effect on next restart",
+								"server", scfg.Name, "old_count", len(oldNorm), "new_count", len(newNorm))
+							_ = b.store.SaveMCPToolCache(rctx, scfg.Name, string(newRaw))
 						}
 					}
 				}
@@ -213,6 +220,7 @@ func (b *MCPBridge) InitAndRegister(ctx context.Context, servers []config.MCPSer
 			return
 		}
 		if len(tools) > 0 {
+			tools = canonicalizeCachedMCPTools(tools)
 			b.mu.Lock()
 			b.cached[scfg.Name] = slices.Clone(tools)
 			b.mu.Unlock()
@@ -322,12 +330,38 @@ func (b *MCPBridge) discoverServer(ctx context.Context, conn *mcpServerConn, tim
 			}
 		}
 		out = append(out, CachedMCPTool{
-			RemoteName: t.Name, Description: t.Description, Parameters: params,
+			RemoteName: t.Name, Description: strings.TrimSpace(t.Description), Parameters: params,
 			FullName: fmt.Sprintf("mcp_%s_%s", sanitizeToolPart(conn.cfg.Name), sanitizeToolPart(t.Name)),
 			ReadOnly: t.Annotations != nil && t.Annotations.ReadOnlyHint,
 		})
 	}
-	return out, nil
+	return canonicalizeCachedMCPTools(out), nil
+}
+
+func canonicalizeCachedMCPTools(in []CachedMCPTool) []CachedMCPTool {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]CachedMCPTool, len(in))
+	for i, ct := range in {
+		params := ct.Parameters
+		if len(params) == 0 || string(params) == "null" {
+			params = emptyObjectSchema
+		} else if cleaned, err := StripSchemaMeta(params); err == nil {
+			params = cleaned
+		}
+		out[i] = CachedMCPTool{
+			RemoteName:  strings.TrimSpace(ct.RemoteName),
+			FullName:    strings.TrimSpace(ct.FullName),
+			Description: strings.TrimSpace(ct.Description),
+			ReadOnly:    ct.ReadOnly,
+			Parameters:  params,
+		}
+	}
+	slices.SortFunc(out, func(a, b CachedMCPTool) int {
+		return cmp.Or(cmp.Compare(a.FullName, b.FullName), cmp.Compare(a.RemoteName, b.RemoteName))
+	})
+	return out
 }
 
 func (b *MCPBridge) acquireSession(ctx context.Context, conn *mcpServerConn, timeout time.Duration) (*mcpSession, error) {
