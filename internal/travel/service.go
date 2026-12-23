@@ -1701,6 +1701,9 @@ func (s *Service) maybeDispatchProactive(ctx context.Context, st *model.TravelSt
 	if inQuietHours(now.In(groupLoc).Hour(), cfg.ProactiveQuietStartHour, cfg.ProactiveQuietEndHour) {
 		return false, true
 	}
+	if cc, ok := disp.(interface{ IsTransportConnected() bool }); ok && !cc.IsTransportConnected() {
+		return false, true
+	}
 	targets := s.resolveProactiveChannels(ctx, cfg.ProactiveChannels, filter, now)
 	if len(targets) == 0 {
 		return false, false

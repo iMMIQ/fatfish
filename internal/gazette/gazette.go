@@ -331,6 +331,9 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	if !cfg.IsEnabled() || !cfg.ProactiveEnabled || disp == nil || len(cfg.ProactiveChannels) == 0 {
 		return nil
 	}
+	if cc, ok := disp.(interface{ IsTransportConnected() bool }); ok && !cc.IsTransportConnected() {
+		return nil
+	}
 	localNow := now.In(loc)
 	if int(localNow.Weekday()) != cfg.Weekday {
 		return nil

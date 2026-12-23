@@ -1214,8 +1214,9 @@ func (s *Service) maybeDispatchProactiveTrade(ctx context.Context, acct *model.T
 	if len(lines) == 0 {
 		return
 	}
-	if inQuietHours(now.In(groupLoc).Hour(), cfg.ProactiveQuietStartHour, cfg.ProactiveQuietEndHour) {
-		// Defer overnight (e.g. winter US session) significant fills until quiet hours end.
+	if inQuietHours(now.In(groupLoc).Hour(), cfg.ProactiveQuietStartHour, cfg.ProactiveQuietEndHour) ||
+		!isTradingDispatcherConnected(disp) {
+		// Defer overnight or offline significant fills until quiet hours end and transport reconnects.
 		for _, ln := range lines {
 			if !slices.Contains(s.pendingProactive, ln) {
 				s.pendingProactive = append(s.pendingProactive, ln)
@@ -1244,7 +1245,8 @@ func (s *Service) flushDeferredProactiveLocked(ctx context.Context, acct *model.
 		s.pendingProactive = nil
 		return
 	}
-	if inQuietHours(now.In(groupLoc).Hour(), cfg.ProactiveQuietStartHour, cfg.ProactiveQuietEndHour) {
+	if inQuietHours(now.In(groupLoc).Hour(), cfg.ProactiveQuietStartHour, cfg.ProactiveQuietEndHour) ||
+		!isTradingDispatcherConnected(disp) {
 		return
 	}
 	if !acct.LastProactiveAt.IsZero() && now.Sub(acct.LastProactiveAt) < time.Duration(cfg.ProactiveMinGapHours*float64(time.Hour)) {
@@ -1253,6 +1255,13 @@ func (s *Service) flushDeferredProactiveLocked(ctx context.Context, acct *model.
 	lines := s.pendingProactive
 	s.pendingProactive = nil
 	s.dispatchProactiveLinesLocked(ctx, acct, cfg, disp, filter, lines, now)
+}
+
+func isTradingDispatcherConnected(disp Dispatcher) bool {
+	if cc, ok := disp.(interface{ IsTransportConnected() bool }); ok {
+		return cc.IsTransportConnected()
+	}
+	return true
 }
 
 func (s *Service) dispatchProactiveLinesLocked(ctx context.Context, acct *model.TradingAccount, cfg config.TradingConfig, disp Dispatcher, filter ChannelFilter, lines []string, now time.Time) {
@@ -1456,7 +1465,8 @@ func (s *Service) maybeDispatchWeeklyLeaderboardLocked(ctx context.Context, now 
 	if !cfg.ProactiveEnabled || disp == nil || len(cfg.ProactiveChannels) == 0 {
 		return
 	}
-	if inQuietHours(now.In(groupLoc).Hour(), cfg.ProactiveQuietStartHour, cfg.ProactiveQuietEndHour) {
+	if inQuietHours(now.In(groupLoc).Hour(), cfg.ProactiveQuietStartHour, cfg.ProactiveQuietEndHour) ||
+		!isTradingDispatcherConnected(disp) {
 		return
 	}
 	targets := s.resolveProactiveChannels(ctx, cfg.ProactiveChannels, filter, now)

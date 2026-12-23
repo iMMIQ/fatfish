@@ -1021,10 +1021,16 @@ func (s *Service) ConsolidateChannelProfiles(ctx context.Context, opts Consolida
 	for _, p := range targets {
 		mid := p.MemberID
 		g.Go(func() error {
+			if gctx.Err() != nil {
+				return nil
+			}
 			res, cerr := s.ConsolidateProfile(gctx, ch, mid, cmp.Or(opts.Role, "distill"), opts.DryRun)
 			if cerr != nil {
 				if isDistillAbort(cerr) {
 					return cerr
+				}
+				if gctx.Err() != nil && ctx.Err() == nil {
+					return nil
 				}
 				s.log.Warn("profile consolidation failed", "channel", ch, "member", mid, "err", cerr)
 				return nil

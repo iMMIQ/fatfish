@@ -107,9 +107,9 @@ func (s *Service) gateDistillExtraction(
 	}
 
 	resp, err := s.hub.Decide(ctx, infer.DecisionRequest{
-		InputText:       util.ClipRunes(transcript, 6500),
+		InputText:       util.ClipRunes(transcript, 4500),
 		Questions:       qs,
-		Timeout:         10 * time.Second,
+		Timeout:         15 * time.Second,
 		FallbackTimeout: 20 * time.Second,
 		PreferLocal:     true,
 		Background:      true,

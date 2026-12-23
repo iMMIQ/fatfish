@@ -764,6 +764,20 @@ func (s *Scheduler) maintainProfiles(ctx context.Context, now time.Time) {
 			if errors.Is(err, infer.ErrCircuitOpen) || errors.Is(err, infer.ErrCapacityUnavailable) {
 				if role == "distill" && s.hub != nil && !s.circuitOpen("fast") {
 					role, maxPerChan = "fast", 3
+					// Retry the interrupted channel immediately on fast fallback so the first channel is not starved.
+					if ctx.Err() == nil {
+						pr2, beh2, cons2, err2 := pm.MaintainChannelProfiles(ctx, chID, role, maxPerChan, now, loc)
+						totalPruned += pr2
+						totalBehaviors += beh2
+						totalConsolidated += cons2
+						if err2 != nil {
+							if errors.Is(err2, infer.ErrCircuitOpen) || errors.Is(err2, infer.ErrCapacityUnavailable) {
+								maxPerChan = 0
+							} else {
+								s.log.Warn("profile maintenance consolidation failed", "channel", chID, "err", err2)
+							}
+						}
+					}
 				} else {
 					maxPerChan = 0
 				}

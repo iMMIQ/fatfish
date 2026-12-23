@@ -2445,3 +2445,64 @@ func TestChannelDismissQuietEscalationAndPersistence(t *testing.T) {
 		t.Fatalf("expected restored level-2 quiet state, got %d", lvl)
 	}
 }
+
+type disconnectedMockTransport struct {
+	*mockTransport
+	connected atomic.Bool
+}
+
+func (d *disconnectedMockTransport) IsConnected() bool { return d.connected.Load() }
+
+func TestRunTurnWorkerSkipsWhenTransportDisconnected(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir, 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	_ = os.WriteFile(cfgPath, []byte(`data_dir: "`+filepath.ToSlash(dir)+`"
+timezone: "Asia/Shanghai"
+`), 0o600)
+	cfgMgr, err := config.NewManager(cfgPath, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	var llmCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{Primary: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "test-m", TimeoutSec: 5}})
+	fb := frame.NewBuilder(st, cfgMgr.Get().Frame)
+	runner := agent.NewRunner(hub, st, fb, nil, nil)
+	tr := &disconnectedMockTransport{mockTransport: &mockTransport{}}
+	tr.connected.Store(false)
+
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st, Hub: hub, Frames: fb, Runner: runner, Transport: tr})
+	defer mgr.Drain(time.Second)
+	if mgr.IsTransportConnected() {
+		t.Fatal("expected IsTransportConnected() == false when transport disconnected")
+	}
+
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "90999")
+	r := newRoom(mgr, ch)
+	trig := triggerState{
+		kind: "travel",
+		msg:  model.Message{ChannelID: ch, SenderID: "travel", SenderName: "travel", Parts: []model.Part{{Kind: model.PartText, Text: "arrived"}}},
+	}
+	out := r.runTurnWorker(context.Background(), trig, nil, 1, 0, nil, nil, cfgMgr.Get())
+	if out.committed {
+		t.Fatal("expected turn not committed while transport disconnected")
+	}
+	if llmCalls.Load() != 0 {
+		t.Fatalf("expected zero LLM calls while transport disconnected, got %d", llmCalls.Load())
+	}
+	tr.connected.Store(true)
+	if !mgr.IsTransportConnected() {
+		t.Fatal("expected IsTransportConnected() == true after reconnect")
+	}
+}

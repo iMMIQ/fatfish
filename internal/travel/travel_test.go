@@ -1246,3 +1246,50 @@ func TestForceTravelSameCityRejected(t *testing.T) {
 		t.Fatalf("same-city ForceTravel mutated state unexpectedly: %+v", curSt)
 	}
 }
+
+type offlineAwareDispatcher struct {
+	captureDispatcher
+	connected bool
+}
+
+func (d *offlineAwareDispatcher) IsTransportConnected() bool { return d.connected }
+
+func TestTravelProactiveDeferredWhenTransportDisconnected(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "991")
+	_, _ = st.EnsureChannel(ctx, ch)
+
+	svc := NewService(st, nil, config.TravelConfig{
+		Enabled: true, HomeCity: "hangzhou",
+		ProactiveEnabled: true, ProactiveChannels: []string{"991"},
+		ProactiveQuietStartHour: 23, ProactiveQuietEndHour: 9,
+	}, time.UTC, "", "", nil, nil)
+	defer svc.Close()
+
+	disp := &offlineAwareDispatcher{connected: false}
+	svc.SetHooks(disp, allowAllFilter{})
+	city, _ := CityByID("lisbon")
+	now := time.Date(2026, 7, 15, 14, 0, 0, 0, time.UTC)
+
+	dispatched, blocked := svc.maybeDispatchProactive(ctx, &model.TravelState{Status: "staying", CurrentCityID: "lisbon", ArrivedAt: now}, city, "arrival", "", now)
+	if dispatched || !blocked {
+		t.Fatalf("expected arrival deferred (dispatched=false, blocked=true) while disconnected, got dispatched=%v blocked=%v", dispatched, blocked)
+	}
+	if len(disp.Events()) != 0 {
+		t.Fatalf("expected 0 dispatched events while offline, got %d", len(disp.Events()))
+	}
+
+	disp.connected = true
+	dispatched, blocked = svc.maybeDispatchProactive(ctx, &model.TravelState{Status: "staying", CurrentCityID: "lisbon", ArrivedAt: now}, city, "arrival", "", now)
+	if !dispatched || blocked {
+		t.Fatalf("expected arrival dispatched once reconnected, got dispatched=%v blocked=%v", dispatched, blocked)
+	}
+	if len(disp.Events()) != 1 {
+		t.Fatalf("expected 1 dispatched event after reconnect, got %d", len(disp.Events()))
+	}
+}

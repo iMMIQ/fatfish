@@ -231,7 +231,7 @@ func TestGeminiExplicitCacheBackoffInvalidationAndReset(t *testing.T) {
 
 func TestGeminiNativeGoogleSearchImageAndVideo(t *testing.T) {
 	pngSample := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 1, 2, 3}
-	var gotVideoThinkingLevel string
+	var gotSearchThinkingLevel, gotVideoThinkingLevel string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("key") != "" {
 			t.Errorf("native Gemini request must not leak API key in query string: %s", r.URL.RawQuery)
@@ -242,6 +242,13 @@ func TestGeminiNativeGoogleSearchImageAndVideo(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.Contains(r.URL.Path, "gemini-3.8-flash:generateContent"):
+			var reqBody map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			if gc, ok := reqBody["generationConfig"].(map[string]any); ok {
+				if tc, ok := gc["thinkingConfig"].(map[string]any); ok {
+					gotSearchThinkingLevel, _ = tc["thinkingLevel"].(string)
+				}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"candidates": []map[string]any{{
 					"content": map[string]any{"parts": []map[string]any{{"text": "Go 最新正式版为 1.27.5"}}},
@@ -294,6 +301,9 @@ func TestGeminiNativeGoogleSearchImageAndVideo(t *testing.T) {
 	vidAns, err := hub.InspectVideoNative(context.Background(), []byte("fake-mp4-bytes"), "猫在干嘛")
 	if err != nil || !strings.Contains(vidAns, "键盘") {
 		t.Fatalf("InspectVideoNative failed: ans=%q err=%v", vidAns, err)
+	}
+	if gotSearchThinkingLevel != "LOW" {
+		t.Fatalf("expected GoogleSearch thinkingLevel=LOW on gemini-3.8-flash, got %q", gotSearchThinkingLevel)
 	}
 	if gotVideoThinkingLevel != "LOW" {
 		t.Fatalf("expected InspectVideoNative thinkingLevel=LOW on gemini-helium, got %q", gotVideoThinkingLevel)

@@ -45,6 +45,8 @@ type (
 		connMu, pendingMu sync.Mutex
 		writeSem          chan struct{}
 		conn              *websocket.Conn
+		hadConn           bool
+		disconnectedAt    time.Time
 		revSrv            *http.Server
 		httpBox           *netutil.ClientBox
 		httpCli           *http.Client // kept for internal test compatibility
@@ -252,11 +254,28 @@ func (c *Client) runLoop(ctx context.Context, onMessage func(*model.Message)) {
 		c.attachAndReadLoop(ctx, conn, onMessage)
 	}
 }
+func (c *Client) IsConnected() bool {
+	c.connMu.Lock()
+	ok := c.conn != nil
+	c.connMu.Unlock()
+	return ok
+}
+
 func (c *Client) attachAndReadLoop(ctx context.Context, conn *websocket.Conn, onMessage func(*model.Message)) {
 	c.connMu.Lock()
 	oldConn := c.conn
+	wasDisconnected := c.hadConn && oldConn == nil && !c.disconnectedAt.IsZero()
+	downtime := time.Duration(0)
+	if wasDisconnected {
+		downtime = time.Since(c.disconnectedAt).Round(time.Second)
+	}
 	c.conn = conn
+	c.hadConn = true
+	c.disconnectedAt = time.Time{}
 	c.connMu.Unlock()
+	if wasDisconnected && downtime >= 30*time.Second {
+		c.log.Info("onebot ws reconnected after outage", "downtime_sec", int64(downtime.Seconds()))
+	}
 	if oldConn != nil && oldConn != conn {
 		_ = oldConn.Close()
 		c.failPendingFor(oldConn)
@@ -304,6 +323,9 @@ func (c *Client) detachConn(conn *websocket.Conn, cause error) {
 	isCurrent := c.conn == conn
 	if isCurrent {
 		c.conn = nil
+		if c.disconnectedAt.IsZero() {
+			c.disconnectedAt = time.Now()
+		}
 	}
 	c.connMu.Unlock()
 	_ = conn.Close()

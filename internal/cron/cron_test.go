@@ -652,3 +652,63 @@ func TestSpawnRecoversPanicAndResetsBusy(t *testing.T) {
 		t.Fatal("expected busy flag reset to false after recovered panic")
 	}
 }
+
+type fakeProfileMaintHooks struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (f *fakeProfileMaintHooks) DistillIncremental(context.Context, model.ChannelID) (int, error) {
+	return 0, nil
+}
+func (f *fakeProfileMaintHooks) DistillIncrementalWithRole(context.Context, model.ChannelID, string, int) (int, error) {
+	return 0, nil
+}
+func (f *fakeProfileMaintHooks) ReloadIndex(context.Context) (int, error) { return 0, nil }
+func (f *fakeProfileMaintHooks) MaintainChannelProfiles(_ context.Context, ch model.ChannelID, role string, maxConsolidate int, _ time.Time, _ *time.Location) (int64, int, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, string(ch)+":"+role)
+	if role == "distill" {
+		return 0, 0, 0, infer.ErrCapacityUnavailable
+	}
+	return 1, 1, 2, nil
+}
+
+func TestMaintainProfilesRetriesFirstChannelOnFastFallback(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ch1 := model.MakeChannelID("onebot", "1", model.ChannelGroup, "901")
+	ch2 := model.MakeChannelID("onebot", "1", model.ChannelGroup, "902")
+	for _, ch := range []model.ChannelID{ch1, ch2} {
+		_, _ = st.EnsureChannel(ctx, ch)
+		_ = st.AppendMessage(ctx, &model.Message{ChannelID: ch, SenderID: "u1", SenderName: "A", Parts: []model.Part{{Kind: model.PartText, Text: "hi"}}, CreatedAt: time.Now()})
+	}
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Distill: config.ModelEndpointConfig{BaseURL: "http://127.0.0.1:1", Model: "d"},
+		Fast:    config.ModelEndpointConfig{BaseURL: "http://127.0.0.1:2", Model: "f"},
+	})
+	hooks := &fakeProfileMaintHooks{}
+	sc := NewScheduler(st, hub, nil, time.UTC, 10, 5, 4, nil)
+	sc.SetMemoryHooks(hooks, nil)
+
+	sc.maintainProfiles(ctx, time.Now())
+
+	hooks.mu.Lock()
+	calls := append([]string(nil), hooks.calls...)
+	hooks.mu.Unlock()
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 calls (ch1 distill fail -> ch1 fast retry -> ch2 fast), got %v", calls)
+	}
+	if !strings.HasSuffix(calls[0], ":distill") || !strings.HasSuffix(calls[1], ":fast") || !strings.HasSuffix(calls[2], ":fast") {
+		t.Fatalf("unexpected fallback call sequence: %v", calls)
+	}
+	if strings.Split(calls[0], ":")[0] != strings.Split(calls[1], ":")[0] {
+		t.Fatalf("expected first channel retried immediately on fast, got %v", calls)
+	}
+}

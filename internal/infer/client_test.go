@@ -840,3 +840,23 @@ func TestEmbedQueryPrefixAndMultimodal(t *testing.T) {
 		t.Fatalf("expected multimodal object input, got %#v", seenInputs[2])
 	}
 }
+
+func TestRedactSecretIgnoresShortPlaceholders(t *testing.T) {
+	rawErr := errors.New(`Post "http://198.51.100.11:8088/v1/audio/transcriptions": context deadline exceeded`)
+	// Short placeholder key like "1" or "dummy" must NOT corrupt URLs/IPs/versions.
+	if got := redactSecretError(rawErr, "1"); got.Error() != rawErr.Error() {
+		t.Fatalf("short secret corrupted error: %q", got.Error())
+	}
+	if got := redactBody([]byte(`http://198.51.100.11:8088/v1/models`), "dummy", 200); got != `http://198.51.100.11:8088/v1/models` {
+		t.Fatalf("placeholder secret corrupted body: %q", got)
+	}
+	// Real secrets (>=6 chars) must still be redacted cleanly.
+	secret := "test-secret-token-99"
+	leakedErr := errors.New("upstream failed key=" + secret + " status=500")
+	if got := redactSecretError(leakedErr, secret); strings.Contains(got.Error(), secret) || !strings.Contains(got.Error(), "[REDACTED]") {
+		t.Fatalf("expected real secret redacted in error, got %q", got.Error())
+	}
+	if got := redactBody([]byte("token="+secret), secret, 200); strings.Contains(got, secret) || !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("expected real secret redacted in body, got %q", got)
+	}
+}

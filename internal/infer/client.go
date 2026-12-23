@@ -522,13 +522,25 @@ func safeInferRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+func isRedactableSecret(secret string) bool {
+	s := strings.TrimSpace(secret)
+	if len(s) < 6 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "dummy", "local", "empty", "placeholder":
+		return false
+	}
+	return true
+}
+
 func redactSecretError(err error, secret string) error {
 	if err == nil {
 		return nil
 	}
 	s := err.Error()
 	changed := false
-	if secret != "" && strings.Contains(s, secret) {
+	if isRedactableSecret(secret) && strings.Contains(s, secret) {
 		s = strings.ReplaceAll(s, secret, "[REDACTED]")
 		changed = true
 	}
@@ -546,7 +558,7 @@ func redactSecretError(err error, secret string) error {
 
 func redactBody(body []byte, secret string, maxRunes int) string {
 	s := util.ClipRunes(string(body), maxRunes)
-	if secret != "" && strings.Contains(s, secret) {
+	if isRedactableSecret(secret) && strings.Contains(s, secret) {
 		s = strings.ReplaceAll(s, secret, "[REDACTED]")
 	}
 	return s

@@ -829,6 +829,9 @@ func (s *Service) pollWatchlists(ctx context.Context, now time.Time, cfg config.
 		evalByApp[id] = Evaluate(g, now)
 	}
 
+	if cc, ok := disp.(interface{ IsTransportConnected() bool }); ok && !cc.IsTransportConnected() {
+		return nil
+	}
 	dedupWindow := time.Duration(cmp.Or(cfg.SaleDedupDays, 14)) * 24 * time.Hour
 	hitsByChan := make(map[model.ChannelID][]WatchHit)
 	for _, w := range active {
@@ -963,6 +966,9 @@ func (s *Service) maybeDispatchDailyDeals(ctx context.Context, now, localNow tim
 	disp := s.dispatcher
 	s.mu.RUnlock()
 	if disp == nil {
+		return nil
+	}
+	if cc, ok := disp.(interface{ IsTransportConnected() bool }); ok && !cc.IsTransportConnected() {
 		return nil
 	}
 

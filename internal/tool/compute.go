@@ -38,7 +38,7 @@ var (
 
 type (
 	ComputeArgs struct {
-		Code string `json:"code" jsonschema:"required" jsonschema_description:"Starlark script (no f-strings/import/class/try). Modules: math, json, time, stats, finance, chart. chart API: line/bar/scatter/compare(title,labels,data); pie(title,labels,values); kline(title,candles); table(title,headers,rows,subtitle='',highlight_col=-1); card(title,sections=[{'heading','items'}],subtitle='',footer=''); itinerary(title,days=[{'label','area','weather','budget','items':[{'time','name','desc','transit','cost','tag','book','rain_alt'}]}],subtitle='',checklist=[],footer=''); route_map(title,stops=[{'day','order','name','lat','lon'}],hotel={'name','lat','lon'},subtitle='',footer=''); tree/org; flow; mermaid; timeline. Use print() for text."`
+		Code string `json:"code" jsonschema:"required" jsonschema_description:"Starlark script (no f-strings/%.2f/import/class/try; use fmt(x,2) or round(x,2)). Modules: math, json, time, stats, finance, chart. chart API: line/bar/scatter/compare(title,labels,data); pie(title,labels,values); kline(title,candles); table(title,headers,rows,subtitle='',highlight_col=-1); card(title,sections=[{'heading','items'}],subtitle='',footer=''); itinerary(title,days=[{'label','area','weather','budget','items':[{'time','name','desc','transit','cost','tag','book','rain_alt'}]}],subtitle='',checklist=[],footer=''); route_map(title,stops=[{'day','order','name','lat','lon'}],hotel={'name','lat','lon'},subtitle='',footer=''); tree/org; flow; mermaid; timeline. Use print() for text."`
 	}
 	ComputeTool struct {
 		mu       sync.RWMutex
@@ -529,6 +529,7 @@ func (t *ComputeTool) Execute(ctx context.Context, _ ToolContext, args ComputeAr
 		"math": starmath.Module, "json": starjson.Module, "time": startime.Module,
 		"stats": pl.stats, "finance": pl.finance, "chart": chartMod,
 		"range": starlark.NewBuiltin("range", slSafeRange), "round": pl.round, "sum": pl.sum,
+		"fmt": starlark.NewBuiltin("fmt", slFmt),
 	}
 	prog, err := starlark.FileProgram(file, pre.Has)
 	if err != nil {
@@ -536,6 +537,9 @@ func (t *ComputeTool) Execute(ctx context.Context, _ ToolContext, args ComputeAr
 	}
 	globals, err := prog.Init(thread, pre)
 	if err != nil {
+		if strings.Contains(err.Error(), "unknown conversion %.") || strings.Contains(err.Error(), "unknown conversion %f") {
+			return ToolResult{}, fmt.Errorf("compute: runtime error: %w (Starlark %% does not support %%f/%%.2f; use fmt(x, 2) or round(x, 2) instead)", err)
+		}
 		return ToolResult{}, fmt.Errorf("compute: runtime error: %w", err)
 	}
 	output := strings.TrimSpace(outBuf.String())
@@ -557,6 +561,30 @@ func (t *ComputeTool) Execute(ctx context.Context, _ ToolContext, args ComputeAr
 		output = output[:maxStarlarkOutputLen] + "\n...(truncated)"
 	}
 	return ToolResult{TextForLLM: output, DirectMedia: charts}, nil
+}
+
+func slFmt(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	var val starlark.Value
+	decimals := 2
+	if err := starlark.UnpackArgs("fmt", args, kwargs, "val", &val, "decimals?", &decimals); err != nil {
+		return nil, err
+	}
+	if decimals < 0 {
+		decimals = 0
+	} else if decimals > 12 {
+		decimals = 12
+	}
+	switch v := val.(type) {
+	case starlark.Float:
+		return starlark.String(fmt.Sprintf("%.*f", decimals, float64(v))), nil
+	case starlark.Int:
+		f := float64(v.Float())
+		return starlark.String(fmt.Sprintf("%.*f", decimals, f)), nil
+	case starlark.String:
+		return v, nil
+	default:
+		return starlark.String(val.String()), nil
+	}
 }
 
 func safeRangeLen(start, stop, step int64) uint64 {

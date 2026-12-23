@@ -340,6 +340,9 @@ func (r *Room) logTurnDelivered(segID int64, trigKind string, plan model.TurnPla
 		"cache_hit_pct", fmt.Sprintf("%.1f%%", hitPct), "comp_tok", stats.CompletionTokens, "latency_ms", stats.TotalLatencyMs,
 		"bubbles", sentCount, "forward", len(plan.ForwardNodes) >= 2, "sticker", plan.StickerIntent != "",
 	}
+	if plan.Effort != "" {
+		args = append(args, "effort", plan.Effort)
+	}
 	if stats.FirstMissReason != "" {
 		args = append(args, "miss_reason", stats.FirstMissReason)
 	}

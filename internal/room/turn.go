@@ -169,6 +169,10 @@ func (r *Room) buildSegmentSnapshot(sctx context.Context, activeMembers []string
 
 func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []model.Message, startEpoch, lastSegID int64, seenInSegment map[string]bool, recentTailEmojis []string, cfg *config.Config) turnOutcome {
 	outcome := turnOutcome{epoch: startEpoch, trig: trig, uncommittedBatch: batch}
+	if !r.mgr.IsTransportConnected() {
+		r.mgr.Logger.Warn("skipping turn: transport not connected", "channel", r.ch, "trigger", trig.kind)
+		return outcome
+	}
 	if r.epoch.Load() != startEpoch || r.isStale(trig, cfg) {
 		r.mgr.Logger.Info("turn dropped stale", "channel", r.ch, "trigger", trig.kind, "stage", "pre_gen")
 		return outcome
@@ -644,7 +648,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		ForwardLead: forwardLead, ForwardNodes: forwardNodeTexts, DirectMedia: out.DirectMedia,
 		StickerIntent: out.StickerIntent, ReactEmoji: reactEmoji, StealMediaID: out.StealMediaID,
 		ReplyToMsgID: replyTo, MentionUserID: mentionUser, PokeAfterReply: pokeAfter,
-		ModelUsed: out.Stats.ModelUsed, FallbackUsed: out.Stats.FallbackUsed,
+		ModelUsed: out.Stats.ModelUsed, Effort: turnIn.ReasoningEffort, FallbackUsed: out.Stats.FallbackUsed,
 		ToolsUsed: out.Stats.ToolNames, LatencyMs: out.Stats.TotalLatencyMs,
 	}
 	if !r.turnPhase.CompareAndSwap(turnPhaseGenerating, turnPhaseDelivering) || ctx.Err() != nil {

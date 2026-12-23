@@ -288,6 +288,7 @@ type TurnPlan struct {
 	MentionUserID  string        `json:"mention_user_id,omitempty"`
 	PokeAfterReply bool          `json:"poke_after_reply,omitempty"`
 	ModelUsed      string        `json:"model_used,omitempty"`
+	Effort         string        `json:"effort,omitempty"`
 	FallbackUsed   bool          `json:"fallback_used,omitempty"`
 	ToolsUsed      []string      `json:"tools_used,omitempty"`
 	LatencyMs      int64         `json:"latency_ms,omitempty"`

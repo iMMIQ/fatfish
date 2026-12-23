@@ -51,3 +51,10 @@ type Transport interface {
 type FileFetcher interface {
 	FetchFile(ctx context.Context, ch model.ChannelID, rawURL, fileID string, maxBytes int64) (data []byte, filename string, err error)
 }
+
+// ConnectionChecker is an optional capability implemented by transports that maintain a live link
+// (such as a reverse/forward WebSocket). Callers can check IsConnected before spending LLM or
+// media-generation budgets on proactive background triggers.
+type ConnectionChecker interface {
+	IsConnected() bool
+}

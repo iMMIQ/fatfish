@@ -180,6 +180,15 @@ func (m *Manager) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string)
 func (m *Manager) DispatchSystem(ev model.SystemTriggerEvent) {
 	m.enqueue(ev.ChannelID, model.InboundEvent{System: &ev}, true, "system trigger")
 }
+func (m *Manager) IsTransportConnected() bool {
+	if m == nil || m.Transport == nil {
+		return true
+	}
+	if cc, ok := m.Transport.(transport.ConnectionChecker); ok {
+		return cc.IsConnected()
+	}
+	return true
+}
 func (m *Manager) DispatchCommand(cmd model.AdminCommand) {
 	m.enqueue(cmd.ChannelID, model.InboundEvent{Command: &cmd}, false, "admin command")
 }

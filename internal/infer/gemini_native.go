@@ -247,6 +247,18 @@ func (h *Hub) doGeminiNativePOST(ctx context.Context, ep config.ModelEndpointCon
 	return h.doGeminiNativeMethod(ctx, ep, http.MethodPost, path, reqBody, timeout, maxRespBytes)
 }
 
+func geminiSearchThinkingConfig(model string) map[string]any {
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case isGemini4Model(m) || isGeminiHeliumModel(m) || strings.HasPrefix(m, "gemini-3") || strings.HasPrefix(m, "google/gemini-3"):
+		return map[string]any{"thinkingLevel": "LOW"}
+	case strings.HasPrefix(m, "gemini-2.5") || strings.HasPrefix(m, "google/gemini-2.5"):
+		return map[string]any{"thinkingBudget": 0}
+	default:
+		return nil
+	}
+}
+
 // GoogleSearch queries Gemini native generateContent with built-in google_search grounding.
 func (h *Hub) GoogleSearch(ctx context.Context, modelOverride, query string) (*GoogleSearchResult, error) {
 	q := strings.TrimSpace(query)
@@ -258,6 +270,13 @@ func (h *Hub) GoogleSearch(ctx context.Context, modelOverride, query string) (*G
 		return nil, errors.New("infer: no Gemini endpoint configured for google_search")
 	}
 	modelName := cmp.Or(strings.TrimSpace(modelOverride), "gemini-3.8-flash")
+	genCfg := map[string]any{
+		"temperature":     0.2,
+		"maxOutputTokens": 1536,
+	}
+	if tc := geminiSearchThinkingConfig(modelName); tc != nil {
+		genCfg["thinkingConfig"] = tc
+	}
 	body := map[string]any{
 		"systemInstruction": map[string]any{
 			"parts": []map[string]any{{
@@ -268,11 +287,8 @@ func (h *Hub) GoogleSearch(ctx context.Context, modelOverride, query string) (*G
 			"role":  "user",
 			"parts": []map[string]any{{"text": q}},
 		}},
-		"tools": []map[string]any{{"google_search": map[string]any{}}},
-		"generationConfig": map[string]any{
-			"temperature":     0.2,
-			"maxOutputTokens": 1024,
-		},
+		"tools":            []map[string]any{{"google_search": map[string]any{}}},
+		"generationConfig": genCfg,
 	}
 	start := time.Now()
 	status, raw, err := h.doGeminiNativePOST(ctx, ep, "/models/"+url.PathEscape(modelName)+":generateContent", body, 25*time.Second, 4<<20)

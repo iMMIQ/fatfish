@@ -367,3 +367,22 @@ func TestChartTableAndCardFlexiblePositionalArgs(t *testing.T) {
 		t.Fatalf("expected usage hint in chart.table error, got %v", err)
 	}
 }
+
+func TestComputeFmtBuiltinAndFloatPercentHint(t *testing.T) {
+	ct := NewComputeTool("", 100000, 3)
+	res, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
+		Code: `print(fmt(3.14159), fmt(3.14159, 1), fmt(42, 0), fmt(12.345, decimals=3))`,
+	})
+	if err != nil {
+		t.Fatalf("fmt builtin failed: %v", err)
+	}
+	if strings.TrimSpace(res.TextForLLM) != "3.14 3.1 42 12.345" {
+		t.Fatalf("unexpected fmt output: %q", res.TextForLLM)
+	}
+
+	if _, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
+		Code: `print("%.2f" % 3.14159)`,
+	}); err == nil || !strings.Contains(err.Error(), "fmt(x, 2)") {
+		t.Fatalf("expected helpful fmt(x, 2) hint on %%.2f error, got %v", err)
+	}
+}
