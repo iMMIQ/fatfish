@@ -34,6 +34,7 @@ var (
 	mdQuoteLineRe               = regexp.MustCompile(`^\s*>\s?`)
 	leakedTranscriptLineRe      = regexp.MustCompile(`^\s*\[\d{1,2}:\d{2}\]\s+[^:：\n]{1,60}\((?:\d{5,15}|你自己)\)\s*[:：]\s*(.*)$`)
 	leakedShortTranscriptLineRe = regexp.MustCompile(`^\s*\[\d{1,2}:\d{2}\]\s+([^\s:：\n]{1,18})\s*[:：]\s*(.*)$`)
+	leakedBareTimestampLineRe   = regexp.MustCompile(`^\s*\[\d{1,2}:\d{2}\]\s+(.+)$`)
 	leakedSyntheticEventRe      = regexp.MustCompile(`^\[(戳了[^\]]*|戳一戳|撤回了[^\]]*|图片[^\]]*|语音[^\]]*|卡片[^\]]*|文件[^\]]*|合并转发[^\]]*)\]$`)
 	leakedBracketMentionRe      = regexp.MustCompile(`^\s*\[@[^\]\n]{1,40}\]\s*`)
 	leakedQuoteClosedRe         = regexp.MustCompile(`^\s*\[引用\s*[:：][^\]\n]{1,220}\]\s*`)
@@ -134,10 +135,23 @@ func detectFreshAdvisoryDomain(clean, low string, runeLen int) AdvisoryDomain {
 // SanitizeReplyMarkdown strips raw Markdown syntax, unescapes stray literal `\n` sequences,
 // and removes leaked chat-log prefixes, synthetic [@Name] markers, and skip-rule narrations.
 func SanitizeReplyMarkdown(text string) string {
+	return SanitizeReplyMarkdownForBot(text, "")
+}
+
+// SanitizeReplyMarkdownForBot also strips a leaked "<botName>:" speaker prefix on line 1
+// and isolated single-line "[HH:MM] " chat-log timestamps while preserving multi-line itineraries.
+func SanitizeReplyMarkdownForBot(text, botName string) string {
 	if text = strings.TrimSpace(text); text == "" {
 		return ""
 	}
+	botName = strings.TrimSpace(botName)
 	lines := strings.Split(text, "\n")
+	bareTSCount := 0
+	for _, rawLine := range lines {
+		if leakedBareTimestampLineRe.MatchString(rawLine) && !leakedTranscriptLineRe.MatchString(rawLine) && !leakedShortTranscriptLineRe.MatchString(rawLine) {
+			bareTSCount++
+		}
+	}
 	outLines := make([]string, 0, len(lines))
 	inCode := false
 	for _, rawLine := range lines {
@@ -154,12 +168,27 @@ func SanitizeReplyMarkdown(text string) string {
 				rest, stripped = strings.TrimSpace(m[1]), true
 			} else if m := leakedShortTranscriptLineRe.FindStringSubmatch(ln); len(m) == 3 && !slices.Contains(scheduleLabels, strings.TrimSpace(m[1])) {
 				rest, stripped = strings.TrimSpace(m[2]), true
+			} else if bareTSCount == 1 {
+				if m := leakedBareTimestampLineRe.FindStringSubmatch(ln); len(m) == 2 {
+					rest, stripped = strings.TrimSpace(m[1]), true
+				}
 			}
 			if stripped {
 				if rest == "" || leakedSyntheticEventRe.MatchString(rest) {
 					continue
 				}
 				ln = rest
+			}
+			if len(outLines) == 0 && botName != "" {
+				tr := strings.TrimSpace(ln)
+				for _, sep := range []string{"：", ":"} {
+					if after, ok := strings.CutPrefix(tr, botName+sep); ok {
+						if trimmedAfter := strings.TrimSpace(after); trimmedAfter != "" {
+							ln = trimmedAfter
+						}
+						break
+					}
+				}
 			}
 			origEmpty := strings.TrimSpace(ln) == ""
 			ln = leakedBracketMentionRe.ReplaceAllString(ln, "")

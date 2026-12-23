@@ -134,16 +134,16 @@ func TestRunProactiveGateDecisionEmojiDedupAndAnnoyed(t *testing.T) {
 		},
 	}
 
-	dec, annoyed, ok := r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: look at this cat")
-	if !ok || annoyed || dec != "react:271" {
-		t.Fatalf("got dec=%q annoyed=%v ok=%v, want react:271", dec, annoyed, ok)
+	dec, annoyed, venting, ok := r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: look at this cat")
+	if !ok || annoyed || venting || dec != "react:271" {
+		t.Fatalf("got dec=%q annoyed=%v venting=%v ok=%v, want react:271", dec, annoyed, venting, ok)
 	}
 	if !sawMultimodal.Load() {
 		t.Fatalf("expected multimodal image payload in proactive gate request")
 	}
 
 	mode.Store(1)
-	dec, annoyed, ok = r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: stop spamming")
+	dec, annoyed, _, ok = r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: stop spamming")
 	if !ok || !annoyed || dec != "ignore" {
 		t.Fatalf("expected annoyed suppression, got dec=%q annoyed=%v ok=%v", dec, annoyed, ok)
 	}
@@ -151,14 +151,14 @@ func TestRunProactiveGateDecisionEmojiDedupAndAnnoyed(t *testing.T) {
 	mode.Store(2)
 	trig.isLateNight = true
 	trig.reactAllowed = false
-	dec, annoyed, ok = r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: interesting")
+	dec, annoyed, _, ok = r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: interesting")
 	if !ok || annoyed || dec != "ignore" {
 		t.Fatalf("expected night threshold to suppress 0.70 reply, got dec=%q", dec)
 	}
 	// Daytime group chat should NOT be locked out just because botSleeping=true in a distant travel timezone.
 	trig.isLateNight = false
 	trig.botSleeping = true
-	dec, annoyed, ok = r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: interesting")
+	dec, annoyed, _, ok = r.runProactiveGateDecision(context.Background(), trig, cfg, "Alice: interesting")
 	if !ok || annoyed || dec != "reply" {
 		t.Fatalf("expected daytime botSleeping to still allow 0.70 reply, got dec=%q", dec)
 	}
@@ -387,11 +387,11 @@ func TestAutoCollectStickerDedupBeforeDecisionAndCalibratedGate(t *testing.T) {
 		msg:          model.Message{SenderName: "Bob", Parts: []model.Part{{Kind: model.PartText, Text: "哈哈"}}},
 	}
 	gateMode.Store(1)
-	if dec, _, ok := r.runProactiveGateDecision(ctx, trig, cfg, "Bob: 哈哈"); !ok || dec != "ignore" {
+	if dec, _, _, ok := r.runProactiveGateDecision(ctx, trig, cfg, "Bob: 哈哈"); !ok || dec != "ignore" {
 		t.Fatalf("expected p_other=0.71 to suppress proactive reply, got dec=%q ok=%v", dec, ok)
 	}
 	gateMode.Store(2)
-	if dec, _, ok := r.runProactiveGateDecision(ctx, trig, cfg, "Bob: 哈哈"); !ok || dec != "react:271" {
+	if dec, _, _, ok := r.runProactiveGateDecision(ctx, trig, cfg, "Bob: 哈哈"); !ok || dec != "react:271" {
 		t.Fatalf("expected p_react=0.77 > p_reply=0.67 to choose react:271, got dec=%q ok=%v", dec, ok)
 	}
 }

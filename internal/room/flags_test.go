@@ -39,13 +39,27 @@ func TestFlagDetectAndRedHandedBust(t *testing.T) {
 	}{
 		{"今晚准备不熬夜了 11点前睡", "sleep"},
 		{"涨到200我就清仓止盈", "trade"},
+		{"再也不做多大黄", "trade"},
+		{"再也不做多btc了", "trade"},
+		{"我再也不乱卖了", "trade"},
+		{"誓死效忠恒科", "trade"},
 		{"这月绝不乱买东西了 发誓不再买", "spend"},
+		{"再也不买娃娃了", "spend"},
 		{"从明天起不喝可乐了", "quit"},
+		{"我再也不喝了", "quit"},
+		{"再也不抽了", "quit"},
 		{"明天必须开始减肥跑步", "goal"},
+		{"我明天一定要做意面", "goal"},
 	} {
 		if d, ok := detectMemberFlag(tc.txt, t0); !ok || d.category != tc.cat {
 			t.Fatalf("detectMemberFlag(%q): expected cat=%s, got ok=%v det=%+v", tc.txt, tc.cat, ok, d)
 		}
+	}
+	if !isUnsafePlusOnePhrase("@alice sb") || !isUnsafePlusOnePhrase("cnm") || !isUnsafePlusOnePhrase("傻b") {
+		t.Fatalf("expected abusive phrases blocked by isUnsafePlusOnePhrase")
+	}
+	if isUnsafePlusOnePhrase("usb接口坏了") || isUnsafePlusOnePhrase("snmp协议") {
+		t.Fatalf("expected benign technical terms allowed by isUnsafePlusOnePhrase")
 	}
 	quitFlag := model.MemberFlag{Category: "quit", Keyword: "奶茶", Status: "active", CreatedAt: t0}
 	if !isFlagBustedByMessage(quitFlag, "刚点了一杯奶茶 真香", t0.Add(5*time.Hour), shLoc) {

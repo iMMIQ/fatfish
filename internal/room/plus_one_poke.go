@@ -3,6 +3,7 @@ package room
 import (
 	"context"
 	"math/rand"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -147,9 +148,12 @@ func (r *Room) tryPlusOne(ctx context.Context, msg *model.Message, cfg *config.C
 	return plusOneNone
 }
 
-var unsafePlusOneKWs = strings.Fields("前面的尾巴 鸡巴 几把 操你 草泥马 艹你 肏 死妈 尼玛 傻逼 猪鼻 弱智 智障 强奸 围奸 黄片 约炮 卖淫 卖银 性爱 做爱 口交 自慰 射精 高潮 阳痿 奶子 屁股 裸照 色图 涩图 瑟图 裸奔 吃屎 去死 自杀 紫砂 重开")
+var (
+	unsafePlusOneKWs    = strings.Fields("前面的尾巴 鸡巴 几把 操你 操死 草泥马 草泥 艹你 肏 死妈 死全家 尼玛 你妈 妈的 傻逼 傻b 煞笔 沙比 猪鼻 弱智 智障 脑残 废物 滚蛋 强奸 围奸 黄片 约炮 卖淫 卖银 性爱 做爱 口交 自慰 射精 高潮 阳痿 奶子 屁股 裸照 色图 涩图 瑟图 裸奔 吃屎 去死 自杀 紫砂 重开")
+	unsafeASCIIInsultRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(sb|cnm|nmsl|tmd|rnm|nm|jb|fw)(?:$|[^a-z0-9])`)
+)
 
 func isUnsafePlusOnePhrase(txt string) bool {
 	low := strings.ToLower(strings.TrimSpace(txt))
-	return low == "" || util.ContainsAny(low, unsafePlusOneKWs...)
+	return low == "" || util.ContainsAny(low, unsafePlusOneKWs...) || unsafeASCIIInsultRe.MatchString(low)
 }

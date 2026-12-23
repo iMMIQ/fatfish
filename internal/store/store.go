@@ -1897,6 +1897,46 @@ func (s *Store) StickerRelPathRefs(ctx context.Context, relPath string) (int, er
 	return queryScalar[int](ctx, s.readDB, `SELECT COUNT(*) FROM stickers WHERE rel_path = ? AND status != 'disabled'`, relPath)
 }
 
+// EvictOldestReviewStickers keeps at most maxKeep newest needs_review stickers (FIFO rotation),
+// deleting older unreviewed rows + FTS entries and returning unreferenced rel_paths safe to unlink.
+func (s *Store) EvictOldestReviewStickers(ctx context.Context, maxKeep int) ([]string, error) {
+	if maxKeep < 0 {
+		maxKeep = 0
+	}
+	type victim struct {
+		RowID   int64  `db:"rowid"`
+		RelPath string `db:"rel_path"`
+	}
+	var unreferenced []string
+	err := withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		victims, err := selectAll[victim](ctx, tx,
+			`SELECT rowid, rel_path FROM stickers WHERE status = 'needs_review' ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?`, maxKeep)
+		if err != nil || len(victims) == 0 {
+			return err
+		}
+		candidatePaths := make(map[string]struct{}, len(victims))
+		for _, v := range victims {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM stickers_fts WHERE rowid = ?`, v.RowID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM stickers WHERE rowid = ?`, v.RowID); err != nil {
+				return err
+			}
+			if v.RelPath != "" {
+				candidatePaths[v.RelPath] = struct{}{}
+			}
+		}
+		for rp := range candidatePaths {
+			cnt, err := queryScalar[int](ctx, tx, `SELECT COUNT(*) FROM stickers WHERE rel_path = ?`, rp)
+			if err == nil && cnt == 0 {
+				unreferenced = append(unreferenced, rp)
+			}
+		}
+		return nil
+	})
+	return unreferenced, err
+}
+
 // PruneStaleStickers deletes disabled stickers older than disabledDays and unreviewed needs_review
 // stickers older than reviewDays (plus their FTS rows), returning rel_paths safe to unlink from disk.
 func (s *Store) PruneStaleStickers(ctx context.Context, now time.Time, disabledDays, reviewDays int) ([]string, error) {

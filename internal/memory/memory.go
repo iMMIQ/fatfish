@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1264,7 +1265,7 @@ Rules:
 2. CRITICAL ANTI-NICKNAME RULE: Display names in the participant list often contain jokes, fake jobs, or outdated trip dates. NEVER extract any fact, event, or style from a nickname/group card—extract ONLY from what the member actually says in their messages.
 3. candidate_facts: ONLY enduring, socially appropriate traits as short Chinese tags (<=14 chars) tagged with slot in {"base","occupation","expertise","interest","gear","preference"} (e.g. {"slot":"base","fact":"常驻杭州"}, {"slot":"occupation","fact":"从事后端开发"}, {"slot":"gear","fact":"持有希尔顿钻卡"}). Prefer specific core slots ("base","occupation","expertise","interest","gear"); emit "preference" ONLY for clear recurring lifestyle/food/travel tastes (never one-off reactions or casual remarks). STRICTLY FORBIDDEN: ephemeral plans/dates/trips/interviews/shopping, stock/crypto prices/positions/losses, medical/medication/symptoms/body/mental-health/adult privacy, one-off news opinions, bot commands, or sarcasm.
 4. recent_events (<=3): concrete short-term life updates/plans relevant for 1~2 weeks (<=18 chars, e.g. "准备社招面试", "下周去澳门", "刚从川西回来"), with optional ttl days (7~14).
-5. summary: for travel/hotel/food/airline/visa/tax-refund chats, retain destinations, hotel/shop names, approximate prices, and pros/cons or pitfall warnings.
+5. summary & topic & notable_quotes: refer to members by their natural display nickname (NEVER write raw u_<id> placeholders into topic/summary/notable_quotes prose). For travel/hotel/food/airline/visa/tax-refund chats, retain destinations, hotel/shop names, approximate prices, and pros/cons or pitfall warnings.
 6. candidate_jokes & candidate_lore: concise Simplified Chinese (<=16 chars), NO English commentary, profanity, NSFW/vulgar jokes, @mentions, "[Face]", fillers ("好家伙/666/太强了"), or vague meanings like "群内特定成员的昵称". candidate_lore (<=3): ONLY grounded group-specific slang/inside jokes; NO numbers, ordinary words, universal memes ("V我50/赤石/大的要来了/沪爷/补药/二游/同担/Oncall/复读机/亏麻了"), bot command words ("老师/bn/fx"), or bot nicknames.
 7. member_styles (<=12 chars): general chat vibe across messages (NOT a single topic). member_relations (<=12 chars, ONLY if the member interacted with the bot in this episode): how they interact with the bot (e.g. "爱互怼损友", "常来认真问攻略", "礼貌客气"). Arrays <=5 items. Strictly SFW/neutral.
 8. Output ONLY valid compact JSON (use 「」 or single quotes inside string values, never unescaped "): {"topic":"...","summary":"...","participants":[{"id":"...","role_in_topic":"..."}],"notable_quotes":["..."],"candidate_facts":[{"member_id":"...","slot":"base","fact":"...","serious":true}],"recent_events":[{"member_id":"...","event":"...","days":14}],"candidate_jokes":[{"member_id":"...","joke":"..."}],"member_styles":[{"member_id":"...","style":"..."}],"member_relations":[{"member_id":"...","relation":"..."}],"candidate_lore":[{"term":"...","meaning":"..."}]}`
@@ -1619,7 +1620,11 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 	}
 	ep := &model.Episode{
 		ChannelID: ch, StartSeq: startSeq, EndSeq: endSeq, StartTS: win[0].CreatedAt, EndTS: win[len(win)-1].CreatedAt,
-		Topic: cmp.Or(ext.Topic, "Conversation"), Summary: ext.Summary, Participants: ext.Participants, Notable: ext.NotableQuotes, CreatedAt: time.Now(),
+		Topic:        resolveDistillUserRefs(cmp.Or(ext.Topic, "Conversation"), validHumanSenders),
+		Summary:      resolveDistillUserRefs(ext.Summary, validHumanSenders),
+		Participants: ext.Participants,
+		Notable:      resolveDistillUserRefsSlice(ext.NotableQuotes, validHumanSenders),
+		CreatedAt:    time.Now(),
 	}
 	speechOf := func(id string) string {
 		if sb := memberSpeechBuf[id]; sb != nil {
@@ -2427,6 +2432,34 @@ func formatMessagesWithLoc(msgs []model.Message, loc *time.Location) string {
 		}
 		return ""
 	}), "\n")
+}
+
+var distillUserRefRe = regexp.MustCompile(`\bu_(\d{5,15})\b`)
+
+// resolveDistillUserRefs replaces raw u_<id> placeholders leaked by distill LLMs into prose
+// with the participant's display nickname so episode highlights and recall stay natural.
+func resolveDistillUserRefs(text string, names map[string]string) string {
+	if text == "" || !strings.Contains(text, "u_") || len(names) == 0 {
+		return text
+	}
+	return distillUserRefRe.ReplaceAllStringFunc(text, func(match string) string {
+		id := strings.TrimPrefix(match, "u_")
+		if dn := strings.TrimSpace(names[id]); dn != "" {
+			return util.ClipSingleLine(dn, 24)
+		}
+		return match
+	})
+}
+
+func resolveDistillUserRefsSlice(items []string, names map[string]string) []string {
+	if len(items) == 0 || len(names) == 0 {
+		return items
+	}
+	out := make([]string, len(items))
+	for i, s := range items {
+		out[i] = resolveDistillUserRefs(s, names)
+	}
+	return out
 }
 
 // formatMessagesForDistill separates untrusted display nicknames into a compact header and uses u_<id>

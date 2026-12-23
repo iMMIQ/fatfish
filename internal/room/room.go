@@ -57,6 +57,7 @@ type Room struct {
 
 	lastProactive, lastProactiveReact, lastLinkProactive, lastPlusOne                       time.Time
 	lastPokeReply, lastReversePoke, lastRecallGossip, lastFlagBust, pokeWindowAt            time.Time
+	lastPeerBotBanter                                                                       time.Time
 	debounceAt, turnEnqueuedAt, threadLastAt, proactiveBackoffUntil                         time.Time
 	lastBotReplyAt, lastHumanShortAt                                                        time.Time
 	pokeStreak, turnSuperseded, threadTurns                                                 int
@@ -133,16 +134,16 @@ type turnOutcome struct {
 }
 
 type triggerState struct {
-	msg                                                     model.Message
-	extraTriggers                                           []model.Message
-	kind                                                    string
-	proactive, reactAllowed, soloMonologue, afterPeerBot    bool
-	botSleeping, botInFlight, isLateNight, travelPresenceOK bool
-	recentReactEmojis                                       []string
-	flagBustNote                                            string
-	advisoryDomain                                          AdvisoryDomain
-	enqueuedAt                                              time.Time
-	enqMsgCnt                                               uint64
+	msg                                                                  model.Message
+	extraTriggers                                                        []model.Message
+	kind                                                                 string
+	proactive, reactAllowed, soloMonologue, afterPeerBot, userVenting    bool
+	botSleeping, botInFlight, isLateNight, travelPresenceOK              bool
+	recentReactEmojis                                                    []string
+	flagBustNote                                                         string
+	advisoryDomain                                                       AdvisoryDomain
+	enqueuedAt                                                           time.Time
+	enqMsgCnt                                                            uint64
 }
 
 func newRoom(mgr *Manager, ch model.ChannelID) *Room {
@@ -227,8 +228,12 @@ func (r *Room) noteChannelDismissal(now time.Time) {
 	r.dismissQuietLoaded.Store(true)
 	if r.mgr != nil && r.mgr.Store != nil {
 		key := r.dismissQuietMetaKey()
-		val := strconv.FormatInt(until.UnixMilli(), 10) + ":" + strconv.Itoa(int(lvl))
-		r.goTimeout(3*time.Second, func(c context.Context) { _ = r.mgr.Store.SetMeta(c, key, val) })
+		r.goTimeout(3*time.Second, func(c context.Context) {
+			curUntil := time.Unix(0, r.dismissQuietUntilNano.Load()).UnixMilli()
+			curLvl := r.dismissQuietLevel.Load()
+			val := strconv.FormatInt(curUntil, 10) + ":" + strconv.Itoa(int(curLvl))
+			_ = r.mgr.Store.SetMeta(c, key, val)
+		})
 	}
 }
 
@@ -482,6 +487,16 @@ func (r *Room) launchPendingTurn() {
 	trig := *r.pendingTrigger
 	r.pendingTrigger = nil
 	r.stopDebounce()
+	if trig.proactive || trig.kind == "nickname" {
+		if r.mgr != nil && r.mgr.Policy != nil {
+			cdSec := r.effectiveProactiveCooldownSec(r.mgr.Policy.ProactiveCooldownSec(r.ch), now)
+			if (!r.proactiveBackoffUntil.IsZero() && now.Before(r.proactiveBackoffUntil)) ||
+				(trig.kind == "link" && sinceRecent(r.lastLinkProactive, now, intSec(r.mgr.Config.Get().LinkParser.CooldownSec))) ||
+				(trig.kind != "link" && sinceRecent(r.lastProactive, now, intSec(cdSec))) {
+				return
+			}
+		}
+	}
 	r.startTurn(trig)
 }
 
@@ -690,7 +705,8 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	inThread := !mentionOnly && !dismissedBot && !memberQuiet && !isPokeOnly && sameActiveThread && r.threadTurns < threadMax && !sinceRecent(r.threadLastAt, now, secDur(pol.ThreadMinIntervalSec))
 	r.loadDismissQuietOnce(ctx)
 	cooldownSec := r.effectiveProactiveCooldownSec(r.mgr.Policy.ProactiveCooldownSec(r.ch), now)
-	cooldownOK := !backoffActive && !memberQuiet && !sinceRecent(r.lastProactive, now, intSec(cooldownSec))
+	proactiveInFlight := r.turnActive && (r.turnTriggerKind == "proactive" || r.turnTriggerKind == "nickname" || r.turnTriggerKind == "bystander" || r.turnTriggerKind == "link")
+	cooldownOK := !proactiveInFlight && !backoffActive && !memberQuiet && !sinceRecent(r.lastProactive, now, intSec(cooldownSec))
 	hasImage := hasPartKind(msg.Parts, model.PartImage)
 	hitLore := isGroup && !mentionOnly && !dismissedBot && !memberQuiet && r.matchChannelLore(ctx, textOnly, now)
 	hitTravelCity := isGroup && !mentionOnly && !dismissedBot && !memberQuiet && r.mgr.Travel != nil && matchAnyKeyword(textOnly, r.mgr.Travel.CurrentCityKeywords())
@@ -764,16 +780,19 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	if isGroup && activeAdvDomain == AdvisoryDomainNone && trigKind != "dm" && trigKind != "plus_one_break" && trigKind != "plus_one_twist" && trigKind != "flag_bust" &&
 		!(pol.Advisory.IsEnabled() && DetectAdvisoryDomainWithPrev(msg.TextOnly(), trigKind, false, AdvisoryDomainNone) != AdvisoryDomainNone) {
 		soloCount := r.countRecentSoloTurns(msg.SenderID, now)
-		if soloCount >= 4 && (trigKind == "thread" || trigKind == "poke" || trigKind == "nickname" || proactive) {
+		groupCasualCount := r.countRecentGroupCasualTurns(now)
+		if (soloCount >= 4 || groupCasualCount >= 6) && (trigKind == "thread" || trigKind == "poke" || trigKind == "nickname" || proactive) {
 			return 0, false
 		}
-		soloMonologue = soloCount >= 3
+		soloMonologue = soloCount >= 3 || groupCasualCount >= 5
 	}
 
 	afterPeerBot := false
-	if isGroup && !isPokeOnly && activeAdvDomain == AdvisoryDomainNone && len(r.pendingMsgs) >= 2 {
+	if isGroup && !isPokeOnly && activeAdvDomain == AdvisoryDomainNone && len(r.pendingMsgs) >= 2 &&
+		!sinceRecent(r.lastPeerBotBanter, now, 30*time.Minute) {
 		prev := r.pendingMsgs[len(r.pendingMsgs)-2]
-		if prev.SenderRole == "ignored_bot" && !prev.CreatedAt.IsZero() && now.Sub(prev.CreatedAt) <= 90*time.Second && len([]rune(strings.TrimSpace(prev.PlainText()))) >= 8 {
+		if prev.SenderRole == "ignored_bot" && !prev.CreatedAt.IsZero() && now.Sub(prev.CreatedAt) <= 90*time.Second &&
+			len([]rune(strings.TrimSpace(prev.PlainText()))) >= 8 && rand.Float64() < 0.20 {
 			afterPeerBot = true
 		}
 	}
@@ -1015,6 +1034,18 @@ func (r *Room) countRecentSoloTurns(userID string, now time.Time) int {
 	return streak
 }
 
+func (r *Room) countRecentGroupCasualTurns(now time.Time) int {
+	r.recentBotTurns = pruneStamps(r.recentBotTurns, now.Add(-3*time.Minute))
+	cutoff := now.Add(-2 * time.Minute)
+	cnt := 0
+	for _, st := range r.recentBotTurns {
+		if !st.advisory && !st.at.Before(cutoff) {
+			cnt++
+		}
+	}
+	return cnt
+}
+
 func (r *Room) recordRecentBotTurn(userID string, advisory bool, now time.Time) {
 	if isHumanID(userID) {
 		r.recentBotTurns = appendCapped(pruneStamps(r.recentBotTurns, now.Add(-3*time.Minute)), 16, userStamp{userID: userID, at: now, advisory: advisory})
@@ -1028,24 +1059,29 @@ func (r *Room) isRecentBotPhrase(phrase string, now time.Time) bool {
 }
 
 func (r *Room) maybeSupersedeInFlightTurn(senderID, newTrigKind string, now time.Time) {
-	if !r.turnActive || r.turnCancel == nil || r.earlyBubbleActive.Load() || senderID == "" || r.turnTriggerSender != senderID || (newTrigKind != "mention" && newTrigKind != "reply") {
+	if !r.turnActive || r.turnCancel == nil || r.earlyBubbleActive.Load() || senderID == "" || r.turnTriggerSender != senderID ||
+		(newTrigKind != "mention" && newTrigKind != "reply" && newTrigKind != "thread") {
 		return
 	}
-	supersedeImplicit := r.turnTriggerKind == "thread" || r.turnTriggerKind == "proactive"
-	supersedeRapid := (r.turnTriggerKind == "mention" || r.turnTriggerKind == "reply") && sinceRecent(r.turnEnqueuedAt, now, 10*time.Second) && r.turnSuperseded < 1
+	supersedeImplicit := (newTrigKind == "mention" || newTrigKind == "reply") && (r.turnTriggerKind == "thread" || r.turnTriggerKind == "proactive")
+	supersedeRapid := (r.turnTriggerKind == "mention" || r.turnTriggerKind == "reply" || r.turnTriggerKind == "thread") &&
+		sinceRecent(r.turnEnqueuedAt, now, pick(newTrigKind == "thread", 6*time.Second, 10*time.Second)) && r.turnSuperseded < 1
 	if (supersedeImplicit || supersedeRapid) && r.turnPhase.CompareAndSwap(turnPhaseGenerating, turnPhaseCancelling) {
 		if supersedeRapid {
 			r.turnSuperseded++
+			if r.pendingTrigger != nil && (r.turnTriggerMsg.PlatformMsgID == "" || r.turnTriggerMsg.PlatformMsgID != r.pendingTrigger.msg.PlatformMsgID) {
+				r.pendingTrigger.extraTriggers = appendCapped(slices.Clone(r.pendingTrigger.extraTriggers), 3, cloneMessage(r.turnTriggerMsg))
+			}
 		}
 		r.turnCancel()
 	}
 }
 
-// tryMergeSameSenderBurst cancels an early in-flight explicit turn when the same user rapidly sends
+// tryMergeSameSenderBurst cancels an early in-flight explicit or thread turn when the same user rapidly sends
 // a follow-up message or image without re-@mentioning, so both messages are answered together.
 func (r *Room) tryMergeSameSenderBurst(msg *model.Message, pol config.PolicyConfig, botSleeping, botInFlight, isLateNight, travelPresenceOK bool, now time.Time) (time.Duration, bool) {
 	if !r.turnActive || r.turnCancel == nil || r.earlyBubbleActive.Load() || msg.SenderID == "" || r.turnTriggerSender != msg.SenderID ||
-		!isExplicitTriggerKind(r.turnTriggerKind) || !sinceRecent(r.turnEnqueuedAt, now, 3500*time.Millisecond) || r.turnSuperseded >= 1 {
+		!(isExplicitTriggerKind(r.turnTriggerKind) || r.turnTriggerKind == "thread") || !sinceRecent(r.turnEnqueuedAt, now, 5500*time.Millisecond) || r.turnSuperseded >= 1 {
 		return 0, false
 	}
 	if !r.turnPhase.CompareAndSwap(turnPhaseGenerating, turnPhaseCancelling) {

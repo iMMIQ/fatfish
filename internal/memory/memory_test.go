@@ -1357,3 +1357,12 @@ func TestBuildSnapshotLoreContinueAndSelfBotIDExclusion(t *testing.T) {
 		t.Fatalf("expected SearchProfiles to exclude selfBotID, got %v", hits)
 	}
 }
+
+func TestResolveDistillUserRefs(t *testing.T) {
+	names := map[string]string{"100001": "Alice", "100002": "Bob"}
+	got := resolveDistillUserRefs("u_100001计划去上海，u_100002周末加班，u_999999未记录", names)
+	want := "Alice计划去上海，Bob周末加班，u_999999未记录"
+	if got != want {
+		t.Fatalf("resolveDistillUserRefs mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}

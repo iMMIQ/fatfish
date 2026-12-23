@@ -181,10 +181,10 @@ func buildDecisionInput(text string, imgBytes []byte, imgMime string) (string, [
 }
 
 // runProactiveGateDecision evaluates proactive reply/react/ignore, emoji distribution,
-// bystander-targeting, and user annoyance in a single multimodal Decisions API pass.
-func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, cfg *config.Config, transcript string) (decision string, annoyed bool, ok bool) {
+// bystander-targeting, user venting, and user annoyance in a single multimodal Decisions API pass.
+func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, cfg *config.Config, transcript string) (decision string, annoyed bool, venting bool, ok bool) {
 	if !r.decisionEnabled(cfg) {
-		return "", false, false
+		return "", false, false, false
 	}
 	botName := r.botDisplayName(cfg)
 	isLink, isBystander := trig.kind == "link", trig.kind == "bystander"
@@ -214,6 +214,7 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 		"worth_reply":      infer.NoulQ(replyInst),
 		"talking_to_other": infer.NoulQ("最新这条消息是否明显是发给其他某位群友（而非机器人）、或者属于两位群友之间机器人不应打断的私密/定向互聊？"),
 		"user_annoyed":     infer.NoulQ("聊天记录里是否有群友对机器人流露出烦躁、嫌刷屏、嫌多嘴、或隐晦/直接要求机器人闭嘴别插话的情绪？"),
+		"user_venting":     infer.NoulQ("最新消息发言人是否正明显表达真实烦躁、压力、委屈、难过、受挫或生活/减肥/工作/亏损方面的低落情绪（而非轻松自嘲玩梗）？"),
 	}
 	if trig.reactAllowed {
 		reactQ := "最新消息（或图片/链接）是否有趣、好笑、吃瓜反转、可爱或有共鸣，值得悄悄贴一个贴切的 QQ 表情表态？（刷屏灌水、纯指令或完全平淡无聊内容选否）"
@@ -234,19 +235,21 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 	})
 	if err != nil {
 		r.mgr.Logger.Debug("proactive gate decision failed, falling back to fast", "channel", r.ch, "trigger", trig.kind, "err", err)
-		return "", false, false
+		return "", false, false, false
 	}
 
 	pReply, _, _ := resp.Noul("worth_reply")
 	pReact, _, _ := resp.Noul("worth_react")
 	pOther, _, _ := resp.Noul("talking_to_other")
 	pAnnoyed, _, _ := resp.Noul("user_annoyed")
+	pVenting, _, _ := resp.Noul("user_venting")
+	venting = pVenting >= 0.65
 
 	annoyedThresh := cmp.Or(max(cfg.Policy.Decision.AnnoyedThresh, 0), 0.70)
 	if pAnnoyed >= annoyedThresh {
 		r.mgr.Logger.Info("proactive gate suppressed: user annoyance detected",
 			"channel", r.ch, "trigger", trig.kind, "p_annoyed", fmt.Sprintf("%.2f", pAnnoyed), "latency_ms", resp.LatencyMs)
-		return "ignore", true, true
+		return "ignore", true, venting, true
 	}
 
 	// Suppress interrupting private/other-directed exchanges (except recall_gossip & poke_bystander,
@@ -254,7 +257,7 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 	if !isRecallGossip && !isPokeBystander && ((isBystander && pOther >= 0.65) || (!isBystander && pOther >= 0.68)) {
 		r.mgr.Logger.Debug("proactive gate suppressed: talking to other",
 			"channel", r.ch, "trigger", trig.kind, "p_other", fmt.Sprintf("%.2f", pOther), "latency_ms", resp.LatencyMs)
-		return "ignore", false, true
+		return "ignore", false, venting, true
 	}
 
 	replyThresh := cmp.Or(max(cfg.Policy.Decision.ProactiveReplyThresh, 0), 0.62)
@@ -271,9 +274,13 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 	case isRecallGossip:
 		replyThresh = min(replyThresh, 0.44)
 	case isPokeBystander:
-		// Prefer lightweight silent eat-melon react for bystander pokes, occasionally dropping a quip.
-		replyThresh = max(replyThresh, 0.60)
+		// Strongly prefer silent eat-melon react for bystander pokes; only drop a quip on standout moments.
+		replyThresh = max(replyThresh, 0.85)
 		reactThresh = min(reactThresh, 0.38)
+	}
+	if venting {
+		// Raise bar slightly when someone is genuinely frustrated/venting so bot doesn't carelessly poke a sore spot.
+		replyThresh = max(replyThresh, 0.72)
 	}
 	// Only raise proactive reply bar on group-local late night or while in flight;
 	// do not lock out daytime group chat when the bot is staying in a distant timezone.
@@ -290,6 +297,16 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 		out = "reply"
 	} else if trig.reactAllowed && pReact >= reactThresh {
 		if _, probs, _, hasEmoji := resp.Choice("emoji"); hasEmoji {
+			if venting {
+				filtered := make(map[string]float64, len(probs))
+				for k, v := range probs {
+					id := normalizeQQEmojiID(k)
+					if id != "179" && id != "182" && id != "271" {
+						filtered[k] = v
+					}
+				}
+				probs = filtered
+			}
 			if eid := pickBestNonDuplicateEmoji(probs, trig.recentReactEmojis); eid != "" {
 				out = "react:" + eid
 			}
@@ -301,8 +318,9 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 		"trigger", trig.kind, "decision", out,
 		"p_reply", fmt.Sprintf("%.2f", pReply), "p_react", fmt.Sprintf("%.2f", pReact),
 		"p_other", fmt.Sprintf("%.2f", pOther), "p_annoyed", fmt.Sprintf("%.2f", pAnnoyed),
+		"p_venting", fmt.Sprintf("%.2f", pVenting),
 		"has_img", len(imgBytes) > 0, "latency_ms", resp.LatencyMs)
-	return out, false, true
+	return out, false, venting, true
 }
 
 // pickBestNonDuplicateEmoji selects a fresh QQ emoji ID from calibrated probabilities,

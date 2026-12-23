@@ -37,6 +37,7 @@ type roomRuntimeSnapshot struct {
 	LastReversePokeMs    int64                      `json:"last_reverse_poke_ms,omitempty"`
 	LastRecallGossipMs   int64                      `json:"last_recall_gossip_ms,omitempty"`
 	LastFlagBustMs       int64                      `json:"last_flag_bust_ms,omitempty"`
+	LastPeerBotBanterMs  int64                      `json:"last_peer_bot_banter_ms,omitempty"`
 	PokeWindowAtMs       int64                      `json:"poke_window_at_ms,omitempty"`
 	PokeStreak           int                        `json:"poke_streak,omitempty"`
 	ProactiveBackoffMs   int64                      `json:"proactive_backoff_ms,omitempty"`
@@ -125,6 +126,7 @@ func (r *Room) captureRuntimeSnapshot(now time.Time) (int64, string) {
 		LastReversePokeMs:    timeToMs(r.lastReversePoke),
 		LastRecallGossipMs:   timeToMs(r.lastRecallGossip),
 		LastFlagBustMs:       timeToMs(r.lastFlagBust),
+		LastPeerBotBanterMs:  timeToMs(r.lastPeerBotBanter),
 		PokeWindowAtMs:       timeToMs(r.pokeWindowAt),
 		PokeStreak:           r.pokeStreak,
 		ProactiveBackoffMs:   timeToMs(r.proactiveBackoffUntil),
@@ -246,6 +248,7 @@ func (r *Room) hydrateOnStart(ctx context.Context) {
 			r.lastReversePoke = msToTime(snap.LastReversePokeMs)
 			r.lastRecallGossip = msToTime(snap.LastRecallGossipMs)
 			r.lastFlagBust = msToTime(snap.LastFlagBustMs)
+			r.lastPeerBotBanter = msToTime(snap.LastPeerBotBanterMs)
 			r.pokeWindowAt = msToTime(snap.PokeWindowAtMs)
 			r.pokeStreak = snap.PokeStreak
 			if bo := msToTime(snap.ProactiveBackoffMs); bo.After(now) {

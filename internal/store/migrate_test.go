@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -220,6 +221,29 @@ func TestMigrateV2ToV3IndexesAndQueryPlans(t *testing.T) {
 	}
 	if ok, _ := st.HasStickerSHA256(ctx, "sha_dis"); ok {
 		t.Fatal("expected stale disabled sticker deleted")
+	}
+
+	// 4. Verify EvictOldestReviewStickers FIFO-rotates needs_review queue while preserving newest & ready rows.
+	for i := 0; i < 4; i++ {
+		if err := st.UpsertSticker(ctx, model.Sticker{
+			StickerID: fmt.Sprintf("stk_fifo_%d", i), PackID: "p", SHA256: fmt.Sprintf("sha_fifo_%d", i),
+			RelPath: fmt.Sprintf("p/fifo_%d.png", i), Status: "needs_review", CreatedAt: now.Add(time.Duration(i) * time.Minute),
+		}, nil, nil); err != nil {
+			t.Fatalf("UpsertSticker fifo %d: %v", i, err)
+		}
+	}
+	evicted, err := st.EvictOldestReviewStickers(ctx, 2)
+	if err != nil || len(evicted) != 2 {
+		t.Fatalf("EvictOldestReviewStickers: evicted=%v err=%v", evicted, err)
+	}
+	if cnt, _ := st.CountStickers(ctx, "needs_review"); cnt != 2 {
+		t.Fatalf("expected 2 newest needs_review remaining, got %d", cnt)
+	}
+	if ok, _ := st.HasStickerSHA256(ctx, "sha_fifo_0"); ok {
+		t.Fatal("expected oldest fifo_0 evicted")
+	}
+	if ok, _ := st.HasStickerSHA256(ctx, "sha_fifo_3"); !ok {
+		t.Fatal("expected newest fifo_3 kept")
 	}
 }
 

@@ -513,3 +513,25 @@ func TestSoftScopeMigrationPreservesHistoryUnlessToolRemoved(t *testing.T) {
 		t.Fatalf("expected epoch bump to force rotation, got seg4=%d closed=%v err=%v", seg4.ID, closedSeg4, err)
 	}
 }
+
+func TestFormatPreviousSummaryWithAge(t *testing.T) {
+	now := time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)
+	groupCh := model.ChannelID("onebot:100001:group:500")
+	dmCh := model.ChannelID("onebot:100001:dm:200")
+
+	if got := formatPreviousSummaryWithAge(&store.SegmentRecord{SummaryText: "刚聊完咖啡", LastActiveAt: now.Add(-20 * time.Minute)}, groupCh, now); got != "刚聊完咖啡" {
+		t.Fatalf("expected recent summary unprefixed, got %q", got)
+	}
+	if got := formatPreviousSummaryWithAge(&store.SegmentRecord{SummaryText: "聊了机票", LastActiveAt: now.Add(-3 * time.Hour)}, groupCh, now); got != "[约3小时前对话摘要] 聊了机票" {
+		t.Fatalf("expected 3h summary age-tagged, got %q", got)
+	}
+	if got := formatPreviousSummaryWithAge(&store.SegmentRecord{SummaryText: "昨天的话题", LastActiveAt: now.Add(-30 * time.Hour)}, groupCh, now); got != "" {
+		t.Fatalf("expected >24h group summary expired, got %q", got)
+	}
+	if got := formatPreviousSummaryWithAge(&store.SegmentRecord{SummaryText: "前天私聊", LastActiveAt: now.Add(-30 * time.Hour)}, dmCh, now); got != "[前一天对话摘要] 前天私聊" {
+		t.Fatalf("expected 30h DM summary kept with day tag, got %q", got)
+	}
+	if got := formatPreviousSummaryWithAge(&store.SegmentRecord{SummaryText: "五天前私聊", LastActiveAt: now.Add(-120 * time.Hour)}, dmCh, now); got != "" {
+		t.Fatalf("expected >48h DM summary expired, got %q", got)
+	}
+}

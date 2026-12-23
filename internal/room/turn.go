@@ -123,10 +123,15 @@ func (r *Room) applyTurnOutcome(out turnOutcome) {
 	}
 	if out.committed {
 		r.lastBotReplyAt = now
+		if out.trig.afterPeerBot {
+			r.lastPeerBotBanter = now
+		}
 		for _, phrase := range out.botPhrases {
 			r.recordRecentBotPhrase(phrase, now)
 		}
-		r.recentTailEmojis = pick(out.tailEmoji != "", appendCapped(r.recentTailEmojis, 3, out.tailEmoji), nil)
+		if out.advisoryDomain == AdvisoryDomainNone {
+			r.recentTailEmojis = appendCapped(r.recentTailEmojis, 4, out.tailEmoji)
+		}
 		if isHumanID(out.trig.msg.SenderID) {
 			if r.ch.IsGroup() {
 				r.recordRecentBotTurn(out.trig.msg.SenderID, out.advisoryDomain != AdvisoryDomainNone, now)
@@ -177,11 +182,15 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		r.mgr.Logger.Info("turn dropped stale", "channel", r.ch, "trigger", trig.kind, "stage", "pre_gen")
 		return outcome
 	}
+	if (trig.kind == "plus_one_twist" || trig.kind == "plus_one_break") && !r.checkPlusOneSafe(ctx, trig.msg.PlainText()) {
+		return outcome
+	}
 	if trig.proactive && r.mgr.Hub != nil {
-		decision, annoyed := r.runProactiveGateWithAnnoyed(ctx, trig, cfg)
+		decision, annoyed, venting := r.runProactiveGateWithSignals(ctx, trig, cfg)
 		if annoyed {
 			outcome.proactiveAnnoyed = true
 		}
+		trig.userVenting = venting
 		if decision == "ignore" {
 			r.mgr.statProactiveReplySkipped.Add(1)
 			return outcome
@@ -463,7 +472,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			if r.ch.IsGroup() && cfg.Policy.MaxMsgsPerMin > 0 && r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin) < 3 {
 				return false
 			}
-			sanitized := SanitizeReplyMarkdown(cand)
+			sanitized := SanitizeReplyMarkdownForBot(cand, r.botDisplayName(cfg))
 			sanitized = stripRepeatedTailEmoji(sanitized, recentTailEmojis)
 			if sanitized == "" || util.ContainsAny(sanitized, "——", "；") {
 				return false
@@ -592,9 +601,12 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 		return outcome
 	}
 
-	cleanOutText := SanitizeReplyMarkdown(out.Text)
+	cleanOutText := SanitizeReplyMarkdownForBot(out.Text, r.botDisplayName(cfg))
 	reactEmoji := normalizeQQEmojiID(out.ReactEmoji)
 	if !advisoryMode && cleanOutText != "" {
+		if trig.userVenting {
+			cleanOutText = stripFaceTags(cleanOutText, true)
+		}
 		cleanOutText = stripRepeatedTailEmoji(cleanOutText, recentTailEmojis)
 	}
 	outcome.tailEmoji = extractTrailingEmoji(cleanOutText)
@@ -611,7 +623,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 
 	earlySent := waitEarly()
 	bubblePolicy, cleanRuneLen := cfg.Policy, len([]rune(strings.TrimSpace(cleanOutText)))
-	if trig.soloMonologue && !advisoryMode {
+	if (trig.soloMonologue || trig.kind == "proactive") && !advisoryMode {
 		bubblePolicy.MaxReplyBubbles = 1
 	} else if r.ch.IsGroup() && !advisoryMode && cfg.Policy.MaxMsgsPerMin > 0 {
 		rem := r.outboundRemaining(time.Now(), cfg.Policy.MaxMsgsPerMin)
@@ -670,14 +682,14 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 // --- Prompts, Proactive Gate & Segment Summarization ---
 
 var directTriggerTags = map[string]string{
-	"plus_one_break": "[触发: 复读打断] 多名群友刷屏复读，用1~15字俏皮话自然打断即可。",
-	"plus_one_twist": "[触发: 复读歪楼] 多名群友刷屏复读同一句话，顺着原句格式魔改歪楼或加半句反转吐槽（1~18字，不要机械原样复读，说完即止）。",
-	"poke":           "[触发: 被戳反击] 群友戳了你，别老套路复读“戳啥/还没睡醒”；可结合当下旅居城市、模拟盘盈亏或刚聊的话题花式短怼一句，或只丢个贴切表情包（1~12字即可）。",
-	"poke_bystander": "[触发: 旁观互戳] 群友互戳非戳你，有梗就吃瓜调侃一句(1~12字)或贴吃瓜表情，否则 [[skip]]。",
+	"plus_one_break": "[触发: 复读打断] 多名群友刷屏复读，用1~14字俏皮话自然打断即可，单气泡别带多余表情。",
+	"plus_one_twist": "[触发: 复读歪楼] 多名群友刷屏复读同一句话，顺着原句格式魔改歪楼或加半句反转吐槽（1~16字，单气泡，严禁人身攻击或附和骂人，说完即止）。",
+	"poke":           "[触发: 被戳反击] 群友戳了你，别套模板复读“戳啥/吹冷风/模拟盘绿了”；顺着群里刚聊的事随机短怼、反撩、装死或直接只丢一张贴切表情包（1~10字即可，不强制提旅行或炒股）。",
+	"poke_bystander": "[触发: 旁观互戳] 群友互戳非戳你，优先无声 [[react: 吃瓜]]，真有绝佳梗再补2~10字，否则 [[skip]]。",
 	"recall_gossip":  "[触发: 撤回吃瓜] 群友秒撤消息，绝不复述敏感隐私原文；可含蓄点破2~3个非敏感关键词或装作没看见暗中观察调侃(1~12字)，否则 [[skip]]。",
 	"flag_bust":      "[触发: 立Flag抓现行] 这位群友之前立的Flag刚刚当场破功（见上下文标注），用1~16字精准回旋镖一击封喉调侃，说完即止别说教。",
-	"link":           "[触发: 链接点评] 系统已发链接预览，勿复读标题播放量，只补一句有意思的短评或 [[skip]]。",
-	"bystander":      "[触发: 群友接茬] 你刚发完言对方紧接说话，顺着接茬/调侃就回1~15字，另起话题或跟别人聊直接 [[skip]]。",
+	"link":           "[触发: 链接点评] 系统已发链接预览，勿复读标题播放量，只补一句2~14字有意思的短评或 [[skip]]。",
+	"bystander":      "[触发: 群友接茬] 你刚发完言对方紧接说话，顺着接茬/调侃就回2~14字，另起话题或跟别人聊直接 [[skip]]。",
 }
 
 func presenceExtraDelay(isGroup, advisory bool, explicitDebounceSec float64, _, botInFlight bool) time.Duration {
@@ -752,7 +764,7 @@ func buildTurnModeTagWithVerify(trig triggerState, advisoryDomain AdvisoryDomain
 	case trig.kind == "nickname" && !advisoryMode:
 		tag = "[触发: 昵称提及] 叫你或调侃你就短句接一句；第三人称顺带提及或嫌烦直接 [[skip]]。"
 	case trig.kind == "proactive" && !advisoryMode:
-		tag = "[触发: 主动插话] 未点名你，最多1条3~18字短句接明显梗点，不说教拱火或抢答双人对话，多余直接 [[skip]] 或 [[react: 表情名]]。"
+		tag = "[触发: 主动插话] 未点名你，只发1条2~12字极短接梗（严禁换行分多条，尽量不带[face:]，能纯发表情包或[[react: ...]]更好），不说教拱火或抢答双人对话，多余直接 [[skip]]。"
 	case advisoryDomain == AdvisoryDomainTravel:
 		txt := trig.msg.TextOnly()
 		hasLink := hasPartKind(trig.msg.Parts, model.PartLink, model.PartCard, model.PartForward)
@@ -779,6 +791,9 @@ func buildTurnModeTagWithVerify(trig triggerState, advisoryDomain AdvisoryDomain
 		tag = "[模式: 攻略咨询] 懂行群友口吻：先给结论、带取舍条件的方案和1~2条避坑(时效信息并发查证，多源深研优先 deep_research)，参数横评可用 compute chart.table/card，高密度纯文本禁 Markdown #/** 与客服腔。"
 	case trig.kind == "thread" && !hasPartKind(trig.msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6:
 		tag = "[触发: 续聊短句] 对方回复极短，若已自然收尾可直接 [[skip]] 或单发 [[sticker: 情绪]]。"
+	}
+	if trig.userVenting && !advisoryMode {
+		tag = strings.TrimPrefix(tag+"\n[氛围提示: 对方情绪偏烦躁/低落，若接话请真诚松弛安抚一两句，严禁阴阳吐槽、调侃痛点或挂[face:doge]/[face:斜眼笑]]", "\n")
 	}
 	if trig.afterPeerBot && !advisoryMode && trig.kind != "cron" && trig.kind != "travel" && trig.kind != "trading" {
 		tag = strings.TrimPrefix(tag+"\n[氛围提示: 上一条刚是群里其他Bot的回复，可顺嘴轻巧调侃一句同行反差，绝不直接@或唤醒对方]", "\n")
@@ -841,11 +856,16 @@ func buildProactiveGatePrompt(botName, trigKind string, reactAllowed bool, recen
 }
 
 func (r *Room) runProactiveGate(ctx context.Context, trig triggerState, cfg *config.Config) string {
-	dec, _ := r.runProactiveGateWithAnnoyed(ctx, trig, cfg)
+	dec, _, _ := r.runProactiveGateWithSignals(ctx, trig, cfg)
 	return dec
 }
 
 func (r *Room) runProactiveGateWithAnnoyed(ctx context.Context, trig triggerState, cfg *config.Config) (string, bool) {
+	dec, annoyed, _ := r.runProactiveGateWithSignals(ctx, trig, cfg)
+	return dec, annoyed
+}
+
+func (r *Room) runProactiveGateWithSignals(ctx context.Context, trig triggerState, cfg *config.Config) (string, bool, bool) {
 	recent, _ := r.mgr.Store.RecentMessages(ctx, r.ch, 20)
 	budget, botName := posOr(cfg.Policy.GateTokenBudget, 4096), r.botDisplayName(cfg)
 	var lines []string
@@ -870,8 +890,8 @@ func (r *Room) runProactiveGateWithAnnoyed(ctx context.Context, trig triggerStat
 		lines = []string{trig.msg.SenderName + ": " + trig.msg.PlainText()}
 	}
 	transcript := strings.Join(lines, "\n")
-	if dec, annoyed, ok := r.runProactiveGateDecision(ctx, trig, cfg, transcript); ok {
-		return dec, annoyed
+	if dec, annoyed, venting, ok := r.runProactiveGateDecision(ctx, trig, cfg, transcript); ok {
+		return dec, annoyed, venting
 	}
 	res, err := infer.ChatJSON[struct {
 		Action  string `json:"action"`
@@ -886,14 +906,14 @@ func (r *Room) runProactiveGateWithAnnoyed(ctx context.Context, trig triggerStat
 	if err == nil {
 		switch strings.ToLower(strings.TrimSpace(res.Action)) {
 		case "reply":
-			return "reply", false
+			return "reply", false, false
 		case "react":
 			if eid := normalizeQQEmojiID(res.EmojiID); eid != "" {
-				return "react:" + eid, false
+				return "react:" + eid, false, false
 			}
 		}
 	}
-	return "ignore", false
+	return "ignore", false, false
 }
 
 func uniqueSenders(msgs []model.Message) []string {

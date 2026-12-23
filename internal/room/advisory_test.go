@@ -458,4 +458,31 @@ func TestSanitizeLeakedMarkersAndRoomGuards(t *testing.T) {
 	if allowGracefulSkipOnExplicit(model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "去掉新加坡营收还剩多少？"}}}) {
 		t.Fatalf("real question must NOT allow graceful skip on explicit mention")
 	}
+	// Bot speaker prefix and isolated timestamp stripping.
+	if got := SanitizeReplyMarkdownForBot("大肥鱼：问号发这么大 怎么不信？", "大肥鱼"); got != "问号发这么大 怎么不信？" {
+		t.Fatalf("expected bot prefix stripped, got %q", got)
+	}
+	if got := SanitizeReplyMarkdownForBot("[18:18] 那个热评已经列出来了", "大肥鱼"); got != "那个热评已经列出来了" {
+		t.Fatalf("expected isolated bare timestamp stripped, got %q", got)
+	}
+	sched := "[09:00] 地铁出发\n[10:30] 逛博物馆"
+	if got := SanitizeReplyMarkdownForBot(sched, "大肥鱼"); got != sched {
+		t.Fatalf("expected multi-line schedule timestamps preserved, got %q", got)
+	}
+	// QQ [face:xxx] dedup, density cap, multi-face collapsing, and mocking-face venting strip.
+	if got := stripRepeatedTailEmoji("行吧 [face:doge]", []string{"face:doge"}); got != "行吧" {
+		t.Fatalf("expected consecutive identical [face:doge] stripped, got %q", got)
+	}
+	if got := stripRepeatedTailEmoji("笑死 [face:笑哭]", []string{"face:doge", "", "face:斜眼笑", ""}); got != "笑死" {
+		t.Fatalf("expected [face:...] stripped when recent density >= 2/4, got %q", got)
+	}
+	if got := stripRepeatedTailEmoji("第一句 [face:笑哭]\n第二句 [face:doge]", []string{"", ""}); got != "第一句\n第二句 [face:doge]" {
+		t.Fatalf("expected at most 1 [face:...] kept across bubbles, got %q", got)
+	}
+	if got := stripFaceTags("平台期别焦虑 [face:doge]", true); got != "平台期别焦虑" {
+		t.Fatalf("expected mocking face stripped on venting turn, got %q", got)
+	}
+	if got := stripFaceTags("别难过 [face:委屈]", true); got != "别难过 [face:委屈]" {
+		t.Fatalf("expected gentle non-mocking face preserved on venting turn, got %q", got)
+	}
 }

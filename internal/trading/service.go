@@ -835,7 +835,7 @@ func (s *Service) SnapshotForChannel(ctx context.Context, ch model.ChannelID, no
 	s.mu.RUnlock()
 	if !isConfiguredProactiveChannel(proactiveChs, ch) {
 		var b strings.Builder
-		fmt.Fprintf(&b, "自主模拟盘: 总净值 %s (%+.2f%%, 现金 %.0f%%, 持仓 %d 只；查明细/推票调 portfolio)\n",
+		fmt.Fprintf(&b, "自主模拟盘: 总净值 %s (%+.2f%%, 现金 %.0f%%, 持仓 %d 只；查明细/推票调 portfolio；仅群友聊股市/问盈亏时才提，闲聊勿强行带入)\n",
 			FormatTokens(val.NavTokens), val.ReturnPct, val.CashPct, len(positions))
 		if ch != "" {
 			if pitches, err := s.store.ListChannelTradingPitches(ctx, ch, 3); err == nil && len(pitches) > 0 && pitches[0].MemberName != "" {

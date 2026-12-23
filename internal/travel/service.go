@@ -990,13 +990,13 @@ func (s *Service) SnapshotForChannel(ctx context.Context, ch model.ChannelID, no
 	if !isConfiguredProactiveChannel(proactiveChs, ch) {
 		var b strings.Builder
 		if v.st.Status == "in_transit" {
-			fmt.Fprintf(&b, "状态: 正在从 %s·%s 前往 %s（详细行程调 travel）\n", v.cur.CountryZH, v.cur.NameZH, v.destLabel)
+			fmt.Fprintf(&b, "状态: 正在从 %s·%s 前往 %s（详细行程调 travel；仅群友主动问起去向时提，无关话题勿强行扯到旅居）\n", v.cur.CountryZH, v.cur.NameZH, v.destLabel)
 		} else {
 			wPart := ""
 			if v.st.WeatherSummary != "" {
 				wPart = "，" + v.st.WeatherSummary
 			}
-			fmt.Fprintf(&b, "位置: %s·%s（停留第%d/%d天%s；详查近况/寄明信片调 travel）\n",
+			fmt.Fprintf(&b, "位置: %s·%s（停留第%d/%d天%s；详查近况/寄明信片调 travel；仅群友主动问起去向时提，无关话题勿强行扯到旅居）\n",
 				v.cur.CountryZH, v.cur.NameZH, v.stayDay, v.totalDays, wPart)
 		}
 		b.WriteString(s.channelHint(ctx, ch, hintCityID, false))

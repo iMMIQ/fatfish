@@ -463,6 +463,10 @@ var (
 		"续火": "424", "🔥": "424", "戳一戳": "181", "比心": "319",
 	}
 	trailingEmojiRe = regexp.MustCompile("[🌀-🫿☀-➿🀀-🀯][️🏻-🏿]*$")
+	trailingFaceRe  = regexp.MustCompile(`(?i)\[\s*face\s*[:：]\s*([^\]\n]{1,16}?)\s*\]$`)
+	anyFaceTagRe    = regexp.MustCompile(`(?i)\[\s*face\s*[:：]\s*([^\]\n]{1,16}?)\s*\]`)
+	multiSpaceRe    = regexp.MustCompile(`[ \t]{2,}`)
+	mockingFaceKeys = map[string]bool{"doge": true, "斜眼笑": true, "笑哭": true, "坏笑": true, "偷笑": true, "吃瓜": true, "得意": true, "狂笑": true}
 )
 
 func shouldSkipDuplicateReaction(emoji string, recent []string) bool {
@@ -479,13 +483,101 @@ func normalizeQQEmojiID(raw string) string {
 	return qqEmojiAliases[strings.ToLower(s)]
 }
 
-func extractTrailingEmoji(s string) string {
-	return trailingEmojiRe.FindString(strings.TrimRightFunc(s, unicode.IsSpace))
+func normalizeFaceKey(raw string) string {
+	k := strings.ToLower(strings.TrimSpace(raw))
+	switch k {
+	case "狗头":
+		return "doge"
+	case "无语":
+		return "无奈"
+	case "思考":
+		return "暗中观察"
+	case "冷汗", "擦汗", "汗":
+		return "流汗"
+	default:
+		return k
+	}
 }
-func stripRepeatedTailEmoji(text string, recent []string) string {
-	tail := extractTrailingEmoji(text)
-	if tail == "" || len(recent) < 2 || recent[len(recent)-1] != tail || recent[len(recent)-2] != tail {
+
+func extractTrailingEmoji(s string) string {
+	trimmed := strings.TrimRightFunc(s, unicode.IsSpace)
+	if m := trailingFaceRe.FindStringSubmatch(trimmed); len(m) == 2 {
+		if k := normalizeFaceKey(m[1]); k != "" {
+			return "face:" + k
+		}
+	}
+	if e := trailingEmojiRe.FindString(trimmed); e != "" {
+		return e
+	}
+	// Also detect any QQ face embedded in earlier bubbles so multi-bubble turns count toward rolling face density.
+	if matches := anyFaceTagRe.FindAllStringSubmatch(trimmed, -1); len(matches) > 0 {
+		if k := normalizeFaceKey(matches[len(matches)-1][1]); k != "" {
+			return "face:" + k
+		}
+	}
+	return ""
+}
+
+func cleanFaceStripSpaces(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, ln := range lines {
+		lines[i] = strings.TrimSpace(multiSpaceRe.ReplaceAllString(ln, " "))
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// stripFaceTags removes QQ [face:xxx] tags (either all or only mocking ones) while preserving non-empty text.
+func stripFaceTags(text string, onlyMocking bool) string {
+	if !strings.Contains(text, "[") {
 		return text
 	}
-	return cmp.Or(strings.TrimRightFunc(strings.TrimSuffix(strings.TrimRightFunc(text, unicode.IsSpace), tail), unicode.IsSpace), text)
+	cleaned := anyFaceTagRe.ReplaceAllStringFunc(text, func(match string) string {
+		if !onlyMocking {
+			return ""
+		}
+		if m := anyFaceTagRe.FindStringSubmatch(match); len(m) == 2 && mockingFaceKeys[normalizeFaceKey(m[1])] {
+			return ""
+		}
+		return match
+	})
+	return cmp.Or(cleanFaceStripSpaces(cleaned), text)
+}
+
+// stripRepeatedTailEmoji throttles overused QQ [face:xxx] tags (at most 1 per casual turn, never
+// two identical faces in a row, and capped at <50% density across recent 4 casual turns) while
+// preserving the 3rd-consecutive breaker for Unicode emojis.
+func stripRepeatedTailEmoji(text string, recent []string) string {
+	work := text
+	// Cap casual replies to at most 1 [face:...] tag total (keep only the last one).
+	if locs := anyFaceTagRe.FindAllStringIndex(work, -1); len(locs) > 1 {
+		var b strings.Builder
+		last := 0
+		for _, loc := range locs[:len(locs)-1] {
+			b.WriteString(work[last:loc[0]])
+			last = loc[1]
+		}
+		b.WriteString(work[last:])
+		work = cmp.Or(cleanFaceStripSpaces(b.String()), work)
+	}
+	tail := extractTrailingEmoji(work)
+	if tail == "" {
+		return work
+	}
+	if strings.HasPrefix(tail, "face:") {
+		consecSame := len(recent) >= 1 && recent[len(recent)-1] == tail
+		recentFaces := 0
+		for _, r := range recent {
+			if strings.HasPrefix(r, "face:") {
+				recentFaces++
+			}
+		}
+		if consecSame || recentFaces >= 2 {
+			return stripFaceTags(work, false)
+		}
+		return work
+	}
+	if len(recent) < 2 || recent[len(recent)-1] != tail || recent[len(recent)-2] != tail {
+		return work
+	}
+	return cmp.Or(strings.TrimRightFunc(strings.TrimSuffix(strings.TrimRightFunc(work, unicode.IsSpace), tail), unicode.IsSpace), work)
 }

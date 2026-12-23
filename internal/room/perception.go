@@ -838,14 +838,18 @@ func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw [
 	sum := sha256.Sum256(raw)
 	hash := hex.EncodeToString(sum[:])
 
-	// Fast pre-Decision dedup & pending queue cap: skip already-seen stickers before spending a Decision API call.
+	// Fast pre-Decision dedup: skip already-seen stickers before spending a Decision API call.
+	// When Decision is disabled, enforce the needs_review cap upfront; when Decision is enabled,
+	// allow high-confidence autoPromote stickers through even when needs_review is full (and FIFO-rotate needs_review).
 	if r.mgr.Store != nil {
 		if exists, err := r.mgr.Store.HasStickerSHA256(ctx, hash); err == nil && exists {
 			r.mgr.statStickerDedupSkipped.Add(1)
 			return
 		}
-		if cnt, err := r.mgr.Store.CountStickers(ctx, "needs_review"); err == nil && cnt >= maxPendingReviewStickers {
-			return
+		if !r.decisionConfigured(cfg) {
+			if cnt, err := r.mgr.Store.CountStickers(ctx, "needs_review"); err == nil && cnt >= maxPendingReviewStickers {
+				return
+			}
 		}
 	}
 
@@ -925,6 +929,13 @@ func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw [
 			Status: status, IntentText: draftIntent, ContentText: contentText, CreatedAt: time.Now(),
 		}, nil, nil); err == nil {
 			r.mgr.statStickerAutoCollected.Add(1)
+			if status == "needs_review" {
+				if evicted, eerr := r.mgr.Store.EvictOldestReviewStickers(ctx, maxPendingReviewStickers); eerr == nil {
+					for _, rp := range evicted {
+						_ = os.Remove(filepath.Join(cfg.Sticker.PackDir, rp))
+					}
+				}
+			}
 			if status == "ready" && r.mgr.Stickers != nil {
 				r.mgr.wg.Go(func() {
 					rctx, cancel := context.WithTimeout(r.mgr.shutdownCtx, 15*time.Second)
