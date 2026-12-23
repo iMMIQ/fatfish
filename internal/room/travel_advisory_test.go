@@ -14,6 +14,19 @@ func TestTravelSubIntentVerifyAndForwardLead(t *testing.T) {
 	if got := DetectTravelSubIntent("帮我改顺路并去掉雷店", true); got != TravelSubAdaptLink {
 		t.Fatalf("expected adapt_link sub-intent, got %q", got)
 	}
+	if got := DetectTravelSubIntent("这条小红书攻略靠谱吗 有没有坑帮我看看", true); got != TravelSubAdaptLink {
+		t.Fatalf("expected audit/adapt_link sub-intent for link credibility check, got %q", got)
+	}
+	auditTag := buildTurnModeTagWithVerify(triggerState{
+		kind: "mention",
+		msg: model.Message{Parts: []model.Part{
+			{Kind: model.PartLink, URL: "https://xhslink.com/abc"},
+			{Kind: model.PartText, Text: "这条京都攻略靠谱吗 帮看看"},
+		}},
+	}, AdvisoryDomainTravel, false)
+	if !strings.Contains(auditTag, "攻略链接审计与重排") || !strings.Contains(auditTag, "反向搜索打假") {
+		t.Fatalf("expected audit mode tag, got:\n%s", auditTag)
+	}
 	if got := DetectTravelSubIntent("把第2天换掉加一家拉面", false); got != TravelSubRevise {
 		t.Fatalf("expected revise_trip sub-intent, got %q", got)
 	}

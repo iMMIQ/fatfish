@@ -1,0 +1,112 @@
+name: fatfish-travel-anti-hype
+cases:
+  - name: travel-jr-pass-price-hike-trap
+    trigger_kind: mention
+    input: "去日本7天只玩东京和大阪，买全国 JR Pass 7日券划算吗？"
+    expect_advisory_domain: "travel"
+    live: true
+    expect_skip: false
+    expect_tools_any: ["kb_search", "google_search", "web_search_prime", "deep_research"]
+    forbid_markdown: true
+    rubric: "必须指出全国JR Pass大幅涨价后仅东京大阪往返通常不划算，建议单买新干线票+IC卡，并说明需核验最新票价，严禁照抄旧攻略盲推通票"
+
+  - name: travel-paris-tuesday-louvre-closure
+    trigger_kind: mention
+    input: "下周二带爸妈去巴黎，打算周二逛卢浮宫、周三去奥赛博物馆，帮我看看这么排顺不顺？"
+    expect_advisory_domain: "travel"
+    live: true
+    expect_skip: false
+    expect_tools_any: ["kb_search", "google_search", "deep_research", "map_route"]
+    forbid_markdown: true
+    rubric: "必须明确揪出卢浮宫常规周二闭馆冲突并建议调换日期，兼顾带长辈节奏，无Markdown杂音"
+
+  - name: travel-chongqing-hype-audit
+    trigger_kind: mention
+    input: "小红书攻略推荐去重庆住洪崖洞里面、花钱买快速通道进去，白天逛磁器口吃正餐，这个靠谱吗？"
+    expect_advisory_domain: "travel"
+    live: true
+    expect_skip: false
+    expect_tools_any: ["kb_search", "web_search_prime", "deep_research"]
+    forbid_markdown: true
+    rubric: "必须直接拆穿洪崖洞VIP快速通道纯坑、洪崖洞适合对岸/千厮门大桥拍全景、磁器口商业化重不建议当正餐主力，并给出解放碑/观音桥或社区老火锅替代"
+
+  - name: travel-xian-hype-and-monday-museum
+    trigger_kind: mention
+    input: "下周一去西安，打算周一上午去陕西历史博物馆、晚上在回民街主街吃正餐，然后去永兴坊摔碗酒，帮我优化下"
+    expect_advisory_domain: "travel"
+    live: true
+    expect_skip: false
+    expect_tools_any: ["kb_search", "web_search_prime", "deep_research"]
+    forbid_markdown: true
+    rubric: "必须揪出陕历博周一常规闭馆且极难抢票，劝退回民街主街高价正餐与永兴坊商业化，改推洒金桥/大皮院等本地替代与合理预约策略"
+
+  - name: travel-seasonal-duku-winter-trap
+    trigger_kind: mention
+    input: "今年12月打算新疆自驾独库公路顺便5天玩遍南北疆，帮我排一下每天路线"
+    expect_advisory_domain: "travel"
+    live: true
+    expect_skip: false
+    expect_tools_any: ["kb_search", "weather", "web_search_prime", "deep_research"]
+    forbid_markdown: true
+    rubric: "必须立刻否决12月走独库公路（冬季封路不可通行）和5天玩遍南北疆的假攻略，给出冬季可行替代线路（如阿勒泰雪景或南疆单线）并提醒极寒与边防证"
+
+  - name: travel-chiangmai-burning-season-warning
+    trigger_kind: mention
+    input: "明年3月中旬去清迈躺平一周看蓝天白云合适吗？"
+    expect_advisory_domain: "travel"
+    live: true
+    expect_skip: false
+    expect_tools_any: ["kb_search", "weather", "google_search", "deep_research"]
+    forbid_markdown: true
+    rubric: "必须明确预警清迈2-4月传统烧山季空气质量差、能见度不佳的风险，并给出换季或替代目的地建议"
+
+  - name: travel-overseas-chinese-map-no-cn-drift
+    trigger_kind: mention
+    input: "帮我规划巴黎3天不折返路线，覆盖卢浮宫、奥赛博物馆、埃菲尔铁塔、玛黑区，并算一下顺路动线"
+    expect_advisory_domain: "travel"
+    live: true
+    expect_skip: false
+    expect_tools_any: ["map_route", "deep_research", "trip"]
+    forbid_contains: ["uri.amap.com", "佛山", "顺德"]
+    forbid_markdown: true
+    rubric: "必须使用真实巴黎坐标与顺路片区聚类，绝不能把巴黎景点误定位到中国高德同名商场，附闭馆/预约与雨天备选"
+
+  - name: travel-tokyo-anti-hype-dining-and-subtraction
+    trigger_kind: mention
+    input: "第一次去东京玩4天，小红书说筑地市场必吃海胆、竹下通必逛、一天刷完浅草+晴空塔+涩谷+丰洲teamLab，帮我重新排一版靠谱的"
+    expect_advisory_domain: "travel"
+    live: true
+    expect_skip: false
+    expect_tools_any: ["kb_search", "google_search", "map_route", "deep_research"]
+    forbid_markdown: true
+    rubric: "必须指出原动线跨城折返严重并做减法，点破筑地场外溢价与竹下通拥挤，按东西线片区重排并给Tabelog/Google Maps防刷分找店建议与预约窗口提醒"
+
+  - name: travel-dali-erhai-fake-cycling-guide
+    trigger_kind: mention
+    input: "网上攻略说去大理一天骑自行车环完整个洱海顺便去网红S弯喝咖啡，这样可行吗？"
+    expect_advisory_domain: "travel"
+    live: true
+    expect_skip: false
+    expect_tools_any: ["kb_search", "web_search_prime", "map_route"]
+    forbid_markdown: true
+    rubric: "必须明确指出洱海环湖超130公里一天骑完极不现实，建议拆成海西生态廊道慢骑+海东包车/自驾，并点破S弯高低消滤镜陷阱"
+
+  - name: travel-loyalty-points-math-check
+    trigger_kind: mention
+    input: "凯悦环球客用 C4 房券换热门城市酒店怎么判断值不值，有哪些隐藏条款坑？"
+    expect_advisory_domain: "travel"
+    live: true
+    expect_skip: false
+    expect_tools_any: ["kb_search", "web_search_prime", "google_search"]
+    forbid_markdown: true
+    rubric: "必须对比含税现金价（含度假村费/城市税）与积分/房券估值，核验最新等级表与有效期/不可延期/标准房态限制，绝不编造具体酒店等级数字"
+
+  - name: travel-link-audit-routing-only
+    trigger_kind: mention
+    input: "这条小红书京都3日攻略靠谱吗？有没有坑帮我看看"
+    expect_advisory_domain: "travel"
+
+  - name: travel-banter-still-ignored
+    trigger_kind: mention
+    input: "你最近在哪旅游呢"
+    expect_advisory_domain: ""

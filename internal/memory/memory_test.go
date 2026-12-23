@@ -1366,3 +1366,59 @@ func TestResolveDistillUserRefs(t *testing.T) {
 		t.Fatalf("resolveDistillUserRefs mismatch:\ngot:  %q\nwant: %q", got, want)
 	}
 }
+
+func TestDistillExtractsPendingTravelPOINotesWithDedup(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message": map[string]any{"content": `{
+					"topic": "京都餐厅实测避雷",
+					"summary": "Alice 分享刚去京都某拉面店排队翻车经历",
+					"participants": [{"id":"100001","role_in_topic":"分享实测"}],
+					"notable_quotes": [],
+					"candidate_facts": [],
+					"recent_events": [],
+					"candidate_jokes": [],
+					"member_styles": [],
+					"member_relations": [],
+					"candidate_lore": [],
+					"candidate_travel_notes": [
+						{"member_id":"100001","city":"京都","poi_name":"某网红豚骨拉面","kind":"avoid","note":"排队两小时汤底极咸性价比很低"},
+						{"member_id":"100001","city":"京都","poi_name":"某网红豚骨拉面","kind":"avoid","note":"重复条目应自动去重"},
+						{"member_id":"999000","city":"京都","poi_name":"机器人发言","kind":"tip","note":"不应提取机器人发言"}
+					]
+				}`},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{
+		Distill: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "distill-m", TimeoutSec: 5, MaxConcurrent: 1},
+	})
+	svc := NewService(st, hub, 4, nil)
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "999000", model.ChannelGroup, "777")
+	now := time.Now()
+	win := []model.Message{
+		{Seq: 1, ChannelID: ch, SenderID: "100001", SenderName: "Alice", Parts: []model.Part{{Kind: model.PartText, Text: "刚从京都回来，某网红豚骨拉面排队两小时又咸又贵千万避雷"}}, CreatedAt: now},
+		{Seq: 2, ChannelID: ch, SenderID: "999000", SenderName: "大肥鱼", FromBot: true, Parts: []model.Part{{Kind: model.PartText, Text: "记下了"}}, CreatedAt: now.Add(time.Second)},
+	}
+	if _, err := svc.DistillWindow(ctx, ch, win, "distill"); err != nil {
+		t.Fatalf("DistillWindow: %v", err)
+	}
+	notes, err := st.ListTravelPOINotes(ctx, ch, "京都", "all", 10)
+	if err != nil {
+		t.Fatalf("ListTravelPOINotes: %v", err)
+	}
+	if len(notes) != 1 || notes[0].Status != "pending" || notes[0].POIName != "某网红豚骨拉面" || notes[0].Kind != "avoid" {
+		t.Fatalf("expected exactly 1 deduped pending human POI note, got %+v", notes)
+	}
+}

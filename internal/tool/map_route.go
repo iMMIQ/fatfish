@@ -208,7 +208,7 @@ func (t *MapRouteTool) Execute(ctx context.Context, _ ToolContext, args MapRoute
 				b.WriteString(" | " + s.RatingNote)
 			}
 			if s.OpeningHours != "" {
-				b.WriteString(" | 营业:" + util.ClipRunes(s.OpeningHours, 80))
+				b.WriteString(" | 营业:" + util.ClipRunes(s.OpeningHours, 120))
 			}
 			fmt.Fprintf(&b, " | 地图: %s\n", mapSearchLink(s))
 		}
@@ -294,12 +294,13 @@ func (t *MapRouteTool) resolveStop(ctx context.Context, query, city string) (res
 	gKey, gPlacesURL := t.googlePlacesKey, t.gPlacesURL
 	t.mu.RUnlock()
 
-	if amapKey != "" && (looksChineseQuery(query) || looksChineseQuery(city)) {
+	cnTarget := isMainlandChinaQuery(city, query)
+	if amapKey != "" && cnTarget {
 		if st, ok := t.resolveAMap(ctx, query, city, amapKey, amapURL); ok {
 			return st, nil
 		}
 	}
-	if gKey != "" && (!looksChineseQuery(city) || amapKey == "") {
+	if gKey != "" && (!cnTarget || amapKey == "") {
 		if st, ok := t.resolveGooglePlaces(ctx, query, city, gKey, gPlacesURL); ok {
 			return st, nil
 		}
@@ -315,6 +316,29 @@ func (t *MapRouteTool) resolveStop(ctx context.Context, query, city string) (res
 	return resolvedStop{Query: query, Name: cmp.Or(query, p.Name), Region: p.Region, Lat: p.Lat, Lon: p.Lon, InCN: inCN, Source: "osm"}, nil
 }
 
+// isMainlandChinaQuery returns true only when city/query targets mainland China,
+// preventing overseas Chinese-named queries (e.g. 京都/巴黎/东京/香港/台北) from hitting AMap domestic POIs.
+func isMainlandChinaQuery(city, query string) bool {
+	if cc := InferCountryCode(city); cc != "" {
+		return cc == "CN"
+	}
+	if cc := InferCountryCode(query); cc != "" {
+		return cc == "CN"
+	}
+	if city != "" {
+		if p, ok := lookupBuiltinGeoExact(city); ok {
+			return strings.HasPrefix(p.Region, "中国") && !strings.Contains(p.Region, "香港") && !strings.Contains(p.Region, "澳门") && !strings.Contains(p.Region, "台湾")
+		}
+	}
+	if query != "" {
+		if p, ok := lookupBuiltinGeoExact(query); ok {
+			return strings.HasPrefix(p.Region, "中国") && !strings.Contains(p.Region, "香港") && !strings.Contains(p.Region, "澳门") && !strings.Contains(p.Region, "台湾")
+		}
+	}
+	// Unknown city name: only route to AMap when Chinese text is present and no overseas country/region cue matches.
+	return (looksChineseQuery(query) || looksChineseQuery(city)) && InferCountryCode(city+" "+query) == ""
+}
+
 func (t *MapRouteTool) resolveAMap(ctx context.Context, query, city, key, baseURL string) (resolvedStop, bool) {
 	if !t.allowMaps("amap", "place_text") {
 		return resolvedStop{}, false
@@ -324,7 +348,7 @@ func (t *MapRouteTool) resolveAMap(ctx context.Context, query, city, key, baseUR
 	defer cancel()
 	u := baseURL + "/place/text?key=" + url.QueryEscape(key) + "&keywords=" + url.QueryEscape(query) + "&extensions=all&offset=1&page=1"
 	if city != "" {
-		u += "&city=" + url.QueryEscape(city) + "&citylimit=false"
+		u += "&city=" + url.QueryEscape(city) + "&citylimit=true"
 	}
 	raw, _, code, err := netutil.FetchLimited(gctx, t.client.Get(), u, 256<<10, nil)
 	if err != nil || code >= 400 || !gjson.ValidBytes(raw) {
@@ -345,6 +369,12 @@ func (t *MapRouteTool) resolveAMap(ctx context.Context, query, city, key, baseUR
 	}
 	// Convert AMap GCJ-02 -> canonical internal WGS-84.
 	wLat, wLon := gcj02ToWGS84(gcjLat, gcjLon)
+	// Guard against cross-province namesake matches when a known city center is supplied.
+	if city != "" {
+		if center, ok := lookupBuiltinGeoExact(city); ok && haversineKm(center.Lat, center.Lon, wLat, wLon) > 150.0 {
+			return resolvedStop{}, false
+		}
+	}
 	region := strings.TrimSpace(poi.Get("cityname").String() + " " + poi.Get("adname").String())
 	ratingNote := ""
 	if r := strings.TrimSpace(poi.Get("biz_ext.rating").String()); r != "" && r != "[]" {
@@ -407,19 +437,71 @@ func (t *MapRouteTool) resolveGooglePlaces(ctx context.Context, query, city, api
 	if r := p.Get("rating").Float(); r > 0 {
 		ratingNote = fmt.Sprintf("评分:%.1f(%d)", r, p.Get("userRatingCount").Int())
 	}
-	var hrs []string
+	var rawHrs []string
 	for _, h := range p.Get("regularOpeningHours.weekdayDescriptions").Array() {
-		hrs = append(hrs, h.String())
-		if len(hrs) >= 3 {
-			break
+		if s := strings.TrimSpace(h.String()); s != "" {
+			rawHrs = append(rawHrs, s)
 		}
 	}
 	return resolvedStop{
 		Query: query, Name: cmp.Or(p.Get("displayName.text").String(), query),
 		Region: p.Get("formattedAddress").String(), Lat: lat, Lon: lon,
 		InCN: isInChinaBounds(lat, lon, p.Get("formattedAddress").String()), Source: "google_places",
-		StatusNote: statusNote, RatingNote: ratingNote, OpeningHours: strings.Join(hrs, "; "),
+		StatusNote: statusNote, RatingNote: ratingNote, OpeningHours: compactOpeningHours(rawHrs),
 	}, true
+}
+
+// compactOpeningHours summarizes all 7 weekday opening-hour lines without dropping Thu-Sun closures.
+func compactOpeningHours(days []string) string {
+	if len(days) == 0 {
+		return ""
+	}
+	var closedDays []string
+	type spanGroup struct {
+		hours string
+		days  []string
+	}
+	var groups []spanGroup
+	groupIdx := map[string]int{}
+	for _, line := range days {
+		day, hrs, ok := strings.Cut(line, ":")
+		if !ok {
+			day, hrs, ok = strings.Cut(line, "：")
+		}
+		if !ok {
+			continue
+		}
+		day = strings.TrimSpace(day)
+		hrs = strings.TrimSpace(hrs)
+		low := strings.ToLower(hrs)
+		if strings.Contains(hrs, "休息") || strings.Contains(hrs, "休馆") || strings.Contains(hrs, "闭馆") || strings.Contains(low, "closed") {
+			closedDays = append(closedDays, day)
+			continue
+		}
+		if idx, exists := groupIdx[hrs]; exists {
+			groups[idx].days = append(groups[idx].days, day)
+		} else {
+			groupIdx[hrs] = len(groups)
+			groups = append(groups, spanGroup{hours: hrs, days: []string{day}})
+		}
+	}
+	var parts []string
+	if len(closedDays) > 0 {
+		parts = append(parts, "⚠️"+strings.Join(closedDays, "/")+"休息")
+	}
+	for _, g := range groups {
+		if len(g.days) >= 5 && len(closedDays) > 0 {
+			parts = append(parts, "其余 "+g.hours)
+		} else if len(g.days) == 7 {
+			parts = append(parts, "每天 "+g.hours)
+		} else {
+			parts = append(parts, strings.Join(g.days, "/")+" "+g.hours)
+		}
+	}
+	if len(parts) == 0 {
+		return util.ClipRunes(strings.Join(days, "; "), 120)
+	}
+	return util.ClipRunes(strings.Join(parts, "; "), 120)
 }
 
 func (t *MapRouteTool) lookupOverpassOpeningHours(ctx context.Context, lat, lon float64) string {

@@ -393,7 +393,7 @@ func inferSourceTier(source string, pubYear int) string {
 		if pubYear >= 2023 {
 			return "recent_guide"
 		}
-		if pubYear > 0 && pubYear <= 2018 {
+		if pubYear == 0 || pubYear <= 2018 {
 			return "legacy_guide"
 		}
 		return "guide"
@@ -737,6 +737,8 @@ func FormatResults(chunks []Chunk) string {
 			if c.PubYear <= 2018 {
 				staleTag = ", ⚠️旧版骨架:物价/营业/预约务必联网核验"
 			}
+		} else if c.Source == "travel_guide" {
+			staleTag = ", ⚠️年份未知旧版骨架:物价/营业/预约务必联网核验"
 		}
 		if c.TTLDays > 0 && c.VerifiedAt != "" {
 			if vt, err := time.Parse("2006-01-02", c.VerifiedAt); err == nil && time.Since(vt) > time.Duration(c.TTLDays)*24*time.Hour {

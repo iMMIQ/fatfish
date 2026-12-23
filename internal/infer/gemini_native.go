@@ -277,10 +277,14 @@ func (h *Hub) GoogleSearch(ctx context.Context, modelOverride, query string) (*G
 	if tc := geminiSearchThinkingConfig(modelName); tc != nil {
 		genCfg["thinkingConfig"] = tc
 	}
+	today := time.Now().Format("2006-01-02")
 	body := map[string]any{
 		"systemInstruction": map[string]any{
 			"parts": []map[string]any{{
-				"text": "你是精准的实时联网检索助手。必须结合 Google Search 搜索到的最新公开事实回答问题：优先给出具体日期、数字、价格、政策变动或版本号，简洁分条用中文输出，不确定或未查到如实说明，绝不编造。",
+				"text": "你是精准的实时联网检索助手（当前日期：" + today + "）。必须结合 Google Search 搜索到的最新公开事实回答问题：" +
+					"1) 信源优先级：官网/政府/场馆/航司铁路公告 > 本地真实评价与硬核社区（Google Maps、Tabelog、Reddit、Seat61、FlyerTalk、官方文档/Issue）> 商业攻略/分销博客/自媒体营销号；" +
+					"2) 关键事实、价格、营业/闭馆、预约窗口、政策变动或版本号尽量紧跟 [来源域名, 年月]；若找到的信息早于 18 个月前或未查到当前有效版本，务必注明年份并提醒可能已过时；" +
+					"3) 遇到冲突信息或反面差评/避雷/关停/涨价，如实并列汇报，绝不照抄软广口吻或编造。简洁分条用中文输出。",
 			}},
 		},
 		"contents": []map[string]any{{

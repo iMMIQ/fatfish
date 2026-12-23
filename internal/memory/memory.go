@@ -1255,6 +1255,13 @@ type EpisodeExtraction struct {
 		Term    string `json:"term"`
 		Meaning string `json:"meaning"`
 	} `json:"candidate_lore"`
+	CandidateTravelNotes []struct {
+		MemberID string `json:"member_id"`
+		City     string `json:"city"`
+		POIName  string `json:"poi_name"`
+		Kind     string `json:"kind"` // "tip" | "avoid" | "closed" | "hotel"
+		Note     string `json:"note"`
+	} `json:"candidate_travel_notes,omitempty"`
 }
 
 const (
@@ -1268,7 +1275,8 @@ Rules:
 5. summary & topic & notable_quotes: refer to members by their natural display nickname (NEVER write raw u_<id> placeholders into topic/summary/notable_quotes prose). For travel/hotel/food/airline/visa/tax-refund chats, retain destinations, hotel/shop names, approximate prices, and pros/cons or pitfall warnings.
 6. candidate_jokes & candidate_lore: concise Simplified Chinese (<=16 chars), NO English commentary, profanity, NSFW/vulgar jokes, @mentions, "[Face]", fillers ("好家伙/666/太强了"), or vague meanings like "群内特定成员的昵称". candidate_lore (<=3): ONLY grounded group-specific slang/inside jokes; NO numbers, ordinary words, universal memes ("V我50/赤石/大的要来了/沪爷/补药/二游/同担/Oncall/复读机/亏麻了"), bot command words ("老师/bn/fx"), or bot nicknames.
 7. member_styles (<=12 chars): general chat vibe across messages (NOT a single topic). member_relations (<=12 chars, ONLY if the member interacted with the bot in this episode): how they interact with the bot (e.g. "爱互怼损友", "常来认真问攻略", "礼貌客气"). Arrays <=5 items. Strictly SFW/neutral.
-8. Output ONLY valid compact JSON (use 「」 or single quotes inside string values, never unescaped "): {"topic":"...","summary":"...","participants":[{"id":"...","role_in_topic":"..."}],"notable_quotes":["..."],"candidate_facts":[{"member_id":"...","slot":"base","fact":"...","serious":true}],"recent_events":[{"member_id":"...","event":"...","days":14}],"candidate_jokes":[{"member_id":"...","joke":"..."}],"member_styles":[{"member_id":"...","style":"..."}],"member_relations":[{"member_id":"...","relation":"..."}],"candidate_lore":[{"term":"...","meaning":"..."}]}`
+8. candidate_travel_notes (<=2, usually []): ONLY when a human member explicitly shares FIRST-HAND real travel experience on a specific city + concrete venue/restaurant/hotel/attraction (e.g. closed/renovating, terrible queue/tourist trap, real hotel/food verdict), emit {"member_id":"...","city":"...","poi_name":"...","kind":"tip|avoid|closed|hotel","note":"<=45 chars"}. NEVER extract banter, hearsay, or bot replies.
+9. Output ONLY valid compact JSON (use 「」 or single quotes inside string values, never unescaped "): {"topic":"...","summary":"...","participants":[{"id":"...","role_in_topic":"..."}],"notable_quotes":["..."],"candidate_facts":[{"member_id":"...","slot":"base","fact":"...","serious":true}],"recent_events":[{"member_id":"...","event":"...","days":14}],"candidate_jokes":[{"member_id":"...","joke":"..."}],"member_styles":[{"member_id":"...","style":"..."}],"member_relations":[{"member_id":"...","relation":"..."}],"candidate_lore":[{"term":"...","meaning":"..."}],"candidate_travel_notes":[]}`
 )
 
 func PartitionWindows(msgs []model.Message, maxGap time.Duration, maxMsgs, minMsgs int) [][]model.Message {
@@ -1784,6 +1792,26 @@ func (s *Service) DistillWindow(ctx context.Context, ch model.ChannelID, win []m
 		lowTerm := strings.ToLower(term)
 		if isValidLoreTerm(term) && meaning != "" && !isVagueLoreMeaning(meaning) && !botNames[lowTerm] && !botIDs[term] {
 			_ = s.store.UpsertLore(ctx, model.LoreEntry{ChannelID: ch, Term: term, Meaning: meaning, Confidence: 0.45})
+		}
+	}
+	savedTravelNotes := 0
+	for _, tn := range ext.CandidateTravelNotes {
+		if savedTravelNotes >= 2 {
+			break
+		}
+		city, poi, noteTxt := strings.TrimSpace(tn.City), strings.TrimSpace(tn.POIName), strings.TrimSpace(tn.Note)
+		if city == "" || poi == "" || utf8.RuneCountInString(noteTxt) < 6 || utf8.RuneCountInString(city) > 24 || utf8.RuneCountInString(poi) > 40 {
+			continue
+		}
+		id, ok := resolveM(tn.MemberID, noteTxt)
+		if !ok || isSensitiveOrMedicalNoise(noteTxt) || isBadJokeOrStyle(noteTxt) {
+			continue
+		}
+		if _, added, err := s.store.AddTravelPOINoteIfNew(ctx, store.TravelPOINote{
+			ChannelID: ch, City: city, POIName: poi, Kind: tn.Kind,
+			Note: noteTxt, AuthorID: id, Status: "pending",
+		}); err == nil && added {
+			savedTravelNotes++
 		}
 	}
 	return ep, nil

@@ -352,3 +352,158 @@ func TestGeoCoordsBalancedClusterValidatorHolidaysAndPOINotes(t *testing.T) {
 		t.Fatalf("unexpected travel research detection")
 	}
 }
+
+func TestMapRouteOverseasNoAMapLeakAndFullOpeningHours(t *testing.T) {
+	if isMainlandChinaQuery("巴黎", "卢浮宫") || isMainlandChinaQuery("东京", "银座") || isMainlandChinaQuery("香港", "维港") || isMainlandChinaQuery("台北", "西门町") {
+		t.Fatal("overseas/HK/TW Chinese queries must NOT route to mainland AMap")
+	}
+	if !isMainlandChinaQuery("杭州", "西湖断桥") || !isMainlandChinaQuery("重庆", "解放碑") {
+		t.Fatal("mainland China queries should route to AMap")
+	}
+
+	var amapHits atomic.Int32
+	amapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		amapHits.Add(1)
+		// Would falsely return Foshan Louvre Furniture Mall in China if called!
+		_ = json.NewEncoder(w).Encode(map[string]any{"pois": []map[string]any{{"name": "卢浮宫家居博览中心", "location": "113.095,22.976", "cityname": "佛山市"}}})
+	}))
+	defer amapSrv.Close()
+
+	nomSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"display_name": "Musée du Louvre, Paris, France", "lat": "48.8606", "lon": "2.3376"}})
+	}))
+	defer nomSrv.Close()
+
+	wt := NewWeatherTool([]string{"127.0.0.1"})
+	wt.nominatimBaseURL = nomSrv.URL
+	mr := NewMapRouteTool(wt, []string{"127.0.0.1"}, "fake-amap-key", "")
+	mr.amapURL = amapSrv.URL
+	mr.overpassURL = "disabled"
+
+	res, err := mr.Execute(context.Background(), ToolContext{}, MapRouteArgs{
+		Action: "geocode", City: "巴黎", Stops: []string{"卢浮宫"},
+	})
+	if err != nil {
+		t.Fatalf("overseas geocode failed: %v", err)
+	}
+	if amapHits.Load() != 0 {
+		t.Fatalf("expected 0 AMap calls for Paris Chinese query, got %d", amapHits.Load())
+	}
+	if !strings.Contains(res.TextForLLM, "48.8606") || strings.Contains(res.TextForLLM, "uri.amap.com") {
+		t.Fatalf("unexpected Paris geocode output:\n%s", res.TextForLLM)
+	}
+
+	// Opening hours summarizer must preserve Thu-Sun closing days instead of truncating after 3 days.
+	hrs := compactOpeningHours([]string{
+		"星期一: 09:00–18:00",
+		"星期二: 09:00–18:00",
+		"星期三: 09:00–18:00",
+		"星期四: 09:00–18:00",
+		"星期五: 09:00–18:00",
+		"星期六: 09:00–18:00",
+		"星期日: 休息",
+	})
+	if !strings.Contains(hrs, "星期日休息") || !strings.Contains(hrs, "09:00–18:00") {
+		t.Fatalf("expected Sunday closure preserved in compactOpeningHours, got %q", hrs)
+	}
+}
+
+func TestSearchHygieneSourceTieringFarmDemotionAndStaleness(t *testing.T) {
+	rawSearch := `[
+		{"title":"2021年东京保姆级必打卡全网最全绝绝子攻略免费规划师","link":"https://baijiahao.baidu.com/s?id=1","content":"闭眼冲不来后悔","media":"百家号","publish_date":"2021-05-01"},
+		{"title":"JR East Official Fare Update","link":"https://www.jreast.co.jp/e/pass/","content":"Official JR pass prices","media":"JR East","publish_date":"2026-11-10"},
+		{"title":"Tokyo ramen honest review","link":"https://www.reddit.com/r/JapanTravel/comments/abc","content":"Avoid tourist traps near Tsukiji","media":"Reddit","publish_date":"2026-10-02"},
+		{"title":"东京四日游推荐套餐","link":"https://www.ctrip.com/guide/123","content":"携程热门景点门票套餐","media":"携程攻略","publish_date":"2026-09-01"}
+	]`
+	out := compactMCPSearchOutput("web_search_prime", "web_search_prime", rawSearch)
+	if !strings.Contains(out, "[信源分级提示:") {
+		t.Fatalf("expected source tier hint header:\n%s", out)
+	}
+	idxOfficial := strings.Index(out, "[T1-官方/权威]")
+	idxReview := strings.Index(out, "[T2-社区/评分]")
+	idxOTA := strings.Index(out, "[T3-商业攻略/OTA]")
+	idxFarm := strings.Index(out, "[⚠️T4-营销/内容农场]")
+	if !(idxOfficial >= 0 && idxReview > idxOfficial && idxOTA > idxReview && idxFarm > idxOTA) {
+		t.Fatalf("expected T1 < T2 < T3 < T4 ordering:\n%s", out)
+	}
+	if !strings.Contains(out, "[⚠️旧闻:2021-05]") {
+		t.Fatalf("expected staleness warning for 2021 post:\n%s", out)
+	}
+	if tag := formatSearchSourceTier("https://vertexaisearch.cloud.google.com/grounding-api-redirect/xyz", "japan-guide.com", ""); tag != "[T1-官方/权威]" {
+		t.Fatalf("expected Gemini grounding Title domain japan-guide.com -> T1, got %q", tag)
+	}
+}
+
+func TestValidateTripAntiHypeClosuresDriftSeasonalAndTimeBudget(t *testing.T) {
+	// 1. Paris Tuesday Louvre + cross-country Foshan coordinate drift + tight mega-museum schedule.
+	parisTrip := &TripPayload{
+		Title: "巴黎误导测试", Destination: "巴黎", StartDate: "2026-10-06", // Tuesday
+		Pace: "normal", HotelBase: "戴高乐外围", HotelLat: 49.0097, HotelLon: 2.5479,
+		Days: []ItineraryDay{
+			{Label: "Day 1", Items: []ItineraryItem{
+				{Time: "10:00", Name: "卢浮宫", Lat: 22.9760, Lon: 113.0950}, // Foshan China drift!
+				{Time: "11:30", Name: "奥赛博物馆", Lat: 48.8600, Lon: 2.3266},
+			}},
+			{Label: "Day 2", Items: []ItineraryItem{
+				{Time: "09:00", Name: "巴黎圣母院", Lat: 48.8530, Lon: 2.3499},
+			}},
+			{Label: "Day 3", Items: []ItineraryItem{
+				{Time: "09:00", Name: "埃菲尔铁塔", Lat: 48.8584, Lon: 2.2945},
+			}},
+			{Label: "Day 4", Items: []ItineraryItem{
+				{Time: "10:00", Name: "返程机场", Lat: 49.0097, Lon: 2.5479},
+			}},
+		},
+	}
+	rep := ValidateTrip(context.Background(), parisTrip, nil)
+	if rep.OK {
+		t.Fatalf("expected OK=false on cross-country drift error, got %+v", rep.Issues)
+	}
+	codes := map[string]bool{}
+	for _, is := range rep.Issues {
+		codes[is.Code] = true
+	}
+	for _, want := range []string{"tuesday_closure", "coord_cross_country", "tight_schedule", "hotel_base_suboptimal"} {
+		if !codes[want] {
+			t.Fatalf("expected validator code %q, got %+v", want, rep.Issues)
+		}
+	}
+
+	// 2. Seasonal winter Duku Highway closure -> error; Rome Sunday Vatican -> warn.
+	dukuTrip := &TripPayload{
+		Title: "冬季独库公路自驾", Destination: "新疆", StartDate: "2026-12-10",
+		Days: []ItineraryDay{{Label: "Day 1", Items: []ItineraryItem{{Time: "09:00", Name: "独库公路北段"}}}},
+	}
+	dRep := ValidateTrip(context.Background(), dukuTrip, nil)
+	if dRep.OK || !strings.Contains(FormatValidationReport(dRep), "seasonal_hazard") {
+		t.Fatalf("expected winter Duku seasonal_hazard error, got %+v", dRep)
+	}
+
+	romeTrip := &TripPayload{
+		Title: "罗马周末", Destination: "罗马", StartDate: "2026-10-04", // Sunday
+		Days: []ItineraryDay{{Label: "Day 1", Items: []ItineraryItem{{Time: "09:00", Name: "梵蒂冈博物馆"}}}},
+	}
+	rRep := ValidateTrip(context.Background(), romeTrip, nil)
+	if !strings.Contains(FormatValidationReport(rRep), "sunday_closure") {
+		t.Fatalf("expected Vatican Sunday closure warning, got %+v", rRep)
+	}
+
+	// 3. Japan Monday-holiday shifted Tuesday closure + Wednesday dining hint.
+	jpHolSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"date": "2026-10-12", "localName": "スポーツの日", "name": "Sports Day"}})
+	}))
+	defer jpHolSrv.Close()
+	jpHC := NewHolidayClient([]string{"127.0.0.1"}, jpHolSrv.URL)
+	jpTrip := &TripPayload{
+		Title: "东京赏秋", Destination: "东京", StartDate: "2026-10-13", // Tuesday after Monday Sports Day
+		Days: []ItineraryDay{
+			{Label: "Day 1", Items: []ItineraryItem{{Time: "10:00", Name: "东京国立博物馆"}}},
+			{Label: "Day 2", Items: []ItineraryItem{{Time: "12:00", Name: "新宿某拉面店"}}},
+		},
+	}
+	jpRep := ValidateTrip(context.Background(), jpTrip, jpHC)
+	jpTxt := FormatValidationReport(jpRep)
+	if !strings.Contains(jpTxt, "tuesday_closure") || !strings.Contains(jpTxt, "jp_dining_closure_hint") {
+		t.Fatalf("expected JP Tuesday holiday shift + Wednesday dining hint, got:\n%s", jpTxt)
+	}
+}

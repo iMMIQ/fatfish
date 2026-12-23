@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -916,5 +917,30 @@ func TestConsoleNoteDeleteStickerApproveValidationAndPprofCap(t *testing.T) {
 	srv.Handler().ServeHTTP(pRec, pReq)
 	if pRec.Code != http.StatusBadRequest {
 		t.Fatalf("pprof index seconds=999: got %d, want 400", pRec.Code)
+	}
+
+	// Community POI note review panel & endpoint on /travel.
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "555")
+	nid, err := st.AddTravelPOINote(context.Background(), store.TravelPOINote{
+		ChannelID: ch, City: "东京", POIName: "筑地某店", Kind: "avoid", Note: "溢价严重排队1小时", AuthorID: "u1", Status: "pending",
+	})
+	if err != nil || nid <= 0 {
+		t.Fatalf("AddTravelPOINote: id=%d err=%v", nid, err)
+	}
+	tReq := httptest.NewRequest(http.MethodGet, "/travel", nil)
+	tReq.Header.Set("Authorization", "Bearer "+testTok)
+	tRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(tRec, tReq)
+	if tRec.Code != http.StatusOK || !strings.Contains(tRec.Body.String(), "筑地某店") {
+		t.Fatalf("expected pending POI note on /travel, code=%d", tRec.Code)
+	}
+	revRec := postForm("/api/travel/poi/review", url.Values{
+		"id": {strconv.FormatInt(nid, 10)}, "channel_id": {string(ch)}, "action": {"approve"},
+	})
+	if revRec.Code != http.StatusOK || !strings.Contains(revRec.Body.String(), "approved") {
+		t.Fatalf("POI note approve failed: code=%d body=%s", revRec.Code, revRec.Body.String())
+	}
+	if sum := st.ApprovedPOINotesSummary(context.Background(), ch, "东京"); !strings.Contains(sum, "筑地某店") {
+		t.Fatalf("expected approved POI note in summary, got %q", sum)
 	}
 }

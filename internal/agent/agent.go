@@ -205,7 +205,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		maxWebSearches = 7
 	}
 	seenReadOnly, maxIter := make(map[string]struct{}), cmp.Or(max(in.MaxToolIterations, 0), maxToolIterations)
-	var seenSearchQueries []string
+	seenSearchQueries := make(map[string][]string, 2) // bucketed by search engine so prime + google can cross-verify
 	toolErrs, hostToolErrs := make(map[string]int), make(map[string]int)
 	computeIterHash := func() string {
 		if len(newFrames) <= 1 {
@@ -311,11 +311,15 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			}
 			if isPrimeSearch(call.Function.Name) || isGoogleSearch(call.Function.Name) {
 				if normQ := normalizeSearchQuery(extractSearchQuery(call.Function.Arguments)); normQ != "" {
-					if isNearDuplicateSearch(normQ, seenSearchQueries) {
-						results[i].TextForLLM = "[System: skipped near-duplicate search query already covered by google_search/web_search_prime in this turn; reuse those results or search a distinct angle/language.]"
+					bucket := "prime"
+					if isGoogleSearch(call.Function.Name) {
+						bucket = "google"
+					}
+					if isNearDuplicateSearch(normQ, seenSearchQueries[bucket]) {
+						results[i].TextForLLM = "[System: skipped near-duplicate search query already covered by this search engine in this turn; reuse those results or search a distinct angle/language (or cross-verify with the other search engine).]"
 						continue
 					}
-					seenSearchQueries = append(seenSearchQueries, normQ)
+					seenSearchQueries[bucket] = append(seenSearchQueries[bucket], normQ)
 				}
 			}
 			if isAnyWebSearchCall(call.Function.Name, call.Function.Arguments) && webSearchCalls >= maxWebSearches {

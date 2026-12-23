@@ -68,7 +68,11 @@ func (t *GoogleSearchTool) Execute(ctx context.Context, _ ToolContext, args Goog
 				break
 			}
 			title := cmp.Or(src.Title, "source")
-			fmt.Fprintf(&b, "- %s (%s)\n", title, src.URI)
+			tierTag := formatSearchSourceTier(src.URI, title, "")
+			if tierTag != "" {
+				tierTag = " " + tierTag
+			}
+			fmt.Fprintf(&b, "- %s%s (%s)\n", title, tierTag, src.URI)
 		}
 	}
 	return ToolResult{TextForLLM: netutil.WrapExternalData("google_search", strings.TrimSpace(b.String()))}, nil

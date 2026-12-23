@@ -1575,3 +1575,73 @@ func TestEverFallbackTelemetryOnSecondIteration(t *testing.T) {
 		}
 	}
 }
+
+func TestCrossEngineSearchCrossVerificationNotBlockedByDedup(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{
+							{"id": "c1", "type": "function", "function": map[string]any{"name": "mcp_web_search_prime_webSearchPrime", "arguments": `{"search_query":"东京 浅草寺 开放时间"}`}},
+							{"id": "c2", "type": "function", "function": map[string]any{"name": "google_search", "arguments": `{"query":"东京 浅草寺 开放时间"}`}},
+							{"id": "c3", "type": "function", "function": map[string]any{"name": "google_search", "arguments": `{"query":"东京浅草寺开放时间"}`}},
+						},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "核验完成"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	hub := infer.NewHub(config.ModelsConfig{Primary: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "test-m", TimeoutSec: 5}})
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 4096, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	reg := tool.NewRegistry(5 * time.Second)
+	var primeCount, googleCount atomic.Int32
+	_ = reg.RegisterRaw(tool.Entry{
+		Name: "mcp_web_search_prime_webSearchPrime", ReadOnly: true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{"search_query":{"type":"string"}}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, _ json.RawMessage) (tool.ToolResult, error) {
+			primeCount.Add(1)
+			return tool.ToolResult{TextForLLM: "prime ok"}, nil
+		},
+	})
+	_ = reg.RegisterRaw(tool.Entry{
+		Name: "google_search", ReadOnly: true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, _ json.RawMessage) (tool.ToolResult, error) {
+			googleCount.Add(1)
+			return tool.ToolResult{TextForLLM: "google ok"}, nil
+		},
+	})
+	reg.Freeze()
+
+	ch := model.MakeChannelID("onebot", "1", model.ChannelGroup, "99")
+	seg, _, _ := fb.EnsureActiveSegment(context.Background(), ch, 1, "h", nil)
+	out, err := NewRunner(hub, st, fb, reg, nil).Run(context.Background(), TurnInput{
+		ChannelID: ch, Epoch: 1, Segment: seg, PersonaText: "p", AdvisoryMode: true,
+		UserPayload: frame.StoredFramePayload{Role: "user", Text: "查浅草寺"},
+	})
+	if err != nil || out.Text != "核验完成" {
+		t.Fatalf("Run failed: out=%+v err=%v", out, err)
+	}
+	if primeCount.Load() != 1 || googleCount.Load() != 1 {
+		t.Fatalf("expected prime=1 and google=1 (cross-engine allowed, same-engine dup blocked), got prime=%d google=%d", primeCount.Load(), googleCount.Load())
+	}
+}

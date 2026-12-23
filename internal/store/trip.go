@@ -351,6 +351,55 @@ func (s *Store) AddTravelPOINote(ctx context.Context, n TravelPOINote) (int64, e
 	return id, err
 }
 
+// AddTravelPOINoteIfNew inserts a pending/approved POI note only when no non-rejected note
+// for the same (channel_id, city, poi_name, kind) already exists, preventing distill duplicates.
+func (s *Store) AddTravelPOINoteIfNew(ctx context.Context, n TravelPOINote) (int64, bool, error) {
+	if s == nil || n.ChannelID == "" || strings.TrimSpace(n.City) == "" || strings.TrimSpace(n.POIName) == "" || strings.TrimSpace(n.Note) == "" {
+		return 0, false, nil
+	}
+	kind := strings.ToLower(strings.TrimSpace(n.Kind))
+	switch kind {
+	case "tip", "avoid", "closed", "hotel":
+	default:
+		kind = "tip"
+	}
+	var existing int
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM travel_poi_notes
+		WHERE channel_id = ? AND status != 'rejected' AND LOWER(city) = LOWER(?) AND LOWER(poi_name) = LOWER(?) AND kind = ?`,
+		n.ChannelID, strings.TrimSpace(n.City), strings.TrimSpace(n.POIName), kind).Scan(&existing)
+	if err != nil {
+		return 0, false, err
+	}
+	if existing > 0 {
+		return 0, false, nil
+	}
+	id, err := s.AddTravelPOINote(ctx, n)
+	return id, err == nil && id > 0, err
+}
+
+// ListAllTravelPOINotes lists community POI notes across channels for the Admin Console review queue
+// (pending first, then approved/rejected by recency).
+func (s *Store) ListAllTravelPOINotes(ctx context.Context, status string, limit int) ([]TravelPOINote, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	q := `SELECT * FROM travel_poi_notes`
+	var args []any
+	if st := strings.ToLower(strings.TrimSpace(status)); st != "" && st != "all" {
+		q += ` WHERE status = ?`
+		args = append(args, st)
+	}
+	q += ` ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, updated_at DESC LIMIT ?`
+	args = append(args, limit)
+	var out []TravelPOINote
+	err := s.readDB.SelectContext(ctx, &out, q, args...)
+	return out, err
+}
+
 // ListTravelPOINotes lists channel-scoped POI notes filtered by optional status and city substring.
 func (s *Store) ListTravelPOINotes(ctx context.Context, ch model.ChannelID, city, status string, limit int) ([]TravelPOINote, error) {
 	if s == nil || ch == "" {

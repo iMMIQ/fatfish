@@ -13,17 +13,18 @@ import (
 
 // ItineraryItem defines one scheduled stop or activity inside a day card.
 type ItineraryItem struct {
-	Time    string `json:"time,omitempty"`
-	Name    string `json:"name"`
-	Desc    string `json:"desc,omitempty"`
-	Transit string `json:"transit,omitempty"`
-	Cost    string `json:"cost,omitempty"`
-	Area    string `json:"area,omitempty"`
-	Tag     string `json:"tag,omitempty"`
-	Book    bool   `json:"book,omitempty"`
-	RainAlt string `json:"rain_alt,omitempty"`
-	Lat     float64 `json:"lat,omitempty"`
-	Lon     float64 `json:"lon,omitempty"`
+	Time     string  `json:"time,omitempty"`
+	Name     string  `json:"name"`
+	Desc     string  `json:"desc,omitempty"`
+	Transit  string  `json:"transit,omitempty"`
+	Cost     string  `json:"cost,omitempty"`
+	Area     string  `json:"area,omitempty"`
+	Tag      string  `json:"tag,omitempty"`
+	Book     bool    `json:"book,omitempty"`
+	RainAlt  string  `json:"rain_alt,omitempty"`
+	Verified string  `json:"verified,omitempty"` // "official" | "map" | "community" | "unverified"
+	Lat      float64 `json:"lat,omitempty"`
+	Lon      float64 `json:"lon,omitempty"`
 }
 
 // ItineraryDay defines one day block inside a rich travel itinerary PNG card.
@@ -111,13 +112,17 @@ func (c *ChartRenderer) RenderItineraryWithStats(title, subtitle string, days []
 					Cost:    c.sanitizeText(raw.Cost),
 					Area:    c.sanitizeText(raw.Area),
 					Tag:     c.sanitizeText(raw.Tag),
-					Book:    raw.Book,
-					RainAlt: c.sanitizeText(raw.RainAlt),
+					Book:     raw.Book,
+					RainAlt:  c.sanitizeText(raw.RainAlt),
+					Verified: strings.ToLower(strings.TrimSpace(raw.Verified)),
 				},
 			}
-			// Reserve badge space on title line if Book/Tag/Cost pills are present.
+			// Reserve badge space on title line if Book/Tag/Cost/Unverified pills are present.
 			badgeReserve := 0.0
 			if li.it.Book {
+				badgeReserve += 62
+			}
+			if li.it.Verified == "unverified" {
 				badgeReserve += 62
 			}
 			if li.it.Tag != "" {
@@ -266,6 +271,9 @@ func (c *ChartRenderer) RenderItineraryWithStats(title, subtitle string, days []
 			}
 			if li.it.Book {
 				drawBadge("需预约", "#FEF3C7", "#F59E0B", "#92400E")
+			}
+			if li.it.Verified == "unverified" {
+				drawBadge("待核验", "#FFF7ED", "#FDBA74", "#C2410C")
 			}
 
 			subY := float64(itemY + 22 + len(li.nameLines)*20 - 1)

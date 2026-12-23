@@ -501,8 +501,49 @@ func (s *Server) routes() http.Handler {
 				data["Error"] = err.Error()
 			}
 		}
+		if d.Store != nil {
+			if notes, err := d.Store.ListAllTravelPOINotes(r.Context(), "all", 60); err == nil {
+				pending := 0
+				for _, n := range notes {
+					if n.Status == "pending" {
+						pending++
+					}
+				}
+				data["POINotes"] = notes
+				data["PendingPOINotes"] = pending
+			}
+		}
 		s.render(w, r, "travel", data)
 	})
+	p.HandleFunc("POST /api/travel/poi/review", require(d.Store != nil, "store", func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseInt(formTrim(r, "id"), 10, 64)
+		ch := model.ChannelID(formTrim(r, "channel_id"))
+		act := strings.ToLower(formTrim(r, "action"))
+		if err != nil || id <= 0 || ch == "" || (act != "approve" && act != "reject") {
+			setHTMXToast(w, "err", "invalid POI note review request", false)
+			writeBadge(w, http.StatusBadRequest, "err", "Invalid")
+			return
+		}
+		approve := act == "approve"
+		ok, rerr := d.Store.ReviewTravelPOINote(r.Context(), ch, id, approve)
+		if rerr != nil {
+			setHTMXToast(w, "err", rerr.Error(), false)
+			writeBadge(w, http.StatusInternalServerError, "err", "Error")
+			return
+		}
+		if !ok {
+			setHTMXToast(w, "warn", "POI note not found", false)
+			writeBadge(w, http.StatusNotFound, "warn", "Missing")
+			return
+		}
+		if approve {
+			setHTMXToast(w, "ok", fmt.Sprintf("Approved POI note #%d", id), false)
+			writeBadge(w, http.StatusOK, "ok", "approved")
+		} else {
+			setHTMXToast(w, "ok", fmt.Sprintf("Rejected POI note #%d", id), false)
+			_, _ = w.Write([]byte(`<span class="muted">rejected</span>`))
+		}
+	}))
 	p.HandleFunc("GET /api/travel/map.png", s.serveTravelPNG((*travel.Service).RenderMapPNG))
 	p.HandleFunc("GET /api/travel/ticket.png", s.serveTravelPNG((*travel.Service).RenderBoardingPassPNG))
 	p.HandleFunc("GET /api/travel/passport.png", s.serveTravelPNG((*travel.Service).RenderPassportPNG))

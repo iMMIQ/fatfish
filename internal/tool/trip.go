@@ -37,7 +37,7 @@ type TripPayload struct {
 type TripArgs struct {
 	Action       string `json:"action" jsonschema:"required,enum=save,enum=patch,enum=list,enum=view,enum=validate,enum=delete,enum=render,enum=export,enum=pref_get,enum=pref_set,enum=note_add,enum=note_list,enum=note_review"`
 	Slug         string `json:"slug,omitempty" jsonschema_description:"Short trip ID e.g. kyoto-oct (defaults to latest active draft)"`
-	TripJSON     string `json:"trip_json,omitempty" jsonschema_description:"JSON for save/patch: {title,destination,start_date,end_date,pax,pace,budget,hotel_base,hotel_lat,hotel_lon,days:[{label,area,weather,budget,items:[{time,name,desc,transit,cost,tag,book,rain_alt,lat,lon}]}],checklist:[],notes}"`
+	TripJSON     string `json:"trip_json,omitempty" jsonschema_description:"JSON for save/patch: {title,destination,start_date,end_date,pax,pace,budget,hotel_base,hotel_lat,hotel_lon,days:[{label,area,weather,budget,items:[{time,name,desc,transit,cost,tag,book,rain_alt,verified,lat,lon}]}],checklist:[],notes}"`
 	DayIndex     int    `json:"day_index,omitempty" jsonschema_description:"1-based day index to replace/insert on patch"`
 	DayJSON      string `json:"day_json,omitempty" jsonschema_description:"Single day JSON object for patch with day_index"`
 	ChecklistAdd string `json:"checklist_add,omitempty" jsonschema_description:"Checklist/booking item to append on patch"`
@@ -521,6 +521,9 @@ func formatTripMarkdown(rec *store.TripDraftRecord, p *TripPayload) string {
 			line += it.Name
 			if it.Book {
 				line += " [需预约]"
+			}
+			if strings.EqualFold(strings.TrimSpace(it.Verified), "unverified") {
+				line += " [待核验]"
 			}
 			if it.Cost != "" {
 				line += " (" + it.Cost + ")"

@@ -1061,6 +1061,27 @@ class SidecarTestCase(unittest.TestCase):
         self.assertIn("京都超人气拉面", r_tg["title"])
         self.assertIn("营业时间: 11:00-21:00", r_tg["raw_text"])
         self.assertIn("评分: 4.5", r_tg["raw_text"])
+        self.assertIn("来源提示: 商业攻略/UGC平台", r_tg["raw_text"])
+
+        xhs_html = (
+            '<script>window.__INITIAL_STATE__ = {"note":{"noteDetailMap":{"abc123456789012345":{'
+            '"note":{"noteId":"abc123456789012345","title":"重庆必去网红店","desc":"绝美打卡推荐","type":"normal",'
+            '"user":{"nickname":"博主A"},"time":1760000000000,"interactInfo":{"likedCount":100,"collectedCount":50,"commentCount":10}},'
+            '"comments":{"list":['
+            '{"content":"好好看想去","likeCount":50,"userInfo":{"nickname":"路人甲"}},'
+            '{"content":"避雷！排了2小时队难吃又贵纯广子","likeCount":12,"userInfo":{"nickname":"实测乙"}}'
+            ']}}}}};</script>'
+        )
+        with _mock.patch.object(se._Ctx, "html", return_value=xhs_html):
+            r_xhs = self.extractor._extract_xiaohongshu(
+                "https://www.xiaohongshu.com/explore/abc123456789012345",
+                "https://www.xiaohongshu.com/explore/abc123456789012345",
+                c,
+                {},
+            )
+        self.assertEqual(r_xhs["platform"], "xiaohongshu")
+        self.assertIn("Top/Pitfall Comments:", r_xhs["raw_text"])
+        self.assertTrue(r_xhs["top_comments"].startswith("- 实测乙: 避雷"))
 
 
 if __name__ == "__main__":

@@ -160,4 +160,41 @@
 {{else}}
 <div class="card"><div class="empty-state">Travel service not initialized.</div></div>
 {{end}}
+
+<div class="card">
+  <div class="card-head">
+    <h3 class="card-title">Community POI Notes &amp; Pitfall Reports{{if gt .PendingPOINotes 0}} <span class="badge warn">{{.PendingPOINotes}} pending</span>{{end}}</h3>
+    <span class="muted">Approved notes auto-ground travel turns in their own channel</span>
+  </div>
+  {{if .POINotes}}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>ID</th><th>Channel</th><th>City · POI</th><th>Kind</th><th>Field Note</th><th>Status / Review</th></tr></thead>
+      <tbody>
+        {{range .POINotes}}
+        <tr>
+          <td class="mono muted">#{{.ID}}</td>
+          <td class="mono muted" style="font-size:11px;">{{.ChannelID}}</td>
+          <td><strong>{{.City}}</strong> · {{.POIName}}</td>
+          <td><span class="badge {{if or (eq .Kind "avoid") (eq .Kind "closed")}}warn{{else}}ok{{end}}">{{.Kind}}</span></td>
+          <td>{{.Note}}{{if .VerifiedAt}} <span class="muted mono">({{.VerifiedAt}})</span>{{end}}</td>
+          <td id="poi-status-{{.ID}}" style="white-space:nowrap;">
+            {{if eq .Status "pending"}}
+              <button type="button" class="btn-xs" hx-post="/api/travel/poi/review" hx-vals='{"id":"{{.ID}}","channel_id":"{{.ChannelID}}","action":"approve"}' hx-target="#poi-status-{{.ID}}">Approve</button>
+              <button type="button" class="secondary btn-xs" hx-post="/api/travel/poi/review" hx-vals='{"id":"{{.ID}}","channel_id":"{{.ChannelID}}","action":"reject"}' hx-target="#poi-status-{{.ID}}">Reject</button>
+            {{else if eq .Status "approved"}}
+              <span class="badge ok">approved</span>
+              <button type="button" class="secondary btn-xs" hx-post="/api/travel/poi/review" hx-vals='{"id":"{{.ID}}","channel_id":"{{.ChannelID}}","action":"reject"}' hx-target="#poi-status-{{.ID}}">Revoke</button>
+            {{else}}
+              <span class="muted">rejected</span>
+              <button type="button" class="secondary btn-xs" hx-post="/api/travel/poi/review" hx-vals='{"id":"{{.ID}}","channel_id":"{{.ChannelID}}","action":"approve"}' hx-target="#poi-status-{{.ID}}">Approve</button>
+            {{end}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}<div class="empty-state">No community POI field notes yet (auto-extracted from channel travel chats or added via trip.note_add).</div>{{end}}
+</div>
 {{end}}

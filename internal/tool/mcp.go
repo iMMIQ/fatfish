@@ -511,7 +511,8 @@ func trimMCPOutput(ctx context.Context, hub *infer.Hub, content string, argMap m
 	return clipRunes(content, maxRunes)
 }
 
-// compactMCPSearchOutput unwraps double-encoded JSON search arrays into a compact numbered list.
+// compactMCPSearchOutput unwraps double-encoded JSON search arrays into a compact numbered list
+// with deterministic source-authority tiering, content-farm/promo flags, and staleness warnings.
 func compactMCPSearchOutput(serverName, remoteName, raw string) string {
 	if !strings.Contains(strings.ToLower(serverName+" "+remoteName), "search") {
 		return raw
@@ -528,25 +529,58 @@ func compactMCPSearchOutput(serverName, remoteName, raw string) string {
 		return raw
 	}
 	trimOr := func(a, b string) string { return cmp.Or(strings.TrimSpace(a), strings.TrimSpace(b)) }
-	var b strings.Builder
-	written := 0
-	for _, it := range items {
+	now := time.Now()
+	scored := make([]scoredSearchItem, 0, len(items))
+	hasSignal := false
+	for idx, it := range items {
 		title, body := strings.Join(strings.Fields(it.Title), " "), util.ClipSingleLine(trimOr(it.Content, it.Snippet), 280)
 		if title == "" && body == "" {
 			continue
 		}
-		written++
-		fmt.Fprintf(&b, "%d. %s", written, title)
-		if meta := slices.DeleteFunc([]string{trimOr(it.Media, it.Source), trimOr(it.PublishDate, it.Date)}, func(s string) bool { return s == "" }); len(meta) > 0 {
-			fmt.Fprintf(&b, " (%s)", strings.Join(meta, " | "))
+		media := trimOr(it.Media, it.Source)
+		pub := trimOr(it.PublishDate, it.Date)
+		link := trimOr(it.Link, it.URL)
+		rank, tierTag, _ := classifySearchSource(link, cmp.Or(media, title), title+" "+body)
+		staleTag, staleMonths := detectSearchStaleness(pub, title, body, now)
+		if tierTag != "" || staleTag != "" {
+			hasSignal = true
+		}
+		meta := slices.DeleteFunc([]string{media, pub}, func(s string) bool { return s == "" })
+		cleanLink := ""
+		if link != "" && len(link) <= 180 &&
+			!util.ContainsAny(strings.ToLower(link), "google.com/goto?", "google.com/url?", "baidu.com/link?url=", "bing.com/ck/a?") {
+			cleanLink = link
+		}
+		scored = append(scored, scoredSearchItem{
+			origIdx: idx, title: title, body: body, meta: meta, link: cleanLink,
+			rank: rank, tierTag: tierTag, staleTag: staleTag, staleMonths: staleMonths,
+		})
+	}
+	if len(scored) == 0 {
+		return raw
+	}
+	sortScoredSearchItems(scored)
+	var b strings.Builder
+	if hasSignal {
+		b.WriteString("[信源分级提示: 优先采信 T1官方/T2社区实测；T3商业攻略/社媒UGC含导流或滤镜倾向，T4内容农场/软广与旧闻务必交叉核验]\n")
+	}
+	for i, it := range scored {
+		fmt.Fprintf(&b, "%d. %s", i+1, it.title)
+		if len(it.meta) > 0 {
+			fmt.Fprintf(&b, " (%s)", strings.Join(it.meta, " | "))
+		}
+		if it.tierTag != "" {
+			b.WriteString(" " + it.tierTag)
+		}
+		if it.staleTag != "" {
+			b.WriteString(" " + it.staleTag)
 		}
 		b.WriteByte('\n')
-		if body != "" {
-			b.WriteString(body + "\n")
+		if it.body != "" {
+			b.WriteString(it.body + "\n")
 		}
-		if link := trimOr(it.Link, it.URL); link != "" && len(link) <= 180 &&
-			!util.ContainsAny(strings.ToLower(link), "google.com/goto?", "google.com/url?", "baidu.com/link?url=", "bing.com/ck/a?") {
-			b.WriteString(link + "\n")
+		if it.link != "" {
+			b.WriteString(it.link + "\n")
 		}
 	}
 	return cmp.Or(strings.TrimSpace(b.String()), raw)

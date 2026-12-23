@@ -731,11 +731,16 @@ class Extractor:
 
     def _extract_travel_guide(self, orig: str, target: str, c: _Ctx, req: dict[str, Any]) -> dict[str, Any]:
         body = c.html(target, {"User-Agent": BROWSER_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
-        meta, head_title, _ = parse_html(body)
+        meta, head_title, main_body = parse_html(
+            body,
+            ids={"content", "article", "main", "post", "note-content"},
+            cls={"article-content", "post-content", "vc_article", "note_content", "detail-content", "rich_media_content", "ctrip-content"},
+        )
         title = first(meta.get("og:title", ""), meta.get("twitter:title", ""), head_title)
         if not title or any(bt in title.lower() for bt in BLOCKED_TITLES):
             raise UpstreamError("travel site blocked or gated")
         desc = first(meta.get("og:description", ""), meta.get("description", ""))
+        pub = first(meta.get("article:published_time", ""), meta.get("article:modified_time", ""), meta.get("pubdate", ""))[:10]
         ld_lines: list[str] = []
         for jm in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', body, re.I | re.S):
             try:
@@ -744,6 +749,8 @@ class Extractor:
                 for obj in objs[:3]:
                     if not isinstance(obj, dict):
                         continue
+                    if not pub:
+                        pub = first(str(obj.get("dateModified") or ""), str(obj.get("datePublished") or ""))[:10]
                     addr = obj.get("address")
                     if isinstance(addr, dict):
                         addr_s = " ".join(str(addr.get(k) or "") for k in ("addressRegion", "addressLocality", "streetAddress")).strip()
@@ -759,11 +766,20 @@ class Extractor:
                             ld_lines.append(f"评分: {rt['ratingValue']} ({rt.get('reviewCount', '')})")
             except Exception:
                 pass
-        raw_text = raw_doc(title, desc, *ld_lines)
+        caution = "[来源提示: 商业攻略/UGC平台内容，票价/营业态/推荐倾向须经官网或本地评价交叉核验]"
+        body_excerpt = clip(main_body, 2200) if main_body and len(main_body) > len(desc) + 40 else ""
+        raw_text = raw_doc(
+            title,
+            f"Published: {pub}" if pub else "",
+            caution,
+            desc,
+            *ld_lines,
+            f"\nBody Excerpt:\n{body_excerpt}" if body_excerpt else "",
+        )
         return make_result(
             "travel_guide", orig, canonical_url=target,
-            title=clip(title, 120), summary=clip(raw_doc(desc, *ld_lines), 600),
-            raw_text=clip(raw_text, 2400), cover_url=norm_https(meta.get("og:image", "")),
+            title=clip(title, 120), published_at=pub, summary=clip(raw_doc(desc, *ld_lines), 600),
+            raw_text=clip(raw_text, 3600), cover_url=norm_https(meta.get("og:image", "")),
         )
 
     # --- Bilibili ---
@@ -983,8 +999,40 @@ class Extractor:
                     info, ktag = note.get("interactInfo") or {}, (f"视频 {fmt_dur(dur)}" if dur else "视频") if note.get("type") == "video" else (f"图文 {len(images)}张" if images else "")
                     stats = fmt_stats([(info.get("likedCount"), "赞"), (info.get("collectedCount"), "藏"), (info.get("commentCount"), "评")], ktag, f"IP:{note['ipLocation']}" if note.get("ipLocation") else "")
                     pub, tags, title = ts_date(note.get("time")), [f"#{t['name'].strip()}" for t in (note.get("tagList") or [])[:6] if (t.get("name") or "").strip()], title or clip(desc, 50)
-                    raw = raw_doc(f"Xiaohongshu Note {nid}\nTitle: {title}\nAuthor: {author}\nStats: {stats}", f"Published: {pub}" if pub else "", f"Tags: {' '.join(tags)}" if tags else "", f"\nContent:\n{clip(desc, 6000)}" if desc else "")
-                    return make_result("xiaohongshu", orig, canonical_url=f"https://www.xiaohongshu.com/explore/{nid}" if nid else orig, title=title, author=author, published_at=pub, stats=stats, summary=clip(desc, 300), raw_text=raw, cover_url=cover, cover_headers=mhdr, images=images, video=vid_obj(vurl, mhdr, dur, (s0 or {}).get("width"), (s0 or {}).get("height")) if vurl else None, duration_sec=dur)
+                    # Extract embedded high-signal/pitfall comments when available in __INITIAL_STATE__ (debunking ads/filters).
+                    xhs_comments: list[str] = []
+                    pitfall_cues = ("避雷", "踩坑", "别去", "排队", "难吃", "倒闭", "关门", "广子", "广告", "照骗", "商业化", "太贵", "不值", "装修", "预约", "关了", "搬了", "坑")
+                    raw_cmts = (
+                        dig(nd, nid_hint, "comments", "list")
+                        or dig(nd, nid, "comments", "list")
+                        or dig(st, "note", "comments", "list")
+                        or dig(st, "noteData", "data", "comments")
+                        or []
+                    )
+                    if isinstance(raw_cmts, list):
+                        scored_cmts: list[tuple[int, str]] = []
+                        for cm in raw_cmts[:30]:
+                            if not isinstance(cm, dict):
+                                continue
+                            ct = collapse(RE_EMOTE.sub("", str(cm.get("content") or "")))
+                            if len(ct) < 4 or ct in LOW_REPLIES:
+                                continue
+                            likes = int(cm.get("likeCount") or cm.get("likedCount") or 0)
+                            hit_pit = any(k in ct for k in pitfall_cues)
+                            u_nm = first(dig(cm, "userInfo", "nickname"), dig(cm, "user", "nickname"))
+                            line = f"- {u_nm + ': ' if u_nm else ''}{clip(ct, 140)}" + (f" ({likes}赞)" if likes > 0 else "")
+                            scored_cmts.append(((100000 if hit_pit else 0) + likes, line))
+                        scored_cmts.sort(key=lambda x: x[0], reverse=True)
+                        xhs_comments = [ln for _, ln in scored_cmts[:5]]
+                    top_cmts_str = "\n".join(xhs_comments)
+                    raw = raw_doc(
+                        f"Xiaohongshu Note {nid}\nTitle: {title}\nAuthor: {author}\nStats: {stats}",
+                        f"Published: {pub}" if pub else "",
+                        f"Tags: {' '.join(tags)}" if tags else "",
+                        f"\nContent:\n{clip(desc, 6000)}" if desc else "",
+                        f"\nTop/Pitfall Comments:\n{top_cmts_str}" if top_cmts_str else "",
+                    )
+                    return make_result("xiaohongshu", orig, canonical_url=f"https://www.xiaohongshu.com/explore/{nid}" if nid else orig, title=title, author=author, published_at=pub, stats=stats, summary=clip(desc, 300), raw_text=raw, top_comments=top_cmts_str, cover_url=cover, cover_headers=mhdr, images=images, video=vid_obj(vurl, mhdr, dur, (s0 or {}).get("width"), (s0 or {}).get("height")) if vurl else None, duration_sec=dur)
         meta, _, _ = parse_html(html_str)
         title, desc = re.sub(r"\s*-\s*小红书$", "", meta.get("og:title", "")).strip(), first(meta.get("og:description"), meta.get("description"))
         if (not title and not desc) or any(b in title.lower() for b in BLOCKED_TITLES): raise UpstreamError("xiaohongshu blocked")
