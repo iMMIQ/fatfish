@@ -44,7 +44,7 @@ BOT_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.htm
 BILI_REF = {"Referer": "https://www.bilibili.com/"}
 DEFAULT_MAX_MEDIA_BYTES, LOOPBACK = 20 << 20, {"127.0.0.1", "localhost", "::1"}
 WBI_MIXIN_TAB = (46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13)
-SHORTENERS = {"b23.tv", "bili2233.cn", "v.douyin.com", "xhslink.com", "xhslink.cn", "v.kuaishou.com", "surl.amap.com", "maps.app.goo.gl"}
+SHORTENERS = {"b23.tv", "bili2233.cn", "v.douyin.com", "xhslink.com", "xhslink.cn", "v.kuaishou.com", "surl.amap.com", "maps.app.goo.gl", "vm.tiktok.com", "vt.tiktok.com", "t.cn", "163cn.tv"}
 LOW_REPLIES = {"第一", "沙发", "前排", "热乎", "热乎的", "打卡", "来了", "围观", "好耶", "666", "草", "哈哈", "哈哈哈"}
 BLOCKED_TITLES = ("登录", "验证码", "安全验证", "访问受限", "just a moment", "attention required", "access denied", "page not found", "404")
 PLATFORM_HOSTS = (
@@ -52,6 +52,7 @@ PLATFORM_HOSTS = (
     ("xiaohongshu", ("xhslink.com", "xhslink.cn", "xiaohongshu.com")), ("weibo", ("weibo.com", "weibo.cn")),
     ("kuaishou", ("kuaishou.com", "chenzhongtech.com")), ("netease", ("music.163.com",)),
     ("twitter", ("x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com")),
+    ("youtube", ("youtube.com", "youtu.be")), ("tiktok", ("tiktok.com",)),
     ("amap", ("surl.amap.com", "uri.amap.com", "ditu.amap.com", "amap.com")),
     ("google_maps", ("maps.app.goo.gl", "goo.gl", "google.com")),
     ("travel_guide", ("mafengwo.cn", "ctrip.com", "trip.com", "dianping.com", "tabelog.com", "booking.com", "agoda.com")),
@@ -155,11 +156,33 @@ _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _LOCAL_DOMAIN_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".arpa", ".lzcapp")
 _RE_PUBLIC_TLD = re.compile(r"^(?:[a-z]{2,}|xn--[a-z0-9-]+)$")
 _SENSITIVE_REDIRECT_HDRS = {"cookie", "authorization", "proxy-authorization"}
-_NON_MEDIA_CT_PREFIXES = ("text/", "application/xhtml", "application/json", "application/xml")
+_INTERNAL_HDRS = {"x-sidecar-fetch"}
+_NON_MEDIA_CT_PREFIXES = (
+    "text/", "application/xhtml", "application/json", "application/xml",
+    "application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl",
+    "application/dash+xml",
+)
 
 def _is_non_media_ct(ct: str) -> bool:
     low = (ct or "").split(";", 1)[0].strip().lower()
     return any(low.startswith(p) for p in _NON_MEDIA_CT_PREFIXES)
+
+def _looks_like_non_media_bytes(head: bytes) -> bool:
+    if not head:
+        return True
+    s = head[:512].lstrip().lower()
+    return s.startswith((b"#extm3u", b"<!doctype", b"<html", b"<?xml", b"<mpd", b'{"'))
+
+def _strip_internal_hdrs(hdrs: dict[str, str] | None) -> dict[str, str]:
+    if not hdrs:
+        return {}
+    return {k: v for k, v in hdrs.items() if k.lower() not in _INTERNAL_HDRS}
+
+def _has_sidecar_fetch_hint(hdrs: dict[str, str] | None, url: str = "") -> bool:
+    if hdrs and any(k.lower() == "x-sidecar-fetch" and str(v).strip() == "1" for k, v in hdrs.items()):
+        return True
+    low_path = (up.urlparse(url).path or "").lower()
+    return low_path.endswith((".m3u8", ".mpd"))
 
 def _url_origin(raw_url: str) -> tuple[str, str, int]:
     u = up.urlparse(raw_url)
@@ -236,6 +259,8 @@ def _safe_create_connection(
         for _, _, _, _, sa in infos:
             if _is_blocked_ip(sa[0], allow_fake_ip=allow_fake):
                 raise SSRFBlockedError(f"blocked private destination IP {sa[0]} for {host_s}")
+    eff_to = float(timeout) if isinstance(timeout, (int, float)) and math.isfinite(timeout) and timeout > 0 else None
+    conn_to = min(eff_to, 8.0) if eff_to is not None else None
     err: Exception | None = None
     for af, socktype, proto, _, sa in infos:
         sock = None
@@ -243,11 +268,13 @@ def _safe_create_connection(
             sock = socket.socket(af, socktype, proto)
             if socket_options and urllib3 is not None:
                 urllib3.util.connection._set_socket_options(sock, socket_options)
-            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
-                sock.settimeout(timeout)
+            if conn_to is not None:
+                sock.settimeout(conn_to)
             if source_address:
                 sock.bind(source_address)
             sock.connect(sa)
+            if eff_to is not None and eff_to != conn_to:
+                sock.settimeout(eff_to)
             return sock
         except OSError as exc:
             err = exc
@@ -270,6 +297,13 @@ if urllib3 is not None:
                 )
             except SSRFBlockedError:
                 raise
+            except socket.gaierror as exc:
+                nr_cls = getattr(urllib3.exceptions, "NameResolutionError", None)
+                if nr_cls is not None:
+                    raise nr_cls(self.host, self, exc) from exc
+                raise urllib3.exceptions.NewConnectionError(
+                    self, f"Failed to resolve {self.host}: {exc}"
+                ) from exc
             except socket.timeout as exc:
                 raise urllib3.exceptions.ConnectTimeoutError(
                     self, f"Connection to {self.host} timed out. (connect timeout={self.timeout})"
@@ -312,7 +346,9 @@ class _SafeHTTPHandler(ur.HTTPHandler):
 
 class _SafeHTTPSHandler(ur.HTTPSHandler):
     def https_open(self, req: ur.Request) -> Any:
-        return self.do_open(_SafeStdHTTPSConnection, req, context=self._context, check_hostname=self._check_hostname)
+        # Python 3.12 removed HTTPSHandler._check_hostname and HTTPSConnection(check_hostname=...).
+        # Hostname verification is governed by self._context.check_hostname (enabled on _SSL_CTX).
+        return self.do_open(_SafeStdHTTPSConnection, req, context=self._context)
 
 _YTDLP_SSRF_GUARD = threading.local()
 _ORIG_SOCKET_CREATE_CONN = socket.create_connection
@@ -326,10 +362,10 @@ def _guarded_socket_create_connection(address: Any, timeout: Any = socket._GLOBA
         return _safe_create_connection(address, timeout=timeout, source_address=source_address)
     return _ORIG_SOCKET_CREATE_CONN(address, timeout, source_address, *args, **kwargs)
 
-def _guarded_urllib3_create_connection(address: Any, timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT, source_address: Any = None, socket_options: Any = None) -> socket.socket:
+def _guarded_urllib3_create_connection(address: Any, timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT, source_address: Any = None, socket_options: Any = None, *args: Any, **kwargs: Any) -> socket.socket:
     if getattr(_YTDLP_SSRF_GUARD, "active", False):
         return _safe_create_connection(address, timeout=timeout, source_address=source_address, socket_options=socket_options)
-    return _ORIG_URLLIB3_CREATE_CONN(address, timeout=timeout, source_address=source_address, socket_options=socket_options)
+    return _ORIG_URLLIB3_CREATE_CONN(address, timeout=timeout, source_address=source_address, socket_options=socket_options, *args, **kwargs)
 
 def _guarded_urllib_redirect_request(self: Any, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
     if getattr(_YTDLP_SSRF_GUARD, "check_redirect", False) and newurl:
@@ -592,7 +628,7 @@ def expand_short_url(raw_url: str, timeout: float = 6.0, proxy: str = "") -> str
                 try:
                     resp = pool.request(meth, cur, headers={"User-Agent": MOBILE_UA}, preload_content=False, timeout=timeout, retries=False, redirect=False)
                     loc = resp.headers.get("Location") or resp.headers.get("location")
-                    if loc or resp.status not in (405, 501):
+                    if loc:
                         break
                 except SSRFBlockedError:
                     raise
@@ -607,14 +643,14 @@ def expand_short_url(raw_url: str, timeout: float = 6.0, proxy: str = "") -> str
                 try:
                     with _opener(cur, proxy, follow=False).open(ur.Request(cur, headers={"User-Agent": MOBILE_UA}, method=meth), timeout=timeout) as resp:
                         loc = resp.headers.get("Location")
-                    break
+                    if loc:
+                        break
                 except SSRFBlockedError:
                     raise
                 except urllib.error.HTTPError as exc:
                     loc = exc.headers.get("Location") if exc.headers else None
-                    code = exc.code
                     exc.close()
-                    if loc or code not in (405, 501):
+                    if loc:
                         break
                 except Exception:
                     if meth == "GET": return cur
@@ -650,6 +686,7 @@ class Extractor:
         self.twitter_api, self.twitter_fallback = "https://api.fxtwitter.com", "https://api.vxtwitter.com"
         self._lock, self._cache = threading.Lock(), {"wbi": ("", 0.0, 0.0), "buvid": ("", 0.0, 0.0)}
         self._session_inflight: threading.Event | None = None
+        self.quiet_logs = False
 
     def _bili_session(self, hdrs: dict[str, str], c: _Ctx) -> tuple[str, str]:
         while True:
@@ -710,7 +747,10 @@ class Extractor:
                 if plat == "douyin" and "/user/" in up.urlparse(target).path.lower() and "modal_id=" not in target:
                     raise
                 err = exc
-            except Exception as exc: err = exc
+            except Exception as exc:
+                err = exc
+                if not self.quiet_logs:
+                    sys.stderr.write(f"[sidecar] native {plat} failed, trying yt-dlp: {type(exc).__name__}: {exc}\n")
         if yt_dlp is not None and not (isinstance(err, UpstreamError) and "blocked" in str(err).lower()) and c.rem() > 2.5:
             try: return self._extract_ytdlp(orig, target, plat or "generic", c)
             except SSRFBlockedError:
@@ -832,7 +872,8 @@ class Extractor:
                     if (m := re.match(r"(?i)^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$", t)) and any(m.groups()):
                         start = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
             return self._bili_video(orig, bv.group(0) if bv else "", "" if bv else av.group(1), int(pr) if pr.isdigit() and int(pr) >= 1 else 1, start, deep, hdr, c)
-        if (host == "t.bilibili.com" or "/opus/" in u.path.lower()) and (m := re.search(r"/(?:opus/)?(\d{15,})", u.path)): return self._bili_opus(orig, m.group(1), hdr, c)
+        if (host == "t.bilibili.com" or "/opus/" in u.path.lower() or "/dynamic/" in u.path.lower()) and (m := re.search(r"/(?:opus|dynamic)/(\d{15,})|^/(\d{15,})", u.path)):
+            return self._bili_opus(orig, m.group(1) or m.group(2), hdr, c)
         if m := re.search(r"(?i)/read/cv(\d+)", u.path): return self._bili_article(orig, m.group(1), hdr, c)
         raise UnsupportedError("unsupported bilibili url")
     def _bili_video(self, orig: str, bvid: str, aid: str, page: int, start: int, deep: bool, base_hdr: dict[str, str], c: _Ctx) -> dict[str, Any]:
@@ -1000,18 +1041,26 @@ class Extractor:
         desc, author, dur = collapse(item.get("desc", "")), (dig(item, "author", "nickname") or "").strip(), int((item.get("duration") or dig(item, "video", "duration") or 0) // 1000)
         mhdr = {"User-Agent": MOBILE_UA, "Referer": "https://www.iesdouyin.com/"}
         images, video, audio = collect_imgs(item.get("images"), lambda im: (pick_img(im.get("url_list") or []), im.get("width"), im.get("height")), mhdr), None, None
-        if images and (m_urls := dig(item, "music", "play_url", "url_list")) and (au := (m_urls[0] or "").strip()): audio = {"url": au, "headers": dict(mhdr)}
-        elif not images and (p_urls := dig(item, "video", "play_addr", "url_list")) and (vu := (p_urls[0] or "").strip().replace("/playwm/", "/play/", 1).replace("playwm", "play", 1)):
-            vo = item.get("video") or {}; video = vid_obj(vu, mhdr, dur, vo.get("width"), vo.get("height"))
+        if images and (m_urls := dig(item, "music", "play_url", "url_list")) and (au := next((x.strip() for x in m_urls if isinstance(x, str) and x.strip()), "")):
+            audio = {"url": au, "headers": dict(mhdr)}
+        elif not images:
+            vo = item.get("video") or {}
+            cand_lists: list[Any] = [dig(vo, "play_addr", "url_list"), dig(vo, "play_addr_h264", "url_list")]
+            bit_rates = [br for br in (vo.get("bit_rate") or []) if isinstance(br, dict)]
+            bit_rates.sort(key=lambda br: (int(br.get("is_h265") or 0), int(dig(br, "play_addr", "data_size") or 0)))
+            cand_lists.extend(dig(br, "play_addr", "url_list") for br in bit_rates)
+            raw_vu = next((x.strip() for ul in cand_lists if isinstance(ul, list) for x in ul if isinstance(x, str) and x.strip()), "")
+            if vu := raw_vu.replace("/playwm/", "/play/", 1).replace("playwm", "play", 1):
+                video = vid_obj(vu, mhdr, dur, vo.get("width"), vo.get("height"))
         cover, st = images[0]["url"] if images else norm_https(first(*(dig(item, "video", "cover", "url_list") or []))), item.get("statistics") or {}
         stats = fmt_stats([(st.get("digg_count"), "赞"), (st.get("comment_count"), "评"), (st.get("collect_count"), "藏"), (st.get("share_count"), "转")], f"图文 {len(images)}张" if images else (f"时长 {fmt_dur(dur)}" if dur else ""))
         pub, music = ts_date(item.get("create_time")), (dig(item, "music", "title") or "").strip()
         raw = raw_doc(f"Douyin {aid}\nAuthor: {author}\nStats: {stats}", f"Published: {pub}" if pub else "", f"Music: {music}" if music else "", f"\nContent:\n{desc}" if desc else "")
         return make_result("douyin", orig, canonical_url=f"https://www.douyin.com/{'note' if images else 'video'}/{aid}", title=clip(desc, 60) or (f"{author} 的抖音作品" if author else f"抖音作品 {aid}"), author=author, summary=clip(desc, 300), raw_text=raw, stats=stats, published_at=pub, duration_sec=dur, cover_url=cover, cover_headers=mhdr, images=images, video=video, audio=audio)
     def _extract_xiaohongshu(self, orig: str, target: str, c: _Ctx, _: dict[str, Any]) -> dict[str, Any]:
-        nid_hint = m.group(1) if (m := re.search(r"/(?:explore|discovery/item|user/profile/[^/]+)/([0-9a-zA-Z]{16,32})", up.urlparse(target).path)) else ""
+        nid_hint = m.group(1) if (m := re.search(r"/(?:explore|discovery/item|item|notes|user/profile/[^/]+)/([0-9a-zA-Z]{16,32})", up.urlparse(target).path)) else ""
         mhdr, html_str = {"User-Agent": MOBILE_UA, "Referer": "https://www.xiaohongshu.com/"}, ""; hdr = c.hdr(mhdr, "xiaohongshu")
-        for ua in (MOBILE_UA, *([BROWSER_UA] if c.ck("xiaohongshu") else [])):
+        for ua in (MOBILE_UA, BROWSER_UA):
             try: html_str = c.html(target, hdr | {"User-Agent": ua}, mb=5 << 20)
             except Exception:
                 if ua == MOBILE_UA: raise
@@ -1022,11 +1071,25 @@ class Extractor:
                 if note := next((n for n in cands if isinstance(n, dict) and any((n.get("title"), n.get("desc"), n.get("imageList"), dig(n, "video", "consumer", "originVideoKey"), dig(n, "video", "media", "stream", "h264"), dig(n, "video", "media", "stream", "h265")))), None):
                     nid, title, desc = first(note.get("noteId"), nid_hint), collapse(RE_XHS_TOPIC.sub(" ", note.get("title") or "")), collapse(RE_XHS_TOPIC.sub(" ", note.get("desc") or ""))
                     author, stream = first(dig(note, "user", "nickName"), dig(note, "user", "nickname")), dig(note, "video", "media", "stream") or {}
-                    s0 = (stream.get("h264") or stream.get("h265") or [None])[0]
+                    def _pick_xhs_stream(st_map: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+                        for codec in ("h264", "h265"):
+                            items = [x for x in (st_map.get(codec) or []) if isinstance(x, dict)]
+                            valid = []
+                            for it in items:
+                                u = first(it.get("masterUrl"), *((it.get("backupUrls") or [])[:2]))
+                                if u:
+                                    sz = int(it.get("size") or 0)
+                                    valid.append((it, norm_https(u), sz))
+                            if valid:
+                                fitting = [v for v in valid if v[2] == 0 or v[2] <= DEFAULT_MAX_MEDIA_BYTES]
+                                chosen = max(fitting, key=lambda v: (int(v[0].get("height") or 0) <= 1080, int(v[0].get("height") or 0))) if fitting else min(valid, key=lambda v: v[2])
+                                return chosen[0], chosen[1]
+                        return None, ""
+                    s0, s_url = _pick_xhs_stream(stream)
                     dur = int(dig(note, "video", "capa", "duration") or dig(note, "video", "media", "video", "duration") or ((s0.get("videoDuration", 0) // 1000) if s0 else 0))
                     images = collect_imgs(note.get("imageList"), lambda im: (first(im.get("urlDefault"), im.get("urlPre"), im.get("url")), im.get("width"), im.get("height")), mhdr)
                     cover, key = norm_https(first(dig(note, "cover", "urlDefault"), dig(note, "cover", "urlPre"), dig(note, "cover", "url"))) or (images[0]["url"] if images else ""), (dig(note, "video", "consumer", "originVideoKey") or "").strip()
-                    vurl = norm_https(s0["masterUrl"]) if s0 and s0.get("masterUrl") else (f"https://sns-video-bd.xhscdn.com/{key.lstrip('/')}" if key else "")
+                    vurl = s_url or (f"https://sns-video-bd.xhscdn.com/{key.lstrip('/')}" if key else "")
                     info, ktag = note.get("interactInfo") or {}, (f"视频 {fmt_dur(dur)}" if dur else "视频") if note.get("type") == "video" else (f"图文 {len(images)}张" if images else "")
                     stats = fmt_stats([(info.get("likedCount"), "赞"), (info.get("collectedCount"), "藏"), (info.get("commentCount"), "评")], ktag, f"IP:{note['ipLocation']}" if note.get("ipLocation") else "")
                     pub, tags, title = ts_date(note.get("time")), [f"#{t['name'].strip()}" for t in (note.get("tagList") or [])[:6] if (t.get("name") or "").strip()], title or clip(desc, 50)
@@ -1216,42 +1279,186 @@ class Extractor:
         if info_url := (info.get("url") or "").strip():
             validate_public_url(info_url, via_proxy=bool(proxy))
         return info
+    @staticmethod
+    def _is_direct_http_fmt(f: dict[str, Any]) -> bool:
+        u = (f.get("url") or "").strip()
+        if not u.startswith(("http://", "https://")):
+            return False
+        proto = (f.get("protocol") or "").lower()
+        if proto and proto not in {"http", "https"}:
+            return False
+        low_path = (up.urlparse(u).path or "").lower()
+        return not low_path.endswith((".m3u8", ".mpd"))
+
+    @staticmethod
+    def _fmt_size_est(f: dict[str, Any], dur: int) -> int:
+        for k in ("filesize", "filesize_approx"):
+            v = f.get(k)
+            if isinstance(v, (int, float)) and v > 0:
+                return int(v)
+        tbr = f.get("tbr") or f.get("vbr") or f.get("abr") or 0
+        if isinstance(tbr, (int, float)) and tbr > 0 and dur > 0:
+            return int(tbr * 125.0 * dur)
+        return 0
+
+    @staticmethod
+    def _vcodec_score(vc: Any) -> int:
+        s = str(vc or "").lower()
+        if s.startswith(("avc", "h264")): return 3
+        if s.startswith(("hev", "hvc", "h265")): return 2
+        return 1
+
+    @classmethod
+    def _pick_ytdlp_candidates(cls, info: dict[str, Any], max_b: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        dur = int(info.get("duration") or 0)
+        fmts = [f for f in (info.get("formats") or []) if isinstance(f, dict) and cls._is_direct_http_fmt(f)]
+        has_v = lambda f: str(f.get("vcodec") or "").lower() not in {"", "none"}
+        has_a = lambda f: str(f.get("acodec") or "").lower() not in {"", "none"}
+        muxed = [f for f in fmts if has_v(f) and has_a(f)]
+        # Support single-URL extractors (no formats list or explicit muxed top-level url).
+        if not muxed and cls._is_direct_http_fmt(info) and str(info.get("vcodec") or "").lower() != "none" and str(info.get("acodec") or "").lower() != "none":
+            muxed = [info]
+        def _mux_key(f: dict[str, Any]) -> tuple[Any, ...]:
+            sz = cls._fmt_size_est(f, dur)
+            fits = 1 if (sz == 0 or sz <= max_b) else 0
+            is_mp4 = 1 if (f.get("ext") or "").lower() == "mp4" else 0
+            vc = cls._vcodec_score(f.get("vcodec"))
+            h = int(f.get("height") or 0)
+            if fits:
+                h_pref = (2, h) if 0 < h <= 720 else ((1, -h) if h > 720 else (0, 0))
+            else:
+                h_pref = (0, -(sz or (1 << 40)))
+            return (fits, is_mp4, vc, h_pref, -(sz or 0))
+        muxed.sort(key=_mux_key, reverse=True)
+
+        dash_v = [f for f in fmts if has_v(f) and not has_a(f)]
+        dash_a = [f for f in fmts if has_a(f) and not has_v(f)]
+        def _aud_key(f: dict[str, Any]) -> tuple[Any, ...]:
+            ext = (f.get("ext") or "").lower()
+            ac = str(f.get("acodec") or "").lower()
+            is_m4a = 1 if (ext in {"m4a", "mp4"} or ac.startswith(("mp4a", "aac"))) else 0
+            sz = cls._fmt_size_est(f, dur)
+            fits = 1 if (sz == 0 or sz <= max_b // 2) else 0
+            return (fits, is_m4a, -(sz or int((f.get("abr") or f.get("tbr") or 0) * 1000) or (1 << 30)))
+        dash_a.sort(key=_aud_key, reverse=True)
+
+        a_reserve = cls._fmt_size_est(dash_a[0], dur) if dash_a else 0
+        v_budget = max(max_b - a_reserve, max_b // 2)
+        def _vid_key(f: dict[str, Any]) -> tuple[Any, ...]:
+            sz = cls._fmt_size_est(f, dur)
+            fits = 1 if (sz == 0 or sz <= v_budget) else 0
+            is_mp4 = 1 if (f.get("ext") or "").lower() == "mp4" else 0
+            vc = cls._vcodec_score(f.get("vcodec"))
+            h = int(f.get("height") or 0)
+            if fits:
+                h_pref = (2, h) if 0 < h <= 720 else ((1, -h) if h > 720 else (0, 0))
+            else:
+                h_pref = (0, -(sz or (1 << 40)))
+            return (fits, is_mp4, vc, h_pref, -(sz or 0))
+        dash_v.sort(key=_vid_key, reverse=True)
+        return muxed, dash_v, dash_a
+
+    @staticmethod
+    def _remux_streams_ffmpeg(vid_path: str, aud_path: str, out_path: str, timeout: float) -> None:
+        if not FFMPEG_BIN:
+            raise UpstreamError("ffmpeg unavailable for DASH remux")
+        cmd = [
+            FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", vid_path, "-i", aud_path,
+            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart", out_path,
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(3.0, min(timeout, 25.0)), check=False)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise UpstreamError(f"ffmpeg remux failed: {exc}") from exc
+        if proc.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
+            raise UpstreamError(f"ffmpeg remux rc={proc.returncode}: {(proc.stderr or '')[:160]}")
+
+    @staticmethod
+    def _validate_media_payload(ct: str, data: bytes = b"", file_path: str = "") -> None:
+        if _is_non_media_ct(ct):
+            raise UpstreamError(f"non-media content-type: {ct}")
+        head = data[:512]
+        if not head and file_path:
+            try:
+                with open(file_path, "rb") as rf:
+                    head = rf.read(512)
+            except OSError:
+                head = b""
+        if _looks_like_non_media_bytes(head):
+            raise UpstreamError("non-media payload body")
+
     def _extract_ytdlp(self, orig: str, target: str, plat: str, c: _Ctx) -> dict[str, Any]:
         info = self._ytdlp_info(target, c.proxy, c.ck(plat), c.to)
         title, author, desc, dur = (info.get("title") or "").strip(), first(info.get("uploader"), info.get("channel")), collapse(info.get("description") or ""), int(info.get("duration") or 0)
-        vurl, ud = info.get("url") or next((f["url"] for f in reversed(info.get("formats") or []) if f.get("url") and f.get("vcodec") != "none"), ""), str(info.get("upload_date") or "")
-        if vurl:
+        canon = info.get("webpage_url") or target
+        ud = str(info.get("upload_date") or "")
+        muxed, dash_v, dash_a = self._pick_ytdlp_candidates(info, DEFAULT_MAX_MEDIA_BYTES)
+        video = None
+        if muxed:
+            best = muxed[0]
+            vurl = (best.get("url") or "").strip()
             validate_public_url(vurl, via_proxy=bool(c.proxy))
-        return make_result(plat, orig, canonical_url=info.get("webpage_url") or target, title=title, author=author, published_at=f"{ud[:4]}-{ud[4:6]}-{ud[6:8]}" if len(ud) == 8 else "", duration_sec=dur, summary=clip(desc or title, 300), raw_text=f"{plat} {title}\nAuthor: {author}\n\n{clip(desc, 6000)}", cover_url=norm_https(info.get("thumbnail") or ""), video=vid_obj(vurl, info.get("http_headers"), dur, info.get("width"), info.get("height")) if vurl else None)
-    def fetch_media(self, req: dict[str, Any]) -> tuple[bytes, str, str]:
+            vhdr = best.get("http_headers") or info.get("http_headers")
+            video = vid_obj(vurl, vhdr, dur, best.get("width") or info.get("width"), best.get("height") or info.get("height"))
+        elif dash_v and dash_a and FFMPEG_BIN and canon.startswith(("http://", "https://")):
+            validate_public_url(canon, via_proxy=bool(c.proxy))
+            video = vid_obj(canon, {"X-Sidecar-Fetch": "1"}, dur, dash_v[0].get("width") or info.get("width"), dash_v[0].get("height") or info.get("height"))
+        stats = fmt_stats(
+            [(info.get("view_count"), "播放" if plat in {"bilibili", "douyin", "xiaohongshu", "kuaishou", "weibo"} else " views"),
+             (info.get("like_count"), "赞" if plat in {"bilibili", "douyin", "xiaohongshu", "kuaishou", "weibo"} else " likes"),
+             (info.get("comment_count"), "评" if plat in {"bilibili", "douyin", "xiaohongshu", "kuaishou", "weibo"} else " comments")],
+            f"时长 {fmt_dur(dur)}" if dur > 0 else "",
+            cn=plat in {"bilibili", "douyin", "xiaohongshu", "kuaishou", "weibo"},
+        )
+        bvid = ""
+        if plat == "bilibili" and (bm := RE_BVID.search(canon) or RE_BVID.search(target)):
+            bvid = bm.group(0)
+        return make_result(
+            plat, orig, canonical_url=canon, title=title, author=author, stats=stats,
+            published_at=f"{ud[:4]}-{ud[4:6]}-{ud[6:8]}" if len(ud) == 8 else "", duration_sec=dur,
+            summary=clip(desc or title, 300),
+            raw_text=raw_doc(f"{plat} {title}", f"Author: {author}" if author else "", f"Stats: {stats}" if stats else "", f"\n{clip(desc, 6000)}" if desc else ""),
+            cover_url=norm_https(info.get("thumbnail") or ""), video=video, bvid=bvid,
+        )
+
+    def fetch_media(self, req: dict[str, Any], out_path: str = "") -> tuple[bytes, str, str]:
         kind, max_b = (req.get("kind") or "video").strip().lower(), mb if (mb := int(req.get("max_bytes") or DEFAULT_MAX_MEDIA_BYTES)) > 0 else DEFAULT_MAX_MEDIA_BYTES
         req_to = float(req.get("timeout_sec") or 45.0)
         c = _Ctx(req_to, (req.get("proxy_url") or "").strip(), req.get("cookies") if isinstance(req.get("cookies"), dict) else {})
         bvid, cid, url = (req.get("bvid") or "").strip(), int(req.get("cid") or 0), (req.get("url") or "").strip()
-        if bvid: return self._fetch_bili_media(kind, bvid, cid, max_b, c)
+        if bvid: return self._fetch_bili_media(kind, bvid, cid, max_b, c, out_path=out_path)
         if not url: raise UnsupportedError("missing url or bvid+cid")
+        raw_hdrs = dict(req.get("headers") or {})
+        clean_hdrs = _strip_internal_hdrs(raw_hdrs)
+        if _has_sidecar_fetch_hint(raw_hdrs, url) and yt_dlp is not None:
+            return self._fetch_ytdlp_media(kind, url, max_b, c, c.ck(detect_platform(url)), out_path=out_path)
         try:
-            data, rh, _ = http_fetch(url, dict(req.get("headers") or {}), c.rem(45.0), max_b, c.proxy, binary=True)
+            data, rh, _ = http_fetch(url, clean_hdrs, c.rem(45.0), max_b, c.proxy, binary=True, out_path=out_path)
             ct = rh.get("content-type", "").split(";")[0].strip().lower()
-            if _is_non_media_ct(ct):
-                raise UpstreamError(f"non-media content-type: {ct}")
+            self._validate_media_payload(ct, data=data, file_path=out_path)
             base = up.urlparse(url).path.rsplit("/", 1)[-1]
             return data, ct if ct.startswith(("video/", "audio/")) else ("audio/mp4" if kind == "audio" else "video/mp4"), re.sub(r"[^A-Za-z0-9._-]", "_", base)[:64] if "." in base else f"media.{'m4a' if kind == 'audio' else 'mp4'}"
         except (MediaTooLargeError, SSRFBlockedError): raise
         except Exception:
-            if yt_dlp is not None and c.rem() > 3.0: return self._fetch_ytdlp_media(kind, url, max_b, c, c.ck(detect_platform(url)))
+            if yt_dlp is not None and c.rem() > 3.0: return self._fetch_ytdlp_media(kind, url, max_b, c, c.ck(detect_platform(url)), out_path=out_path)
             raise
-    def _fetch_bili_media(self, kind: str, bvid: str, cid: int, max_b: int, c: _Ctx) -> tuple[bytes, str, str]:
+
+    def _fetch_bili_media(self, kind: str, bvid: str, cid: int, max_b: int, c: _Ctx, out_path: str = "") -> tuple[bytes, str, str]:
         base_hdr = c.hdr({"Referer": f"https://www.bilibili.com/video/{bvid}/", "Origin": "https://www.bilibili.com"}, "bilibili")
         if cid <= 0 and (cid := int(dig(c.json(f"{self.bili_api}/x/web-interface/view?bvid={up.quote(bvid)}", base_hdr, 8.0), "data", "cid") or 0)) <= 0: raise UnsupportedError("bilibili cid not found")
         mk, gck = self._bili_session(base_hdr, c)
         hdr, cdn_hdr = c.hdr(base_hdr, ck=merge_bili_cookie(c.ck("bilibili"), gck)), BILI_REF | {"Origin": "https://www.bilibili.com", "User-Agent": BROWSER_UA}
         play = lambda p: f"{self.bili_api}/x/player/wbi/playurl?{sign_wbi_params(p, mk)}" if mk else f"{self.bili_api}/x/player/playurl?{up.urlencode(p)}"
         safe_bv, clean_urls = re.sub(r"[^A-Za-z0-9_-]", "", bvid), lambda xs: [x.strip() for x in xs if isinstance(x, str) and x.strip()]
-        def _dl(cands: list[str], stop_large: bool) -> tuple[bytes | None, bool, Exception | None]:
+        def _dl(cands: list[str], stop_large: bool, limit_b: int = max_b, dest_path: str = "") -> tuple[bytes | None, bool, Exception | None]:
             last_err: Exception | None = None
             for u in cands:
-                try: return http_fetch(u, cdn_hdr, c.rem(45.0), max_b, c.proxy, binary=True)[0], False, None
+                try:
+                    data, rh, _ = http_fetch(u, cdn_hdr, c.rem(45.0), limit_b, c.proxy, binary=True, out_path=dest_path)
+                    ct = rh.get("content-type", "").split(";")[0].strip().lower()
+                    self._validate_media_payload(ct, data=data, file_path=dest_path)
+                    return data, False, None
                 except SSRFBlockedError:
                     raise
                 except MediaTooLargeError:
@@ -1262,7 +1469,7 @@ class Extractor:
         if kind == "audio":
             if auds := dig(c.json(play({"bvid": bvid, "cid": cid, "fnval": 16, "fnver": 0, "fourk": 0, "try_look": 1}), hdr), "data", "dash", "audio") or []:
                 auds.sort(key=lambda a: int(a.get("bandwidth") or (1 << 30)))
-                data, _, err = _dl(clean_urls([auds[0].get("baseUrl"), auds[0].get("base_url")] + (auds[0].get("backupUrl") or [])), True)
+                data, _, err = _dl(clean_urls([auds[0].get("baseUrl"), auds[0].get("base_url")] + (auds[0].get("backupUrl") or [])), True, dest_path=out_path)
                 if data is not None: return data, "audio/mp4", f"{safe_bv or 'audio'}.m4a"
                 raise err or UpstreamError("no audio url")
             last: Exception = UpstreamError("no bilibili audio stream")
@@ -1275,16 +1482,155 @@ class Extractor:
                 if not durl or (int(durl[0].get("size") or 0) > max_b and (saw_large := True)): continue
                 cands = clean_urls([durl[0].get("url")] + (durl[0].get("backup_url") or []))
                 if not cands or cands[0] in seen: continue
-                seen.add(cands[0]); data, too_big, err = _dl(cands, False)
+                seen.add(cands[0]); data, too_big, err = _dl(cands, False, dest_path=out_path)
                 if data is not None: return data, "video/mp4", f"{safe_bv or 'video'}.mp4"
                 saw_large, last = saw_large or too_big, err or last
+            # DASH fallback (H.264/HEVC video + AAC audio remuxed locally via ffmpeg -c copy) when durl fails or only oversized tiers exist.
+            if FFMPEG_BIN and c.rem() > 4.0 and max_b >= (64 << 10):
+                try:
+                    dj = c.json(play({"bvid": bvid, "cid": cid, "fnval": 16, "fnver": 0, "fourk": 0, "try_look": 1}), hdr, mb=1 << 20)
+                    dash = dig(dj, "data", "dash") or {}
+                    dvids = [v for v in (dash.get("video") or []) if isinstance(v, dict)]
+                    dauds = [a for a in (dash.get("audio") or []) if isinstance(a, dict)]
+                    ddur = float(dash.get("duration") or dig(dj, "data", "timelength") or 0)
+                    if ddur > 36000: ddur /= 1000.0
+                    if dvids and dauds:
+                        dauds.sort(key=lambda a: int(a.get("bandwidth") or (1 << 30)))
+                        best_a = dauds[0]
+                        a_est = int(int(best_a.get("bandwidth") or 0) * ddur / 8) if ddur > 0 else 0
+                        v_budget = max(max_b - a_est - (256 << 10), max_b // 2)
+                        def _bv_key(v: dict[str, Any]) -> tuple[Any, ...]:
+                            bw = int(v.get("bandwidth") or 0)
+                            est = int(bw * ddur / 8) if ddur > 0 else 0
+                            fits = 1 if (est == 0 or est <= v_budget) else 0
+                            vc = self._vcodec_score(v.get("codecs"))
+                            h = int(v.get("height") or 0)
+                            return (fits, vc, 1 if 0 < h <= 720 else 0, h if fits else -(est or bw))
+                        dvids.sort(key=_bv_key, reverse=True)
+                        a_urls = clean_urls([best_a.get("baseUrl"), best_a.get("base_url")] + (best_a.get("backupUrl") or []))
+                        if a_urls:
+                            with tempfile.TemporaryDirectory(prefix="ffbili_") as td:
+                                ap = os.path.join(td, "a.m4s")
+                                vp = os.path.join(td, "v.m4s")
+                                mp = out_path or os.path.join(td, "out.mp4")
+                                a_ok, a_big, _ = _dl(a_urls, False, limit_b=max_b // 2, dest_path=ap)
+                                if a_ok is not None:
+                                    a_sz = os.path.getsize(ap)
+                                    rem_b = max_b - a_sz
+                                    for dv in dvids[:3]:
+                                        v_urls = clean_urls([dv.get("baseUrl"), dv.get("base_url")] + (dv.get("backupUrl") or []))
+                                        if not v_urls or rem_b <= 0:
+                                            continue
+                                        v_ok, v_big, _ = _dl(v_urls, False, limit_b=rem_b, dest_path=vp)
+                                        if v_big:
+                                            saw_large = True
+                                            continue
+                                        if v_ok is not None:
+                                            self._remux_streams_ffmpeg(vp, ap, mp, c.rem(20.0))
+                                            if os.path.getsize(mp) > max_b:
+                                                saw_large = True
+                                                continue
+                                            if out_path:
+                                                return b"", "video/mp4", f"{safe_bv or 'video'}.mp4"
+                                            with open(mp, "rb") as mf:
+                                                return mf.read(), "video/mp4", f"{safe_bv or 'video'}.mp4"
+                                elif a_big:
+                                    saw_large = True
+                except SSRFBlockedError:
+                    raise
+                except Exception as exc:
+                    last = exc if last is None else last
             if saw_large: raise MediaTooLargeError("media exceeds max_bytes")
-        if yt_dlp is not None: return self._fetch_ytdlp_media(kind, f"https://www.bilibili.com/video/{bvid}", max_b, c, c.ck("bilibili"))
+        if yt_dlp is not None: return self._fetch_ytdlp_media(kind, f"https://www.bilibili.com/video/{bvid}", max_b, c, c.ck("bilibili"), out_path=out_path)
         raise last
-    def _fetch_ytdlp_media(self, kind: str, url: str, max_b: int, c: _Ctx, ck: str) -> tuple[bytes, str, str]:
-        info = self._ytdlp_info(url, c.proxy, ck, c.rem(15.0), "worstaudio[ext=m4a]/worstaudio/bestaudio" if kind == "audio" else "best[ext=mp4]/best")
-        if not info.get("url"): raise UpstreamError("yt_dlp resolved no media url")
-        return http_fetch(info["url"], dict(info.get("http_headers") or {}), c.rem(45.0), max_b, c.proxy, binary=True)[0], ("audio/mp4" if kind == "audio" else "video/mp4"), f"media.{'m4a' if kind == 'audio' else 'mp4'}"
+
+    def _fetch_ytdlp_media(self, kind: str, url: str, max_b: int, c: _Ctx, ck: str, out_path: str = "") -> tuple[bytes, str, str]:
+        info = self._ytdlp_info(url, c.proxy, ck, c.rem(15.0))
+        top_hdrs = dict(info.get("http_headers") or {})
+        def _dl_fmt(f: dict[str, Any], limit_b: int, dest_path: str = "") -> tuple[bytes, str]:
+            u = (f.get("url") or "").strip()
+            if not u:
+                raise UpstreamError("yt_dlp format missing url")
+            fh = _strip_internal_hdrs(dict(f.get("http_headers") or top_hdrs))
+            data, rh, _ = http_fetch(u, fh, c.rem(45.0), limit_b, c.proxy, binary=True, out_path=dest_path)
+            ct = rh.get("content-type", "").split(";")[0].strip().lower()
+            self._validate_media_payload(ct, data=data, file_path=dest_path)
+            return data, ct
+        muxed, dash_v, dash_a = self._pick_ytdlp_candidates(info, max_b)
+        if kind == "audio":
+            cands = dash_a or muxed
+            if not cands:
+                raise UpstreamError("yt_dlp resolved no audio format")
+            saw_large = False
+            last_err: Exception | None = None
+            for f in cands[:3]:
+                try:
+                    data, _ = _dl_fmt(f, max_b, dest_path=out_path)
+                    return data, "audio/mp4", "media.m4a"
+                except SSRFBlockedError:
+                    raise
+                except MediaTooLargeError:
+                    saw_large = True
+                except Exception as exc:
+                    last_err = exc
+            if saw_large:
+                raise MediaTooLargeError("media exceeds max_bytes")
+            raise last_err or UpstreamError("yt_dlp audio fetch failed")
+
+        saw_large = False
+        last_err = None
+        for f in muxed[:3]:
+            try:
+                data, ct = _dl_fmt(f, max_b, dest_path=out_path)
+                return data, ct if ct.startswith("video/") else "video/mp4", "media.mp4"
+            except SSRFBlockedError:
+                raise
+            except MediaTooLargeError:
+                saw_large = True
+            except Exception as exc:
+                last_err = exc
+        if dash_v and dash_a and FFMPEG_BIN and c.rem() > 4.0:
+            with tempfile.TemporaryDirectory(prefix="ffdash_") as td:
+                ap = os.path.join(td, "a.m4s")
+                vp = os.path.join(td, "v.m4s")
+                mp = out_path or os.path.join(td, "out.mp4")
+                a_ok = False
+                for af in dash_a[:2]:
+                    try:
+                        _dl_fmt(af, max_b // 2, dest_path=ap)
+                        a_ok = True
+                        break
+                    except SSRFBlockedError:
+                        raise
+                    except MediaTooLargeError:
+                        saw_large = True
+                    except Exception as exc:
+                        last_err = exc
+                if a_ok:
+                    rem_b = max_b - os.path.getsize(ap)
+                    for vf in dash_v[:3]:
+                        if rem_b <= 0:
+                            saw_large = True
+                            break
+                        try:
+                            _dl_fmt(vf, rem_b, dest_path=vp)
+                            self._remux_streams_ffmpeg(vp, ap, mp, c.rem(20.0))
+                            if os.path.getsize(mp) > max_b:
+                                saw_large = True
+                                continue
+                            if out_path:
+                                return b"", "video/mp4", "media.mp4"
+                            with open(mp, "rb") as mf:
+                                return mf.read(), "video/mp4", "media.mp4"
+                        except SSRFBlockedError:
+                            raise
+                        except MediaTooLargeError:
+                            saw_large = True
+                        except Exception as exc:
+                            last_err = exc
+        if saw_large:
+            raise MediaTooLargeError("media exceeds max_bytes")
+        raise last_err or UpstreamError("yt_dlp resolved no playable video format")
 
     # --- Video & Animated Image Storyboard + Audio Extraction ---
     @staticmethod
@@ -1551,30 +1897,12 @@ class Extractor:
         req_to = max(3.0, min(float(req.get("timeout_sec") or 45.0), 90.0))
         deadline = time.monotonic() + req_to
         max_b = mb if (mb := int(req.get("max_bytes") or DEFAULT_MAX_MEDIA_BYTES)) > 0 else DEFAULT_MAX_MEDIA_BYTES
-        bvid = (req.get("bvid") or "").strip()
-        url = (req.get("url") or "").strip()
-        # Stream direct URL downloads straight to /tmp file to avoid 100-150 MiB RAM peaks.
-        if not bvid and url:
-            c = _Ctx(req_to, (req.get("proxy_url") or "").strip(), req.get("cookies") if isinstance(req.get("cookies"), dict) else {})
-            with tempfile.TemporaryDirectory(prefix="ffvid_") as td:
-                in_path = os.path.join(td, "in.mp4")
-                try:
-                    _, rh, _ = http_fetch(url, dict(req.get("headers") or {}), c.rem(45.0), max_b, c.proxy, binary=True, out_path=in_path)
-                    ct = rh.get("content-type", "").split(";")[0].strip().lower()
-                    if _is_non_media_ct(ct):
-                        raise UpstreamError(f"non-media content-type: {ct}")
-                except (MediaTooLargeError, SSRFBlockedError):
-                    raise
-                except Exception:
-                    if yt_dlp is None or c.rem() <= 3.0:
-                        raise
-                    raw, _, _ = self._fetch_ytdlp_media("video", url, max_b, c, c.ck(detect_platform(url)))
-                    with open(in_path, "wb") as f: f.write(raw)
-                with _MEDIA_SEM:
-                    return self._analyze_video_file(in_path, td, req, deadline)
-        raw, _, _ = self.fetch_media(req | {"kind": "video", "timeout_sec": req_to})
-        rem_to = max(3.0, deadline - time.monotonic())
-        return self.analyze_video_bytes(raw, req | {"timeout_sec": rem_to})
+        # Stream both Bilibili and direct URL downloads straight to /tmp file to avoid 25-50 MiB RAM peaks.
+        with tempfile.TemporaryDirectory(prefix="ffvid_") as td:
+            in_path = os.path.join(td, "in.mp4")
+            self.fetch_media(req | {"kind": "video", "max_bytes": max_b, "timeout_sec": req_to}, out_path=in_path)
+            with _MEDIA_SEM:
+                return self._analyze_video_file(in_path, td, req, deadline)
 
     def analyze_animated_bytes(self, raw: bytes, opts: dict[str, Any]) -> dict[str, Any]:
         if Image is None: raise UnsupportedError("pillow not installed in sidecar")
@@ -1617,7 +1945,9 @@ class Extractor:
 class SidecarHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address, daemon_threads = True, True
     def __init__(self, addr: tuple[str, int], extractor: Extractor | None = None, quiet: bool = False):
-        self.extractor, self.quiet_logs = extractor or Extractor(), quiet; super().__init__(addr, SidecarHandler)
+        self.extractor, self.quiet_logs = extractor or Extractor(), quiet
+        self.extractor.quiet_logs = quiet
+        super().__init__(addr, SidecarHandler)
 
 class SidecarHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"

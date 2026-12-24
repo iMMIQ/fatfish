@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -242,5 +243,112 @@ func TestRenderLinkCardPNG(t *testing.T) {
 	}
 	if dec.Bounds().Dx() != 820 || dec.Bounds().Dy() < 300 {
 		t.Fatalf("unexpected PNG dimensions: %v", dec.Bounds())
+	}
+}
+
+func TestVideoPlatformRoutingCacheDeepAndFetchMediaGuards(t *testing.T) {
+	var extractHits atomic.Int32
+	var seenPlatforms []string
+	var sawSidecarMedia atomic.Int32
+	var leakedInternalHdr atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/extract":
+			extractHits.Add(1)
+			var req sidecarExtractReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			seenPlatforms = append(seenPlatforms, req.Platform)
+			switch req.Platform {
+			case "xiaohongshu":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"platform":      "xiaohongshu",
+					"canonical_url": "https://www.xiaohongshu.com/explore/6b2cc977000000001300b8dd",
+					"title":         "小红书实测",
+					"summary":       "带 token 的笔记",
+					"raw_text":      "Full XHS Content",
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"platform":      req.Platform,
+					"canonical_url": req.URL,
+					"title":         req.Platform + " title",
+					"summary":       req.Platform + " summary",
+				})
+			}
+		case "/media":
+			sawSidecarMedia.Add(1)
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write([]byte("REMUXED_MP4_OK"))
+		case "/html-as-video":
+			if r.Header.Get("X-Sidecar-Fetch") != "" {
+				leakedInternalHdr.Store(true)
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte("<!DOCTYPE html><html><body>Access Denied</body></html>"))
+		case "/m3u8-body":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-TARGETDURATION:10\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	svc := NewService(Options{SidecarURL: srv.URL, AllowHosts: []string{"127.0.0.1"}, Timeout: 5 * time.Second})
+	ctx := context.Background()
+
+	// 1. youtu.be canonicalization + routing to youtube sidecar without hitting remote youtu.be.
+	if got := CanonicalizeURL("https://youtu.be/dQw4w9WgXcQ?si=track"); got != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" {
+		t.Fatalf("unexpected youtu.be canonical URL: %q", got)
+	}
+	for _, tc := range []struct {
+		url      string
+		wantPlat string
+	}{
+		{"https://youtu.be/dQw4w9WgXcQ", "youtube"},
+		{"https://www.youtube.com/shorts/abc12345678", "youtube"},
+		{"https://www.tiktok.com/@user/video/7123456789012345678", "tiktok"},
+		{"https://m.bilibili.com/dynamic/1285347964994191382", "bilibili"},
+		{"https://www.douyin.com/jingxuan?modal_id=7709259054933232932", "douyin"},
+		{"https://weibo.com/tv/show/1034:5012345678901234", "weibo"},
+	} {
+		res, err := svc.Parse(ctx, tc.url, ParseOptions{})
+		if err != nil || res == nil || res.Platform != tc.wantPlat {
+			t.Fatalf("Parse(%s): got res=%+v err=%v, want platform=%s", tc.url, res, err, tc.wantPlat)
+		}
+	}
+
+	// 2. Xiaohongshu shallow parse caches as deep so follow-up Deep read_source on token-less CanonicalURL hits cache!
+	before := extractHits.Load()
+	x1, err := svc.Parse(ctx, "https://www.xiaohongshu.com/discovery/item/6b2cc977000000001300b8dd?xsec_token=abc&xsec_source=pc", ParseOptions{Deep: false})
+	if err != nil || x1.CanonicalURL != "https://www.xiaohongshu.com/explore/6b2cc977000000001300b8dd" {
+		t.Fatalf("xhs shallow parse failed: res=%+v err=%v", x1, err)
+	}
+	x2, err := svc.Parse(ctx, x1.CanonicalURL, ParseOptions{Deep: true})
+	if err != nil || x2.RawText != "Full XHS Content" {
+		t.Fatalf("xhs deep cache hit failed: res=%+v err=%v", x2, err)
+	}
+	if extractHits.Load() != before+1 {
+		t.Fatalf("expected XHS deep parse to reuse shallow cache without re-fetching token-less URL, hits=%d", extractHits.Load()-before)
+	}
+
+	// 3. FetchMedia rejects HTML / #EXTM3U payloads and falls back to sidecar /media;
+	// X-Sidecar-Fetch routes directly to sidecar without hitting origin URL.
+	for _, asset := range []MediaAsset{
+		{Kind: MediaVideo, URL: srv.URL + "/html-as-video"},
+		{Kind: MediaVideo, URL: srv.URL + "/m3u8-body"},
+		{Kind: MediaVideo, URL: srv.URL + "/html-as-video", Headers: map[string]string{"X-Sidecar-Fetch": "1"}},
+	} {
+		data, ferr := svc.FetchMedia(ctx, asset, 1<<20)
+		if ferr != nil || string(data) != "REMUXED_MP4_OK" {
+			t.Fatalf("FetchMedia(%s): got data=%q err=%v", asset.URL, string(data), ferr)
+		}
+	}
+	if sawSidecarMedia.Load() != 3 {
+		t.Fatalf("expected 3 sidecar /media fallbacks, got %d", sawSidecarMedia.Load())
+	}
+	if leakedInternalHdr.Load() {
+		t.Fatal("internal X-Sidecar-Fetch header must never leak to origin")
 	}
 }

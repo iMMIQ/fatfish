@@ -9,7 +9,7 @@ ARG ALPINE_MIRROR=""
 RUN if [ -n "${ALPINE_MIRROR}" ]; then \
       sed -i -E "s|https?://dl-cdn.alpinelinux.org|${ALPINE_MIRROR}|g" /etc/apk/repositories; \
     fi && \
-    apk add --no-cache ca-certificates tzdata python3 yt-dlp ffmpeg py3-pillow && \
+    apk add --no-cache ca-certificates tzdata python3 yt-dlp ffmpeg py3-pillow py3-urllib3 py3-pysocks && \
     addgroup -g 65532 -S nonroot && \
     adduser -u 65532 -S -G nonroot -H -D nonroot
 

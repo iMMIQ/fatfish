@@ -113,6 +113,11 @@ func TestParseEventMultimodalAndPoke(t *testing.T) {
 	if nestedCard == nil || nestedCard.URL != "https://music.163.com/song?id=186016" || nestedCard.Summary != "周杰伦" {
 		t.Fatalf("expected nested musicUrl extraction, got %+v", nestedCard)
 	}
+	// HTML-escaped query ampersands inside QQ miniapp card URLs (e.g. XHS xsec_token) must be unescaped.
+	xhsCard := parseQQJSONCard(`{"prompt":"[QQ小程序]小红书","meta":{"detail_1":{"title":"小红书","desc":"好物分享","qqdocurl":"https:\/\/www.xiaohongshu.com\/discovery\/item\/6b2cc977000000001300b8dd?xsec_token=tok123&amp;xsec_source=app_share"}}}`)
+	if xhsCard == nil || xhsCard.URL != "https://www.xiaohongshu.com/discovery/item/6b2cc977000000001300b8dd?xsec_token=tok123&xsec_source=app_share" {
+		t.Fatalf("expected HTML-unescaped qqdocurl, got %+v", xhsCard)
+	}
 }
 
 func TestCallAPINearlyExpiredContextDoesNotPoisonConn(t *testing.T) {

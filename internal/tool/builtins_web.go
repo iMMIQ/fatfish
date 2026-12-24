@@ -318,8 +318,18 @@ func (t *ReadSourceTool) tryVideoASRFallback(ctx context.Context, psvc *parser.S
 		media, err = psvc.FetchMedia(asrCtx, *res.Audio, 10<<20)
 		fname = res.Platform + ".m4a"
 	case res.Video != nil && strings.TrimSpace(res.Video.URL) != "" && res.DurationSec <= 300:
-		media, err = psvc.FetchMedia(asrCtx, *res.Video, 10<<20)
-		fname = res.Platform + ".mp4"
+		if psvc.HasSidecar() {
+			if an, aerr := psvc.AnalyzeVideoRemote(asrCtx, res.Video.URL, "", 0, res.Video.Headers, parser.VideoAnalyzeOptions{
+				AudioOnly: true, ExtractAudio: true, MaxAudioDurationSec: 180, MaxBytes: 25 << 20,
+			}); aerr == nil && an != nil && len(an.AudioBytes) > 0 {
+				media = an.AudioBytes
+				fname = cmp.Or(strings.TrimSpace(an.AudioFilename), res.Platform+".m4a")
+			}
+		}
+		if len(media) == 0 {
+			media, err = psvc.FetchMedia(asrCtx, *res.Video, 10<<20)
+			fname = res.Platform + ".mp4"
+		}
 	default:
 		return
 	}

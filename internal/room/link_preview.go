@@ -272,6 +272,8 @@ func shouldRenderLinkCard(mode string, res *parser.Result, maxVideoDur int) bool
 		"xiaohongshu": true, "weibo": true, "twitter": true, "weixin": true,
 		"github": true, "arxiv": true, "huggingface": true, "netease": true,
 		"douyin":   res.Video == nil || len(res.Images) > 0,
+		"tiktok":   res.Video == nil || len(res.Images) > 0,
+		"youtube":  res.Video == nil || (res.DurationSec > posOr(maxVideoDur, 300) && res.CoverURL != ""),
 		"bilibili": res.AISummary != "" || len(res.Images) > 0 || (res.VideoBvid != "" && res.DurationSec > posOr(maxVideoDur, 300) && res.CoverURL != ""),
 		"generic":  res.CoverURL != "" && len(res.Images) > 0,
 	}[res.Platform]

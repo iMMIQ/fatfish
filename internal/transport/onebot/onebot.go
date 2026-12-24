@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"net"
 	"net/http"
@@ -558,7 +559,7 @@ func parseQQJSONCard(raw string) *model.Part {
 		case map[string]any:
 			metaTitle, summary = cmp.Or(metaTitle, strings.TrimSpace(jsonStr(x["title"]))), cmp.Or(summary, strings.TrimSpace(jsonStr(x["desc"])))
 			for prio, key := range qqCardURLKeys {
-				if c := strings.TrimSpace(strings.ReplaceAll(jsonStr(x[key]), `\/`, "/")); isHTTPURL(c) && prio < urlPrio {
+				if c := strings.TrimSpace(html.UnescapeString(strings.ReplaceAll(jsonStr(x[key]), `\/`, "/"))); isHTTPURL(c) && prio < urlPrio {
 					jumpURL, urlPrio = c, prio
 				}
 			}
@@ -1048,12 +1049,16 @@ func (c *Client) FetchVideo(ctx context.Context, rawURL, fileID string, maxBytes
 	}
 	vidCli := c.mediaHTTPClient(45 * time.Second)
 	fetchURL := func(u string) ([]byte, error) {
-		raw, _, code, err := netutil.FetchLimited(ctx, vidCli, u, maxBytes, nil)
+		raw, ct, code, err := netutil.FetchLimited(ctx, vidCli, u, maxBytes, nil)
 		if err != nil {
 			return nil, err
 		}
 		if code < 200 || code >= 300 || len(raw) == 0 {
 			return nil, fmt.Errorf("onebot: fetch video HTTP %d", code)
+		}
+		lowCT := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+		if strings.HasPrefix(lowCT, "text/html") || strings.HasPrefix(lowCT, "application/xhtml") || strings.HasPrefix(lowCT, "application/json") {
+			return nil, fmt.Errorf("onebot: fetch video non-media content-type %q", ct)
 		}
 		return raw, nil
 	}
@@ -1091,8 +1096,12 @@ func (c *Client) FetchVideo(ctx context.Context, rawURL, fileID string, maxBytes
 		return nil, "", netutil.ErrResponseTooLarge
 	}
 	fname := cmp.Or(strings.TrimSpace(data.FileName), "video.mp4")
-	if u := strings.TrimSpace(data.URL); isHTTPURL(u) {
-		raw, uerr := fetchURL(u)
+	dlURL := strings.TrimSpace(data.URL)
+	if !isHTTPURL(dlURL) && isHTTPURL(strings.TrimSpace(data.File)) {
+		dlURL = strings.TrimSpace(data.File)
+	}
+	if isHTTPURL(dlURL) {
+		raw, uerr := fetchURL(dlURL)
 		return raw, fname, uerr
 	}
 	if data.Base64 != "" {

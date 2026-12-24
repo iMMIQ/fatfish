@@ -34,14 +34,15 @@ type sidecarExtractReq struct {
 }
 
 type sidecarMediaReq struct {
-	Kind     string            `json:"kind"`
-	URL      string            `json:"url,omitempty"`
-	BVID     string            `json:"bvid,omitempty"`
-	CID      int64             `json:"cid,omitempty"`
-	MaxBytes int64             `json:"max_bytes"`
-	Cookies  map[string]string `json:"cookies,omitempty"`
-	ProxyURL string            `json:"proxy_url,omitempty"`
-	Headers  map[string]string `json:"headers,omitempty"`
+	Kind       string            `json:"kind"`
+	URL        string            `json:"url,omitempty"`
+	BVID       string            `json:"bvid,omitempty"`
+	CID        int64             `json:"cid,omitempty"`
+	MaxBytes   int64             `json:"max_bytes"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
+	Cookies    map[string]string `json:"cookies,omitempty"`
+	ProxyURL   string            `json:"proxy_url,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
 }
 
 func sidecarCookies(opts Options) map[string]string {
@@ -157,6 +158,7 @@ func (s *Service) fetchSidecarMedia(ctx context.Context, reqBody sidecarMediaReq
 	}
 	opts := s.st.Load().opts
 	reqBody.MaxBytes = min(cmp.Or(max(reqBody.MaxBytes, 0), int64(20<<20)), int64(50<<20))
+	reqBody.TimeoutSec = remainingTimeoutSec(ctx, 45)
 	reqBody.Cookies, reqBody.ProxyURL = sidecarCookies(opts), strings.TrimSpace(opts.ProxyURL)
 	data, hdr, err := s.postSidecar(ctx, opts.SidecarURL, "/media", reqBody, reqBody.MaxBytes)
 	if err != nil {

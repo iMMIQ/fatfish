@@ -676,7 +676,7 @@ func (r *Room) attachParsedLinks(ctx context.Context, msg *model.Message, linkRe
 
 	if len(vTasks) > 0 {
 		hasVidTask := slices.ContainsFunc(vTasks, func(tk visionTask) bool { return tk.isVideoSB })
-		vCtx, vCancel := context.WithTimeout(ctx, pick(hasVidTask, 12*time.Second, 3500*time.Millisecond))
+		vCtx, vCancel := context.WithTimeout(ctx, pick(hasVidTask, 16*time.Second, 3500*time.Millisecond))
 		var vg errgroup.Group
 		vg.SetLimit(3)
 		for i := range vTasks {
@@ -707,6 +707,8 @@ func (r *Room) attachParsedLinks(ctx context.Context, msg *model.Message, linkRe
 							tk.part, tk.ok = vp, true
 							return nil
 						}
+					} else if aerr != nil && r.mgr.shutdownCtx.Err() == nil && !errors.Is(aerr, parser.ErrVideoTooLarge) {
+						r.mgr.Logger.Warn("link video remote storyboard failed", "channel", r.ch, "platform", tk.res.Platform, "err", aerr)
 					}
 					// Fallback to cover thumbnail if video storyboard extraction failed.
 					if tk.res.CoverURL != "" {

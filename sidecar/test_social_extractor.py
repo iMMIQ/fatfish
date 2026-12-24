@@ -1116,6 +1116,164 @@ class SidecarTestCase(unittest.TestCase):
         finally:
             se.ALLOW_PRIVATE_NET = orig_allow
 
+    def test_safe_https_handler_python312_and_urllib3_timeout_sentinel(self) -> None:
+        from unittest import mock as _mock
+        handler = se._SafeHTTPSHandler(context=se._SSL_CTX)
+        # Simulate Python 3.12+ where HTTPSHandler._check_hostname was removed.
+        if hasattr(handler, "_check_hostname"):
+            delattr(handler, "_check_hostname")
+        captured: dict[str, Any] = {}
+        def fake_do_open(conn_cls: Any, req: Any, **kwargs: Any) -> str:
+            captured["conn_cls"] = conn_cls
+            captured["kwargs"] = kwargs
+            return "ok"
+        with _mock.patch.object(handler, "do_open", side_effect=fake_do_open):
+            res = handler.https_open(urllib.request.Request("https://example.com/"))
+        self.assertEqual(res, "ok")
+        self.assertIs(captured["conn_cls"], se._SafeStdHTTPSConnection)
+        self.assertIn("context", captured["kwargs"])
+        self.assertNotIn("check_hostname", captured["kwargs"])
+
+        # _safe_create_connection must accept non-numeric sentinel timeouts (e.g. urllib3 _DEFAULT_TIMEOUT)
+        # and cap connect timeout to <=8s before restoring full read timeout.
+        class _Sentinel:
+            pass
+        timeouts_seen: list[Any] = []
+        fake_sock = _mock.MagicMock()
+        fake_sock.settimeout.side_effect = lambda t: timeouts_seen.append(t)
+        with _mock.patch.object(se.socket, "getaddrinfo", return_value=[(se.socket.AF_INET, se.socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]), \
+             _mock.patch.object(se.socket, "socket", return_value=fake_sock):
+            se._safe_create_connection(("example.com", 443), timeout=_Sentinel())
+            self.assertEqual(timeouts_seen, [])
+            se._safe_create_connection(("example.com", 443), timeout=45.0)
+            self.assertEqual(timeouts_seen, [8.0, 45.0])
+
+    def test_ytdlp_muxed_vs_dash_selection_and_remux(self) -> None:
+        import subprocess, tempfile
+        from unittest import mock as _mock
+
+        # 1. Mixed YouTube-like formats: must pick muxed 360p H.264+AAC over silent 4K AV1.
+        yt_info = {
+            "title": "Demo Music Video",
+            "uploader": "ChannelA",
+            "description": "Official video",
+            "webpage_url": "https://www.youtube.com/watch?v=demo1234567",
+            "duration": 213,
+            "view_count": 1500000,
+            "like_count": 42000,
+            "upload_date": "20260601",
+            "thumbnail": "https://i.ytimg.com/vi/demo1234567/hqdefault.jpg",
+            "formats": [
+                {"format_id": "18", "ext": "mp4", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "height": 360, "filesize": 11 << 20, "protocol": "https", "url": "https://cdn.example/muxed360.mp4", "http_headers": {"User-Agent": "fmtUA"}},
+                {"format_id": "401", "ext": "mp4", "vcodec": "av01.0.12M.08", "acodec": "none", "height": 2160, "filesize": 240 << 20, "protocol": "https", "url": "https://cdn.example/silent4k.mp4"},
+            ],
+        }
+        with _mock.patch.object(se.Extractor, "_ytdlp_info", return_value=yt_info):
+            r = self.extractor._extract_ytdlp("https://youtu.be/demo1234567", "https://www.youtube.com/watch?v=demo1234567", "youtube", se._Ctx())
+        self.assertEqual(r["platform"], "youtube")
+        self.assertEqual(r["video"]["url"], "https://cdn.example/muxed360.mp4")
+        self.assertEqual(r["video"]["headers"].get("User-Agent"), "fmtUA")
+        self.assertIn("1.5M views", r["stats"])
+
+        # 2. DASH-only formats (e.g. Bilibili fallback): NEVER return raw video-only .m4s directly;
+        # instead emit X-Sidecar-Fetch=1 so fetch_media remuxes video+audio cleanly.
+        dash_only_info = {
+            "title": "DASH Only Clip",
+            "uploader": "UPTest",
+            "webpage_url": "https://www.bilibili.com/video/BV1xx411c7mD",
+            "duration": 20,
+            "formats": [
+                {"format_id": "30232", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "filesize": 300 << 10, "protocol": "https", "url": "https://cdn.example/a.m4s"},
+                {"format_id": "30016", "ext": "mp4", "vcodec": "avc1.64001E", "acodec": "none", "height": 360, "filesize": 1 << 20, "protocol": "https", "url": "https://cdn.example/v.m4s"},
+                {"format_id": "100023", "ext": "mp4", "vcodec": "av01.0.08M.08", "acodec": "none", "height": 480, "filesize": 900 << 10, "protocol": "https", "url": "https://cdn.example/v_av1.m4s"},
+            ],
+        }
+        with _mock.patch.object(se.Extractor, "_ytdlp_info", return_value=dash_only_info), \
+             _mock.patch.object(se, "FFMPEG_BIN", se.FFMPEG_BIN or "/usr/bin/ffmpeg"):
+            r_dash = self.extractor._extract_ytdlp("https://b23.tv/BV1xx411c7mD", "https://www.bilibili.com/video/BV1xx411c7mD", "bilibili", se._Ctx())
+        self.assertEqual(r_dash["bvid"], "BV1xx411c7mD")
+        self.assertEqual(r_dash["video"]["url"], "https://www.bilibili.com/video/BV1xx411c7mD")
+        self.assertEqual(r_dash["video"]["headers"].get("X-Sidecar-Fetch"), "1")
+
+        # 3. Real DASH remux via ffmpeg (and M3U8 rejection in fetch_media) when ffmpeg is available.
+        if se.FFMPEG_BIN:
+            with tempfile.TemporaryDirectory() as td:
+                v_only = os.path.join(td, "v_only.mp4")
+                a_only = os.path.join(td, "a_only.m4a")
+                subprocess.run([se.FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=10", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", v_only], check=True, timeout=15)
+                subprocess.run([se.FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "aac", "-vn", a_only], check=True, timeout=15)
+                with open(v_only, "rb") as vf, open(a_only, "rb") as af:
+                    v_bytes, a_bytes = vf.read(), af.read()
+
+                def dash_handle(h: http.server.BaseHTTPRequestHandler) -> None:
+                    if h.path == "/v.mp4":
+                        h.send_response(200); h.send_header("Content-Type", "video/mp4"); h.send_header("Content-Length", str(len(v_bytes))); h.end_headers(); h.wfile.write(v_bytes)
+                    elif h.path == "/a.m4a":
+                        h.send_response(200); h.send_header("Content-Type", "audio/mp4"); h.send_header("Content-Length", str(len(a_bytes))); h.end_headers(); h.wfile.write(a_bytes)
+                    elif h.path == "/playlist.m3u8":
+                        body = b"#EXTM3U\n#EXT-X-VERSION:3\n"
+                        h.send_response(200); h.send_header("Content-Type", "application/vnd.apple.mpegurl"); h.send_header("Content-Length", str(len(body))); h.end_headers(); h.wfile.write(body)
+                    else:
+                        _send_json(h, {}, 404)
+
+                mock_srv = self.start_mock(dash_handle)
+                fake_info = {
+                    "duration": 2,
+                    "formats": [
+                        {"format_id": "a1", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "filesize": len(a_bytes), "protocol": "http", "url": mock_srv.url + "/a.m4a"},
+                        {"format_id": "v1", "ext": "mp4", "vcodec": "avc1.64001E", "acodec": "none", "height": 120, "filesize": len(v_bytes), "protocol": "http", "url": mock_srv.url + "/v.mp4"},
+                    ],
+                }
+                orig_yt = se.yt_dlp
+                se.yt_dlp = object()  # non-None sentinel since _ytdlp_info is mocked
+                try:
+                    with _mock.patch.object(se.Extractor, "_ytdlp_info", return_value=fake_info):
+                        remuxed, ct, _ = self.extractor.fetch_media({"kind": "video", "url": mock_srv.url + "/playlist.m3u8", "headers": {"X-Sidecar-Fetch": "1"}, "max_bytes": 5 << 20})
+                    self.assertEqual(ct, "video/mp4")
+                    out_mp4 = os.path.join(td, "remuxed.mp4")
+                    with open(out_mp4, "wb") as f:
+                        f.write(remuxed)
+                    dur, w, h_dim, has_audio = se.Extractor._ffprobe_info(out_mp4)
+                    self.assertGreater(w, 0)
+                    self.assertGreater(h_dim, 0)
+                    self.assertTrue(has_audio)
+                    self.assertGreater(dur, 1.0)
+                finally:
+                    se.yt_dlp = orig_yt
+
+    def test_bilibili_dynamic_and_xhs_browser_ua_fallback(self) -> None:
+        from unittest import mock as _mock
+        with _mock.patch.object(self.extractor, "_bili_opus", return_value=se.make_result("bilibili", "u", title="dyn ok")) as m_op:
+            res = self.extractor._extract_bilibili("u", "https://m.bilibili.com/dynamic/1285347964994191382", se._Ctx(), {})
+        self.assertEqual(res["title"], "dyn ok")
+        self.assertEqual(m_op.call_args.args[1], "1285347964994191382")
+
+        # Xiaohongshu falls back to BROWSER_UA even without cookie when MOBILE_UA returns empty shell,
+        # and prefers H.264 stream fitting within max bytes (with backupUrls support).
+        seen_uas: list[str] = []
+        desktop_html = (
+            '<script>window.__INITIAL_STATE__ = {"note":{"noteDetailMap":{"6b2cc977000000001300b8dd":{'
+            '"note":{"noteId":"6b2cc977000000001300b8dd","title":"桌面端回退视频","desc":"正文","type":"video",'
+            '"user":{"nickname":"博主X"},"video":{"capa":{"duration":18},"media":{"stream":{"h264":['
+            '{"masterUrl":"https://sns-video.xhscdn.com/big.mp4","height":1080,"size":45000000},'
+            '{"masterUrl":"","backupUrls":["https://sns-video.xhscdn.com/fit720.mp4"],"height":720,"size":8000000}'
+            ']}}}}}}}}; </script>'
+        )
+        def fake_html(self_ctx: Any, url: str, hdrs: dict[str, str] | None = None, **kw: Any) -> str:
+            ua = (hdrs or {}).get("User-Agent", "")
+            seen_uas.append(ua)
+            return "<html><title>小红书</title></html>" if ua == se.MOBILE_UA else desktop_html
+        with _mock.patch.object(se._Ctx, "html", fake_html):
+            rx = self.extractor._extract_xiaohongshu(
+                "https://www.xiaohongshu.com/explore/6b2cc977000000001300b8dd?xsec_token=tok",
+                "https://www.xiaohongshu.com/explore/6b2cc977000000001300b8dd?xsec_token=tok",
+                se._Ctx(),
+                {},
+            )
+        self.assertEqual(seen_uas, [se.MOBILE_UA, se.BROWSER_UA])
+        self.assertEqual(rx["title"], "桌面端回退视频")
+        self.assertEqual(rx["video"]["url"], "https://sns-video.xhscdn.com/fit720.mp4")
+
 
 if __name__ == "__main__":
     unittest.main()
