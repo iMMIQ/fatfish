@@ -218,7 +218,7 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 					}
 					return nil
 				}
-				results[i] = util.ClipRunes(res.TextForLLM, 4500)
+				results[i] = netutil.ClipExternalData(res.TextForLLM, 4500)
 				return nil
 			})
 		}

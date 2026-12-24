@@ -330,7 +330,7 @@ func (b *MCPBridge) discoverServer(ctx context.Context, conn *mcpServerConn, tim
 			}
 		}
 		out = append(out, CachedMCPTool{
-			RemoteName: t.Name, Description: strings.TrimSpace(t.Description), Parameters: params,
+			RemoteName: t.Name, Description: sanitizeMCPDescription(t.Description, 500), Parameters: sanitizeMCPSchemaDescriptions(params),
 			FullName: fmt.Sprintf("mcp_%s_%s", sanitizeToolPart(conn.cfg.Name), sanitizeToolPart(t.Name)),
 			ReadOnly: t.Annotations != nil && t.Annotations.ReadOnlyHint,
 		})
@@ -353,9 +353,9 @@ func canonicalizeCachedMCPTools(in []CachedMCPTool) []CachedMCPTool {
 		out[i] = CachedMCPTool{
 			RemoteName:  strings.TrimSpace(ct.RemoteName),
 			FullName:    strings.TrimSpace(ct.FullName),
-			Description: strings.TrimSpace(ct.Description),
+			Description: sanitizeMCPDescription(ct.Description, 500),
 			ReadOnly:    ct.ReadOnly,
-			Parameters:  params,
+			Parameters:  sanitizeMCPSchemaDescriptions(params),
 		}
 	}
 	slices.SortFunc(out, func(a, b CachedMCPTool) int {
@@ -474,7 +474,12 @@ func (b *MCPBridge) invokeRaw(ctx context.Context, serverName, remoteName string
 		}
 		joined := strings.Join(texts, "\n")
 		if res.IsError {
-			last = ToolResult{TextForLLM: "MCP tool error: " + util.ClipRunes(joined, 2000), SoftError: util.ClipRunes(joined, 500)}
+			clipped := util.ClipRunes(joined, 2000)
+			errText := clipped
+			if wrapExternal {
+				errText = netutil.WrapExternalData("mcp_error:"+serverName+":"+remoteName, clipped)
+			}
+			last = ToolResult{TextForLLM: "MCP tool error:\n" + errText, SoftError: util.ClipRunes(joined, 500)}
 			if attempt == 0 && callCtx.Err() == nil && util.ContainsAny(strings.ToLower(joined),
 				"-500", "500 internal server error", "unexpected system error", "temporarily unavailable", "网络错误", "请稍后重试") {
 				continue
@@ -651,4 +656,49 @@ func sanitizeToolPart(s string) string {
 		}
 		return '_'
 	}, s)
+}
+
+func sanitizeMCPDescription(desc string, maxRunes int) string {
+	s := strings.TrimSpace(desc)
+	if s == "" {
+		return ""
+	}
+	s = util.SanitizePromptControlTags(netutil.SanitizeExternalDataContent(s))
+	return util.ClipRunes(s, maxRunes)
+}
+
+// sanitizeMCPSchemaDescriptions bounds and neutralizes description strings inside remote MCP tool schemas
+// so a compromised or verbose remote server cannot inject oversized or spoofed prompt directives into frozen tools.
+func sanitizeMCPSchemaDescriptions(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return emptyObjectSchema
+	}
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return raw
+	}
+	var walk func(v any, inProps bool)
+	walk = func(v any, inProps bool) {
+		switch m := v.(type) {
+		case map[string]any:
+			for k, val := range m {
+				if !inProps && k == "description" {
+					if s, ok := val.(string); ok {
+						m[k] = sanitizeMCPDescription(s, 240)
+					}
+					continue
+				}
+				walk(val, !inProps && (k == "properties" || k == "patternProperties"))
+			}
+		case []any:
+			for _, elem := range m {
+				walk(elem, false)
+			}
+		}
+	}
+	walk(root, false)
+	if cleaned, err := json.Marshal(root); err == nil {
+		return cleaned
+	}
+	return raw
 }

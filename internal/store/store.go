@@ -1773,6 +1773,9 @@ func (s *Store) ListNotes(ctx context.Context, ch model.ChannelID, pinnedOnly bo
 	}
 	return out, nil
 }
+func (s *Store) GetNote(ctx context.Context, ch model.ChannelID, key string) (*model.Note, error) {
+	return selectOnePtr[model.Note](ctx, s.readDB, `SELECT id, channel_id, key, content, author_id, pinned, created_at, updated_at FROM notes WHERE channel_id = ? AND key = ?`, string(ch), key)
+}
 func (s *Store) DeleteNote(ctx context.Context, ch model.ChannelID, key string) (bool, error) {
 	n, err := execRowsAffected(ctx, s.writeDB, `DELETE FROM notes WHERE channel_id = ? AND key = ?`, string(ch), key)
 	if err == nil && n > 0 {

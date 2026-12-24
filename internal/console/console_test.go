@@ -176,9 +176,20 @@ func TestConsoleTrustedProxyHeaderAuth(t *testing.T) {
 		t.Fatalf("expected 403 CSRF rejection for cross-site POST, got %d", recCSRF.Code)
 	}
 
-	// Visiting /login while trusted proxy headers are present redirects straight to /.
+	// Visiting /login from a non-loopback private IP without explicit trusted_proxies MUST NOT trust proxy headers (fail-closed).
+	reqPrivDenied := httptest.NewRequest(http.MethodGet, "/login", nil)
+	reqPrivDenied.RemoteAddr = "172.18.0.1:45678"
+	reqPrivDenied.Header.Set("X-Auth-User", "alice")
+	reqPrivDenied.Header.Set("X-Auth-Role", "ADMIN")
+	recPrivDenied := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPrivDenied, reqPrivDenied)
+	if recPrivDenied.Code != http.StatusOK {
+		t.Fatalf("expected private IP without trusted_proxies to stay on /login (200), got %d loc=%q", recPrivDenied.Code, recPrivDenied.Header().Get("Location"))
+	}
+
+	// Visiting /login from loopback while trusted proxy headers are present redirects straight to /.
 	reqLogin := httptest.NewRequest(http.MethodGet, "/login", nil)
-	reqLogin.RemoteAddr = "172.18.0.1:45678"
+	reqLogin.RemoteAddr = "127.0.0.1:45678"
 	reqLogin.Header.Set("X-Auth-User", "alice")
 	reqLogin.Header.Set("X-Auth-Role", "ADMIN")
 	recLogin := httptest.NewRecorder()
@@ -784,14 +795,48 @@ func TestConsoleSessionCookieHMACAndSecureFlag(t *testing.T) {
 		t.Fatal("expected Secure cookie for trusted proxy X-Forwarded-Proto: https")
 	}
 
-	// 4. Logout over direct TLS sets Secure flag on clearing cookie.
+	// 4. Logout over direct TLS sets Secure flag on clearing cookie AND revokes session server-side.
 	logoutReq := httptest.NewRequest(http.MethodPost, "/logout", nil)
 	logoutReq.TLS = &tls.ConnectionState{}
-	logoutReq.Header.Set("Authorization", "Bearer "+testTok)
+	logoutReq.AddCookie(ck)
 	logoutRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(logoutRec, logoutReq)
 	if !logoutRec.Result().Cookies()[0].Secure {
 		t.Fatal("expected Secure flag on logout clearing cookie over TLS")
+	}
+	reusedReq := httptest.NewRequest(http.MethodGet, "/api/dashboard/partial", nil)
+	reusedReq.RemoteAddr = "198.51.100.11:5555"
+	reusedReq.AddCookie(ck)
+	reusedRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(reusedRec, reusedReq)
+	if reusedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected revoked session cookie rejected with 401 after logout, got %d", reusedRec.Code)
+	}
+
+	// 5. Rate-limit behind a trusted proxy isolates clients by X-Forwarded-For so one attacker cannot lock out legitimate admins.
+	for i := range 6 {
+		bad := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"token": {"wrong"}}.Encode()))
+		bad.RemoteAddr = "127.0.0.1:4444"
+		bad.Header.Set("X-Forwarded-For", "203.0.113.10")
+		bad.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		recBad := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recBad, bad)
+		want := http.StatusUnauthorized
+		if i == 5 {
+			want = http.StatusTooManyRequests
+		}
+		if recBad.Code != want {
+			t.Fatalf("proxied bad login %d: got %d, want %d", i+1, recBad.Code, want)
+		}
+	}
+	legit := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"token": {testTok}}.Encode()))
+	legit.RemoteAddr = "127.0.0.1:4444"
+	legit.Header.Set("X-Forwarded-For", "203.0.113.20")
+	legit.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recLegit := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recLegit, legit)
+	if recLegit.Code != http.StatusSeeOther {
+		t.Fatalf("legitimate client behind trusted proxy must not be locked out by another XFF IP, got %d", recLegit.Code)
 	}
 }
 

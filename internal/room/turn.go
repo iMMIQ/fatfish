@@ -19,6 +19,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/memory"
 	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/netutil"
 	"github.com/iMMIQ/fatfish/internal/policy"
 	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/transport"
@@ -381,7 +382,8 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			r.mgr.statQuickRecallEmbedTimeouts.Add(1)
 		}
 		if qr.Text != "" {
-			block := "[相关群记忆参考]\n" + util.ClipRunes(strings.TrimSpace(qr.Text), 360)
+			cleanRecall := util.SanitizePromptControlTags(netutil.SanitizeExternalDataContent(util.ClipRunes(strings.TrimSpace(qr.Text), 360)))
+			block := "[相关群记忆参考]\n" + cleanRecall
 			if strings.TrimSpace(userPayload.Text) != "" {
 				userPayload.Text += "\n" + block
 			} else {
@@ -395,10 +397,11 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 
 	if trig.flagBustNote != "" {
+		cleanBust := util.SanitizePromptControlTags(netutil.SanitizeExternalDataContent(trig.flagBustNote))
 		if strings.TrimSpace(userPayload.Text) != "" {
-			userPayload.Text += "\n" + trig.flagBustNote
+			userPayload.Text += "\n" + cleanBust
 		} else {
-			userPayload.Text = trig.flagBustNote
+			userPayload.Text = cleanBust
 		}
 	}
 	// Inject active trip draft summary, sender's travel prefs, and approved channel POI notes strictly on travel turns
@@ -438,10 +441,22 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 	ephemeralHint := buildPresenceEphemeralHint(trig, advisoryMode)
 
+	isAdmin := cfg.IsAdmin(trig.msg.SenderID)
+	mixedSenders := false
+	for _, em := range trig.extraTriggers {
+		if em.SenderID != trig.msg.SenderID {
+			mixedSenders = true
+		}
+		if !cfg.IsAdmin(em.SenderID) {
+			isAdmin = false
+		}
+	}
+	taintedByExternal := mixedSenders || strings.Contains(userPayload.Text, "<external_data")
+
 	turnIn := agent.TurnInput{
 		ChannelID: r.ch, Epoch: startEpoch, Segment: seg, PersonaText: cfg.PersonaText,
 		UserPayload: userPayload, EphemeralHint: ephemeralHint,
-		SenderID: trig.msg.SenderID, SenderName: trig.msg.SenderName, IsAdmin: cfg.IsAdmin(trig.msg.SenderID),
+		SenderID: trig.msg.SenderID, SenderName: trig.msg.SenderName, IsAdmin: isAdmin, TaintedByExternal: taintedByExternal,
 		TriggerMsgID: trig.msg.PlatformMsgID, TriggerKind: trig.kind, AdvisoryMode: advisoryMode,
 	}
 	if advisoryMode {

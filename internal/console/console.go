@@ -3,7 +3,7 @@ package console
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -13,6 +13,7 @@ import (
 	"html"
 	"html/template"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -49,7 +50,8 @@ import (
 
 const (
 	sessionCookieName = "fatfish_session"
-	sessionHMACDomain = "fatfish-console-session-v1"
+	sessionTTL        = 24 * time.Hour
+	maxActiveSessions = 256
 )
 
 type (
@@ -74,6 +76,10 @@ type (
 		lockedUntil time.Time
 		lastAt      time.Time
 	}
+	sessionEntry struct {
+		tokenHash [32]byte
+		expiresAt time.Time
+	}
 	// Server serves the embedded HTMX admin console on 127.0.0.1:6185 with constant-time Token Auth.
 	Server struct {
 		deps           Dependencies
@@ -85,6 +91,8 @@ type (
 		shutdownOnce   sync.Once
 		loginMu        sync.Mutex
 		loginFails     map[string]loginFailEntry
+		sessionMu      sync.Mutex
+		sessions       map[string]sessionEntry
 	}
 )
 
@@ -163,6 +171,9 @@ func NewServer(deps Dependencies) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(deps.TrustAuthHeader) != "" && len(trustedProxies) == 0 {
+		slog.Warn("console trust_auth_header is enabled without trusted_proxies; defaulting to loopback-only trust — configure console.trusted_proxies with your reverse proxy IP/CIDR")
+	}
 	s := &Server{
 		deps:           deps,
 		trustedProxies: trustedProxies,
@@ -170,6 +181,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 		assetVer:       computeAssetVersion(),
 		shutdownCh:     make(chan struct{}),
 		loginFails:     make(map[string]loginFailEntry),
+		sessions:       make(map[string]sessionEntry),
 	}
 	s.http = &http.Server{Addr: deps.Listen, Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	return s, nil
@@ -328,6 +340,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 
 	p.HandleFunc("POST /logout", func(w http.ResponseWriter, r *http.Request) {
+		if ck, err := r.Cookie(sessionCookieName); err == nil && ck.Value != "" {
+			s.revokeSessionCookie(ck.Value)
+		}
 		http.SetCookie(w, &http.Cookie{
 			Name:     sessionCookieName,
 			Value:    "",
@@ -750,19 +765,68 @@ func (s *Server) tokenMatch(cand string) bool {
 	return tok != "" && cand != "" && subtle.ConstantTimeCompare([]byte(cand), []byte(tok)) == 1
 }
 
-func (s *Server) sessionCookieValue() string {
+func (s *Server) issueSessionCookie(now time.Time) string {
 	tok := s.currentToken()
 	if tok == "" {
 		return ""
 	}
-	mac := hmac.New(sha256.New, []byte(tok))
-	_, _ = mac.Write([]byte(sessionHMACDomain))
-	return hex.EncodeToString(mac.Sum(nil))
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return ""
+	}
+	val := hex.EncodeToString(buf)
+	tokHash := sha256.Sum256([]byte(tok))
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	maps.DeleteFunc(s.sessions, func(_ string, ent sessionEntry) bool {
+		return !now.Before(ent.expiresAt)
+	})
+	if len(s.sessions) >= maxActiveSessions {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, ent := range s.sessions {
+			if oldestKey == "" || ent.expiresAt.Before(oldestExp) {
+				oldestKey, oldestExp = k, ent.expiresAt
+			}
+		}
+		if oldestKey != "" {
+			delete(s.sessions, oldestKey)
+		}
+	}
+	s.sessions[val] = sessionEntry{tokenHash: tokHash, expiresAt: now.Add(sessionTTL)}
+	return val
 }
 
-func (s *Server) sessionCookieMatch(cand string) bool {
-	want := s.sessionCookieValue()
-	return want != "" && cand != "" && subtle.ConstantTimeCompare([]byte(cand), []byte(want)) == 1
+func (s *Server) revokeSessionCookie(cand string) {
+	if cand == "" {
+		return
+	}
+	s.sessionMu.Lock()
+	delete(s.sessions, cand)
+	s.sessionMu.Unlock()
+}
+
+func (s *Server) sessionCookieMatch(cand string, now time.Time) bool {
+	tok := s.currentToken()
+	if tok == "" || len(cand) != 64 {
+		return false
+	}
+	wantHash := sha256.Sum256([]byte(tok))
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	ent, ok := s.sessions[cand]
+	if !ok {
+		return false
+	}
+	if !now.Before(ent.expiresAt) {
+		delete(s.sessions, cand)
+		return false
+	}
+	if subtle.ConstantTimeCompare(ent.tokenHash[:], wantHash[:]) != 1 {
+		delete(s.sessions, cand)
+		return false
+	}
+	return true
 }
 
 func fmtCommaInt64(v int64) string {
@@ -851,7 +915,8 @@ func (s *Server) isTrustedProxyPeer(remoteAddr string) bool {
 		}
 		return false
 	}
-	return u.IsLoopback() || u.IsPrivate() || u.IsLinkLocalUnicast()
+	// Fail-closed: when trusted_proxies is unset, trust only loopback peers rather than the entire RFC1918 LAN.
+	return u.IsLoopback()
 }
 
 func (s *Server) isSecureRequest(r *http.Request) bool {
@@ -902,14 +967,14 @@ func (s *Server) auth(next http.Handler) http.Handler {
 			}
 			return
 		}
-		key, now := clientRateKey(r), time.Now()
+		key, now := s.clientRateKey(r), time.Now()
 		if locked, retryAfter := s.checkRateLimit(key, now); locked {
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			http.Error(w, "too many authentication attempts", http.StatusTooManyRequests)
 			return
 		}
 		validBearer := hasBearer && s.tokenMatch(strings.TrimSpace(tok))
-		validCookie := ckErr == nil && s.sessionCookieMatch(ck.Value)
+		validCookie := ckErr == nil && s.sessionCookieMatch(ck.Value, now)
 		if !validBearer && !validCookie {
 			s.recordAuthFail(key, now)
 			if strings.HasPrefix(r.URL.Path, "/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
@@ -923,12 +988,33 @@ func (s *Server) auth(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
-func clientRateKey(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
-		return host
+func (s *Server) clientRateKey(r *http.Request) string {
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remote); err == nil && host != "" {
+		remote = host
 	}
-	if s := strings.TrimSpace(r.RemoteAddr); s != "" {
-		return s
+	if s.isTrustedProxyPeer(r.RemoteAddr) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			// Walk right-to-left and pick the rightmost valid IP that is not itself a trusted proxy.
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.Trim(strings.TrimSpace(parts[i]), "[]")
+				if addr, err := netip.ParseAddr(cand); err == nil {
+					ipStr := addr.Unmap().String()
+					if !s.isTrustedProxyPeer(ipStr) {
+						return ipStr
+					}
+				}
+			}
+		}
+		if xri := strings.Trim(strings.TrimSpace(r.Header.Get("X-Real-IP")), "[]"); xri != "" {
+			if addr, err := netip.ParseAddr(xri); err == nil {
+				return addr.Unmap().String()
+			}
+		}
+	}
+	if remote != "" {
+		return remote
 	}
 	return "local"
 }
@@ -971,7 +1057,7 @@ func (s *Server) clearAuthFail(key string) {
 }
 
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
-	key, now := clientRateKey(r), time.Now()
+	key, now := s.clientRateKey(r), time.Now()
 	if locked, retryAfter := s.checkRateLimit(key, now); locked {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		s.renderStatus(w, r, http.StatusTooManyRequests, "login", map[string]any{"Error": "Too many failed login attempts. Please wait and try again."})
@@ -999,10 +1085,16 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.clearAuthFail(key)
+	sessVal := s.issueSessionCookie(now)
+	if sessVal == "" {
+		s.renderStatus(w, r, http.StatusInternalServerError, "login", map[string]any{"Error": "Failed to create session"})
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
-		Value:    s.sessionCookieValue(),
+		Value:    sessVal,
 		Path:     "/",
+		MaxAge:   int(sessionTTL.Seconds()),
 		HttpOnly: true,
 		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteStrictMode,

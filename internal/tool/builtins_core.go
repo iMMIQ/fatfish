@@ -13,9 +13,11 @@ import (
 	"github.com/iMMIQ/fatfish/internal/cron"
 	"github.com/iMMIQ/fatfish/internal/memory"
 	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/netutil"
 	"github.com/iMMIQ/fatfish/internal/sticker"
 	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/transport"
+	"github.com/iMMIQ/fatfish/internal/util"
 )
 
 type (
@@ -112,7 +114,13 @@ func NewRecallTool(mem *memory.Service) *RecallTool {
 				ChannelID: tc.ChannelID, Mode: a.Mode, Query: a.Query, Sender: a.Sender,
 				SinceMs: parseOptionalTimeMsLoc(a.Since, false, loc), UntilMs: parseOptionalTimeMsLoc(a.Until, true, loc), Limit: a.Limit,
 			})
-			return ToolResult{TextForLLM: res.Summary}, err
+			if err != nil {
+				return ToolResult{}, err
+			}
+			if strings.TrimSpace(res.Summary) == "" {
+				return ToolResult{TextForLLM: "(no matching history)"}, nil
+			}
+			return ToolResult{TextForLLM: netutil.WrapExternalData("channel_recall", res.Summary)}, nil
 		})
 	return t
 }
@@ -142,15 +150,28 @@ func NewNoteTool(st *store.Store) *NoteTool {
 		func(ctx context.Context, tc ToolContext, a NoteArgs) (ToolResult, error) {
 			switch normAction(a.Action) {
 			case "save":
-				key, content := strings.TrimSpace(a.Key), strings.TrimSpace(a.Content)
+				key := util.ClipRunes(util.SanitizePromptControlTags(netutil.SanitizeExternalDataContent(strings.TrimSpace(a.Key))), 64)
+				content := util.ClipRunes(util.SanitizePromptControlTags(netutil.SanitizeExternalDataContent(strings.TrimSpace(a.Content))), 500)
 				if key == "" || content == "" {
 					return ToolResult{}, errors.New("note.save requires key and content")
 				}
-				pinned := a.Pinned == nil || *a.Pinned
+				if existing, err := st.GetNote(ctx, tc.ChannelID, key); err == nil && existing != nil && existing.AuthorID != "" && existing.AuthorID != tc.SenderID {
+					if !tc.IsAdmin {
+						return ToolResult{}, fmt.Errorf("permission denied: only the author or an admin can overwrite note %q", key)
+					}
+					if tc.TaintedByExternal {
+						return ToolResult{}, fmt.Errorf("permission denied: cannot overwrite another member's note %q during a turn with external data", key)
+					}
+				}
+				wantPinned := a.Pinned == nil || *a.Pinned
+				pinned := wantPinned && tc.IsAdmin && !tc.TaintedByExternal && tc.SenderID != "system"
 				if err := st.SaveNote(ctx, model.Note{ChannelID: tc.ChannelID, Key: key, Content: content, AuthorID: tc.SenderID, Pinned: pinned}, 50); err != nil {
 					return ToolResult{}, err
 				}
-				return textf("Saved note %q (pinned=%v).", a.Key, pinned)
+				if wantPinned && !pinned {
+					return textf("Saved note %q (pinned=false; only direct admin turns can pin notes to the channel snapshot).", key)
+				}
+				return textf("Saved note %q (pinned=%v).", key, pinned)
 			case "list":
 				notes, err := st.ListNotes(ctx, tc.ChannelID, false)
 				if err != nil || len(notes) == 0 {
@@ -160,11 +181,23 @@ func NewNoteTool(st *store.Store) *NoteTool {
 				for i, n := range notes {
 					lines[i] = fmt.Sprintf("- %s%s: %s", condStr(n.Pinned, "[pinned] ", ""), n.Key, n.Content)
 				}
-				return ToolResult{TextForLLM: strings.Join(lines, "\n")}, nil
+				return ToolResult{TextForLLM: netutil.WrapExternalData("channel_notes", strings.Join(lines, "\n"))}, nil
 			case "delete":
 				key := strings.TrimSpace(a.Key)
 				if key == "" {
 					return ToolResult{}, errors.New("note.delete requires key")
+				}
+				existing, err := st.GetNote(ctx, tc.ChannelID, key)
+				if err != nil || existing == nil {
+					return textf("Note %q not found.", a.Key)
+				}
+				if existing.AuthorID != "" && existing.AuthorID != tc.SenderID {
+					if !tc.IsAdmin {
+						return ToolResult{}, fmt.Errorf("permission denied: only the author or an admin can delete note %q", key)
+					}
+					if tc.TaintedByExternal {
+						return ToolResult{}, fmt.Errorf("permission denied: cannot delete another member's note %q during a turn with external data", key)
+					}
 				}
 				deleted, err := st.DeleteNote(ctx, tc.ChannelID, key)
 				if err != nil {
@@ -199,8 +232,13 @@ func NewProfileTool(mem *memory.Service, st *store.Store) *ProfileTool {
 			if strings.TrimSpace(targetID) == "" {
 				return ToolResult{}, errors.New("profile requires a valid target member")
 			}
-			if act != "view" && targetID != tc.SenderID && !tc.IsAdmin {
-				return ToolResult{}, errors.New("permission denied: non-admin members can only update or forget their own profile")
+			if act != "view" && targetID != tc.SenderID {
+				if !tc.IsAdmin {
+					return ToolResult{}, errors.New("permission denied: non-admin members can only update or forget their own profile")
+				}
+				if tc.TaintedByExternal {
+					return ToolResult{}, errors.New("permission denied: cannot modify another member's profile during a turn with external data; ask an admin to confirm directly")
+				}
 			}
 			switch act {
 			case "view":
@@ -258,14 +296,18 @@ func NewScheduleTool(sc *cron.Scheduler, st *store.Store) *ScheduleTool {
 			isAlert := normAction(a.Kind) == "price_alert"
 			switch normAction(a.Action) {
 			case "create":
+				if tc.SenderID == "system" {
+					return ToolResult{}, errors.New("schedule.create is not permitted from automated system/scheduled trigger turns")
+				}
+				cleanPrompt := util.ClipRunes(util.SanitizePromptControlTags(netutil.SanitizeExternalDataContent(strings.TrimSpace(a.Prompt))), 300)
 				if isAlert {
-					al, err := sc.CreatePriceAlert(ctx, tc.ChannelID, tc.SenderID, a.Symbol, a.Condition, a.Threshold, a.CooldownMin, a.Prompt)
+					al, err := sc.CreatePriceAlert(ctx, tc.ChannelID, tc.SenderID, a.Symbol, a.Condition, a.Threshold, a.CooldownMin, cleanPrompt)
 					if err != nil {
 						return ToolResult{}, err
 					}
 					return textf("Created price alert #%d: %s (%s, market=%s) %s %g (%s)", al.ID, al.DisplayName, al.Symbol, al.Market, al.Condition, al.Threshold, cooldownLabel(al.CooldownMin, "one-shot", "cooldown"))
 				}
-				item, err := sc.CreateScheduleWithMarket(ctx, tc.ChannelID, tc.SenderID, a.Kind, a.CronExpr, a.RunAt, a.Prompt, a.MarketDaysOnly)
+				item, err := sc.CreateScheduleWithMarket(ctx, tc.ChannelID, tc.SenderID, a.Kind, a.CronExpr, a.RunAt, cleanPrompt, a.MarketDaysOnly)
 				if err != nil {
 					return ToolResult{}, err
 				}
@@ -295,7 +337,7 @@ func NewScheduleTool(sc *cron.Scheduler, st *store.Store) *ScheduleTool {
 				if isAlert {
 					label, cancelFn = "price alert", st.CancelPriceAlert
 				}
-				ok, err := cancelFn(ctx, tc.ChannelID, a.ID, tc.SenderID, tc.IsAdmin)
+				ok, err := cancelFn(ctx, tc.ChannelID, a.ID, tc.SenderID, tc.IsAdmin && !tc.TaintedByExternal)
 				if err != nil {
 					return ToolResult{}, err
 				}
@@ -382,6 +424,9 @@ func NewInteractTool(tr transport.Transport, allowRelayChannels []string) *Inter
 				target := strings.TrimSpace(a.TargetChannel)
 				if !tc.IsAdmin {
 					return ToolResult{}, errors.New("interact.relay is restricted to administrators")
+				}
+				if tc.TaintedByExternal {
+					return ToolResult{}, errors.New("interact.relay is blocked in turns containing external/untrusted data; ask an admin to issue relay directly")
 				}
 				if !t.canRelay(target) {
 					return ToolResult{}, fmt.Errorf("interact.relay target %q is not in allow_relay_channels", target)

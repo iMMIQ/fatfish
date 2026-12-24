@@ -358,7 +358,7 @@ func NewTripToolWithDeps(st *store.Store, renderer *ChartRenderer, mapRoute *Map
 					return ToolResult{}, err
 				}
 				set := func(dst *string, v string) {
-					if v = strings.TrimSpace(v); v != "" {
+					if v = util.SanitizePromptControlTags(strings.TrimSpace(v)); v != "" {
 						*dst = util.ClipRunes(v, 80)
 					}
 				}
@@ -375,14 +375,14 @@ func NewTripToolWithDeps(st *store.Store, renderer *ChartRenderer, mapRoute *Map
 				return sideEffectRes("Saved travel preferences: "+cmp.Or(store.FormatMemberTravelPref(cur), "(empty)"), "trip.pref_set", nil)
 
 			case "note_add":
-				city := strings.TrimSpace(a.City)
-				poi := strings.TrimSpace(a.POIName)
-				txt := strings.TrimSpace(a.NoteText)
+				city := util.SanitizePromptControlTags(strings.TrimSpace(a.City))
+				poi := util.SanitizePromptControlTags(strings.TrimSpace(a.POIName))
+				txt := util.SanitizePromptControlTags(strings.TrimSpace(a.NoteText))
 				if city == "" || poi == "" || txt == "" {
 					return ToolResult{}, errors.New("trip.note_add requires city, poi_name, and note_text")
 				}
 				initStatus := "pending"
-				if tc.IsAdmin {
+				if tc.IsAdmin && !tc.TaintedByExternal {
 					initStatus = "approved"
 				}
 				id, err := st.AddTravelPOINote(ctx, store.TravelPOINote{
@@ -418,6 +418,9 @@ func NewTripToolWithDeps(st *store.Store, renderer *ChartRenderer, mapRoute *Map
 			case "note_review":
 				if !tc.IsAdmin {
 					return ToolResult{}, errors.New("trip.note_review requires admin privileges")
+				}
+				if tc.TaintedByExternal {
+					return ToolResult{}, errors.New("trip.note_review is blocked during turns containing external/untrusted data; ask an admin to confirm directly")
 				}
 				if a.NoteID <= 0 || a.Approve == nil {
 					return ToolResult{}, errors.New("trip.note_review requires note_id and approve")

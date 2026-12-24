@@ -29,6 +29,7 @@ type (
 		ChannelID            model.ChannelID
 		SenderID, SenderName string
 		IsAdmin              bool
+		TaintedByExternal    bool
 		TriggerMsgID         string
 		TriggerKind          string
 		Epoch, SegmentID     int64

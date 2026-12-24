@@ -608,11 +608,6 @@ func (r *Room) fetchInboundImage(ctx context.Context, p *model.Part, maxBytes in
 			r.mgr.Logger.Warn("image perception fetch failed", "channel", r.ch, "status", code, "err", err)
 		}
 	}
-	if p.FileID != "" && filepath.IsAbs(p.FileID) {
-		if data, err := os.ReadFile(p.FileID); err == nil && int64(len(data)) <= maxBytes {
-			return data
-		}
-	}
 	return nil
 }
 

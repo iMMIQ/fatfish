@@ -1083,6 +1083,39 @@ class SidecarTestCase(unittest.TestCase):
         self.assertIn("Top/Pitfall Comments:", r_xhs["raw_text"])
         self.assertTrue(r_xhs["top_comments"].startswith("- 实测乙: 避雷"))
 
+    def test_expand_short_url_and_proxy_redirect_ssrf(self) -> None:
+        from unittest import mock as _mock
+        orig_allow = se.ALLOW_PRIVATE_NET
+        se.ALLOW_PRIVATE_NET = False
+        try:
+            with self.assertRaises(se.SSRFBlockedError):
+                se.expand_short_url("http://127.0.0.1/secret")
+            # Redirect from a shortener to an internal IP must be rejected before following.
+            fake_resp = _mock.MagicMock()
+            fake_resp.status = 302
+            fake_resp.headers = {"Location": "http://127.0.0.1:6185/admin"}
+            fake_pool = _mock.MagicMock()
+            fake_pool.request.return_value = fake_resp
+            with _mock.patch.object(se, "validate_public_url", side_effect=[None, se.SSRFBlockedError("blocked")]):
+                with _mock.patch.object(se, "_get_pool", return_value=fake_pool):
+                    with self.assertRaises(se.SSRFBlockedError):
+                        se.expand_short_url("https://v.douyin.com/evil", proxy="http://127.0.0.1:7890")
+            # Proxy-mode yt-dlp redirect hook must validate redirect target before following.
+            se._YTDLP_SSRF_GUARD.check_redirect = True
+            se._YTDLP_SSRF_GUARD.via_proxy = True
+            try:
+                with self.assertRaises(se.SSRFBlockedError):
+                    se._guarded_urllib_redirect_request(
+                        urllib.request.HTTPRedirectHandler(),
+                        urllib.request.Request("https://example.com/start"),
+                        None, 302, "Found", {}, "http://127.0.0.1:6185/internal",
+                    )
+            finally:
+                se._YTDLP_SSRF_GUARD.check_redirect = False
+                se._YTDLP_SSRF_GUARD.via_proxy = False
+        finally:
+            se.ALLOW_PRIVATE_NET = orig_allow
+
 
 if __name__ == "__main__":
     unittest.main()

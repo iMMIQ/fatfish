@@ -267,6 +267,9 @@ func (r *Room) deliverPlanWithSeq(ctx context.Context, seg *store.SegmentRecord,
 		if status == model.DeliverySent && plan.ReactEmoji != "" && plan.TriggerMsgID != "" {
 			if len(sent) == 0 && !stickerDispatched {
 				if err := r.mgr.Transport.SendReaction(ctx, r.ch, plan.TriggerMsgID, plan.ReactEmoji); err != nil {
+					if errors.Is(err, transport.ErrRiskMuted) {
+						r.engageMuteWithErr(ctx, cfg, err)
+					}
 					fail(err)
 				} else {
 					addSent("react", plan.TriggerMsgID, plan.ReactEmoji, "")
@@ -275,7 +278,11 @@ func (r *Room) deliverPlanWithSeq(ctx context.Context, seg *store.SegmentRecord,
 				mid, emoji, expEp := plan.TriggerMsgID, plan.ReactEmoji, plan.Epoch
 				r.mgr.wg.Go(func() {
 					if sleepOrCtx(r.mgr.shutdownCtx, 350*time.Millisecond) && r.stillValid(expEp) {
-						doTimeout(r.mgr.shutdownCtx, 3*time.Second, func(c context.Context) { _ = r.mgr.Transport.SendReaction(c, r.ch, mid, emoji) })
+						doTimeout(r.mgr.shutdownCtx, 3*time.Second, func(c context.Context) {
+							if err := r.mgr.Transport.SendReaction(c, r.ch, mid, emoji); errors.Is(err, transport.ErrRiskMuted) {
+								r.engageMuteWithErr(c, cfg, err)
+							}
+						})
 					}
 				})
 			}

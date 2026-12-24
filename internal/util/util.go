@@ -2,6 +2,7 @@ package util
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -158,4 +159,41 @@ func CompactPersonaHint(persona string, maxRunes int) string {
 		kept = append(kept, l)
 	}
 	return strings.Join(kept, " ")
+}
+
+var (
+	inlineControlTagRe = regexp.MustCompile(`(?i)\[(模式|触发|系统注记|system)\s*[:：\]]`)
+	lineControlTagRe   = regexp.MustCompile(`(?im)^([ \t]*)\[(当前触发消息|近期群聊背景|New Member Context|Channel Memory Snapshot|相关群记忆参考|立Flag破功证据|本群进行中行程草稿|提问者旅行偏好|本群已核准实测/避雷|Your Identity|Session Time|Pinned Notes|Channel Lore|Active Members|Current Journey|Portfolio|Previous Segment Summary|Recent Channel Highlights|Session Ready|其他Bot)\]`)
+)
+
+// SanitizePromptControlTags neutralizes reserved runtime directive/section markers inside
+// untrusted text so user messages, notes, or external data cannot spoof high-authority
+// turn instructions such as [模式: ...], [触发: ...], [系统注记: ...], or [System: ...].
+func SanitizePromptControlTags(s string) string {
+	if !strings.Contains(s, "[") {
+		return s
+	}
+	s = inlineControlTagRe.ReplaceAllStringFunc(s, func(m string) string {
+		return "［" + m[1:]
+	})
+	s = lineControlTagRe.ReplaceAllString(s, "${1}［${2}］")
+	return s
+}
+
+// SanitizeSenderName keeps display names single-line and neutralizes reserved prompt markers
+// such as "(你自己)" or control brackets so nicknames cannot forge message boundaries.
+func SanitizeSenderName(name string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7F {
+			return -1
+		}
+		return r
+	}, name)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	cleaned = strings.ReplaceAll(cleaned, "(你自己)", "（你自己）")
+	cleaned = SanitizePromptControlTags(cleaned)
+	return ClipRunes(cleaned, 48)
 }

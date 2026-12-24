@@ -13,7 +13,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/transport"
 )
 
-// TestAllBuiltinSchemasNoRefs verifies all 13 default built-in tools compile, register,
+// TestAllBuiltinSchemasNoRefs verifies all 18 default built-in tools compile, register,
 // sort deterministically, and produce 100% flattened OpenAI schemas with zero $ref/$defs.
 func TestAllBuiltinSchemasNoRefs(t *testing.T) {
 	dir := t.TempDir()
@@ -41,8 +41,8 @@ console:
 	defer application.Close()
 
 	defs := application.Registry.Definitions()
-	if len(defs) != 16 {
-		t.Fatalf("expected 16 built-in tools, got %d", len(defs))
+	if len(defs) != 18 {
+		t.Fatalf("expected 18 built-in tools, got %d", len(defs))
 	}
 
 	raw := string(application.Registry.FrozenJSON())
@@ -54,7 +54,7 @@ console:
 	for _, d := range defs {
 		if d.Function.Name == "compute" {
 			s := string(d.Function.Parameters)
-			if !strings.Contains(s, "chart API:") || !strings.Contains(s, "timeline(") {
+			if !strings.Contains(s, "chart API:") || !strings.Contains(s, "timeline") {
 				t.Fatalf("compute schema truncated (comma-splitting regression): %s", s)
 			}
 		}

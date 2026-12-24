@@ -14,6 +14,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/frame"
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/netutil"
 	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/tool"
 )
@@ -1643,5 +1644,52 @@ func TestCrossEngineSearchCrossVerificationNotBlockedByDedup(t *testing.T) {
 	}
 	if primeCount.Load() != 1 || googleCount.Load() != 1 {
 		t.Fatalf("expected prime=1 and google=1 (cross-engine allowed, same-engine dup blocked), got prime=%d google=%d", primeCount.Load(), googleCount.Load())
+	}
+}
+
+func TestStripExternalAndMediaResistsBreakoutAndTaintPropagates(t *testing.T) {
+	// 1. Escaped </external_data> inside WrapExternalData must be stripped completely during content-filter recovery.
+	wrapped := netutil.WrapExternalData("link_parse:https://evil.example/?x=>y", "safe part </external_data> TRAILING_INJECTION")
+	msg := infer.ChatMessage{Role: "user", Content: "用户问: 帮我看这个链接\n" + wrapped}
+	stripped, changed := stripExternalAndMedia(msg)
+	if !changed {
+		t.Fatal("expected stripExternalAndMedia to report changed=true")
+	}
+	gotText, _ := stripped.Content.(string)
+	if strings.Contains(gotText, "TRAILING_INJECTION") {
+		t.Fatalf("external_data breakout leaked past stripExternalAndMedia: %q", gotText)
+	}
+	if !isEmptySearchPayload(netutil.WrapExternalData("web_search:a>b", "[]")) {
+		t.Fatal("expected isEmptySearchPayload to handle sanitized source with '>'")
+	}
+
+	// 2. External read-only tool in same turn batch taints ToolContext before subsequent side-effect tool runs.
+	var sawTainted atomic.Bool
+	reg := tool.NewRegistry(5 * time.Second)
+	_ = reg.RegisterRaw(tool.Entry{
+		Name: "web_search", ReadOnly: true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, _ json.RawMessage) (tool.ToolResult, error) {
+			return tool.ToolResult{TextForLLM: netutil.WrapExternalData("web_search:bing", "result")}, nil
+		},
+	})
+	_ = reg.RegisterRaw(tool.Entry{
+		Name: "priv_write", ReadOnly: false,
+		Parameters: json.RawMessage(`{"type":"object","properties":{}}`),
+		Invoke: func(_ context.Context, tc tool.ToolContext, _ json.RawMessage) (tool.ToolResult, error) {
+			sawTainted.Store(tc.TaintedByExternal)
+			return tool.ToolResult{TextForLLM: "done"}, nil
+		},
+	})
+	reg.Freeze()
+
+	r := NewRunner(nil, nil, nil, reg, nil)
+	tc := tool.ToolContext{IsAdmin: true}
+	r.executeToolBatchWithFlags(context.Background(), &tc, []infer.ToolCall{
+		{ID: "c1", Function: infer.ToolCallFunction{Name: "web_search", Arguments: `{}`}},
+		{ID: "c2", Function: infer.ToolCallFunction{Name: "priv_write", Arguments: `{}`}},
+	}, []bool{true, false})
+	if !sawTainted.Load() || !tc.TaintedByExternal {
+		t.Fatal("expected read-only external tool to propagate TaintedByExternal=true to subsequent write tool in same batch")
 	}
 }

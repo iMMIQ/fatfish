@@ -23,6 +23,7 @@ import (
 	"github.com/iMMIQ/fatfish/internal/frame"
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/netutil"
 	"github.com/iMMIQ/fatfish/internal/store"
 	"github.com/iMMIQ/fatfish/internal/tool"
 	"github.com/iMMIQ/fatfish/internal/util"
@@ -38,7 +39,8 @@ var (
 	skipMarkerRe          = regexp.MustCompile(`(?i)(?:\[{1,3}|【{1,2})\s*(?:skip|跳过)\s*(?:\]{1,3}|】{1,2})`)
 	leakedPseudoTagRe     = regexp.MustCompile(`(?i)\[\[\s*[a-z_][a-z0-9_]*\s*[:：][^\]\n]{0,120}\]\]`)
 	leakedSkipNarrationRe = regexp.MustCompile(`^(?:不是|没|没有)(?:点名|叫|艾特|@)我[，,\s]*(?:不插话|不插嘴|跳过|闭嘴|先潜水|不回复)[。！!]*$`)
-	externalDataBlockRe   = regexp.MustCompile(`(?is)<external_data[^>]*>.*?</external_data>`)
+	externalDataOpenRe    = regexp.MustCompile(`(?is)^<external_data\b[^>]*>`)
+	externalDataBlockRe   = regexp.MustCompile(`(?is)<external_data\b[^>]*>.*?</external_data>`)
 	codeFenceStripRe      = regexp.MustCompile("(?s)```.*?```")
 	urlStripRe            = regexp.MustCompile(`https?://\S+`)
 )
@@ -69,7 +71,7 @@ type (
 		UserPayload                                              frame.StoredFramePayload
 		PersonaText, EphemeralHint, SenderID, SenderName         string
 		TriggerMsgID, TriggerKind, ReasoningEffort, ThinkingType string
-		IsAdmin, AdvisoryMode                                    bool
+		IsAdmin, AdvisoryMode, TaintedByExternal                 bool
 		Temperature, TopP, PresencePenalty, FrequencyPenalty     *float64
 		MaxToolIterations                                        int
 		PrimaryTimeout                                           time.Duration
@@ -191,7 +193,8 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		appendEphemeralHint(&msgs[len(msgs)-1], hint)
 	}
 	newFrames := []frame.StoredFramePayload{userFrame}
-	tc := tool.ToolContext{ChannelID: in.ChannelID, SenderID: in.SenderID, SenderName: in.SenderName, IsAdmin: in.IsAdmin, TriggerMsgID: in.TriggerMsgID, TriggerKind: in.TriggerKind, Epoch: in.Epoch, SegmentID: in.Segment.ID, PokedThisTurn: &atomic.Bool{}}
+	tainted := in.TaintedByExternal || strings.Contains(in.UserPayload.Text, "<external_data")
+	tc := tool.ToolContext{ChannelID: in.ChannelID, SenderID: in.SenderID, SenderName: in.SenderName, IsAdmin: in.IsAdmin, TaintedByExternal: tainted, TriggerMsgID: in.TriggerMsgID, TriggerKind: in.TriggerKind, Epoch: in.Epoch, SegmentID: in.Segment.ID, PokedThisTurn: &atomic.Bool{}}
 	var (
 		directMedia                                                               []model.DirectMedia
 		finalText, earlyBubbleSent                                                string
@@ -207,12 +210,13 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	seenReadOnly, maxIter := make(map[string]struct{}), cmp.Or(max(in.MaxToolIterations, 0), maxToolIterations)
 	seenSearchQueries := make(map[string][]string, 2) // bucketed by search engine so prime + google can cross-verify
 	toolErrs, hostToolErrs := make(map[string]int), make(map[string]int)
+	basePrefixHash := assembled.PrefixHash
 	computeIterHash := func() string {
 		if len(newFrames) <= 1 {
-			return assembled.PrefixHash
+			return basePrefixHash
 		}
 		h := sha256.New()
-		h.Write([]byte(assembled.PrefixHash))
+		h.Write([]byte(basePrefixHash))
 		for _, nf := range newFrames[:len(newFrames)-1] {
 			pb, _ := json.Marshal(nf)
 			h.Write([]byte{0})
@@ -224,7 +228,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 	activeRole := "primary"
 	everFallback := false
 	for iter := 1; iter <= maxIter; iter++ {
-		iterPrefixHash := assembled.PrefixHash
+		iterPrefixHash := basePrefixHash
 		if iter > 1 {
 			iterPrefixHash = computeIterHash()
 			if !preencodedForLoop {
@@ -277,6 +281,10 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		resp, err := r.hub.Chat(ctx, activeRole, req)
 		if err != nil && iter == 1 && infer.IsContentFiltered(err) && len(msgs) >= 2 {
 			resp, msgs, contentFilterRecovered, err = r.recoverContentFilter(ctx, in, msgs, defs, preencodedTools, toolsHash, err)
+			if err == nil && contentFilterRecovered {
+				basePrefixHash = hashChatMessagesPrefix(msgs)
+				iterPrefixHash = basePrefixHash
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -349,7 +357,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			execCalls, execIdx, execRO = append(execCalls, call), append(execIdx, i), append(execRO, isRO)
 		}
 		if len(execCalls) > 0 {
-			for j, res := range r.executeToolBatchWithFlags(ctx, tc, execCalls, execRO) {
+			for j, res := range r.executeToolBatchWithFlags(ctx, &tc, execCalls, execRO) {
 				results[execIdx[j]] = res
 			}
 		}
@@ -575,10 +583,19 @@ func (r *Runner) recordTelemetry(in TurnInput, assembled *frame.AssembleResult, 
 }
 
 func (r *Runner) executeToolBatch(ctx context.Context, tc tool.ToolContext, calls []infer.ToolCall) []tool.ToolResult {
-	return r.executeToolBatchWithFlags(ctx, tc, calls, nil)
+	return r.executeToolBatchWithFlags(ctx, &tc, calls, nil)
 }
 
-func (r *Runner) executeToolBatchWithFlags(ctx context.Context, tc tool.ToolContext, calls []infer.ToolCall, readOnlyFlags []bool) []tool.ToolResult {
+func isUntrustedToolOutput(name string, res tool.ToolResult) bool {
+	if strings.Contains(res.TextForLLM, "<external_data") {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(low, "mcp_") || low == "web_search" || low == "google_search" ||
+		low == "read_source" || low == "deep_research" || low == "inspect_video" || low == "kb_search"
+}
+
+func (r *Runner) executeToolBatchWithFlags(ctx context.Context, tc *tool.ToolContext, calls []infer.ToolCall, readOnlyFlags []bool) []tool.ToolResult {
 	out := make([]tool.ToolResult, len(calls))
 	if r.registry == nil {
 		for i := range calls {
@@ -593,23 +610,34 @@ func (r *Runner) executeToolBatchWithFlags(ctx context.Context, tc tool.ToolCont
 		return r.registry.IsReadOnlyCall(calls[idx].Function.Name, calls[idx].Function.Arguments)
 	}
 	// Partition calls into maximal contiguous read-only segments separated by side-effect barriers.
+	// Propagate external-data taint across segment barriers so a read + privileged-write pair in one turn cannot escalate.
 	for i := 0; i < len(calls); {
 		j := i
 		for j < len(calls) && isRO(j) {
 			j++
 		}
+		snapTC := *tc
 		if j-i >= 2 {
 			g, gctx := errgroup.WithContext(ctx)
 			g.SetLimit(maxParallelReadOnlyTools)
 			for idx := i; idx < j; idx++ {
-				g.Go(func() error { out[idx] = r.executeSingleCall(gctx, tc, calls[idx]); return nil })
+				g.Go(func() error { out[idx] = r.executeSingleCall(gctx, snapTC, calls[idx]); return nil })
 			}
 			_ = g.Wait()
 		} else if j > i {
-			out[i] = r.executeSingleCall(ctx, tc, calls[i])
+			out[i] = r.executeSingleCall(ctx, snapTC, calls[i])
+		}
+		for idx := i; idx < j; idx++ {
+			if isUntrustedToolOutput(calls[idx].Function.Name, out[idx]) {
+				tc.TaintedByExternal = true
+			}
 		}
 		if j < len(calls) {
-			out[j], j = r.executeSingleCall(ctx, tc, calls[j]), j+1
+			out[j] = r.executeSingleCall(ctx, *tc, calls[j])
+			if isUntrustedToolOutput(calls[j].Function.Name, out[j]) {
+				tc.TaintedByExternal = true
+			}
+			j++
 		}
 		i = j
 	}
@@ -689,10 +717,27 @@ func appendLine(base, extra string) string {
 	}
 	return base + "\n" + extra
 }
+func hashChatMessagesPrefix(msgs []infer.ChatMessage) string {
+	h := sha256.New()
+	for i, m := range msgs {
+		if i > 0 {
+			h.Write([]byte{0})
+		}
+		if len(m.PreencodedJSON) > 0 {
+			h.Write(m.PreencodedJSON)
+		} else if raw, err := json.Marshal(m); err == nil {
+			h.Write(raw)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func isEmptySearchPayload(text string) bool {
 	s := strings.TrimSpace(text)
-	if start, end := strings.IndexByte(s, '>'), strings.LastIndex(s, "</external_data>"); strings.HasPrefix(s, "<external_data") && start >= 0 && end > start {
-		s = strings.TrimSpace(s[start+1 : end])
+	if loc := externalDataOpenRe.FindStringIndex(s); loc != nil {
+		if end := strings.LastIndex(s, "</external_data>"); end >= loc[1] {
+			s = strings.TrimSpace(s[loc[1]:end])
+		}
 	}
 	return slices.Contains([]string{"", "[]", `""`, `"[]"`, "null", `"null"`, "{}", `"{}"`}, s)
 }
@@ -827,16 +872,7 @@ func (r *Runner) repairEnglishRefusal(ctx context.Context, ch model.ChannelID, t
 	return fallback
 }
 func capToolOutput(s string, maxRunes int) string {
-	total := utf8.RuneCountInString(s)
-	if maxRunes <= 0 || total <= maxRunes {
-		return s
-	}
-	const closeTag = "</external_data>"
-	if trimmed := strings.TrimSpace(s); strings.HasSuffix(trimmed, closeTag) {
-		keep := max(maxRunes-len(closeTag)-48, 200)
-		return fmt.Sprintf("%s\n...(truncated, %d runes total)\n%s", util.ClipRunes(strings.TrimSuffix(trimmed, closeTag), keep), total, closeTag)
-	}
-	return fmt.Sprintf("%s\n...(truncated, %d runes total)", util.ClipRunes(s, maxRunes), total)
+	return netutil.ClipExternalData(s, maxRunes)
 }
 func appendEphemeralHint(msg *infer.ChatMessage, hint string) {
 	if msg == nil || hint == "" {

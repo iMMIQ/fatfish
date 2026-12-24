@@ -37,6 +37,10 @@ func TestStarlarkOOMBlocked(t *testing.T) {
 		"s = \"a\" * 10000\nx = s.join([\"x\" for _ in range(10000)])",
 		"a = -(1 << 62)\nb = 1 << 62\nx = range(a, b)",
 		"a = 1\nb = -(1 << 63)\ns = -1\nx = range(a, b, s)",
+		"s = \"\"\nfor i in range(1000):\n    s += \"a\" * 1000",
+		"def f(s):\n    for i in range(30):\n        s = s + s\n    return s\nf(\"a\")",
+		"s = \"a\"\nfor i in range(30):\n    s *= 2",
+		"lst = []\nfor i in range(10000):\n    lst.append(\"a\" * 1000)",
 	}
 	for _, code := range attacks {
 		_, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{Code: code})

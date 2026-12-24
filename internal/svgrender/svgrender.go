@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"html"
 	"os"
@@ -68,11 +70,21 @@ func fontConfigEnv(fontPath string) ([]string, error) {
 	}
 	fc := fcFiles[dir]
 	if fc == "" {
-		if f, e := os.CreateTemp("", "fatfish-fonts-*.conf"); e == nil {
-			_, _ = fmt.Fprintf(f, `<?xml version="1.0"?><fontconfig><dir>%s</dir><cachedir>%s</cachedir></fontconfig>`,
-				html.EscapeString(dir), html.EscapeString(filepath.Join(os.TempDir(), "fatfish-fc")))
-			_ = f.Close()
-			fc, fcFiles[dir] = f.Name(), f.Name()
+		sum := sha256.Sum256([]byte(dir))
+		target := filepath.Join(os.TempDir(), "fatfish-fonts-"+hex.EncodeToString(sum[:8])+".conf")
+		xmlBody := fmt.Sprintf(`<?xml version="1.0"?><fontconfig><dir>%s</dir><cachedir>%s</cachedir></fontconfig>`,
+			html.EscapeString(dir), html.EscapeString(filepath.Join(os.TempDir(), "fatfish-fc")))
+		if existing, rerr := os.ReadFile(target); rerr == nil && string(existing) == xmlBody {
+			fc, fcFiles[dir] = target, target
+		} else if f, e := os.CreateTemp(os.TempDir(), "fatfish-fonts-tmp-*.conf"); e == nil {
+			tmpName := f.Name()
+			_, werr := f.WriteString(xmlBody)
+			cerr := f.Close()
+			if werr == nil && cerr == nil && os.Rename(tmpName, target) == nil {
+				fc, fcFiles[dir] = target, target
+			} else {
+				_ = os.Remove(tmpName)
+			}
 		}
 	}
 	if fc == "" {

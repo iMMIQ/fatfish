@@ -106,20 +106,20 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 		}
 		return true
 	}
-	var walk func(n syntax.Node, inLoop bool, loopMut map[string]struct{})
-	walkLoop := func(hdr syntax.Expr, body []syntax.Stmt, inLoop bool, loopMut map[string]struct{}) bool {
-		walk(hdr, inLoop, loopMut)
+	var walk func(n syntax.Node, inLoop bool, loopMut map[string]struct{}, funcParams map[string]struct{})
+	walkLoop := func(hdr syntax.Expr, body []syntax.Stmt, inLoop bool, loopMut map[string]struct{}, funcParams map[string]struct{}) bool {
+		walk(hdr, inLoop, loopMut, funcParams)
 		merged := maps.Clone(loopMut)
 		if merged == nil {
 			merged = make(map[string]struct{})
 		}
 		collectLoopMutatedVars(body, merged)
 		for _, st := range body {
-			walk(st, true, merged)
+			walk(st, true, merged, funcParams)
 		}
 		return false
 	}
-	walk = func(n syntax.Node, inLoop bool, loopMut map[string]struct{}) {
+	walk = func(n syntax.Node, inLoop bool, loopMut map[string]struct{}, funcParams map[string]struct{}) {
 		if blockErr != nil || n == nil {
 			return
 		}
@@ -128,12 +128,25 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 				return false
 			}
 			switch x := cur.(type) {
+			case *syntax.DefStmt:
+				nextParams := maps.Clone(funcParams)
+				if nextParams == nil {
+					nextParams = make(map[string]struct{}, len(x.Params))
+				}
+				for _, p := range x.Params {
+					collectParamNames(p, nextParams)
+				}
+				for _, st := range x.Body {
+					walk(st, inLoop, loopMut, nextParams)
+				}
+				return false
 			case *syntax.ForStmt:
-				return walkLoop(x.X, x.Body, inLoop, loopMut)
+				return walkLoop(x.X, x.Body, inLoop, loopMut, funcParams)
 			case *syntax.WhileStmt:
-				return walkLoop(x.Cond, x.Body, inLoop, loopMut)
+				return walkLoop(x.Cond, x.Body, inLoop, loopMut, funcParams)
 			case *syntax.AssignStmt:
 				if lhs := identName(x.LHS); lhs != "" {
+					_, lhsIsParam := funcParams[lhs]
 					if m, isSeq := seqMultiplier(x.RHS, seqMul); isSeq {
 						if m > maxStarlarkRepeatMul {
 							return block("sequence size amplification (%d) exceeds %d", m, maxStarlarkRepeatMul)
@@ -141,11 +154,14 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 						seqMul[lhs] = max(seqMul[lhs], m)
 					}
 					if x.Op == syntax.PLUS_EQ {
-						if rhs := identName(x.RHS); rhs != "" && (seqMul[lhs] > 0 || seqMul[rhs] > 0) {
+						rhsName := identName(x.RHS)
+						rhsMul, rhsIsSeq := seqMultiplier(x.RHS, seqMul)
+						_, rhsIsParam := funcParams[rhsName]
+						if seqMul[lhs] > 0 || rhsIsSeq || (lhsIsParam && (rhsName == lhs || rhsIsParam)) {
 							if inLoop {
 								return block("sequence growth (+=) inside loop on %s", lhs)
 							}
-							combined := seqMul[lhs] + max(seqMul[rhs], 1)
+							combined := seqMul[lhs] + max(rhsMul, 1)
 							if combined > maxStarlarkRepeatMul {
 								return block("sequence growth (+=) exceeds %d", maxStarlarkRepeatMul)
 							}
@@ -156,14 +172,24 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 						if bin, isBin := x.RHS.(*syntax.BinaryExpr); isBin && bin.Op == syntax.PLUS {
 							_, lx := seqMultiplier(bin.X, seqMul)
 							_, ly := seqMultiplier(bin.Y, seqMul)
-							if inLoop && lx && ly && (identName(bin.X) != "" || identName(bin.Y) != "") {
+							nx, ny := identName(bin.X), identName(bin.Y)
+							_, px := funcParams[nx]
+							_, py := funcParams[ny]
+							selfDoubling := nx == lhs && ny == lhs
+							paramGrowth := (lhsIsParam || px || py) && (lx || ly || px || py) && (nx == lhs || ny == lhs)
+							if inLoop && ((lx && ly && (nx != "" || ny != "")) || selfDoubling || paramGrowth) {
 								return block("sequence concatenation growth inside loop on %s", lhs)
 							}
 						}
 					}
 				}
 				if x.Op == syntax.STAR_EQ {
-					if val, ok := evalConstInt(x.RHS); (ok && val > maxStarlarkRepeatMul) || (!ok && (seqMul[identName(x.LHS)] > 0 || inLoop)) {
+					lhs := identName(x.LHS)
+					_, lhsIsParam := funcParams[lhs]
+					val, ok := evalConstInt(x.RHS)
+					if (ok && val > maxStarlarkRepeatMul) ||
+						(!ok && (seqMul[lhs] > 0 || lhsIsParam || inLoop)) ||
+						(inLoop && (seqMul[lhs] > 0 || lhsIsParam) && (!ok || val > 1)) {
 						return block("unsafe augmented multiplication (*=)")
 					}
 				}
@@ -181,9 +207,16 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 				}
 				if dot, ok := x.Fn.(*syntax.DotExpr); ok {
 					switch dot.Name.Name {
+					case "append":
+						if inLoop && len(x.Args) >= 1 {
+							if m, isSeq := seqMultiplier(x.Args[0], seqMul); isSeq && m > 64 {
+								return block("list.append with large sequence (%d) inside loop can amplify memory", m)
+							}
+						}
 					case "extend":
 						if inLoop {
-							if m, isSeq := seqMultiplier(dot.X, seqMul); isSeq && m > 0 {
+							_, recvParam := funcParams[identName(dot.X)]
+							if m, isSeq := seqMultiplier(dot.X, seqMul); (isSeq && m > 0) || recvParam {
 								return block("list.extend inside loop can exponentially amplify memory")
 							}
 						}
@@ -220,8 +253,21 @@ func ValidateStarlarkAST(src string) (*syntax.File, error) {
 			return true
 		})
 	}
-	walk(file, false, nil)
+	walk(file, false, nil, nil)
 	return file, blockErr
+}
+
+func collectParamNames(e syntax.Expr, out map[string]struct{}) {
+	switch p := e.(type) {
+	case *syntax.Ident:
+		out[p.Name] = struct{}{}
+	case *syntax.BinaryExpr:
+		if p.Op == syntax.EQ {
+			collectParamNames(p.X, out)
+		}
+	case *syntax.UnaryExpr:
+		collectParamNames(p.X, out)
+	}
 }
 
 func collectLoopMutatedVars(body []syntax.Stmt, out map[string]struct{}) {

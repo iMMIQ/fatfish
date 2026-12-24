@@ -359,3 +359,5 @@ console:
   trust_auth_header: "" # e.g. "Remote-User" or "X-Auth-User"
   trust_role_header: "" # Optional role header that must match trust_role_value
   trust_role_value: ""  # Expected role value (case-insensitive) when trust_role_header is set
+  # Explicit reverse-proxy IPs/CIDRs allowed to supply trust_auth_header / X-Forwarded-* (defaults to loopback-only when empty):
+  trusted_proxies: []   # e.g. ["127.0.0.1", "172.16.0.0/12"]

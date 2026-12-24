@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -179,5 +181,27 @@ func TestComedyVarietyAdjustments(t *testing.T) {
 	}
 	if cands[1].FinalScore <= 1.05 {
 		t.Fatalf("expected concise OCR text meme boosted, got %.3f", cands[1].FinalScore)
+	}
+}
+
+func TestStickerPathPreventsTraversal(t *testing.T) {
+	base := t.TempDir()
+	packDir := filepath.Join(base, "pack")
+	if err := os.MkdirAll(filepath.Join(packDir, "default"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	inside := filepath.Join(packDir, "default", "ok.png")
+	outside := filepath.Join(base, "secret.png")
+	_ = os.WriteFile(inside, []byte("ok-img"), 0o644)
+	_ = os.WriteFile(outside, []byte("secret-img"), 0o644)
+
+	eng := NewEngine(nil, nil, config.StickerConfig{PackDir: packDir}, 4, nil)
+	if got, err := eng.ReadStickerFile(model.Sticker{RelPath: "default/ok.png"}); err != nil || string(got) != "ok-img" {
+		t.Fatalf("expected valid relative sticker readable, got %q err=%v", string(got), err)
+	}
+	for _, bad := range []string{outside, "../secret.png", "default/../../secret.png", "."} {
+		if _, err := eng.ReadStickerFile(model.Sticker{RelPath: bad}); err == nil {
+			t.Fatalf("expected out-of-bounds sticker path %q rejected, got nil", bad)
+		}
 	}
 }

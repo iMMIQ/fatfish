@@ -269,6 +269,7 @@ func buildTravelPhotoPrompt(st *model.TravelState, cur model.TravelCity, stay *T
 	seasonCue := LocalSeasonZH(cur.Lat, localNow.Month())
 	calCue := LocalCalendarCue(cur, localNow)
 
+	hint = util.ClipSingleLine(util.SanitizePromptControlTags(hint), 60)
 	var subject, capZH string
 	switch sceneKey {
 	case "food":
@@ -292,7 +293,7 @@ func buildTravelPhotoPrompt(st *model.TravelState, cur model.TravelCity, stay *T
 		extraParts = append(extraParts, "Local calendar detail: "+calCue)
 	}
 	if stay != nil && stay.LocalBuzz != "" {
-		extraParts = append(extraParts, "Current local scene context: "+util.ClipRunes(stay.LocalBuzz, 60))
+		extraParts = append(extraParts, "Current local scene context: "+util.ClipSingleLine(util.SanitizePromptControlTags(stay.LocalBuzz), 60))
 	}
 	if hint != "" {
 		extraParts = append(extraParts, "Requested focus: "+util.ClipRunes(hint, 40))

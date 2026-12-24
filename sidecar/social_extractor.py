@@ -317,6 +317,7 @@ class _SafeHTTPSHandler(ur.HTTPSHandler):
 _YTDLP_SSRF_GUARD = threading.local()
 _ORIG_SOCKET_CREATE_CONN = socket.create_connection
 _ORIG_URLLIB3_CREATE_CONN = urllib3.util.connection.create_connection if urllib3 is not None else None
+_ORIG_URLLIB_REDIRECT_REQ = ur.HTTPRedirectHandler.redirect_request
 _YTDLP_HOOK_LOCK = threading.Lock()
 _YTDLP_HOOK_INSTALLED = False
 
@@ -330,6 +331,11 @@ def _guarded_urllib3_create_connection(address: Any, timeout: Any = socket._GLOB
         return _safe_create_connection(address, timeout=timeout, source_address=source_address, socket_options=socket_options)
     return _ORIG_URLLIB3_CREATE_CONN(address, timeout=timeout, source_address=source_address, socket_options=socket_options)
 
+def _guarded_urllib_redirect_request(self: Any, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+    if getattr(_YTDLP_SSRF_GUARD, "check_redirect", False) and newurl:
+        validate_public_url(newurl, via_proxy=bool(getattr(_YTDLP_SSRF_GUARD, "via_proxy", False)))
+    return _ORIG_URLLIB_REDIRECT_REQ(self, req, fp, code, msg, headers, newurl)
+
 def _install_ytdlp_ssrf_hooks() -> None:
     global _YTDLP_HOOK_INSTALLED
     if _YTDLP_HOOK_INSTALLED:
@@ -340,6 +346,21 @@ def _install_ytdlp_ssrf_hooks() -> None:
         socket.create_connection = _guarded_socket_create_connection  # type: ignore[assignment]
         if urllib3 is not None and _ORIG_URLLIB3_CREATE_CONN is not None:
             urllib3.util.connection.create_connection = _guarded_urllib3_create_connection  # type: ignore[assignment]
+        ur.HTTPRedirectHandler.redirect_request = _guarded_urllib_redirect_request  # type: ignore[method-assign]
+        try:
+            import requests.sessions  # type: ignore
+            orig_resolve = requests.sessions.SessionRedirectMixin.resolve_redirects
+            def _guarded_resolve_redirects(self: Any, resp: Any, req: Any, *args: Any, **kwargs: Any) -> Any:
+                if getattr(_YTDLP_SSRF_GUARD, "check_redirect", False):
+                    loc = resp.headers.get("location") if getattr(resp, "headers", None) else None
+                    if loc:
+                        base_url = getattr(resp, "url", "") or getattr(req, "url", "")
+                        next_url = up.urljoin(base_url, loc)
+                        validate_public_url(next_url, via_proxy=bool(getattr(_YTDLP_SSRF_GUARD, "via_proxy", False)))
+                return orig_resolve(self, resp, req, *args, **kwargs)
+            requests.sessions.SessionRedirectMixin.resolve_redirects = _guarded_resolve_redirects  # type: ignore[method-assign]
+        except Exception:
+            pass
         _YTDLP_HOOK_INSTALLED = True
 
 def _get_pool(url: str, proxy: str) -> Any:
@@ -559,7 +580,10 @@ def expand_short_url(raw_url: str, timeout: float = 6.0, proxy: str = "") -> str
     for _ in range(5):
         u = up.urlparse(cur); host = (u.hostname or "").lower()
         if host in {"b23.tv", "bili2233.cn"} and (m := RE_BVID.search(u.path)): return f"https://www.bilibili.com/video/{m.group(0)}" + (f"?{u.query}" if u.query else "")
-        if host not in SHORTENERS: return cur
+        if host not in SHORTENERS:
+            validate_public_url(cur, via_proxy=bool(proxy))
+            return cur
+        validate_public_url(cur, via_proxy=bool(proxy))
         loc: str | None = None
         pool = _get_pool(cur, proxy)
         if pool is not None:
@@ -570,6 +594,8 @@ def expand_short_url(raw_url: str, timeout: float = 6.0, proxy: str = "") -> str
                     loc = resp.headers.get("Location") or resp.headers.get("location")
                     if loc or resp.status not in (405, 501):
                         break
+                except SSRFBlockedError:
+                    raise
                 except Exception:
                     if meth == "GET": return cur
                 finally:
@@ -582,6 +608,8 @@ def expand_short_url(raw_url: str, timeout: float = 6.0, proxy: str = "") -> str
                     with _opener(cur, proxy, follow=False).open(ur.Request(cur, headers={"User-Agent": MOBILE_UA}, method=meth), timeout=timeout) as resp:
                         loc = resp.headers.get("Location")
                     break
+                except SSRFBlockedError:
+                    raise
                 except urllib.error.HTTPError as exc:
                     loc = exc.headers.get("Location") if exc.headers else None
                     code = exc.code
@@ -591,7 +619,10 @@ def expand_short_url(raw_url: str, timeout: float = 6.0, proxy: str = "") -> str
                 except Exception:
                     if meth == "GET": return cur
         if not loc: return cur
-        cur = up.urljoin(cur, loc)
+        next_url = up.urljoin(cur, loc)
+        validate_public_url(next_url, via_proxy=bool(proxy))
+        cur = next_url
+    validate_public_url(cur, via_proxy=bool(proxy))
     return cur
 class _Ctx:
     __slots__ = ("to", "deadline", "proxy", "cookies")
@@ -1142,11 +1173,13 @@ class Extractor:
             "quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True,
             "socket_timeout": timeout, "allowed_protocols": ["http", "https"], "enable_file_urls": False,
         } | ({"format": fmt} if fmt else {}) | ({"proxy": proxy} if proxy else {}) | ({"http_headers": {"Cookie": ck}} if ck else {})
-        if not proxy:
-            _install_ytdlp_ssrf_hooks()
+        _install_ytdlp_ssrf_hooks()
         prev_guard = getattr(_YTDLP_SSRF_GUARD, "active", False)
-        if not proxy:
-            _YTDLP_SSRF_GUARD.active = True
+        prev_check_redir = getattr(_YTDLP_SSRF_GUARD, "check_redirect", False)
+        prev_via_proxy = getattr(_YTDLP_SSRF_GUARD, "via_proxy", False)
+        _YTDLP_SSRF_GUARD.active = not bool(proxy)
+        _YTDLP_SSRF_GUARD.check_redirect = True
+        _YTDLP_SSRF_GUARD.via_proxy = bool(proxy)
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 orig_urlopen = getattr(ydl, "urlopen", None)
@@ -1177,6 +1210,8 @@ class Extractor:
                 info = ydl.extract_info(target, download=False)
         finally:
             _YTDLP_SSRF_GUARD.active = prev_guard
+            _YTDLP_SSRF_GUARD.check_redirect = prev_check_redir
+            _YTDLP_SSRF_GUARD.via_proxy = prev_via_proxy
         if not isinstance(info, dict): raise UnsupportedError("yt_dlp returned no info")
         if info_url := (info.get("url") or "").strip():
             validate_public_url(info_url, via_proxy=bool(proxy))

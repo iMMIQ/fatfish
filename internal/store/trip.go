@@ -178,7 +178,7 @@ func (s *Store) ActiveTripSummary(ctx context.Context, ch model.ChannelID) strin
 	if len(drafts) > 1 {
 		fmt.Fprintf(&b, "；另有%d份草稿", len(drafts)-1)
 	}
-	return util.ClipRunes(b.String(), 260)
+	return util.SanitizePromptControlTags(util.ClipRunes(b.String(), 260))
 }
 
 // GetMemberTravelPref returns the member's travel preferences in a channel (empty struct if unset).
@@ -241,7 +241,7 @@ func FormatMemberTravelPref(p *MemberTravelPref) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return util.ClipRunes(strings.Join(parts, " | "), 160)
+	return util.SanitizePromptControlTags(util.ClipRunes(strings.Join(parts, " | "), 160))
 }
 
 // POIGeoCacheRecord persists resolved WGS-84 POI coordinates and optional opening-hours/rating metadata.
@@ -464,5 +464,5 @@ func (s *Store) ApprovedPOINotesSummary(ctx context.Context, ch model.ChannelID,
 		}
 		parts = append(parts, fmt.Sprintf("[%s:%s] %s (%s)", tag, n.POIName, util.ClipRunes(n.Note, 60), n.VerifiedAt))
 	}
-	return util.ClipRunes(strings.Join(parts, "；"), 260)
+	return util.SanitizePromptControlTags(util.ClipRunes(strings.Join(parts, "；"), 260))
 }

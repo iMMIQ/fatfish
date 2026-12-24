@@ -136,6 +136,11 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLink, ip *inflightPerception, e
 	var textSentOK, cardSent, mediaAllowed atomic.Bool
 	mediaAllowed.Store(true)
 	mid, emojiID := trigMsg.PlatformMsgID, strings.TrimSpace(cfg.LinkParser.ReactionEmojiID)
+	sendReactionChecked := func(c context.Context) {
+		if err := r.mgr.Transport.SendReaction(c, r.ch, mid, emojiID); errors.Is(err, transport.ErrRiskMuted) {
+			r.engageMuteWithErr(c, cfg, err)
+		}
+	}
 	sendLinkReaction := func() {
 		if mid != "" && emojiID != "" {
 			r.post(func() {
@@ -143,12 +148,12 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLink, ip *inflightPerception, e
 					r.noteReaction(trigMsg.SenderName, "链接消息", emojiID, time.Now())
 				}
 			})
-			r.goTimeout(2*time.Second, func(c context.Context) { _ = r.mgr.Transport.SendReaction(c, r.ch, mid, emojiID) })
+			r.goTimeout(2*time.Second, sendReactionChecked)
 		}
 	}
 	if !r.decisionEnabled(cfg) && mid != "" && emojiID != "" {
 		r.noteReaction(trigMsg.SenderName, "链接消息", emojiID, now)
-		r.goTimeout(2*time.Second, func(c context.Context) { _ = r.mgr.Transport.SendReaction(c, r.ch, mid, emojiID) })
+		r.goTimeout(2*time.Second, sendReactionChecked)
 		sendLinkReaction = nil
 	}
 

@@ -12,12 +12,14 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/time/rate"
 )
@@ -567,6 +569,57 @@ func FetchJSON[T any](ctx context.Context, client *http.Client, rawURL string, m
 	}
 	return out, json.Unmarshal(body, &out)
 }
+var externalDataTagRe = regexp.MustCompile(`(?i)<\s*(/?)\s*external_data\b`)
+
+// SanitizeExternalDataContent neutralizes literal <external_data> / </external_data> tags
+// inside untrusted payloads so external content can never break out of its wrapper boundary.
+func SanitizeExternalDataContent(content string) string {
+	if !strings.Contains(content, "<") {
+		return content
+	}
+	return externalDataTagRe.ReplaceAllString(content, "&lt;${1}external_data")
+}
+
+// SanitizeExternalSource ensures the source attribute cannot break tag parsing or inject newlines.
+func SanitizeExternalSource(source string) string {
+	r := strings.NewReplacer("\r", " ", "\n", " ", `"`, "'", ">", "›", "<", "‹")
+	return strings.TrimSpace(r.Replace(source))
+}
+
 func WrapExternalData(source, content string) string {
-	return fmt.Sprintf("<external_data source=%q>\n%s\n</external_data>", strings.ReplaceAll(source, `"`, "'"), strings.TrimSpace(content))
+	return fmt.Sprintf("<external_data source=%q>\n%s\n</external_data>",
+		SanitizeExternalSource(source),
+		SanitizeExternalDataContent(strings.TrimSpace(content)),
+	)
+}
+
+// ClipExternalData truncates an optionally <external_data>-wrapped payload to maxRunes
+// while always preserving the closing </external_data> tag.
+func ClipExternalData(s string, maxRunes int) string {
+	total := utf8.RuneCountInString(s)
+	if maxRunes <= 0 || total <= maxRunes {
+		return s
+	}
+	const closeTag = "</external_data>"
+	if trimmed := strings.TrimSpace(s); strings.HasSuffix(trimmed, closeTag) {
+		keep := max(maxRunes-len(closeTag)-48, 200)
+		inner := strings.TrimSpace(strings.TrimSuffix(trimmed, closeTag))
+		if rs := []rune(inner); len(rs) > keep {
+			if keep > 3 {
+				inner = string(rs[:keep-3]) + "..."
+			} else {
+				inner = string(rs[:keep])
+			}
+		}
+		return fmt.Sprintf("%s\n...(truncated, %d runes total)\n%s", inner, total, closeTag)
+	}
+	rs := []rune(strings.TrimSpace(s))
+	if len(rs) > maxRunes {
+		if maxRunes > 3 {
+			s = string(rs[:maxRunes-3]) + "..."
+		} else {
+			s = string(rs[:maxRunes])
+		}
+	}
+	return fmt.Sprintf("%s\n...(truncated, %d runes total)", s, total)
 }

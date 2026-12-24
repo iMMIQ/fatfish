@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iMMIQ/fatfish/internal/cron"
 	"github.com/iMMIQ/fatfish/internal/memory"
 	"github.com/iMMIQ/fatfish/internal/model"
 	"github.com/iMMIQ/fatfish/internal/store"
@@ -289,5 +290,88 @@ func TestWebSearchToolChecksHTTPStatus(t *testing.T) {
 	ws := NewWebSearchTool([]string{"127.0.0.1"})
 	if _, err := ws.Execute(context.Background(), ToolContext{}, WebSearchArgs{Query: "golang", Engine: "bing"}); err == nil || !strings.Contains(err.Error(), "429") {
 		t.Fatalf("expected HTTP 429 error from WebSearchTool, got %v", err)
+	}
+}
+
+func TestNoteAndConfusedDeputySecurityGuards(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "10000", model.ChannelGroup, "50002")
+	_ = st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: "u1", DisplayName: "Alice", UpdatedAt: time.Now()})
+	_ = st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: "u2", DisplayName: "Bob", UpdatedAt: time.Now()})
+
+	// 1. NoteTool: non-admin cannot pin, cannot overwrite or delete another user's note; tainted admin also cannot pin or delete others' notes.
+	nt := NewNoteTool(st)
+	pinTrue := true
+	tcUser := ToolContext{ChannelID: ch, SenderID: "u1", IsAdmin: false}
+	tcOther := ToolContext{ChannelID: ch, SenderID: "u2", IsAdmin: false}
+	tcAdmin := ToolContext{ChannelID: ch, SenderID: "u_admin", IsAdmin: true}
+	tcTaintedAdmin := ToolContext{ChannelID: ch, SenderID: "u_admin", IsAdmin: true, TaintedByExternal: true}
+
+	if _, err := nt.Execute(ctx, tcUser, NoteArgs{Action: "save", Key: "plan", Content: "周末爬山", Pinned: &pinTrue}); err != nil {
+		t.Fatalf("user note save failed: %v", err)
+	}
+	n, err := st.GetNote(ctx, ch, "plan")
+	if err != nil || n.Pinned {
+		t.Fatalf("non-admin note must not be pinned, got %+v err=%v", n, err)
+	}
+	if _, err := nt.Execute(ctx, tcOther, NoteArgs{Action: "save", Key: "plan", Content: "篡改"}); err == nil {
+		t.Fatal("other non-admin must be denied overwriting note")
+	}
+	if _, err := nt.Execute(ctx, tcOther, NoteArgs{Action: "delete", Key: "plan"}); err == nil {
+		t.Fatal("other non-admin must be denied deleting note")
+	}
+	if _, err := nt.Execute(ctx, tcTaintedAdmin, NoteArgs{Action: "delete", Key: "plan"}); err == nil {
+		t.Fatal("tainted admin turn must be denied deleting another user's note")
+	}
+	if _, err := nt.Execute(ctx, tcTaintedAdmin, NoteArgs{Action: "save", Key: "tainted_pin", Content: "from web", Pinned: &pinTrue}); err != nil {
+		t.Fatalf("tainted admin save own note failed: %v", err)
+	}
+	if tn, _ := st.GetNote(ctx, ch, "tainted_pin"); tn == nil || tn.Pinned {
+		t.Fatalf("tainted admin turn must not pin note, got %+v", tn)
+	}
+	if _, err := nt.Execute(ctx, tcAdmin, NoteArgs{Action: "save", Key: "rule", Content: "群规", Pinned: &pinTrue}); err != nil {
+		t.Fatalf("direct admin pinned save failed: %v", err)
+	}
+	if rn, _ := st.GetNote(ctx, ch, "rule"); rn == nil || !rn.Pinned {
+		t.Fatalf("direct admin save must allow pinned=true, got %+v", rn)
+	}
+
+	// 2. InteractTool.relay blocked when TaintedByExternal=true even for admin.
+	it := NewInteractTool(&stubTransport{}, []string{string(ch)})
+	if _, err := it.Execute(ctx, tcTaintedAdmin, InteractArgs{Action: "relay", TargetChannel: string(ch), Text: "hello"}); err == nil {
+		t.Fatal("tainted admin must be blocked from interact.relay")
+	}
+
+	// 3. ProfileTool editing another member blocked when TaintedByExternal=true even for admin.
+	pt := NewProfileTool(memory.NewService(st, nil, 4, nil), st)
+	if _, err := pt.Execute(ctx, tcTaintedAdmin, ProfileArgs{Action: "remember", Member: "Bob", Slot: "base", Content: "火星"}); err == nil {
+		t.Fatal("tainted admin must be blocked from editing another member's profile")
+	}
+
+	// 4. ScheduleTool blocks automated system turns from spawning new schedules, and blocks tainted admin cancelling others' schedules.
+	sc := cron.NewScheduler(st, nil, nil, time.UTC, 20, 5, 0, nil)
+	stTool := NewScheduleTool(sc, st)
+	if _, err := stTool.Execute(ctx, ToolContext{ChannelID: ch, SenderID: "system"}, ScheduleArgs{Action: "create", Kind: "once", RunAt: "10m", Prompt: "loop"}); err == nil {
+		t.Fatal("system trigger turn must not be allowed to create schedules")
+	}
+	item, err := sc.CreateScheduleWithMarket(ctx, ch, "u1", "once", "", "10m", "remind me", "")
+	if err != nil {
+		t.Fatalf("CreateScheduleWithMarket: %v", err)
+	}
+	cancelRes, err := stTool.Execute(ctx, tcTaintedAdmin, ScheduleArgs{Action: "cancel", ID: item.ID})
+	if err != nil || !strings.Contains(cancelRes.TextForLLM, "permission denied") {
+		t.Fatalf("tainted admin must not cancel another user's schedule, got res=%q err=%v", cancelRes.TextForLLM, err)
+	}
+
+	// 5. TripTool.note_review blocked when TaintedByExternal=true even for admin.
+	tripTool := NewTripTool(st, nil)
+	approve := true
+	if _, err := tripTool.Execute(ctx, tcTaintedAdmin, TripArgs{Action: "note_review", NoteID: 1, Approve: &approve}); err == nil {
+		t.Fatal("tainted admin must be blocked from trip.note_review")
 	}
 }
