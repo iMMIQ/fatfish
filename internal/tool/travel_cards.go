@@ -75,12 +75,12 @@ func (c *ChartRenderer) RenderItineraryWithStats(title, subtitle string, days []
 	contentW := float64(cardW - innerPad*2 - timeColW - 22)
 
 	type laidItem struct {
-		it         ItineraryItem
-		nameLines  []string
-		descLines  []string
-		rainLines  []string
-		h          int
-		transitH   int
+		it        ItineraryItem
+		nameLines []string
+		descLines []string
+		rainLines []string
+		h         int
+		transitH  int
 	}
 	type laidDay struct {
 		day   ItineraryDay
@@ -105,13 +105,13 @@ func (c *ChartRenderer) RenderItineraryWithStats(title, subtitle string, days []
 			nm := cmp.Or(c.sanitizeText(raw.Name), "(未命名)")
 			li := laidItem{
 				it: ItineraryItem{
-					Time:    c.sanitizeText(raw.Time),
-					Name:    nm,
-					Desc:    c.sanitizeText(raw.Desc),
-					Transit: c.sanitizeText(raw.Transit),
-					Cost:    c.sanitizeText(raw.Cost),
-					Area:    c.sanitizeText(raw.Area),
-					Tag:     c.sanitizeText(raw.Tag),
+					Time:     c.sanitizeText(raw.Time),
+					Name:     nm,
+					Desc:     c.sanitizeText(raw.Desc),
+					Transit:  c.sanitizeText(raw.Transit),
+					Cost:     c.sanitizeText(raw.Cost),
+					Area:     c.sanitizeText(raw.Area),
+					Tag:      c.sanitizeText(raw.Tag),
 					Book:     raw.Book,
 					RainAlt:  c.sanitizeText(raw.RainAlt),
 					Verified: strings.ToLower(strings.TrimSpace(raw.Verified)),

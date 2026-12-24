@@ -28,11 +28,11 @@ import (
 // --- Room Actor State ---
 
 const (
-	maxPendingMsgs            = 60
-	maxPendingSysTriggers     = 8
-	turnPhaseGenerating int32 = 0
-	turnPhaseCancelling int32 = 1
-	turnPhaseDelivering int32 = 2
+	maxPendingMsgs              = 60
+	maxPendingSysTriggers       = 8
+	turnPhaseGenerating   int32 = 0
+	turnPhaseCancelling   int32 = 1
+	turnPhaseDelivering   int32 = 2
 )
 
 // Room is a single-goroutine Per-Channel Actor serializing state, perception waits, policy checks,
@@ -135,16 +135,16 @@ type turnOutcome struct {
 }
 
 type triggerState struct {
-	msg                                                                  model.Message
-	extraTriggers                                                        []model.Message
-	kind                                                                 string
-	proactive, reactAllowed, soloMonologue, afterPeerBot, userVenting    bool
-	botSleeping, botInFlight, isLateNight, travelPresenceOK              bool
-	recentReactEmojis                                                    []string
-	flagBustNote                                                         string
-	advisoryDomain                                                       AdvisoryDomain
-	enqueuedAt                                                           time.Time
-	enqMsgCnt                                                            uint64
+	msg                                                               model.Message
+	extraTriggers                                                     []model.Message
+	kind                                                              string
+	proactive, reactAllowed, soloMonologue, afterPeerBot, userVenting bool
+	botSleeping, botInFlight, isLateNight, travelPresenceOK           bool
+	recentReactEmojis                                                 []string
+	flagBustNote                                                      string
+	advisoryDomain                                                    AdvisoryDomain
+	enqueuedAt                                                        time.Time
+	enqMsgCnt                                                         uint64
 }
 
 func newRoom(mgr *Manager, ch model.ChannelID) *Room {

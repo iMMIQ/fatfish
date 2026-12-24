@@ -695,9 +695,9 @@ func (t *MapRouteTool) routeGoogleTransit(ctx context.Context, a, b resolvedStop
 	}
 	start := time.Now()
 	payload := map[string]any{
-		"origin":      map[string]any{"location": map[string]any{"latLng": map[string]float64{"latitude": a.Lat, "longitude": a.Lon}}},
-		"destination": map[string]any{"location": map[string]any{"latLng": map[string]float64{"latitude": b.Lat, "longitude": b.Lon}}},
-		"travelMode":  "TRANSIT",
+		"origin":       map[string]any{"location": map[string]any{"latLng": map[string]float64{"latitude": a.Lat, "longitude": a.Lon}}},
+		"destination":  map[string]any{"location": map[string]any{"latLng": map[string]float64{"latitude": b.Lat, "longitude": b.Lon}}},
+		"travelMode":   "TRANSIT",
 		"languageCode": "zh-CN",
 	}
 	body, _ := json.Marshal(payload)

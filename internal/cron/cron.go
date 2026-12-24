@@ -53,32 +53,32 @@ type (
 		ReloadIndex(ctx context.Context) (int, error)
 	}
 	Scheduler struct {
-		store                                                                                                  *store.Store
-		hub                                                                                                    *infer.Hub
-		dispatcher                                                                                             Dispatcher
-		memHooks                                                                                               MemoryHooks
-		travelHooks                                                                                            TravelHooks
-		tradingHooks                                                                                           TradingHooks
-		gazetteHooks                                                                                           GazetteHooks
-		steamHooks                                                                                             SteamHooks
-		segHooks                                                                                               SegmentHooks
-		chanFilter                                                                                             ChannelFilter
-		loc                                                                                                    *time.Location
-		maxPerChannel, minIntervalMin, embedDim                                                                int
-		log                                                                                                    *slog.Logger
-		mu                                                                                                     sync.RWMutex
-		roomMediaMiB, totalMediaMiB, ftsRetentionDays                                                          int
-		stickerPackDir                                                                                         string
-		priceFetcher                                                                                           PriceFetcher
-		lastDigestDayKey                                                                                       string
-		digestDoneDayKey                                                                                       string
-		digestDoneChannels                                                                                     map[model.ChannelID]bool
-		digestRetryDayKey                                                                                      string
-		nextDigestRetryAt                                                                                      time.Time
-		digestRetryCount                                                                                       int
-		nextSchedWake, nextSchedChecked, alertsCheckedAt, lastFlagExpireAt                                     time.Time
-		alertsKnownEmpty                                                                                       bool
-		bgGPUSem                                                                                               chan struct{}
+		store                                                                                                             *store.Store
+		hub                                                                                                               *infer.Hub
+		dispatcher                                                                                                        Dispatcher
+		memHooks                                                                                                          MemoryHooks
+		travelHooks                                                                                                       TravelHooks
+		tradingHooks                                                                                                      TradingHooks
+		gazetteHooks                                                                                                      GazetteHooks
+		steamHooks                                                                                                        SteamHooks
+		segHooks                                                                                                          SegmentHooks
+		chanFilter                                                                                                        ChannelFilter
+		loc                                                                                                               *time.Location
+		maxPerChannel, minIntervalMin, embedDim                                                                           int
+		log                                                                                                               *slog.Logger
+		mu                                                                                                                sync.RWMutex
+		roomMediaMiB, totalMediaMiB, ftsRetentionDays                                                                     int
+		stickerPackDir                                                                                                    string
+		priceFetcher                                                                                                      PriceFetcher
+		lastDigestDayKey                                                                                                  string
+		digestDoneDayKey                                                                                                  string
+		digestDoneChannels                                                                                                map[model.ChannelID]bool
+		digestRetryDayKey                                                                                                 string
+		nextDigestRetryAt                                                                                                 time.Time
+		digestRetryCount                                                                                                  int
+		nextSchedWake, nextSchedChecked, alertsCheckedAt, lastFlagExpireAt                                                time.Time
+		alertsKnownEmpty                                                                                                  bool
+		bgGPUSem                                                                                                          chan struct{}
 		distillBusy, digestBusy, maintBusy, alertBusy, flagBusy, travelBusy, tradingBusy, gazetteBusy, steamBusy, segBusy atomic.Bool
 	}
 )

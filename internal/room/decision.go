@@ -424,7 +424,7 @@ func (r *Room) routeTurnWithDecision(ctx context.Context, trig triggerState, bat
 			}),
 			"need_memory_recall": infer.NoulQ("准确回答最新消息是否需要检索过往群聊历史、群友个人画像/背景、群内黑话老梗或之前群里聊过/推荐过的事？"),
 			"needs_live_verify":  infer.NoulQ("准确回答最新消息是否涉及强时效事实（门票/机酒现价、营业时间/闭馆、预约放票、签证退税新规、实时汇率、航班高铁车次或最新参数）必须联网核验？"),
-			"seriousness":        infer.ScoreQ("评估最新触发消息的认真求助程度：", []string{
+			"seriousness": infer.ScoreQ("评估最新触发消息的认真求助程度：", []string{
 				"纯玩梗、反串、开玩笑、吐槽发泄或随口打招呼。",
 				"轻松日常闲聊或随口一问，简短回复即可。",
 				"认真求助、需要准确详尽的专业建议、排查或方案。",
@@ -456,16 +456,16 @@ func (r *Room) routeTurnWithDecision(ctx context.Context, trig triggerState, bat
 		dom = AdvisoryDomainNone
 	}
 	return turnDecisionRoute{
-		ok:          true,
-		domain:      dom,
-		domainProb:  resp.ChoiceProb("advisory_domain", rawDom),
+		ok:              true,
+		domain:          dom,
+		domainProb:      resp.ChoiceProb("advisory_domain", rawDom),
 		tier:            tier,
 		tierProb:        resp.ChoiceProb("reasoning_tier", tier),
 		needRecall:      pRecall,
 		needsLiveVerify: pLiveVerify,
 		seriousness:     serious,
-		hasImage:    len(imgBytes) > 0,
-		latencyMs:   resp.LatencyMs,
+		hasImage:        len(imgBytes) > 0,
+		latencyMs:       resp.LatencyMs,
 	}
 }
 

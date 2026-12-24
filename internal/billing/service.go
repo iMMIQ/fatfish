@@ -114,15 +114,15 @@ type BigQuerySKUItem struct {
 
 // BigQuerySnapshot caches official invoiced/net Google Cloud spend for a billing month ("YYYY-MM").
 type BigQuerySnapshot struct {
-	Month        string            `json:"month"`
-	Currency     string            `json:"currency"`
-	GrossCost    float64           `json:"gross_cost"`
-	Credits      float64           `json:"credits"`
-	NetCost      float64           `json:"net_cost"`
-	TopSKUs      []BigQuerySKUItem `json:"top_skus"`
-	FetchedAt    string            `json:"fetched_at"`
-	Error        string            `json:"error,omitempty"`
-	Configured   bool              `json:"configured"`
+	Month      string            `json:"month"`
+	Currency   string            `json:"currency"`
+	GrossCost  float64           `json:"gross_cost"`
+	Credits    float64           `json:"credits"`
+	NetCost    float64           `json:"net_cost"`
+	TopSKUs    []BigQuerySKUItem `json:"top_skus"`
+	FetchedAt  string            `json:"fetched_at"`
+	Error      string            `json:"error,omitempty"`
+	Configured bool              `json:"configured"`
 }
 
 // LegacyKVDisplay formats 30d historical kv_metrics baseline alongside live api_usage_daily.
@@ -137,25 +137,25 @@ type LegacyKVDisplay struct {
 
 // SummaryPayload is the unified view rendered in Web Console `/usage` and `GET /api/usage/summary`.
 type SummaryPayload struct {
-	Days            int                `json:"days"`
-	FromDay         string             `json:"from_day"`
-	ToDay           string             `json:"to_day"`
-	USDCNYRate      float64            `json:"usd_cny_rate"`
-	TodayEstUSD     float64            `json:"today_est_usd"`
-	TodayEstCNY     float64            `json:"today_est_cny"`
-	MonthEstUSD     float64            `json:"month_est_usd"`
-	MonthEstCNY     float64            `json:"month_est_cny"`
-	GeminiCalls     int64              `json:"gemini_calls"`
-	GeminiPromptTok int64              `json:"gemini_prompt_tokens"`
-	GeminiCachedTok int64              `json:"gemini_cached_tokens"`
-	GeminiCachePct  float64            `json:"gemini_cache_pct"`
-	Rows            []CostRow          `json:"rows"`
-	MapsQuotas      []MapsQuotaBar     `json:"maps_quotas"`
-	ZhipuConfigured bool               `json:"zhipu_configured"`
+	Days            int                 `json:"days"`
+	FromDay         string              `json:"from_day"`
+	ToDay           string              `json:"to_day"`
+	USDCNYRate      float64             `json:"usd_cny_rate"`
+	TodayEstUSD     float64             `json:"today_est_usd"`
+	TodayEstCNY     float64             `json:"today_est_cny"`
+	MonthEstUSD     float64             `json:"month_est_usd"`
+	MonthEstCNY     float64             `json:"month_est_cny"`
+	GeminiCalls     int64               `json:"gemini_calls"`
+	GeminiPromptTok int64               `json:"gemini_prompt_tokens"`
+	GeminiCachedTok int64               `json:"gemini_cached_tokens"`
+	GeminiCachePct  float64             `json:"gemini_cache_pct"`
+	Rows            []CostRow           `json:"rows"`
+	MapsQuotas      []MapsQuotaBar      `json:"maps_quotas"`
+	ZhipuConfigured bool                `json:"zhipu_configured"`
 	Zhipu           *ZhipuQuotaSnapshot `json:"zhipu,omitempty"`
 	BigQuery        *BigQuerySnapshot   `json:"bigquery,omitempty"`
-	LegacyKV        []LegacyKVDisplay  `json:"legacy_kv,omitempty"`
-	UpdatedAt       string             `json:"updated_at"`
+	LegacyKV        []LegacyKVDisplay   `json:"legacy_kv,omitempty"`
+	UpdatedAt       string              `json:"updated_at"`
 }
 
 func NewService(st *store.Store, cfg config.BillingConfig, modelsCfg config.ModelsConfig, loc *time.Location, logger *slog.Logger) *Service {

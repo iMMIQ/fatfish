@@ -507,10 +507,10 @@ func TestDailyDigestRetryBackoffAndPerChannelSkip(t *testing.T) {
 	}
 
 	var (
-		mu          sync.Mutex
-		alphaCalls  int
-		betaCalls   int
-		failBeta    = true
+		mu         sync.Mutex
+		alphaCalls int
+		betaCalls  int
+		failBeta   = true
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req infer.ChatRequest

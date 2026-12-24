@@ -54,9 +54,9 @@ func TestMapRouteGeocodeRouteOSRMAMapAndCluster(t *testing.T) {
 	nomSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("q")
 		coords := map[string][2]string{
-			"京都 清水寺": {"34.9949", "135.7850"},
-			"京都 金阁寺": {"35.0394", "135.7292"},
-			"京都 岚山":  {"35.0094", "135.6668"},
+			"京都 清水寺":  {"34.9949", "135.7850"},
+			"京都 金阁寺":  {"35.0394", "135.7292"},
+			"京都 岚山":   {"35.0094", "135.6668"},
 			"京都 伏见稻荷": {"34.9671", "135.7727"},
 		}
 		if c, ok := coords[q]; ok {

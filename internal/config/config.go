@@ -338,8 +338,8 @@ type (
 		GGDealsAPIKey       string   `yaml:"ggdeals_api_key,omitempty"`
 		CheckIntervalMin    int      `yaml:"check_interval_min" default:"30" pos:"1" clamp:"5,360"`
 		MaxWatchesPerChan   int      `yaml:"max_watches_per_channel" default:"30" pos:"1" clamp:"1,100"`
-		ProactiveEnabled    bool     `yaml:"proactive_enabled"`    // Enable scheduled popular historical-low digests
-		ProactiveChannels   []string `yaml:"proactive_channels"`   // Explicit channel whitelist (or ["*"])
+		ProactiveEnabled    bool     `yaml:"proactive_enabled"`  // Enable scheduled popular historical-low digests
+		ProactiveChannels   []string `yaml:"proactive_channels"` // Explicit channel whitelist (or ["*"])
 		DealsHour           int      `yaml:"deals_hour" default:"20"`
 		DealsMinute         int      `yaml:"deals_minute" default:"0"`
 		QuietStartHour      int      `yaml:"quiet_start_hour" default:"23"`

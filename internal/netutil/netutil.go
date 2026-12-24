@@ -569,6 +569,7 @@ func FetchJSON[T any](ctx context.Context, client *http.Client, rawURL string, m
 	}
 	return out, json.Unmarshal(body, &out)
 }
+
 var externalDataTagRe = regexp.MustCompile(`(?i)<\s*(/?)\s*external_data\b`)
 
 // SanitizeExternalDataContent neutralizes literal <external_data> / </external_data> tags
