@@ -376,11 +376,15 @@ func TestKVCacheMultiImageTrimAndCalibratorNoCompounding(t *testing.T) {
 	tightCfg.PinnedSnapshotBudgets.Profiles = 45
 	pb := NewBuilder(nil, tightCfg)
 	snap := pb.BuildPinnedSnapshot(SnapshotInput{
+		ChannelVibe: "本群人类画风：极短句(中位6字)、几乎不用逗号(3%)；贴近本群短平快节奏。",
 		MemberCards: []string{
 			"- 张三(10009): 熟人常客 | 常驻杭州; 从事后端开发",
 			"- AAA路人(10001): 熟人常客 | 互动风格: 话多爱分享 | 一大段背景信息用于测试预算截断优先级",
 		},
 	})
+	if !strings.Contains(snap, "[Channel Vibe]") || !strings.Contains(snap, "极短句(中位6字)") {
+		t.Fatalf("expected [Channel Vibe] section in PinnedSnapshot, got %q", snap)
+	}
 	if !strings.Contains(snap, "张三(10009)") || strings.Contains(snap, "AAA路人") {
 		t.Fatalf("expected trigger sender 张三 preserved over alphabetical AAA路人 under tight budget, got %q", snap)
 	}

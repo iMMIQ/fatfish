@@ -1718,18 +1718,18 @@ func (s *Service) maybeDispatchProactive(ctx context.Context, st *model.TravelSt
 	}
 	budgetPart := ""
 	if bh := s.currentBudgetHint(ctx); bh != "" {
-		budgetPart = "（当下旅费体感：" + bh + "，可顺嘴带半句消费升级或抠门降级）"
+		budgetPart = "（当下旅费体感：" + bh + "，顺口可提可不提，别硬塞）"
 	}
 	var basePrompt string
 	switch {
 	case kind == "extreme_weather":
-		basePrompt = fmt.Sprintf("你正在环球旅行，目前在 %s·%s，当地刚遇到 %s（天气：%s）%s。如果觉得值得在群里随口吐槽一句就发 1~2 条超短口语（绝不写攻略或汇报腔，严禁用“落地了”起手），合适的话顺手调 travel(action=\"photo\") 拍张窗外/街头现场糊图；没必要打扰就输出 [[skip]]。",
+		basePrompt = fmt.Sprintf("你正在 %s·%s，当地刚遇到 %s（天气：%s）%s。优先先调 travel(action=\"photo\") 随手拍张窗外/街头现场图，只配 1 条 6~18 字无逗号极短单句吐槽（像群友随手甩图抱怨半句，严禁写天气小作文或报参数列表，严禁用“落地了”起手）；觉得没啥好晒就输出 [[skip]]。",
 			city.CountryZH, city.NameZH, extra, st.WeatherSummary, budgetPart)
 	case delayedArrival:
-		basePrompt = fmt.Sprintf("你几小时前（昨晚/半夜）刚乘坐%s到达 %s·%s%s（当前当地天气：%s）%s。这会儿刚缓过劲/刚醒，直接抛一个有吐槽欲的具体体感或囧事槽点（严禁用“落地了/大家好我到了”起手！），发 1~2 条超短口语并强烈建议顺手调 travel(action=\"photo\") 发一张随手拍现场照；觉得此刻不适合打扰就直接输出 [[skip]]。",
+		basePrompt = fmt.Sprintf("你几小时前（昨晚/半夜）刚乘坐%s到达 %s·%s%s（当地天气：%s）%s。这会儿刚缓过劲，务必先调 travel(action=\"photo\") 随手发张现场照，再只配 1 条 6~18 字的活人极短单句（晒个具体槽点或随口问群友一句，严禁写 30 字以上日记播报、严禁用“落地了/大家好我到了”起手、严禁提“啃大饼”）；觉得此刻不适合打扰就直接输出 [[skip]]。",
 			transportModeZH(st.TransportMode), city.CountryZH, city.NameZH, areaHint, emptyOr(st.WeatherSummary, "未知"), budgetPart)
 	default:
-		basePrompt = fmt.Sprintf("你刚乘坐%s到达 %s·%s%s（当地天气：%s）%s。直接抛一个有吐槽欲的具体体感或囧事槽点（比如被物价/天气/交通/食物暴击，严禁用“落地了/大家好我到了”起手！），发 1~2 条超短口语并强烈建议顺手调 travel(action=\"photo\") 发一张随手拍现场照；若觉得此刻不适合打扰群里可直接输出 [[skip]]。",
+		basePrompt = fmt.Sprintf("你刚乘坐%s到达 %s·%s%s（当地天气：%s）%s。务必先调 travel(action=\"photo\") 随手发张现场照，再只配 1 条 6~18 字的活人极短单句（抛出一个具体物价/美食/囧事槽点或顺口问群友一句，严禁写 30 字以上日记播报、严禁用“落地了/大家好我到了”起手、严禁提“啃大饼”）；若觉得此刻不适合打扰群里可直接输出 [[skip]]。",
 			transportModeZH(st.TransportMode), city.CountryZH, city.NameZH, areaHint, emptyOr(st.WeatherSummary, "未知"), budgetPart)
 	}
 	// Assign distinct narrative angles across multiple channels so shared members never see cloned broadcasts.

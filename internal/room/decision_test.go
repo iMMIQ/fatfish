@@ -226,6 +226,18 @@ func TestResolveTurnRouteHybridBehavior(t *testing.T) {
 	if shouldSkipDecisionRouting(triggerState{kind: "mention", msg: model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "咋办"}}}}, AdvisoryDomainNone) {
 		t.Fatal("expected short help cue '咋办' not to skip decision routing")
 	}
+	if shouldSkipDecisionRouting(triggerState{kind: "mention", msg: model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "成都吃啥"}}}}, AdvisoryDomainNone) {
+		t.Fatal("expected short food ask '成都吃啥' not to skip decision routing")
+	}
+	if shouldSkipDecisionRouting(triggerState{kind: "mention", msg: model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "老三板门槛"}}}}, AdvisoryDomainNone) {
+		t.Fatal("expected concise rule ask '老三板门槛' not to skip decision routing")
+	}
+	dom, _, _ = resolveTurnRoute(AdvisoryDomainNone, false, turnDecisionRoute{
+		ok: true, domain: AdvisoryDomainTravel, domainProb: 0.72, tier: "low", tierProb: 0.70, seriousness: 1.05,
+	}, adv, "minimal")
+	if dom != AdvisoryDomainTravel {
+		t.Fatalf("expected high-confidence concise travel query to route to travel advisory, got %q", dom)
+	}
 	if shouldSkipDecisionRouting(triggerState{kind: "mention", msg: model.Message{Parts: []model.Part{{Kind: model.PartImage, MediaID: "m_1"}}}}, AdvisoryDomainNone) {
 		t.Fatal("expected image turn not to skip decision routing")
 	}

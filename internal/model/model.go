@@ -541,6 +541,7 @@ type InferError struct {
 type SnapshotInput struct {
 	SessionTime      string // Local date/weekday/period anchor frozen at segment start
 	BotIdentity      string // Immutable bot display name + self platform ID frozen at segment start
+	ChannelVibe      string // Cached per-channel human rhythm/style profile frozen at segment start
 	TravelStatus     string // Optional global bot travel state + local clock + weather + recent micro-diary
 	TradingStatus    string // Optional global bot autonomous paper-trading portfolio snapshot
 	Lore             []LoreEntry

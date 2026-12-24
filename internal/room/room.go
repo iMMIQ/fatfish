@@ -135,16 +135,16 @@ type turnOutcome struct {
 }
 
 type triggerState struct {
-	msg                                                               model.Message
-	extraTriggers                                                     []model.Message
-	kind                                                              string
-	proactive, reactAllowed, soloMonologue, afterPeerBot, userVenting bool
-	botSleeping, botInFlight, isLateNight, travelPresenceOK           bool
-	recentReactEmojis                                                 []string
-	flagBustNote                                                      string
-	advisoryDomain                                                    AdvisoryDomain
-	enqueuedAt                                                        time.Time
-	enqMsgCnt                                                         uint64
+	msg                                                                                  model.Message
+	extraTriggers                                                                        []model.Message
+	kind                                                                                 string
+	proactive, reactAllowed, soloMonologue, afterPeerBot, userVenting, interleavedBefore bool
+	botSleeping, botInFlight, isLateNight, travelPresenceOK                              bool
+	recentReactEmojis                                                                    []string
+	flagBustNote                                                                         string
+	advisoryDomain                                                                       AdvisoryDomain
+	enqueuedAt                                                                           time.Time
+	enqMsgCnt                                                                            uint64
 }
 
 func newRoom(mgr *Manager, ch model.ChannelID) *Room {
@@ -804,6 +804,25 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 			bustedFlag.CreatedAt.In(cfg.Location()).Format("01-02 15:04"), cmp.Or(bustedFlag.MemberName, msg.SenderName), bustedFlag.Quote)
 	}
 
+	interleavedBefore := false
+	if isGroup && !isPokeOnly && !msg.CreatedAt.IsZero() && len(r.pendingMsgs) >= 2 {
+		for i := len(r.pendingMsgs) - 2; i >= 0 && i >= len(r.pendingMsgs)-5; i-- {
+			prev := r.pendingMsgs[i]
+			if prev.FromBot || prev.SilentNotice || prev.SenderRole == "ignored_bot" || !isHumanID(prev.SenderID) {
+				continue
+			}
+			if prev.SenderID != msg.SenderID {
+				if !prev.CreatedAt.IsZero() {
+					gap := msg.CreatedAt.Sub(prev.CreatedAt)
+					if gap >= 0 && gap <= 6*time.Second {
+						interleavedBefore = true
+					}
+				}
+				break
+			}
+		}
+	}
+
 	var extraTriggers []model.Message
 	if r.pendingTrigger != nil && isExplicitTriggerKind(r.pendingTrigger.kind) && isExplicitTriggerKind(trigKind) &&
 		(r.pendingTrigger.msg.SenderID != msg.SenderID || (r.pendingTrigger.msg.PlatformMsgID != "" && r.pendingTrigger.msg.PlatformMsgID != msg.PlatformMsgID)) {
@@ -811,7 +830,7 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 	}
 	r.pendingTrigger = &triggerState{
 		msg: cloneMessage(*msg), extraTriggers: extraTriggers, kind: trigKind, proactive: proactive,
-		soloMonologue: soloMonologue, afterPeerBot: afterPeerBot, flagBustNote: flagBustNote,
+		soloMonologue: soloMonologue, afterPeerBot: afterPeerBot, interleavedBefore: interleavedBefore, flagBustNote: flagBustNote,
 		botSleeping: botSleeping, botInFlight: botInFlight, isLateNight: isLateNight,
 		travelPresenceOK: travelPresenceOK, advisoryDomain: activeAdvDomain, enqueuedAt: time.Now(), enqMsgCnt: r.msgCount.Load(),
 	}

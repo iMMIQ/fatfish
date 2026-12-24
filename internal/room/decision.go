@@ -475,6 +475,7 @@ var (
 		"咋办", "怎么", "推荐", "求助", "请问", "查", "多少", "哪个", "哪家",
 		"攻略", "行情", "股价", "天气", "报错", "对比", "预算", "行程", "值得", "靠谱",
 		"为什么", "是不是", "有没有", "帮我", "分析", "解释",
+		"吃啥", "吃什么", "美食", "玩啥", "门槛", "退市", "规则", "区别",
 	}
 	softRoutingSignals = []string{
 		"?", "？", "吗", "呢", "啥", "什么",
@@ -517,8 +518,8 @@ func resolveTurnRoute(regexDomain AdvisoryDomain, regexRecall bool, route turnDe
 			case route.seriousness < 0.85 && route.domain == AdvisoryDomainNone && route.domainProb >= 0.50:
 				// Clear banter/joke: suppress false-positive regex advisory trigger.
 				domain = AdvisoryDomainNone
-			case route.domain != AdvisoryDomainNone && route.domainProb >= 0.55 && route.seriousness >= 1.15:
-				// High-confidence semantic/multimodal advisory request (e.g. screenshot + "咋办").
+			case route.domain != AdvisoryDomainNone && ((route.domainProb >= 0.55 && route.seriousness >= 1.15) || (route.domainProb >= 0.68 && route.seriousness >= 1.00)):
+				// High-confidence semantic/multimodal advisory request (e.g. screenshot + "咋办", or concise "成都吃啥").
 				domain = route.domain
 			case route.domain == AdvisoryDomainNone && route.domainProb >= 0.72 && route.seriousness < 1.30:
 				domain = AdvisoryDomainNone

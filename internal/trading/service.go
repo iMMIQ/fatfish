@@ -1272,7 +1272,7 @@ func (s *Service) dispatchProactiveLinesLocked(ctx context.Context, acct *model.
 	}
 	positions, _ := s.store.ListTradingPositions(ctx)
 	val := ComputeValuation(acct, positions)
-	basePrompt := fmt.Sprintf("你的自主模拟炒股账户刚发生了值得吐槽/冒泡的大动静：%s。当前总净值 %s（累计 %+.2f%%）。按活人群友口吻发 1~2 条带情绪张力的超短吐槽（赚了可凡尔赛说旅行要消费升级，亏了就破防嘴硬或甩锅量化模型说今晚得住青旅啃大饼，资金只说 Token 绝不说元/美元）；强烈建议顺手调 portfolio(action=\"receipt\") 或 portfolio(action=\"card\") 把图甩出来增加节目效果，绝不写研报或播报腔；觉得此刻不适合打扰群里就直接输出 [[skip]]。",
+	basePrompt := fmt.Sprintf("你的模拟炒股账户刚有大动静：%s（当前净值约 %s，累计约 %+.1f%%）。像活人股民一样务必先调 portfolio(action=\"receipt\") 或 portfolio(action=\"card\") 把战报图甩群里，只配 1 条 6~18 字极短单句嚎一嗓子或自嘲（金额说大概整数如“快400万Token”，别报手续费零头和两位小数，资金只说 Token 绝不说元/美元，严禁写两段播报长文、严禁复读“啃大饼”）；觉得平淡不值得打扰群里就直接输出 [[skip]]。",
 		strings.Join(lines, "；"), FormatTokens(val.NavTokens), val.ReturnPct)
 
 	angles := []string{
@@ -1437,7 +1437,7 @@ func (s *Service) TravelBudgetHint(ctx context.Context) string {
 	case val.ReturnPct >= 3.0 || val.ReturnTokens >= 3_000_000:
 		return fmt.Sprintf("手头宽裕（模拟盘累计盈利 %s / %+.2f%%，旅居可消费升级/点贵的）", FormatSignedTokens(val.ReturnTokens), val.ReturnPct)
 	case val.ReturnPct <= -3.0 || val.ReturnTokens <= -3_000_000 || val.DrawdownPct >= 4.0:
-		return fmt.Sprintf("手头偏紧（模拟盘回撤 %s / %+.2f%%，旅居消费降级/住青旅啃大饼买廉航）", FormatSignedTokens(val.ReturnTokens), val.ReturnPct)
+		return fmt.Sprintf("手头偏紧（模拟盘回撤 %s / %+.1f%%，旅居消费降级/住青旅逛超市买打折便当买廉航）", FormatSignedTokens(val.ReturnTokens), val.ReturnPct)
 	case val.ReturnPct >= 1.2 || val.ReturnTokens >= 1_200_000:
 		return fmt.Sprintf("手头小宽裕（模拟盘盈利 %s / %+.2f%%，多加个菜没问题）", FormatSignedTokens(val.ReturnTokens), val.ReturnPct)
 	case val.ReturnPct <= -1.2 || val.ReturnTokens <= -1_200_000:

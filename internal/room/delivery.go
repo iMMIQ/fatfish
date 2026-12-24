@@ -444,10 +444,22 @@ func buildBubblesWithEarly(cleanOutText string, earlySent *model.SentItem, early
 	return append([]string{earlySent.Text}, restBubbles...)
 }
 
-// SmartReplyDecoration omits quote/@ when directly below target, quotes when displaced, never quotes pokes.
+// SmartReplyDecoration omits quote/@ when directly below target, quotes when displaced,
+// delayed (>=8s), or proactively replying to an interleaved multi-speaker exchange, and never quotes pokes/broadcasts.
 func SmartReplyDecoration(trig triggerState, msgsSinceTrigger int, pol config.PolicyConfig) (string, string) {
-	if pol.SmartReplyDecoration && (msgsSinceTrigger <= 0 || trig.kind == "poke" || trig.kind == "poke_bystander" || trig.kind == "cron" || trig.kind == "dm") {
+	if trig.msg.PlatformMsgID == "" {
 		return "", ""
+	}
+	if pol.SmartReplyDecoration {
+		switch trig.kind {
+		case "poke", "poke_bystander", "cron", "dm", "travel", "trading", "flag", "gazette", "steam_alert", "steam_deals":
+			return "", ""
+		}
+		delayed := !trig.enqueuedAt.IsZero() && time.Since(trig.enqueuedAt) >= 8*time.Second
+		ambiguousProactive := (trig.proactive || trig.kind == "nickname") && trig.interleavedBefore
+		if msgsSinceTrigger <= 0 && !delayed && !ambiguousProactive {
+			return "", ""
+		}
 	}
 	return trig.msg.PlatformMsgID, ""
 }

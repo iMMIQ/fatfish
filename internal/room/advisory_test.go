@@ -174,6 +174,8 @@ func TestTravelAdvisoryRegressionSuiteFromProdHistory(t *testing.T) {
 		{name: "monitor buying stays general", text: "预算3000想买个27寸4K显示器，写代码偶尔打FPS，帮我选选", trigKind: "mention", want: AdvisoryDomainGeneral},
 		{name: "docker debug routes to tech", text: "Docker 配 Nginx 反代老是 502，宿主机端口通的，咋排查？", trigKind: "reply", want: AdvisoryDomainTech},
 		{name: "earnings preview routes to finance", text: "给点avgo财报前瞻", trigKind: "mention", want: AdvisoryDomainFinance},
+		{name: "otc delist threshold routes to finance", text: "老三板门槛多少", trigKind: "mention", want: AdvisoryDomainFinance},
+		{name: "delist rule routes to finance", text: "退市整理期什么规则", trigKind: "mention", want: AdvisoryDomainFinance},
 		{name: "finance followup stays finance", text: "那估值贵不贵？", trigKind: "thread", inAdvisoryThread: true, prevDomain: AdvisoryDomainFinance, want: AdvisoryDomainFinance},
 		{name: "tech followup stays tech", text: "还是不行，改完怎么排查", trigKind: "thread", inAdvisoryThread: true, prevDomain: AdvisoryDomainTech, want: AdvisoryDomainTech},
 

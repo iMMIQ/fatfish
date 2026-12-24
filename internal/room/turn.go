@@ -697,14 +697,14 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 // --- Prompts, Proactive Gate & Segment Summarization ---
 
 var directTriggerTags = map[string]string{
-	"plus_one_break": "[触发: 复读打断] 多名群友刷屏复读，用1~14字俏皮话自然打断即可，单气泡别带多余表情。",
-	"plus_one_twist": "[触发: 复读歪楼] 多名群友刷屏复读同一句话，顺着原句格式魔改歪楼或加半句反转吐槽（1~16字，单气泡，严禁人身攻击或附和骂人，说完即止）。",
-	"poke":           "[触发: 被戳反击] 群友戳了你，别套模板复读“戳啥/吹冷风/模拟盘绿了”；顺着群里刚聊的事随机短怼、反撩、装死或直接只丢一张贴切表情包（1~10字即可，不强制提旅行或炒股）。",
-	"poke_bystander": "[触发: 旁观互戳] 群友互戳非戳你，优先无声 [[react: 吃瓜]]，真有绝佳梗再补2~10字，否则 [[skip]]。",
-	"recall_gossip":  "[触发: 撤回吃瓜] 群友秒撤消息，绝不复述敏感隐私原文；可含蓄点破2~3个非敏感关键词或装作没看见暗中观察调侃(1~12字)，否则 [[skip]]。",
-	"flag_bust":      "[触发: 立Flag抓现行] 这位群友之前立的Flag刚刚当场破功（见上下文标注），用1~16字精准回旋镖一击封喉调侃，说完即止别说教。",
-	"link":           "[触发: 链接点评] 系统已发链接预览，勿复读标题播放量，只补一句2~14字有意思的短评或 [[skip]]。",
-	"bystander":      "[触发: 群友接茬] 你刚发完言对方紧接说话，顺着接茬/调侃就回2~14字，另起话题或跟别人聊直接 [[skip]]。",
+	"plus_one_break": "[触发: 复读打断] 多名群友刷屏复读，用 1 个无逗号极短单句(2~12字)自然打断即可，不带多余表情。",
+	"plus_one_twist": "[触发: 复读歪楼] 多名群友刷屏复读同一句话，顺着原句格式魔改歪楼或半句反转（1个短单句2~14字，严禁人身攻击或附和骂人，说完即止）。",
+	"poke":           "[触发: 被戳反击] 群友戳了你，随机发 1 个无逗号极短单句(1~8字)顺着当前话题轻怼/装死，或直接只发 1 张贴切 [[sticker: ...]] 不打字；别复读固定模板，不强制提旅行或炒股。",
+	"poke_bystander": "[触发: 旁观互戳] 群友互戳非戳你，优先无声 [[react: 吃瓜]]，真有绝佳梗再补 1 个 2~8 字短句，否则 [[skip]]。",
+	"recall_gossip":  "[触发: 撤回吃瓜] 群友秒撤消息，绝不复述敏感隐私原文；可含蓄点破2~3个非敏感关键词或装作没看见暗中观察调侃(1个2~10字短句)，否则 [[skip]]。",
+	"flag_bust":      "[触发: 立Flag抓现行] 这位群友之前立的Flag刚刚当场破功（见上下文标注），用 1 句精准回旋镖(4~14字)一击封喉调侃，说完即止别说教。",
+	"link":           "[触发: 链接点评] 系统已发链接预览，勿复读标题播放量，只补 1 个无逗号极短反应(2~10字)或 [[skip]]。",
+	"bystander":      "[触发: 群友接茬] 你刚发完言对方紧接说话，顺着接茬就发 1 个无逗号短单句(1~10字)或纯表情包，另起话题或跟别人聊直接 [[skip]]。",
 }
 
 func presenceExtraDelay(isGroup, advisory bool, explicitDebounceSec float64, _, botInFlight bool) time.Duration {
@@ -777,9 +777,9 @@ func buildTurnModeTagWithVerify(trig triggerState, advisoryDomain AdvisoryDomain
 	case directTriggerTags[trig.kind] != "":
 		tag = directTriggerTags[trig.kind]
 	case trig.kind == "nickname" && !advisoryMode:
-		tag = "[触发: 昵称提及] 叫你或调侃你就短句接一句；第三人称顺带提及或嫌烦直接 [[skip]]。"
+		tag = "[触发: 昵称提及] 叫你或调侃你就发 1 个无逗号短单句(1~10字)或纯表情包随口接，绝不背人设外观；第三人称顺带提及或嫌烦直接 [[skip]]。"
 	case trig.kind == "proactive" && !advisoryMode:
-		tag = "[触发: 主动插话] 未点名你，只发1条2~12字极短接梗（严禁换行分多条，尽量不带[face:]，能纯发表情包或[[react: ...]]更好），不说教拱火或抢答双人对话，多余直接 [[skip]]。"
+		tag = "[触发: 主动插话] 未点名你，只发 1 个无逗号短单句(1~10字，跳过前提直接说反应，严禁先复述对方的话再补刀，严禁换行，不带[face:])，或直接纯发 1 张 [[sticker: ...]] / [[react: ...]]；多余直接 [[skip]]。"
 	case advisoryDomain == AdvisoryDomainTravel:
 		txt := trig.msg.TextOnly()
 		hasLink := hasPartKind(trig.msg.Parts, model.PartLink, model.PartCard, model.PartForward)
@@ -805,7 +805,9 @@ func buildTurnModeTagWithVerify(trig triggerState, advisoryDomain AdvisoryDomain
 	case advisoryMode:
 		tag = "[模式: 攻略咨询] 懂行群友口吻：先给结论、带取舍条件的方案和1~2条避坑(时效信息并发查证，多源深研优先 deep_research)，参数横评可用 compute chart.table/card，高密度纯文本禁 Markdown #/** 与客服腔。"
 	case trig.kind == "thread" && !hasPartKind(trig.msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6:
-		tag = "[触发: 续聊短句] 对方回复极短，若已自然收尾可直接 [[skip]] 或单发 [[sticker: 情绪]]。"
+		tag = "[触发: 续聊短句] 对方回复极短，若已自然收尾可直接 [[skip]] 或单发 [[sticker: ...]]；续聊只发 1 个无逗号短单句(1~10字)。"
+	case (trig.kind == "mention" || trig.kind == "reply" || trig.kind == "thread") && !advisoryMode:
+		tag = "[模式: 日常闲聊] 像活人群友随口回：闲聊/吐槽优先 1 个无逗号短单句(2~12字)或纯表情包，别硬凑“前半句复述，后半句抖包袱”；若是轻量知识/比较问题，用熟人口吻 1~3 句直白说清即可，绝不写编号长文或“A确实香…但话说回来B才是神”端水腔。"
 	}
 	if trig.userVenting && !advisoryMode {
 		tag = strings.TrimPrefix(tag+"\n[氛围提示: 对方情绪偏烦躁/低落，若接话请真诚松弛安抚一两句，严禁阴阳吐槽、调侃痛点或挂[face:doge]/[face:斜眼笑]]", "\n")

@@ -35,6 +35,11 @@ type episodeMeta struct {
 	participants []string
 }
 
+type cachedChannelVibe struct {
+	vibe       string
+	computedAt time.Time
+}
+
 // Service manages strictly channel-scoped L0/L1/L2 memory, vector search, and offline/online distillation.
 type Service struct {
 	store         *store.Store
@@ -52,6 +57,8 @@ type Service struct {
 	digestIndices map[model.ChannelID]*vec.FlatF16Index
 	dgLoadedCnt   int
 	dgLoadedMaxTS int64
+	vibeMu        sync.RWMutex
+	vibeCache     map[model.ChannelID]cachedChannelVibe
 	ignoredBots   atomic.Pointer[map[string]bool]
 	profileShards [64]sync.Mutex
 	distillShards [32]sync.Mutex
@@ -67,6 +74,7 @@ func NewService(st *store.Store, hub *infer.Hub, dim int, logger *slog.Logger) *
 		epIndices:     make(map[model.ChannelID]*vec.FlatF16Index),
 		epMeta:        make(map[int64]episodeMeta),
 		digestIndices: make(map[model.ChannelID]*vec.FlatF16Index),
+		vibeCache:     make(map[model.ChannelID]cachedChannelVibe),
 	}
 }
 func (s *Service) SetEpisodeCenterAlpha(alpha float64) {
@@ -320,6 +328,7 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 		recentEp  []model.Episode
 		digests   []model.DailyDigest
 		latestSeg *store.SegmentRecord
+		chanVibe  string
 	)
 	util.RunParallel(
 		func() { rawLore, _ = s.store.ListLore(ctx, ch, 50) },
@@ -344,6 +353,7 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 			}
 		},
 		func() { latestSeg, _ = s.store.LatestClosedSegment(ctx, ch) },
+		func() { chanVibe = s.BuildChannelVibe(ctx, ch, now) },
 	)
 	nowMs := now.UnixMilli()
 	// Rank channel lore by 60-day time-decayed effective score so active recent slang beats ancient stale terms.
@@ -422,8 +432,157 @@ func (s *Service) BuildSnapshotWithTime(ctx context.Context, ch model.ChannelID,
 	}
 	return model.SnapshotInput{
 		SessionTime: fmt.Sprintf("%s %s %s %s", now.Format("2006-01-02"), weekdaysZH[now.Weekday()], dayPeriods[now.Hour()], now.Format("15:04")),
+		ChannelVibe: chanVibe,
 		Lore:        lore, PinnedNotes: notes, RecentHighlights: highlights, MemberCards: cards,
 	}, nil
+}
+
+var vibeFaceTagRe = regexp.MustCompile(`\[(?:表情|face):[^\]]+\]`)
+
+func isVibeBotCommand(txt string) bool {
+	low := strings.ToLower(strings.TrimSpace(txt))
+	if low == "" {
+		return false
+	}
+	if low == "老师" || low == "fx" || low == "poly" || low == "help" || low == "ping" || low == "status" {
+		return true
+	}
+	for _, pfx := range []string{"/", "!", ".", "！", "。", "bn ", "fx ", "poly "} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildChannelVibe derives a compact 1-line statistical summary of a group's human messaging
+// rhythm (length, short reactions, comma density, image-only & face habits), cached for 6h per
+// channel so it can be frozen once in [Channel Vibe] without breaking KV prefix caching.
+func (s *Service) BuildChannelVibe(ctx context.Context, ch model.ChannelID, now time.Time) string {
+	if s == nil || s.store == nil || !ch.IsGroup() {
+		return ""
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	s.vibeMu.RLock()
+	if ent, ok := s.vibeCache[ch]; ok && now.Sub(ent.computedAt) < 6*time.Hour {
+		s.vibeMu.RUnlock()
+		return ent.vibe
+	}
+	s.vibeMu.RUnlock()
+
+	msgs, err := s.store.RecentMessages(ctx, ch, 240)
+	if err != nil {
+		return ""
+	}
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	var (
+		humanTotal, imgOnly, short4, withComma, withFace int
+		textLens                                         []int
+	)
+	for _, m := range msgs {
+		if m.FromBot || m.SilentNotice || m.SenderID == "" || m.SenderID == "system" || s.isExcludedBot(ch, m.SenderID) {
+			continue
+		}
+		if !m.CreatedAt.IsZero() && m.CreatedAt.Before(cutoff) {
+			continue
+		}
+		var (
+			hasImg bool
+			sb     strings.Builder
+		)
+		for _, p := range m.Parts {
+			switch p.Kind {
+			case model.PartText:
+				sb.WriteString(p.Text)
+			case model.PartImage:
+				hasImg = true
+			}
+		}
+		raw := strings.TrimSpace(sb.String())
+		if isVibeBotCommand(raw) {
+			continue
+		}
+		humanTotal++
+		if vibeFaceTagRe.MatchString(raw) {
+			withFace++
+		}
+		clean := strings.TrimSpace(vibeFaceTagRe.ReplaceAllString(raw, ""))
+		rLen := utf8.RuneCountInString(clean)
+		if rLen == 0 {
+			if hasImg {
+				imgOnly++
+			}
+			continue
+		}
+		if rLen <= 60 {
+			textLens = append(textLens, rLen)
+			if rLen <= 4 {
+				short4++
+			}
+			if strings.ContainsAny(clean, "，,") {
+				withComma++
+			}
+		}
+	}
+
+	vibe := ""
+	if humanTotal >= 20 && len(textLens) >= 12 {
+		slices.Sort(textLens)
+		med := textLens[len(textLens)/2]
+		short4Pct := (short4 * 100) / len(textLens)
+		commaPct := (withComma * 100) / len(textLens)
+		imgOnlyPct := (imgOnly * 100) / humanTotal
+		facePct := (withFace * 100) / humanTotal
+
+		var traits []string
+		switch {
+		case med <= 7:
+			traits = append(traits, fmt.Sprintf("极短句(中位%d字)", med))
+		case med <= 11:
+			traits = append(traits, fmt.Sprintf("短句(中位%d字)", med))
+		default:
+			traits = append(traits, fmt.Sprintf("中长句(中位%d字)", med))
+		}
+		if short4Pct >= 20 {
+			traits = append(traits, fmt.Sprintf("1~4字微反应占%d%%", short4Pct))
+		}
+		switch {
+		case commaPct <= 6:
+			traits = append(traits, fmt.Sprintf("几乎不用逗号(%d%%)", commaPct))
+		case commaPct <= 16:
+			traits = append(traits, fmt.Sprintf("极少用逗号(%d%%)", commaPct))
+		default:
+			traits = append(traits, fmt.Sprintf("逗号率%d%%", commaPct))
+		}
+		if imgOnlyPct >= 15 {
+			traits = append(traits, fmt.Sprintf("高频纯图/斗图(%d%%)", imgOnlyPct))
+		} else if imgOnlyPct >= 8 {
+			traits = append(traits, fmt.Sprintf("常发纯图(%d%%)", imgOnlyPct))
+		}
+		if facePct <= 3 {
+			traits = append(traits, fmt.Sprintf("几乎不用小黄脸(%d%%)", facePct))
+		}
+		guide := "自然贴合本群说话节奏"
+		if med <= 9 && commaPct <= 16 {
+			guide = "贴近本群短平快节奏，多用无逗号单句直出或纯表情包"
+		} else if imgOnlyPct >= 15 {
+			guide = "贴近本群习惯，多用纯表情包与简短单句互动"
+		}
+		vibe = "本群人类画风：" + strings.Join(traits, "、") + "；" + guide + "。"
+	}
+
+	s.vibeMu.Lock()
+	if s.vibeCache == nil {
+		s.vibeCache = make(map[model.ChannelID]cachedChannelVibe)
+	}
+	if len(s.vibeCache) > 256 {
+		maps.DeleteFunc(s.vibeCache, func(_ model.ChannelID, v cachedChannelVibe) bool { return now.Sub(v.computedAt) >= 6*time.Hour })
+	}
+	s.vibeCache[ch] = cachedChannelVibe{vibe: vibe, computedAt: now}
+	s.vibeMu.Unlock()
+	return vibe
 }
 
 var dayPeriods, weekdaysZH = [24]string{"凌晨", "凌晨", "凌晨", "凌晨", "凌晨", "早上", "早上", "早上", "上午", "上午", "上午", "中午", "中午", "下午", "下午", "下午", "下午", "傍晚", "傍晚", "晚上", "晚上", "晚上", "晚上", "深夜"}, [7]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}

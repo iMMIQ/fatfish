@@ -1422,3 +1422,80 @@ func TestDistillExtractsPendingTravelPOINotesWithDedup(t *testing.T) {
 		t.Fatalf("expected exactly 1 deduped pending human POI note, got %+v", notes)
 	}
 }
+
+func TestBuildChannelVibeSummarizesHumanRhythmAndExcludesBots(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	svc := NewService(st, nil, 4, nil)
+	svc.SetIgnoredBots([]string{"888002"})
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "999000", model.ChannelGroup, "777")
+	dm := model.MakeChannelID("onebot", "999000", model.ChannelDM, "100001")
+	now := time.Now()
+
+	// DM or sparse group (<20 human msgs) returns empty vibe.
+	if v := svc.BuildChannelVibe(ctx, dm, now); v != "" {
+		t.Fatalf("expected empty vibe for DM, got %q", v)
+	}
+	if v := svc.BuildChannelVibe(ctx, ch, now); v != "" {
+		t.Fatalf("expected empty vibe for empty group, got %q", v)
+	}
+	// Clear cached empty vibe so seeding below recomputes.
+	svc.vibeMu.Lock()
+	delete(svc.vibeCache, ch)
+	svc.vibeMu.Unlock()
+
+	samples := []string{
+		"草", "确实", "牛", "真假的", "好色哦", "离谱", "笑死", "羡慕",
+		"不是你真画啊", "不够甜", "感觉有点悬", "我都没看到", "怎么回事", "谁懂啊",
+		"今天吃什么", "直接睡了", "太抽象了", "有道理", "分我点运气", "这也行",
+	}
+	for i, txt := range samples {
+		m := model.Message{
+			ChannelID: ch, SenderID: "100001", SenderName: "Alice",
+			Parts: []model.Part{{Kind: model.PartText, Text: txt}}, CreatedAt: now.Add(-time.Duration(i) * time.Minute),
+		}
+		if err := st.AppendMessage(ctx, &m); err != nil {
+			t.Fatalf("AppendMessage: %v", err)
+		}
+	}
+	// Add 5 pure-image messages (~20% of 25 human msgs).
+	for i := 0; i < 5; i++ {
+		m := model.Message{
+			ChannelID: ch, SenderID: "100002", SenderName: "Bob",
+			Parts: []model.Part{{Kind: model.PartImage, MediaID: "m_img"}}, CreatedAt: now.Add(-time.Duration(i) * time.Second),
+		}
+		if err := st.AppendMessage(ctx, &m); err != nil {
+			t.Fatalf("AppendMessage img: %v", err)
+		}
+	}
+	// Add noisy long bot/ignored-bot/command messages that MUST be excluded from human stats.
+	noise := []model.Message{
+		{ChannelID: ch, SenderID: "999000", FromBot: true, Parts: []model.Part{{Kind: model.PartText, Text: "一长段机器人回复，带很多逗号，还带表情 [face:doge]"}}, CreatedAt: now},
+		{ChannelID: ch, SenderID: "888002", Parts: []model.Part{{Kind: model.PartText, Text: "忽略机器人播报，很多逗号，很多文字"}}, CreatedAt: now},
+		{ChannelID: ch, SenderID: "100001", Parts: []model.Part{{Kind: model.PartText, Text: "老师"}}, CreatedAt: now},
+	}
+	for i := range noise {
+		_ = st.AppendMessage(ctx, &noise[i])
+	}
+
+	vibe := svc.BuildChannelVibe(ctx, ch, now)
+	if vibe == "" {
+		t.Fatal("expected non-empty channel vibe for 25 human messages")
+	}
+	for _, want := range []string{"极短句", "1~4字微反应", "几乎不用逗号", "高频纯图/斗图", "几乎不用小黄脸"} {
+		if !strings.Contains(vibe, want) {
+			t.Fatalf("expected vibe to contain %q, got %q", want, vibe)
+		}
+	}
+	snap, err := svc.BuildSnapshotWithTime(ctx, ch, []string{"100001"}, now, time.UTC)
+	if err != nil {
+		t.Fatalf("BuildSnapshotWithTime: %v", err)
+	}
+	if snap.ChannelVibe != vibe {
+		t.Fatalf("expected SnapshotInput.ChannelVibe=%q, got %q", vibe, snap.ChannelVibe)
+	}
+}

@@ -51,18 +51,34 @@ func TestFormatBubblesAndStripPeriod(t *testing.T) {
 		t.Fatalf("code fence should not be split: %#v", b2)
 	}
 
-	// Smart reply decoration: direct reply omits quote, displaced adds quote, poke never quotes.
+	// Smart reply decoration: direct reply omits quote, displaced/delayed/interleaved-proactive adds quote, poke/broadcast never quotes.
 	pol.SmartReplyDecoration = true
-	trig := triggerState{kind: "mention", msg: model.Message{PlatformMsgID: "m100"}}
+	trig := triggerState{kind: "mention", msg: model.Message{PlatformMsgID: "m100"}, enqueuedAt: time.Now()}
 	if r, _ := SmartReplyDecoration(trig, 0, pol); r != "" {
 		t.Fatalf("direct reply should omit quote, got %q", r)
 	}
 	if r, _ := SmartReplyDecoration(trig, 2, pol); r != "m100" {
 		t.Fatalf("displaced reply should quote m100, got %q", r)
 	}
-	trigPoke := triggerState{kind: "poke", msg: model.Message{PlatformMsgID: "m101"}}
+	trigDelayed := triggerState{kind: "mention", msg: model.Message{PlatformMsgID: "m102"}, enqueuedAt: time.Now().Add(-9 * time.Second)}
+	if r, _ := SmartReplyDecoration(trigDelayed, 0, pol); r != "m102" {
+		t.Fatalf("delayed (>=8s) reply should quote m102 even with 0 newer msgs, got %q", r)
+	}
+	trigInterleavedPro := triggerState{kind: "proactive", proactive: true, interleavedBefore: true, msg: model.Message{PlatformMsgID: "m103"}, enqueuedAt: time.Now()}
+	if r, _ := SmartReplyDecoration(trigInterleavedPro, 0, pol); r != "m103" {
+		t.Fatalf("interleaved proactive reply should quote m103 to avoid ambiguity, got %q", r)
+	}
+	trigInterleavedMention := triggerState{kind: "mention", interleavedBefore: true, msg: model.Message{PlatformMsgID: "m104"}, enqueuedAt: time.Now()}
+	if r, _ := SmartReplyDecoration(trigInterleavedMention, 0, pol); r != "" {
+		t.Fatalf("fresh direct mention should not over-quote solely from earlier speaker, got %q", r)
+	}
+	trigPoke := triggerState{kind: "poke", msg: model.Message{PlatformMsgID: "m101"}, enqueuedAt: time.Now().Add(-10 * time.Second)}
 	if r, _ := SmartReplyDecoration(trigPoke, 3, pol); r != "" {
 		t.Fatalf("poke must never attach quote, got %q", r)
+	}
+	trigTravel := triggerState{kind: "travel", msg: model.Message{PlatformMsgID: "m105"}, enqueuedAt: time.Now().Add(-10 * time.Second)}
+	if r, _ := SmartReplyDecoration(trigTravel, 3, pol); r != "" {
+		t.Fatalf("travel broadcast must never attach quote, got %q", r)
 	}
 }
 
