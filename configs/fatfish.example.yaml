@@ -113,9 +113,10 @@ frame:
     travel: 260
     trading: 240
   max_images_per_request: 6
-  max_background_images: 2
+  max_background_images: 2       # >0 caps background images; -1 omits non-visual background images (still attaches on visual cues)
   image_token_reserve: 1600
   image_max_dim: 1280
+  image_detail: ""               # Optional uniform vision detail: "" | "auto" | "low" | "medium" | "high" (Gemini "medium" auto-stripped on non-Gemini fallback)
   max_image_mib: 10
   animated_max_frames: 6         # Max storyboard keyframes for animated GIF/WebP/APNG (1 disables grid)
   video_enabled: true            # Enable inbound/link short-video visual storyboard + ASR perception
@@ -249,7 +250,8 @@ travel:
   stay_max_days: 6
   journal_interval_hours: 5.0
   weather_interval_hours: 3.0
-  journal_model: "primary"       # primary | fast | distill
+  journal_model: "primary"       # primary | primary_fallback | fast | distill
+  live_buzz: true                # Set false to skip arrival google_search buzz lookup
   allow_suggestions: true
   proactive_enabled: false
   proactive_channels: []         # explicit channel/group IDs, or ["*"] for all allowed channels
@@ -338,6 +340,7 @@ tools:
   image_gen_cooldown_user_sec: 60
   image_gen_cooldown_chan_sec: 15
   deep_research_enabled: true
+  deep_research_model: "primary" # primary | primary_fallback | fast | distill
 
 mcp:
   servers: []

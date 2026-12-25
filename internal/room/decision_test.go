@@ -1,8 +1,11 @@
 package room
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -420,5 +423,35 @@ func TestDownscaleDecisionImagePreservesSmallPNGMime(t *testing.T) {
 	out2, mime2 := downscaleDecisionImage(rawPNG, "")
 	if string(out2) != string(rawPNG) || mime2 != "image/png" {
 		t.Fatalf("expected image/png with empty fallback mime, got %q", mime2)
+	}
+}
+
+func TestTrivialSegmentTurnAndScreenshotHeuristic(t *testing.T) {
+	if !isTrivialSegmentTurn("[12:00] Alice(u1): 哈哈哈草", "[[sticker: 捂脸笑]]") {
+		t.Fatal("expected single-turn pure sticker reply to skip fast summary")
+	}
+	if !isTrivialSegmentTurn("[12:00] Alice(u1): 晚安", "晚安") {
+		t.Fatal("expected trivial <=8-rune banter to skip fast summary")
+	}
+	if isTrivialSegmentTurn("[12:00] Alice(u1): PPI为什么吓到股市", "上游成本涨了容易传导到CPI") {
+		t.Fatal("expected substantive 1-turn Q&A NOT to be skipped")
+	}
+	if isTrivialSegmentTurn("[12:00] Alice(u1): 今天吃啥？", "吃面") {
+		t.Fatal("expected question turn NOT to be skipped")
+	}
+
+	makePNG := func(w, h int) []byte {
+		var buf bytes.Buffer
+		_ = png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, w, h)))
+		return buf.Bytes()
+	}
+	if !isLikelyScreenshotBytes(makePNG(1080, 2400)) {
+		t.Fatal("expected 1080x2400 phone screenshot to be flagged")
+	}
+	if !isLikelyScreenshotBytes(makePNG(1920, 1080)) {
+		t.Fatal("expected 1920x1080 desktop screenshot to be flagged")
+	}
+	if isLikelyScreenshotBytes(makePNG(512, 512)) {
+		t.Fatal("expected 512x512 meme sticker NOT to be flagged as screenshot")
 	}
 }

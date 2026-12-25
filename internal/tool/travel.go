@@ -14,9 +14,9 @@ import (
 // TravelArgs defines the flat, $ref-free schema for the continuous world-travel tool.
 type TravelArgs struct {
 	Action string `json:"action" jsonschema:"required,enum=status,enum=history,enum=suggest_next,enum=errand,enum=complete_errand,enum=photo,enum=map,enum=ticket,enum=passport" jsonschema_description:"photo/map/ticket/passport send PNG"`
-	City   string `json:"city,omitempty" jsonschema_description:"City/country for suggest_next"`
-	Note   string `json:"note,omitempty" jsonschema_description:"Note for suggest_next/errand, or scene cue for photo"`
-	Limit  int    `json:"limit,omitempty" jsonschema_description:"Max cities for history (default 15, max 30)"`
+	City   string `json:"city,omitempty" jsonschema_description:"City/country (suggest_next)"`
+	Note   string `json:"note,omitempty" jsonschema_description:"Note or photo scene"`
+	Limit  int    `json:"limit,omitempty" jsonschema_description:"Max cities (default 15, max 30)"`
 }
 
 // TravelTool exposes the bot's continuous world-travel state, history, suggestions, errands, candid snapshots, and visual artifacts.
@@ -26,7 +26,7 @@ func NewTravelTool(svc *travel.Service) *TravelTool { return &TravelTool{svc: sv
 func (t *TravelTool) Name() string                  { return "travel" }
 func (t *TravelTool) ReadOnly() bool                { return false }
 func (t *TravelTool) Description() string {
-	return "Query world-travel status/history, record/complete next-stop suggestions or local errands, or send candid travel photo / footprint map / ticket / passport PNGs."
+	return "World-travel status/history, next-stop suggestions/errands, or photo/map/ticket/passport PNGs."
 }
 func (t *TravelTool) ReadOnlyArgs(args TravelArgs) bool {
 	a := strings.ToLower(strings.TrimSpace(args.Action))

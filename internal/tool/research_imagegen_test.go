@@ -152,3 +152,64 @@ func TestImageGenToolAndCooldown(t *testing.T) {
 		t.Fatalf("proactive cooldown was poisoned by earlier chanCooldown rejection: %v", err)
 	}
 }
+
+func TestGoogleSearchCacheAndDeepResearchModelRole(t *testing.T) {
+	var gsHits, primaryHits, fbHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "generateContent") {
+			gsHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{"parts": []map[string]any{{"text": "Cached search answer"}}},
+				}},
+			})
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req["model"] == "glm-5.4" {
+			fbHits.Add(1)
+		} else {
+			primaryHits.Add(1)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "简报完成"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary:         config.ModelEndpointConfig{BaseURL: srv.URL + "/v1beta/openai", APIKey: "k", Model: "gemini-helium"},
+		PrimaryFallback: config.ModelEndpointConfig{BaseURL: srv.URL + "/v1", APIKey: "k", Model: "glm-5.4"},
+	})
+	gs := NewGoogleSearchTool(hub, "gemini-3.8-flash")
+	res1, err := gs.Execute(context.Background(), ToolContext{}, GoogleSearchArgs{Query: "Kyoto  JR   Pass"})
+	if err != nil || !strings.Contains(res1.TextForLLM, "Cached search answer") {
+		t.Fatalf("first google_search failed: res=%+v err=%v", res1, err)
+	}
+	res2, err := gs.Execute(context.Background(), ToolContext{}, GoogleSearchArgs{Query: "  kyoto jr pass "})
+	if err != nil || res2.TextForLLM != res1.TextForLLM {
+		t.Fatalf("second google_search failed: res=%+v err=%v", res2, err)
+	}
+	if gsHits.Load() != 1 {
+		t.Fatalf("expected 1 upstream google_search call due to 20m TTL cache, got %d", gsHits.Load())
+	}
+
+	reg := NewRegistry(5 * time.Second)
+	_ = Register[GoogleSearchArgs](reg, gs)
+	dr := NewDeepResearchTool(hub, reg)
+	dr.UpdateModelRole("primary_fallback")
+	_ = Register[DeepResearchArgs](reg, dr)
+	reg.Freeze()
+
+	if _, err := dr.Execute(context.Background(), ToolContext{}, DeepResearchArgs{Topic: "test topic"}); err != nil {
+		t.Fatalf("deep_research on primary_fallback failed: %v", err)
+	}
+	if fbHits.Load() != 1 || primaryHits.Load() != 0 {
+		t.Fatalf("expected deep_research routed to primary_fallback (fb=%d, primary=%d)", fbHits.Load(), primaryHits.Load())
+	}
+}

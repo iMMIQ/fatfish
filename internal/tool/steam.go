@@ -15,13 +15,13 @@ import (
 // SteamArgs defines flat, $ref-free parameters for the consolidated Steam historical-low & watchlist tool.
 type SteamArgs struct {
 	Action         string  `json:"action" jsonschema:"required,enum=lookup,enum=deals,enum=watch,enum=unwatch,enum=watchlist"`
-	Query          string  `json:"query,omitempty" jsonschema_description:"Game name (CN/EN), Steam AppID, or store URL (for lookup/watch/unwatch)"`
-	Mode           string  `json:"mode,omitempty" jsonschema:"enum=match_low,enum=new_low,enum=target_price,enum=discount_pct" jsonschema_description:"Watch alert mode (default match_low)"`
-	TargetYuan     float64 `json:"target_yuan,omitempty" jsonschema_description:"Target price in CNY Yuan when mode=target_price"`
-	MinDiscountPct int     `json:"min_discount_pct,omitempty" jsonschema_description:"Minimum discount percent (1-99) for watch(mode=discount_pct) or deals filter"`
-	Note           string  `json:"note,omitempty" jsonschema_description:"Optional note for watch"`
-	ID             int64   `json:"id,omitempty" jsonschema_description:"Watchlist ID (for unwatch)"`
-	Limit          int     `json:"limit,omitempty" jsonschema_description:"Max deals to return (1-15, default 8)"`
+	Query          string  `json:"query,omitempty" jsonschema_description:"Game name, AppID, or store URL"`
+	Mode           string  `json:"mode,omitempty" jsonschema:"enum=match_low,enum=new_low,enum=target_price,enum=discount_pct" jsonschema_description:"Watch mode (default match_low)"`
+	TargetYuan     float64 `json:"target_yuan,omitempty" jsonschema_description:"CNY target (mode=target_price)"`
+	MinDiscountPct int     `json:"min_discount_pct,omitempty" jsonschema_description:"Min discount 1-99"`
+	Note           string  `json:"note,omitempty" jsonschema_description:"Watch note"`
+	ID             int64   `json:"id,omitempty" jsonschema_description:"Watchlist ID (unwatch)"`
+	Limit          int     `json:"limit,omitempty" jsonschema_description:"Max deals 1-15 (default 8)"`
 }
 
 // SteamTool provides Steam CN live pricing, historical-low queries, popular deals boards, and channel-scoped watchlists.
@@ -33,7 +33,7 @@ func NewSteamTool(svc *steam.Service) *SteamTool { return &SteamTool{svc: svc} }
 func (t *SteamTool) Name() string                { return "steam" }
 func (t *SteamTool) ReadOnly() bool              { return false }
 func (t *SteamTool) Description() string {
-	return "Query Steam CN live price & historical low (lookup), popular historical-low deals board (deals), or manage this channel's Steam price watchlist (watch/unwatch/watchlist). Sends Steam PNG cards automatically."
+	return "Steam CN prices/historical lows (lookup), deals board (deals), or channel price watchlist (watch/unwatch/watchlist); auto-sends PNG cards."
 }
 func (t *SteamTool) ReadOnlyArgs(args SteamArgs) bool {
 	switch normAction(args.Action) {

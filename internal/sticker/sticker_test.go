@@ -205,3 +205,47 @@ func TestStickerPathPreventsTraversal(t *testing.T) {
 		}
 	}
 }
+
+func TestStickerRerankCapsCandidatesToTen(t *testing.T) {
+	var seenDocs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		docs, _ := body["documents"].([]any)
+		seenDocs = len(docs)
+		results := make([]map[string]any, len(docs))
+		for i := range docs {
+			results[i] = map[string]any{"index": i, "relevance_score": 0.9 - float64(i)*0.01}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	for i := range 18 {
+		id := "stk_" + string(rune('a'+i))
+		_ = st.UpsertSticker(ctx, model.Sticker{
+			StickerID: id, PackID: "default", SHA256: id + "sha", RelPath: id + ".png",
+			Status: "ready", IntentText: "无语 吃瓜 笑死", ContentText: "猫猫 无语",
+		}, vec.EncodeFloat16([]float32{1, 0, 0, 0}), vec.EncodeFloat16([]float32{1, 0, 0, 0}))
+	}
+	hub := infer.NewHub(config.ModelsConfig{
+		Rerank: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "r", MaxBatch: 32, TimeoutSec: 5},
+	})
+	eng := NewEngine(st, hub, config.StickerConfig{Enabled: true, ReactionIntentWeight: 0.75, ExplicitIntentWeight: 0.25, RecentWindow: 30, MMRLambda: 0.7}, 4, nil)
+	if _, err := eng.LoadIndex(ctx); err != nil {
+		t.Fatalf("LoadIndex: %v", err)
+	}
+	hits, err := eng.Search(ctx, SearchOptions{Query: "无语", TopK: 3})
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("Search failed: hits=%d err=%v", len(hits), err)
+	}
+	if seenDocs != 10 {
+		t.Fatalf("expected Rerank candidate pool capped at 10, got %d", seenDocs)
+	}
+}

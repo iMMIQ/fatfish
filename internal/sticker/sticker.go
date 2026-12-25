@@ -209,14 +209,18 @@ func (e *Engine) Search(ctx context.Context, opts SearchOptions) ([]SearchHit, e
 	}
 	usedSemantic, usedRerank := len(vecHits[0]) > 0 || len(vecHits[1]) > 0, false
 	if rerankQ := cmp.Or(strings.TrimSpace(opts.ContextQuery), opts.Query); e.hub != nil && len(cands) > 1 && rerankQ != "" && (!e.hub.IsCircuitOpen("rerank") || e.hub.CanDecide()) {
-		docs := make([]string, len(cands))
-		for i, c := range cands {
+		const maxStickerRerankCandidates = 10
+		rerankN := min(len(cands), maxStickerRerankCandidates)
+		docs := make([]string, rerankN)
+		for i := range rerankN {
+			c := cands[i]
 			docs[i] = strings.TrimSpace(c.Sticker.IntentText + " | " + c.Sticker.ContentText + " | " + c.Sticker.OCRText)
 		}
 		var rr []infer.RerankResult
 		withTO(ctx, 3*time.Second, func(c context.Context) { rr, _ = e.hub.Rerank(c, rerankQ, docs) })
 		if len(rr) > 0 {
 			usedRerank = true
+			cands = cands[:rerankN]
 			vec.ApplyRerank(len(cands), rr, func(r infer.RerankResult) (int, float64) { return r.Index, r.Score }, func(i int, sc float64) { cands[i].RerankScore, cands[i].FinalScore = sc, sc })
 		}
 	}

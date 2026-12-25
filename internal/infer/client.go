@@ -998,6 +998,14 @@ func normalizeChatRequest(ep config.ModelEndpointConfig, req *ChatRequest) {
 				break
 			}
 		}
+		if parts, ok := m.Content.([]ContentPart); ok {
+			for _, p := range parts {
+				if p.ImageURL != nil && strings.EqualFold(strings.TrimSpace(p.ImageURL.Detail), "medium") {
+					hasExtra = true
+					break
+				}
+			}
+		}
 		if hasExtra {
 			break
 		}
@@ -1023,6 +1031,23 @@ func normalizeChatRequest(ep config.ModelEndpointConfig, req *ChatRequest) {
 		}
 		if tcs != nil {
 			cloned[i].ToolCalls = tcs
+		}
+		if parts, ok := cloned[i].Content.([]ContentPart); ok {
+			var cpParts []ContentPart
+			for j, p := range parts {
+				if p.ImageURL != nil && strings.EqualFold(strings.TrimSpace(p.ImageURL.Detail), "medium") {
+					if cpParts == nil {
+						cpParts = slices.Clone(parts)
+					}
+					iu := *p.ImageURL
+					iu.Detail = ""
+					cpParts[j].ImageURL = &iu
+					changed = true
+				}
+			}
+			if cpParts != nil {
+				cloned[i].Content = cpParts
+			}
 		}
 		if changed {
 			cloned[i].PreencodedJSON = nil

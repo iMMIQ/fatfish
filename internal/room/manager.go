@@ -460,6 +460,8 @@ func (m *Manager) generateSegmentSummary(ctx context.Context, seg *store.Segment
 	}
 	botName := m.defaultBotName()
 	var lines []string
+	var userText, assistText string
+	var userFrames, assistFrames int
 	for _, f := range frames {
 		if f.Role == "tool" {
 			continue
@@ -470,12 +472,22 @@ func (m *Manager) generateSegmentSummary(ctx context.Context, seg *store.Segment
 				prefix := "群聊记录: "
 				if f.Role == "assistant" {
 					prefix = botName + "(你自己): "
+					assistFrames++
+					assistText = cleaned
+				} else {
+					userFrames++
+					userText = cleaned
 				}
 				lines = append(lines, prefix+cleaned)
 			}
 		}
 	}
 	if len(lines) == 0 {
+		return ""
+	}
+	// Skip fast LLM summarization for trivial single-turn banter (e.g. pure sticker/react or <=8-rune quip
+	// with no substantive question), avoiding wasted fast calls and noisy carryover summaries.
+	if userFrames == 1 && assistFrames == 1 && isTrivialSegmentTurn(userText, assistText) {
 		return ""
 	}
 	resp, err := m.Hub.Chat(ctx, "fast", infer.ChatRequest{
@@ -494,6 +506,22 @@ func (m *Manager) generateSegmentSummary(ctx context.Context, seg *store.Segment
 		return ""
 	}
 	return summary
+}
+
+func isTrivialSegmentTurn(userText, assistText string) bool {
+	a := strings.TrimSpace(assistText)
+	if a == "" {
+		return true
+	}
+	pureControl := (strings.HasPrefix(a, "[[sticker:") || strings.HasPrefix(a, "[[react:") || strings.HasPrefix(a, "[[steal:")) && strings.HasSuffix(a, "]]")
+	if !pureControl && len([]rune(a)) > 8 {
+		return false
+	}
+	u := strings.TrimSpace(userText)
+	if strings.ContainsAny(u, "?？") || strings.Contains(u, "<external_data") {
+		return false
+	}
+	return len([]rune(u)) <= 60
 }
 
 func stripRuntimeHintLines(s string) string {

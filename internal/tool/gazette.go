@@ -24,7 +24,7 @@ func NewGazetteTool(svc *gazette.Service) *GazetteTool { return &GazetteTool{svc
 func (t *GazetteTool) Name() string                    { return "gazette" }
 func (t *GazetteTool) ReadOnly() bool                  { return true }
 func (t *GazetteTool) Description() string {
-	return "Generate and send the channel's weekly tabloid PNG (top talkers, night owl, echoes, highlights, busted flags, travel/trading bill)."
+	return "Generate and send the channel's weekly tabloid PNG (stats, highlights, flags, travel/trading)."
 }
 
 func (t *GazetteTool) Execute(ctx context.Context, tc ToolContext, args GazetteArgs) (ToolResult, error) {

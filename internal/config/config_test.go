@@ -202,3 +202,41 @@ persona:
 		}
 	}
 }
+
+func TestCostEfficiencyConfigOptionsAndValidation(t *testing.T) {
+	yamlValid := []byte(`
+timezone: "Asia/Shanghai"
+frame:
+  image_detail: "medium"
+  max_background_images: -1
+travel:
+  enabled: true
+  journal_model: "primary_fallback"
+  live_buzz: false
+tools:
+  deep_research_model: "primary_fallback"
+`)
+	cfg, err := ParseBytes(yamlValid, t.TempDir())
+	if err != nil {
+		t.Fatalf("expected valid cost-efficiency config, got err: %v", err)
+	}
+	if cfg.Frame.ImageDetail != "medium" || cfg.Frame.MaxBackgroundImages != -1 {
+		t.Fatalf("unexpected frame config: detail=%q maxBg=%d", cfg.Frame.ImageDetail, cfg.Frame.MaxBackgroundImages)
+	}
+	if cfg.Travel.JournalModel != "primary_fallback" || cfg.Travel.IsLiveBuzzEnabled() {
+		t.Fatalf("unexpected travel config: journal_model=%q live_buzz=%v", cfg.Travel.JournalModel, cfg.Travel.IsLiveBuzzEnabled())
+	}
+	if cfg.Tools.DeepResearchModel != "primary_fallback" {
+		t.Fatalf("unexpected deep_research_model: %q", cfg.Tools.DeepResearchModel)
+	}
+
+	for name, badYAML := range map[string]string{
+		"bad_image_detail":        "frame:\n  image_detail: \"ultra\"\n",
+		"bad_deep_research_model": "tools:\n  deep_research_model: \"unknown_role\"\n",
+		"bad_travel_journal":      "travel:\n  journal_model: \"bogus\"\n",
+	} {
+		if _, err := ParseBytes([]byte(badYAML), t.TempDir()); err == nil {
+			t.Fatalf("expected %s to fail validation", name)
+		}
+	}
+}

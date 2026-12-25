@@ -785,21 +785,21 @@ func buildTurnModeTagWithVerify(trig triggerState, advisoryDomain AdvisoryDomain
 		hasLink := hasPartKind(trig.msg.Parts, model.PartLink, model.PartCard, model.PartForward)
 		switch DetectTravelSubIntent(txt, hasLink) {
 		case TravelSubLoyalty:
-			tag = "[模式: 常旅客/酒旅积分] 懂行老哥口吻：优先调 kb_search(category='loyalty') + 并发 web_search_prime/google_search 核验官方最新等级/促销/税费与条款(汇率查 quote)；按结论->回血值与现金价对比->条款避坑输出，高密度纯文本禁 Markdown #/**。"
+			tag = "[模式: 常旅客/酒旅积分] 懂行老哥口吻：优先调 kb_search(category='loyalty')，中文/国内酒店优先 web_search_prime，海外条款/官网促销再用 google_search（勿对同一中文词重复双搜；汇率查 quote）；按结论->回血值与现金价对比->条款避坑输出，高密度纯文本禁 Markdown #/**。"
 		case TravelSubRevise:
 			tag = "[模式: 行程草稿改稿] 先用 trip(action='view') 看当前草稿(若无再 save)，增量用 trip(action='patch') 改对应天或清单，涉及地点换序先调 map_route(route/cluster) 核验耗时，改完可 trip(action='render') 出图或 export(markdown/ics)。"
 		case TravelSubAdaptLink:
-			tag = "[模式: 攻略链接审计与重排] 懂行打假老哥口吻：1) 用 read_source 抽出原攻略点位/餐厅/天数清单（留意发布年份与评论区避雷）；2) 调 map_route(route/cluster) 实测原攻略真实通勤耗时与折返度，揪出跨城折返/特种兵摆拍；3) 对核心网红点位反向搜索打假（是否倒闭/涨价/改预约/商业化严重/纯软广），补 weather；4) 按「真假与动线体检→建议砍掉的坑点→去雷顺路重构版（含替代与隐性代价）」输出，多日行程调 trip(action='save') 跑硬校验修正后再 render 或 compute chart.itinerary/route_map。"
+			tag = "[模式: 攻略链接审计与重排] 懂行打假老哥口吻：1) 用 read_source 抽出原攻略点位/餐厅/天数清单（留意发布年份与评论区避雷）；2) 调 map_route(route/cluster) 实测原攻略真实通勤耗时与折返度，揪出跨城折返/特种兵摆拍；3) 对核心网红点位反向搜索打假（国内用 web_search_prime，海外用 google_search），补 weather；4) 按「真假与动线体检→建议砍掉的坑点→去雷顺路重构版（含替代与隐性代价）」输出，多日行程调 trip(action='save') 跑硬校验修正后再 render 或 compute chart.itinerary/route_map。"
 		case TravelSubItinerary:
-			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：缺预算/同行人/日期时先用1行声明默认假设并给完整可走方案(最多附1~2个分叉选项，别盘问一串)；多日/跨城/多酒店横评优先委派 deep_research(mode='travel') 并直接复用其坐标表，否则并发查 kb_search+web_search_prime/google_search(优先采信 T1官方/T2社区实测及本群已核准实测，警惕 T3商业攻略/T4内容农场与旧闻，对核心网红点反向搜避雷/闭馆/排队，海外混用英文/本地语查 Tabelog/Google Maps 定休日与 Reddit)+weather(对齐日出日落，超10天传 month=1..12 查历史气候)+map_route(geocode/route/cluster 拿 WGS-84 坐标与耗时，可传 anchor)+quote(实时汇率)；策划务必包含：先做减法(明确点破1~2个高网红低性价比坑点)、住宿利弊取舍、餐饮片区策略(主选+兜底，不盲推单店)、隐性成本/末班车/行李提醒与雨天备选；多日行程调 trip(save) 自动跑硬规则校验(修正折返/闭馆日/季节禁忌/预算偏差/缺checklist后再 render 或 compute chart.itinerary/route_map 出图)，未查实的票价/营业明确标“待核验”，高密度纯文本禁 Markdown #/**。"
+			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：缺预算/同行人/日期时先用1行声明默认假设并给完整可走方案(最多附1~2个分叉选项，别盘问一串)；多日/跨城/多酒店横评优先委派 deep_research(mode='travel') 并直接复用其坐标表，否则并发查 kb_search+搜索(国内用 web_search_prime，海外/英文/Tabelog/Reddit 用 google_search，勿对同一词重复双搜；优先采信 T1官方/T2社区实测及本群已核准实测，警惕 T3/T4软广，对核心网红点反向搜避雷/闭馆/排队)+weather(对齐日出日落，超10天传 month=1..12 查历史气候)+map_route(geocode/route/cluster 拿 WGS-84 坐标与耗时，可传 anchor)+quote(实时汇率)；策划务必包含：先做减法(明确点破1~2个高网红低性价比坑点)、住宿利弊取舍、餐饮片区策略(主选+兜底，不盲推单店)、隐性成本/末班车/行李提醒与雨天备选；多日行程调 trip(save) 自动跑硬规则校验(修正折返/闭馆日/季节禁忌/预算偏差/缺checklist后再 render 或 compute chart.itinerary/route_map 出图)，未查实的票价/营业明确标“待核验”，高密度纯文本禁 Markdown #/**。"
 		default:
-			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：按需并发查 kb_search+web_search_prime/google_search(优先采信 T1官方/T2社区实测及本群已核准实测，警惕 T4软广农场，反向查踩坑/闭馆/排队，海外混用英文/本地语)、weather(支持 month=1..12 查历史气候)、map_route(坐标/通勤/均衡聚类)、quote(汇率)，复杂多源对比优先 deep_research(mode='travel')；先甩结论与带条件取舍(附为什么选它与不推荐谁)再补避坑与Plan B，未核实数字标“待核验”，高密度纯文本禁 Markdown #/**。"
+			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：按需并发查 kb_search+搜索(国内用 web_search_prime，海外/英文再用 google_search，勿对同一中文词重复双搜；优先采信 T1官方/T2社区实测及本群已核准实测，警惕 T4软广农场，反向查踩坑/闭馆/排队)、weather(支持 month=1..12 查历史气候)、map_route(坐标/通勤/均衡聚类)、quote(汇率)，复杂多源对比优先 deep_research(mode='travel')；先甩结论与带条件取舍(附为什么选它与不推荐谁)再补避坑与Plan B，未核实数字标“待核验”，高密度纯文本禁 Markdown #/**。"
 		}
 		if liveVerify || NeedsLiveTravelVerify(txt) {
 			tag += "\n[核验要求: 本问涉及价格/营业/预约/签证/通票等强时效事实，严禁凭记忆裸答，先联网查证最新规则后再给数字。]"
 		}
 	case advisoryDomain == AdvisoryDomainFinance:
-		tag = "[模式: 金融研判] 数据说话交易老哥口吻：并发查 quote(多标的逗号批量、kline/fundamentals/news，对比可 chart_mode=kline/compare) 与 web_search_prime/google_search；按核心判断->关键数字估值->催化风险展开，禁编造数字和喊单承诺，高密度纯文本。"
+		tag = "[模式: 金融研判] 数据说话交易老哥口吻：并发查 quote(多标的逗号批量、kline/fundamentals/news，对比可 chart_mode=kline/compare) 与搜索（A股/中文快讯优先 web_search_prime，海外/美股财报英文一手再用 google_search，勿重复双搜）；按核心判断->关键数字估值->催化风险展开，禁编造数字和喊单承诺，高密度纯文本。"
 	case advisoryDomain == AdvisoryDomainTech:
 		tag = "[模式: 技术排错] 老练工程师口吻：先给根因假设与最短验证步骤，再给修复方案与1~2条避坑；新版本/报错/文档先查 google_search、web_search(github) 或 read_source，复杂架构可用 compute 绘图，禁套话与 Markdown 杂音。"
 	case advisoryMode:

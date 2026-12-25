@@ -34,9 +34,9 @@ func loadCachedLocation(tz string) (*time.Location, error) {
 
 // WeatherArgs defines the flat, $ref-free schema for global destination weather, forecast, and historical monthly climate lookup.
 type WeatherArgs struct {
-	City  string `json:"city" jsonschema:"required" jsonschema_description:"City or scenic spot (ZH or EN)"`
-	Days  int    `json:"days,omitempty" jsonschema_description:"Forecast days including today (default 5, max 10)"`
-	Month int    `json:"month,omitempty" jsonschema_description:"Optional month 1-12 for 3-year historical climate normals (avg temp, rain days, daylight) instead of 10-day forecast"`
+	City  string `json:"city" jsonschema:"required" jsonschema_description:"City or spot"`
+	Days  int    `json:"days,omitempty" jsonschema_description:"Forecast days (1-10, default 5)"`
+	Month int    `json:"month,omitempty" jsonschema_description:"Month 1-12 for 3-year historical climate normals"`
 }
 
 // GeoPlace represents a resolved geographic coordinate and display metadata.
@@ -89,7 +89,7 @@ func (t *WeatherTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL str
 func (t *WeatherTool) Name() string   { return "weather" }
 func (t *WeatherTool) ReadOnly() bool { return true }
 func (t *WeatherTool) Description() string {
-	return "Realtime weather, local time, 1-10 day forecast, or historical monthly climate normals (set month=1..12 for trip planning beyond 10 days)."
+	return "Realtime weather, 1-10d forecast, or historical monthly climate (month=1..12)."
 }
 
 type geoPlace = GeoPlace

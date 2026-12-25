@@ -132,6 +132,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	a.Stickers = sticker.NewEngine(a.Store, a.Hub, cfg.Sticker, cfg.Models.Embed.Dim, a.Logger)
 	a.Travel = travel.NewService(a.Store, a.Hub, cfg.Travel, cfg.Location(), cfg.PersonaText, cfg.Tools.ChartFontPath, cfg.Tools.SSRFAllowHosts, a.Logger)
 	a.Travel.SetSearchModel(cfg.Tools.GoogleSearchModel)
+	a.Travel.SetDisableLiveBuzz(!cfg.Travel.IsLiveBuzzEnabled())
 	if cfg.KB.Enabled && cfg.KB.Path != "" {
 		a.KB = kb.NewService(cfg.KB.Path, a.Hub, a.Logger)
 		if !a.KB.Enabled() {
@@ -263,8 +264,11 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		imageGenTool = tool.NewImageGenTool(a.Hub, a.Store, cfg.Tools.ImageGenCooldownUserSec, cfg.Tools.ImageGenCooldownChanSec)
 		regErrs = append(regErrs, tool.Register[tool.GenerateImageArgs](a.Registry, imageGenTool))
 	}
+	var deepResearchTool *tool.DeepResearchTool
 	if cfg.Tools.IsDeepResearchEnabled() {
-		regErrs = append(regErrs, tool.Register[tool.DeepResearchArgs](a.Registry, tool.NewDeepResearchTool(a.Hub, a.Registry)))
+		deepResearchTool = tool.NewDeepResearchTool(a.Hub, a.Registry)
+		deepResearchTool.UpdateModelRole(cfg.Tools.DeepResearchModel)
+		regErrs = append(regErrs, tool.Register[tool.DeepResearchArgs](a.Registry, deepResearchTool))
 	}
 	if cfg.Travel.Enabled {
 		regErrs = append(regErrs, tool.Register[tool.TravelArgs](a.Registry, tool.NewTravelTool(a.Travel)))
@@ -353,6 +357,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		a.Stickers.UpdateConfig(newCfg.Sticker)
 		a.Travel.UpdateConfig(newCfg.Travel, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath, newCfg.Tools.SSRFAllowHosts)
 		a.Travel.SetSearchModel(newCfg.Tools.GoogleSearchModel)
+		a.Travel.SetDisableLiveBuzz(!newCfg.Travel.IsLiveBuzzEnabled())
 		a.Trading.UpdateConfig(newCfg.Trading, newCfg.Location(), newCfg.PersonaText, newCfg.Tools.ChartFontPath)
 		a.Gazette.UpdateConfig(newCfg.Gazette, newCfg.Location(), newCfg.Tools.ChartFontPath, newCfg.Policy.IgnoredBots)
 		a.Steam.UpdateConfig(newCfg.Steam, newCfg.Location(), newCfg.Tools.ChartFontPath)
@@ -381,6 +386,9 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		}
 		if imageGenTool != nil {
 			imageGenTool.UpdateCooldowns(newCfg.Tools.ImageGenCooldownUserSec, newCfg.Tools.ImageGenCooldownChanSec)
+		}
+		if deepResearchTool != nil {
+			deepResearchTool.UpdateModelRole(newCfg.Tools.DeepResearchModel)
 		}
 		interactTool.UpdateAllowRelayChannels(newCfg.Tools.AllowRelayChannels)
 		a.Logger.Info("configuration hot-reloaded")

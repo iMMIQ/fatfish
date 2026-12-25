@@ -775,10 +775,24 @@ func (r *Room) fetchLinkImagePartWithRaw(ctx context.Context, senderID, imgURL s
 }
 
 const (
-	maxPendingReviewStickers  = 200
-	staticStickerCompressMin  = 256 << 10
-	staticStickerCompressMaxD = 768
+	maxPendingReviewStickers      = 200
+	saturatedReadyStickerCount    = 2000
+	saturatedAutoCollectSamplePct = 0.10
+	staticStickerCompressMin      = 256 << 10
+	staticStickerCompressMaxD     = 768
 )
+
+// isLikelyScreenshotBytes performs a fast header-only dimension/aspect-ratio check (~0.05ms)
+// to skip obvious phone/desktop screenshots before invoking local multimodal Decision inference.
+func isLikelyScreenshotBytes(raw []byte) bool {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return false
+	}
+	longSide, shortSide := max(cfg.Width, cfg.Height), min(cfg.Width, cfg.Height)
+	aspect := float64(longSide) / float64(shortSide)
+	return (longSide >= 1200 && aspect >= 1.9) || (longSide >= 1400 && shortSide >= 800)
+}
 
 func imageHasTransparency(img image.Image) bool {
 	if op, ok := img.(interface{ Opaque() bool }); ok {
@@ -872,6 +886,16 @@ func (r *Room) autoCollectSticker(ctx context.Context, cfg *config.Config, raw [
 	var draftIntent string
 	var autoPromote bool
 	if r.decisionConfigured(cfg) {
+		if !isAnim && isLikelyScreenshotBytes(raw) {
+			return
+		}
+		if r.mgr.Store != nil {
+			if revCnt, err := r.mgr.Store.CountStickers(ctx, "needs_review"); err == nil && revCnt >= maxPendingReviewStickers {
+				if readyCnt, rerr := r.mgr.Store.CountStickers(ctx, "ready"); rerr == nil && readyCnt >= saturatedReadyStickerCount && rand.Float64() >= saturatedAutoCollectSamplePct {
+					return
+				}
+			}
+		}
 		var checkBytes []byte
 		var checkMime string
 		if canonicalSHA != "" {

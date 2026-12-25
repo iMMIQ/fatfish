@@ -38,7 +38,7 @@ var (
 
 type (
 	ComputeArgs struct {
-		Code string `json:"code" jsonschema:"required" jsonschema_description:"Starlark script (no f-strings/%.2f/import/class/try; use fmt(x,2) or round(x,2)). Modules: math, json, time, stats, finance, chart. chart API: line/bar/scatter/compare(title,labels,data); pie(title,labels,values); kline(title,candles); table(title,headers,rows,subtitle='',highlight_col=-1); card(title,sections=[{'heading','items'}],subtitle='',footer=''); itinerary(title,days=[{'label','area','weather','budget','items':[{'time','name','desc','transit','cost','tag','book','rain_alt'}]}],subtitle='',checklist=[],footer=''); route_map(title,stops=[{'day','order','name','lat','lon'}],hotel={'name','lat','lon'},subtitle='',footer=''); tree/org; flow; mermaid; timeline. Use print() for text."`
+		Code string `json:"code" jsonschema:"required" jsonschema_description:"Starlark (no f-strings/%.2f/import/class/try; use fmt(x,2)/round). Modules: math,json,time,stats,finance,chart. chart API: line/bar/scatter/compare(title,labels,data), pie(title,labels,values), kline(title,candles), table(title,headers,rows,subtitle='',highlight_col=-1), card(title,sections=[{'heading','items'}],subtitle='',footer=''), itinerary(title,days,subtitle='',checklist=[],footer=''), route_map(title,stops,hotel,subtitle='',footer=''), tree/org/flow/mermaid/timeline. Use print()."`
 	}
 	ComputeTool struct {
 		mu       sync.RWMutex
@@ -72,7 +72,7 @@ func (t *ComputeTool) Renderer() *ChartRenderer {
 func (t *ComputeTool) Name() string   { return "compute" }
 func (t *ComputeTool) ReadOnly() bool { return true }
 func (t *ComputeTool) Description() string {
-	return "Run Starlark calculations (math/json/time/stats/finance) and render PNG charts (line/bar/pie/scatter/kline/compare), tables/cards, travel itinerary/route_map, and diagrams (tree/org/flow/mermaid/timeline)."
+	return "Run Starlark calculations and render PNG charts/tables/cards/itinerary/route_map/diagrams."
 }
 func identName(e syntax.Expr) string {
 	if id, ok := e.(*syntax.Ident); ok {

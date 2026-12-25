@@ -22,11 +22,11 @@ import (
 
 type (
 	RecallArgs struct {
-		Mode   string `json:"mode" jsonschema:"required,enum=recent,enum=raw,enum=memory" jsonschema_description:"recent|raw(FTS5)|memory(episodes/profiles/lore/notes/digests)"`
-		Query  string `json:"query,omitempty" jsonschema_description:"Keywords or question"`
-		Sender string `json:"sender,omitempty" jsonschema_description:"Member name, alias, or ID"`
-		Since  string `json:"since,omitempty" jsonschema_description:"Start time (YYYY-MM-DD[ HH:MM] or RFC3339)"`
-		Until  string `json:"until,omitempty" jsonschema_description:"End time (YYYY-MM-DD[ HH:MM] or RFC3339)"`
+		Mode   string `json:"mode" jsonschema:"required,enum=recent,enum=raw,enum=memory" jsonschema_description:"recent|raw(FTS)|memory(episodes/profiles/lore/notes/digests)"`
+		Query  string `json:"query,omitempty" jsonschema_description:"Keywords"`
+		Sender string `json:"sender,omitempty" jsonschema_description:"Member name/ID"`
+		Since  string `json:"since,omitempty" jsonschema_description:"Start time"`
+		Until  string `json:"until,omitempty" jsonschema_description:"End time"`
 		Limit  int    `json:"limit,omitempty" jsonschema_description:"Max items (default 15, max 50)"`
 	}
 	RecallTool struct {
@@ -42,23 +42,23 @@ type (
 	NoteTool    struct{ dynFuncTool[NoteArgs] }
 	ProfileArgs struct {
 		Action  string `json:"action" jsonschema:"required,enum=view,enum=remember,enum=forget,enum=clear_boundary"`
-		Member  string `json:"member,omitempty" jsonschema_description:"Member name/ID (default self; non-admins edit self only)"`
-		Slot    string `json:"slot,omitempty" jsonschema:"enum=base,enum=occupation,enum=expertise,enum=interest,enum=gear,enum=preference,enum=event" jsonschema_description:"Slot for remember (event=1-2w)"`
-		Content string `json:"content,omitempty" jsonschema_description:"Trait text (<=20 chars) or forget keyword"`
+		Member  string `json:"member,omitempty" jsonschema_description:"Name/ID (default self)"`
+		Slot    string `json:"slot,omitempty" jsonschema:"enum=base,enum=occupation,enum=expertise,enum=interest,enum=gear,enum=preference,enum=event" jsonschema_description:"Slot (event=1-2w)"`
+		Content string `json:"content,omitempty" jsonschema_description:"Trait (<=20c) or keyword"`
 	}
 	ProfileTool  struct{ dynFuncTool[ProfileArgs] }
 	ScheduleArgs struct {
 		Action         string  `json:"action" jsonschema:"required,enum=create,enum=list,enum=cancel"`
 		Kind           string  `json:"kind,omitempty" jsonschema:"enum=once,enum=cron,enum=price_alert"`
-		RunAt          string  `json:"run_at,omitempty" jsonschema_description:"Once time (RFC3339, YYYY-MM-DD HH:MM, or 30m)"`
+		RunAt          string  `json:"run_at,omitempty" jsonschema_description:"Once time or 30m"`
 		CronExpr       string  `json:"cron_expr,omitempty" jsonschema_description:"5-field cron (min 5m)"`
-		MarketDaysOnly string  `json:"market_days_only,omitempty" jsonschema:"enum=none,enum=cn,enum=hk,enum=us" jsonschema_description:"Trading-day filter"`
-		Symbol         string  `json:"symbol,omitempty" jsonschema_description:"Ticker/name for price_alert (e.g. usNVDA, sh600519, BTC, 黄金)"`
+		MarketDaysOnly string  `json:"market_days_only,omitempty" jsonschema:"enum=none,enum=cn,enum=hk,enum=us"`
+		Symbol         string  `json:"symbol,omitempty" jsonschema_description:"Ticker/name (price_alert)"`
 		Condition      string  `json:"condition,omitempty" jsonschema:"enum=above,enum=below,enum=pct_up,enum=pct_down,enum=pct_abs"`
-		Threshold      float64 `json:"threshold,omitempty" jsonschema_description:"Target price or daily % move"`
-		CooldownMin    int     `json:"cooldown_min,omitempty" jsonschema_description:"Cooldown minutes (0=one-shot)"`
-		Prompt         string  `json:"prompt,omitempty" jsonschema_description:"Reminder/alert note"`
-		ID             int64   `json:"id,omitempty" jsonschema_description:"Cancel ID (set kind=price_alert for alerts)"`
+		Threshold      float64 `json:"threshold,omitempty" jsonschema_description:"Price or daily %"`
+		CooldownMin    int     `json:"cooldown_min,omitempty" jsonschema_description:"Cooldown min (0=once)"`
+		Prompt         string  `json:"prompt,omitempty" jsonschema_description:"Reminder note"`
+		ID             int64   `json:"id,omitempty" jsonschema_description:"Cancel ID"`
 	}
 	ScheduleTool    struct{ dynFuncTool[ScheduleArgs] }
 	SendStickerArgs struct {
@@ -290,7 +290,7 @@ func NewProfileTool(mem *memory.Service, st *store.Store) *ProfileTool {
 }
 func NewScheduleTool(sc *cron.Scheduler, st *store.Store) *ScheduleTool {
 	return &ScheduleTool{newDynTool("schedule",
-		"Create/list/cancel channel reminders (once/cron with optional CN/HK/US trading-day filter) and zero-LLM market price alerts.",
+		"Channel reminders (once/cron, optional market_days_only) and price alerts.",
 		func(a ScheduleArgs) bool { return isListAction(a.Action) },
 		func(ctx context.Context, tc ToolContext, a ScheduleArgs) (ToolResult, error) {
 			isAlert := normAction(a.Kind) == "price_alert"

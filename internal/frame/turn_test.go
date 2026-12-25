@@ -257,3 +257,69 @@ func TestFormatUserTurnPromptInjectionDefenses(t *testing.T) {
 		t.Fatalf("expected PinnedSnapshot to neutralize control & external_data tags, got:\n%s", snap)
 	}
 }
+
+func TestNegativeMaxBackgroundImagesAndUniformImageDetail(t *testing.T) {
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "55555")
+	now := time.Unix(1760003600, 0)
+	bgImgMsg := model.Message{
+		ChannelID: ch, PlatformMsgID: "m_img", SenderID: "u1", SenderName: "Alice",
+		Parts:     []model.Part{{Kind: model.PartImage, MediaID: "m_1", SHA256: "sha1", MimeType: "image/jpeg"}},
+		CreatedAt: now.Add(-30 * time.Second),
+	}
+
+	// Non-visual trigger with maxBgImgs=-1 must omit unrelated background image.
+	pNonVis := FormatUserTurnWithLimits([]model.Message{
+		bgImgMsg,
+		{
+			ChannelID: ch, PlatformMsgID: "m_chat", SenderID: "u2", SenderName: "Bob",
+			Parts:     []model.Part{{Kind: model.PartText, Text: "今天吃火锅吧"}},
+			CreatedAt: now,
+		},
+	}, time.UTC, nil, "m_chat", -1, 6)
+	if len(pNonVis.Images) != 0 || !strings.Contains(pNonVis.Text, "[图片已省略]") {
+		t.Fatalf("expected maxBgImgs=-1 to omit non-visual background image, got imgs=%+v text=%s", pNonVis.Images, pNonVis.Text)
+	}
+
+	// Explicit visual cue with maxBgImgs=-1 must STILL attach recent referenced image.
+	pVis := FormatUserTurnWithLimits([]model.Message{
+		bgImgMsg,
+		{
+			ChannelID: ch, PlatformMsgID: "m_ask", SenderID: "u2", SenderName: "Bob", MentionedBot: true,
+			Parts:     []model.Part{{Kind: model.PartText, Text: "帮看上面那张图写了啥"}},
+			CreatedAt: now,
+		},
+	}, time.UTC, nil, "m_ask", -1, 6)
+	if len(pVis.Images) != 1 || pVis.Images[0].MediaID != "m_1" {
+		t.Fatalf("expected maxBgImgs=-1 to still attach recent image on visualCue, got imgs=%+v", pVis.Images)
+	}
+
+	// Verify rehydratePayload propagates uniform ImageDetail from FrameConfig.
+	st, err := store.Open(t.TempDir(), 896, 10)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	var buf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	img.Set(0, 0, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	_ = png.Encode(&buf, img)
+	blob, err := st.Blobs().PutImage(buf.Bytes())
+	if err != nil {
+		t.Fatalf("PutImage: %v", err)
+	}
+	cfg := defaultFrameCfgForTest()
+	cfg.ImageDetail = "medium"
+	b := NewBuilder(st, cfg)
+	cm, loaded := b.rehydratePayload(StoredFramePayload{
+		Role:   "user",
+		Text:   "看图",
+		Images: []MediaRef{{MediaID: "m_1", SHA256: blob.SHA256, MimeType: blob.MimeType}},
+	}, true)
+	if loaded != 1 {
+		t.Fatalf("expected 1 loaded image, got %d", loaded)
+	}
+	parts, ok := cm.Content.([]infer.ContentPart)
+	if !ok || len(parts) < 2 || parts[len(parts)-1].ImageURL == nil || parts[len(parts)-1].ImageURL.Detail != "medium" {
+		t.Fatalf("expected ImageURL.Detail=medium, got %#v", cm.Content)
+	}
+}

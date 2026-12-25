@@ -22,10 +22,10 @@ import (
 
 // DeepResearchArgs defines flat, $ref-free parameters for isolated multi-step cross-source research.
 type DeepResearchArgs struct {
-	Topic    string `json:"topic" jsonschema:"required" jsonschema_description:"Research question or comparison topic"`
-	Focus    string `json:"focus,omitempty" jsonschema_description:"Constraints, budget, dates, or focus angles"`
-	Mode     string `json:"mode,omitempty" jsonschema:"enum=general,enum=travel" jsonschema_description:"travel enables 4-slot itinerary verification (skeleton/live-rules/bilingual-pitfalls/weather+route)"`
-	MaxSteps int    `json:"max_steps,omitempty" jsonschema_description:"Max iterations (default 4, travel 5, max 6)"`
+	Topic    string `json:"topic" jsonschema:"required" jsonschema_description:"Research topic"`
+	Focus    string `json:"focus,omitempty" jsonschema_description:"Constraints/dates/angles"`
+	Mode     string `json:"mode,omitempty" jsonschema:"enum=general,enum=travel" jsonschema_description:"travel=itinerary verification"`
+	MaxSteps int    `json:"max_steps,omitempty" jsonschema_description:"Max steps (default 4, travel 5, max 6)"`
 }
 
 // DeepResearchTool runs an isolated read-only sub-agent loop across search/reader/KB/quote/weather tools
@@ -33,6 +33,8 @@ type DeepResearchArgs struct {
 type DeepResearchTool struct {
 	hub            *infer.Hub
 	reg            *Registry
+	roleMu         sync.RWMutex
+	modelRole      string
 	defsOnce       sync.Once
 	cached         []infer.ToolDefinition
 	cachedPreenc   json.RawMessage
@@ -43,11 +45,34 @@ func NewDeepResearchTool(hub *infer.Hub, reg *Registry) *DeepResearchTool {
 	return &DeepResearchTool{hub: hub, reg: reg}
 }
 
+func (t *DeepResearchTool) UpdateModelRole(role string) {
+	t.roleMu.Lock()
+	t.modelRole = strings.ToLower(strings.TrimSpace(role))
+	t.roleMu.Unlock()
+}
+
+func (t *DeepResearchTool) resolveModelRole() string {
+	t.roleMu.RLock()
+	role := t.modelRole
+	t.roleMu.RUnlock()
+	switch role {
+	case "primary_fallback":
+		if t.hub != nil && t.hub.HasPrimaryFallback() && !t.hub.IsCircuitOpen("primary_fallback") {
+			return "primary_fallback"
+		}
+		return "primary"
+	case "fast", "distill", "primary":
+		return role
+	default:
+		return "primary"
+	}
+}
+
 func (t *DeepResearchTool) Name() string           { return "deep_research" }
 func (t *DeepResearchTool) ReadOnly() bool         { return true }
 func (t *DeepResearchTool) Timeout() time.Duration { return 95 * time.Second }
 func (t *DeepResearchTool) Description() string {
-	return "Run an isolated multi-step research sub-agent (search/reader/KB/quote/weather/map_route) returning a concise source-cited brief for complex comparisons or multi-source travel planning."
+	return "Isolated multi-step research sub-agent returning a source-cited brief for complex comparisons or multi-day travel."
 }
 
 var travelResearchCues = []string{"旅游", "旅行", "攻略", "行程", "路线", "酒店", "机票", "签证", "通票", "景点", "餐厅", "美食", "自驾", "自由行", "itinerary", "trip", "hotel", "jr pass", "rail", "visa"}
@@ -155,6 +180,7 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 		{Role: "user", Content: userPrompt},
 	}
 	temp := 0.3
+	role := t.resolveModelRole()
 	seenCalls := make(map[string]bool)
 	var finalBrief string
 
@@ -168,7 +194,7 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 				break
 			}
 		}
-		resp, err := t.hub.Chat(subCtx, "primary", infer.ChatRequest{
+		resp, err := t.hub.Chat(subCtx, role, infer.ChatRequest{
 			Messages:        msgs,
 			Tools:           defs,
 			PreencodedTools: preencTools,
@@ -177,6 +203,18 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 			ReasoningEffort: "low",
 			MaxTokens:       maxTok,
 		})
+		if err != nil && step == 1 && role != "primary" && subCtx.Err() == nil {
+			role = "primary"
+			resp, err = t.hub.Chat(subCtx, role, infer.ChatRequest{
+				Messages:        msgs,
+				Tools:           defs,
+				PreencodedTools: preencTools,
+				ToolsHash:       toolsHash,
+				Temperature:     &temp,
+				ReasoningEffort: "low",
+				MaxTokens:       maxTok,
+			})
+		}
 		if err != nil {
 			return ToolResult{}, fmt.Errorf("deep_research: step %d failed: %w", step, err)
 		}
@@ -243,7 +281,7 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 			ReasoningEffort: "low",
 			MaxTokens:       maxTok,
 		}
-		if t.hub != nil && t.hub.IsGeminiRole("primary") {
+		if t.hub != nil && t.hub.IsGeminiRole(role) {
 			// Gemini OpenAI-compat strips `tools` when tool_choice="none", invalidating the implicit KV cache.
 			synthReq.Messages = append(slices.Clone(msgs), infer.ChatMessage{
 				Role:    "user",
@@ -252,13 +290,13 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 		} else {
 			synthReq.ToolChoice = "none"
 		}
-		resp, err := t.hub.Chat(subCtx, "primary", synthReq)
-		if (err != nil || resp == nil || strings.TrimSpace(resp.Content) == "") && t.hub != nil && t.hub.IsGeminiRole("primary") {
+		resp, err := t.hub.Chat(subCtx, role, synthReq)
+		if (err != nil || resp == nil || strings.TrimSpace(resp.Content) == "") && t.hub != nil && t.hub.IsGeminiRole(role) {
 			synthReq.Messages = msgs
 			synthReq.Tools = nil
 			synthReq.PreencodedTools = nil
 			synthReq.ToolsHash = ""
-			resp, err = t.hub.Chat(subCtx, "primary", synthReq)
+			resp, err = t.hub.Chat(subCtx, role, synthReq)
 		}
 		if err == nil && resp != nil {
 			finalBrief = strings.TrimSpace(resp.Content)

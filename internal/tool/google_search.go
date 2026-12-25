@@ -7,25 +7,41 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 
 	"github.com/iMMIQ/fatfish/internal/infer"
 	"github.com/iMMIQ/fatfish/internal/netutil"
 )
 
+const (
+	googleSearchCacheSize = 64
+	googleSearchCacheTTL  = 20 * time.Minute
+)
+
+type cachedGoogleSearch struct {
+	text      string
+	expiresAt time.Time
+}
+
 // GoogleSearchArgs configures live Google Search grounding via Gemini native google_search.
 type GoogleSearchArgs struct {
-	Query string `json:"query" jsonschema:"required,description=Search question/keywords in ZH or EN"`
+	Query string `json:"query" jsonschema:"required,description=Search question/keywords (prefer EN/overseas or fallback)"`
 }
 
 // GoogleSearchTool provides high-reliability real-time Google Search grounding with verified URLs.
 type GoogleSearchTool struct {
-	hub   *infer.Hub
-	mu    sync.RWMutex
-	model string
+	hub     *infer.Hub
+	mu      sync.RWMutex
+	model   string
+	cacheMu sync.Mutex
+	cache   *simplelru.LRU[string, cachedGoogleSearch]
 }
 
 func NewGoogleSearchTool(hub *infer.Hub, modelName string) *GoogleSearchTool {
-	return &GoogleSearchTool{hub: hub, model: strings.TrimSpace(modelName)}
+	c, _ := simplelru.NewLRU[string, cachedGoogleSearch](googleSearchCacheSize, nil)
+	return &GoogleSearchTool{hub: hub, model: strings.TrimSpace(modelName), cache: c}
 }
 
 func (t *GoogleSearchTool) UpdateModel(modelName string) {
@@ -37,7 +53,11 @@ func (t *GoogleSearchTool) UpdateModel(modelName string) {
 func (t *GoogleSearchTool) Name() string   { return "google_search" }
 func (t *GoogleSearchTool) ReadOnly() bool { return true }
 func (t *GoogleSearchTool) Description() string {
-	return "Live Google Search grounding with verified URLs; preferred for global/overseas info, EN docs, releases/pricing, and complement to web_search_prime."
+	return "Live Google Search grounding with verified URLs; use for overseas/EN info, official global docs/pricing, or fallback when web_search_prime lacks results."
+}
+
+func normalizeGoogleSearchCacheKey(modelName, query string) string {
+	return strings.ToLower(strings.TrimSpace(modelName)) + "\x00" + strings.ToLower(strings.Join(strings.Fields(query), " "))
 }
 
 func (t *GoogleSearchTool) Execute(ctx context.Context, _ ToolContext, args GoogleSearchArgs) (ToolResult, error) {
@@ -49,9 +69,20 @@ func (t *GoogleSearchTool) Execute(ctx context.Context, _ ToolContext, args Goog
 		return ToolResult{}, errors.New("google_search: inference hub unavailable")
 	}
 	t.mu.RLock()
-	modelName := t.model
+	modelName := cmp.Or(t.model, "gemini-3.8-flash")
 	t.mu.RUnlock()
-	res, err := t.hub.GoogleSearch(ctx, cmp.Or(modelName, "gemini-3.8-flash"), q)
+
+	cacheKey := normalizeGoogleSearchCacheKey(modelName, q)
+	if t.cache != nil {
+		t.cacheMu.Lock()
+		ent, ok := t.cache.Get(cacheKey)
+		t.cacheMu.Unlock()
+		if ok && time.Now().Before(ent.expiresAt) {
+			return ToolResult{TextForLLM: ent.text}, nil
+		}
+	}
+
+	res, err := t.hub.GoogleSearch(ctx, modelName, q)
 	if err != nil {
 		return ToolResult{}, err
 	}
@@ -75,5 +106,11 @@ func (t *GoogleSearchTool) Execute(ctx context.Context, _ ToolContext, args Goog
 			fmt.Fprintf(&b, "- %s%s (%s)\n", title, tierTag, src.URI)
 		}
 	}
-	return ToolResult{TextForLLM: netutil.WrapExternalData("google_search", strings.TrimSpace(b.String()))}, nil
+	wrapped := netutil.WrapExternalData("google_search", strings.TrimSpace(b.String()))
+	if t.cache != nil && strings.TrimSpace(res.Answer) != "" {
+		t.cacheMu.Lock()
+		t.cache.Add(cacheKey, cachedGoogleSearch{text: wrapped, expiresAt: time.Now().Add(googleSearchCacheTTL)})
+		t.cacheMu.Unlock()
+	}
+	return ToolResult{TextForLLM: wrapped}, nil
 }

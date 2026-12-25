@@ -25,12 +25,12 @@ import (
 
 // MapRouteArgs defines the flat, $ref-free schema for POI geocoding, leg-by-leg route planning, and day clustering.
 type MapRouteArgs struct {
-	Action string   `json:"action" jsonschema:"required,enum=geocode,enum=route,enum=cluster" jsonschema_description:"geocode(get coords+hours+links)|route(ordered legs duration/distance)|cluster(balanced contiguous days)"`
-	Stops  []string `json:"stops" jsonschema:"required" jsonschema_description:"1-20 place/POI names in order (for route) or unordered (for cluster)"`
-	City   string   `json:"city,omitempty" jsonschema_description:"City bias for disambiguation (e.g. 京都, 杭州)"`
-	Anchor string   `json:"anchor,omitempty" jsonschema_description:"Optional hotel/station base to report daily start/end distance"`
+	Action string   `json:"action" jsonschema:"required,enum=geocode,enum=route,enum=cluster" jsonschema_description:"geocode(coords+hours)|route(leg durations)|cluster(balanced days)"`
+	Stops  []string `json:"stops" jsonschema:"required" jsonschema_description:"1-20 POI names"`
+	City   string   `json:"city,omitempty" jsonschema_description:"City bias"`
+	Anchor string   `json:"anchor,omitempty" jsonschema_description:"Hotel/station base"`
 	Mode   string   `json:"mode,omitempty" jsonschema:"enum=transit,enum=driving,enum=walking,enum=cycling" jsonschema_description:"default transit"`
-	Days   int      `json:"days,omitempty" jsonschema_description:"Number of days for cluster (default 1, max 7)"`
+	Days   int      `json:"days,omitempty" jsonschema_description:"Days for cluster (1-7)"`
 }
 
 // MapsUsageGuard enforces optional monthly free-tier caps and records AMap / Google Maps API calls.

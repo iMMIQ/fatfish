@@ -14,12 +14,12 @@ import (
 // PortfolioArgs defines the flat, $ref-free schema for the bot's autonomous paper-trading portfolio tool.
 // Direct buy/sell execution is intentionally NOT exposed to chat; all trades are decided autonomously by the background engine.
 type PortfolioArgs struct {
-	Action   string `json:"action" jsonschema:"required,enum=status,enum=history,enum=card,enum=curve,enum=receipt,enum=strategies,enum=backtest,enum=leaderboard,enum=pitch,enum=watch" jsonschema_description:"card/curve/receipt/strategies/backtest/leaderboard send PNG; pitch records member stock call"`
-	Symbol   string `json:"symbol,omitempty" jsonschema_description:"Ticker/name for pitch/watch (e.g. usNVDA, sh600519, hk00700, BTC, 黄金)"`
-	Strategy string `json:"strategy,omitempty" jsonschema_description:"Strategy slug for backtest (e.g. dual_momentum, turtle_atr, all_weather_rp)"`
-	Note     string `json:"note,omitempty" jsonschema_description:"Reason/note for pitch or watch"`
-	OrderID  int64  `json:"order_id,omitempty" jsonschema_description:"Filled order ID for receipt (default latest)"`
-	Limit    int    `json:"limit,omitempty" jsonschema_description:"Max orders for history (default 12, max 30)"`
+	Action   string `json:"action" jsonschema:"required,enum=status,enum=history,enum=card,enum=curve,enum=receipt,enum=strategies,enum=backtest,enum=leaderboard,enum=pitch,enum=watch" jsonschema_description:"card/curve/receipt/strategies/backtest/leaderboard send PNG; pitch records stock call"`
+	Symbol   string `json:"symbol,omitempty" jsonschema_description:"Ticker/name (pitch/watch)"`
+	Strategy string `json:"strategy,omitempty" jsonschema_description:"Strategy slug (backtest)"`
+	Note     string `json:"note,omitempty" jsonschema_description:"Reason (pitch/watch)"`
+	OrderID  int64  `json:"order_id,omitempty" jsonschema_description:"Order ID (receipt, default latest)"`
+	Limit    int    `json:"limit,omitempty" jsonschema_description:"Max orders (default 12, max 30)"`
 }
 
 // PortfolioTool exposes the bot's Token-denominated autonomous paper-trading status, charts, and channel-scoped member pitches.
@@ -29,7 +29,7 @@ func NewPortfolioTool(svc *trading.Service) *PortfolioTool { return &PortfolioTo
 func (t *PortfolioTool) Name() string                      { return "portfolio" }
 func (t *PortfolioTool) ReadOnly() bool                    { return false }
 func (t *PortfolioTool) Description() string {
-	return "Query bot's autonomous paper-trading portfolio, send holdings/curve/receipt/strategy/backtest/leaderboard PNGs, or record member stock pitches (no direct trade execution)."
+	return "Bot's autonomous paper-trading status/PNGs or record member stock pitches (no direct trading)."
 }
 func (t *PortfolioTool) ReadOnlyArgs(args PortfolioArgs) bool {
 	a := strings.ToLower(strings.TrimSpace(args.Action))

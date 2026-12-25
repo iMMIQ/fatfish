@@ -12,8 +12,8 @@ import (
 
 // KBSearchArgs defines the flat, $ref-free schema for the local read-only knowledge base search tool.
 type KBSearchArgs struct {
-	Query    string `json:"query" jsonschema:"required" jsonschema_description:"Keywords or question"`
-	Entity   string `json:"entity,omitempty" jsonschema_description:"Destination, city, country, or topic filter"`
+	Query    string `json:"query" jsonschema:"required" jsonschema_description:"Keywords"`
+	Entity   string `json:"entity,omitempty" jsonschema_description:"City/country/topic"`
 	Category string `json:"category,omitempty" jsonschema:"enum=all,enum=overview,enum=itinerary,enum=neighborhood,enum=sights,enum=transport,enum=food,enum=tips,enum=culture,enum=loyalty,enum=hardware,enum=finance,enum=tech,enum=guide" jsonschema_description:"default all"`
 	Limit    int    `json:"limit,omitempty" jsonschema_description:"Max chunks (default 4, max 6)"`
 }
@@ -24,7 +24,7 @@ type KBSearchTool struct{ funcTool[KBSearchArgs] }
 func NewKBSearchTool(svc *kb.Service, defaultMax int) *KBSearchTool {
 	defaultMax = cmp.Or(max(defaultMax, 0), 4)
 	return &KBSearchTool{newTool("kb_search",
-		"Search local curated guides (route structure, neighborhoods, transport, culture, notes); pair with web search for live prices/hours/policies.",
+		"Search local curated travel/tech/loyalty guides; pair with web search for live prices/hours.",
 		true,
 		func(ctx context.Context, _ ToolContext, args KBSearchArgs) (ToolResult, error) {
 			if svc == nil || !svc.Enabled() {

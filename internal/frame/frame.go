@@ -110,7 +110,7 @@ func NewBuilder(st *store.Store, cfg config.FrameConfig) *Builder {
 }
 func (b *Builder) UpdateConfig(cfg config.FrameConfig) {
 	b.mu.Lock()
-	if b.cfg.ImageTokenReserve != cfg.ImageTokenReserve {
+	if b.cfg.ImageTokenReserve != cfg.ImageTokenReserve || !strings.EqualFold(strings.TrimSpace(b.cfg.ImageDetail), strings.TrimSpace(cfg.ImageDetail)) {
 		clear(b.calCache)
 	}
 	b.cfg = cfg
@@ -508,10 +508,16 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 	isTriggerAt := func(i int) bool { return i == trigIdx || isExplicitTrig(msgs[i]) }
 	type imgSlot struct{ msgIdx, partIdx int }
 	selectedBg := make(map[imgSlot]bool)
-	if maxBgImgs > 0 && !trigHasOwnVisual {
+	if (maxBgImgs > 0 || (maxBgImgs < 0 && visualCue)) && !trigHasOwnVisual {
 		bgLimit := maxBgImgs
+		if maxBgImgs < 0 {
+			bgLimit = 2
+		}
 		if visualCue {
-			bgLimit = max(maxBgImgs, 3)
+			bgLimit = max(bgLimit, 2)
+			if maxBgImgs > 0 {
+				bgLimit = max(bgLimit, 3)
+			}
 			if maxTotalImgs > 0 {
 				bgLimit = min(bgLimit, maxTotalImgs)
 			}
@@ -567,7 +573,7 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 			case model.PartImage:
 				if p.SHA256 == "" || p.MimeType == "" {
 					parts = append(parts, cmp.Or(sanitizeUntrusted(strings.TrimSpace(p.Text)), "[图片(未加载)]"))
-				} else if !(isTrigger || (maxBgImgs > 0 && selectedBg[imgSlot{i, j}]) || (maxBgImgs <= 0 && !trigHasOwnVisual && !explicitTextOnly)) || (maxTotalImgs > 0 && len(imgs) >= maxTotalImgs) {
+				} else if !(isTrigger || selectedBg[imgSlot{i, j}] || (maxBgImgs == 0 && !trigHasOwnVisual && !explicitTextOnly)) || (maxTotalImgs > 0 && len(imgs) >= maxTotalImgs) {
 					parts = append(parts, "[图片已省略]")
 				} else {
 					imgs = append(imgs, MediaRef{MediaID: p.MediaID, SHA256: p.SHA256, MimeType: p.MimeType, Label: formatImageLabel(senderName, p)})
@@ -586,7 +592,7 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 			case model.PartVideo:
 				durTag := formatVideoDur(p.DurationMs)
 				if p.SHA256 != "" && p.MimeType != "" {
-					if (isTrigger || (maxBgImgs > 0 && selectedBg[imgSlot{i, j}]) || (maxBgImgs <= 0 && !trigHasOwnVisual && !explicitTextOnly)) && (maxTotalImgs <= 0 || len(imgs) < maxTotalImgs) {
+					if (isTrigger || selectedBg[imgSlot{i, j}] || (maxBgImgs == 0 && !trigHasOwnVisual && !explicitTextOnly)) && (maxTotalImgs <= 0 || len(imgs) < maxTotalImgs) {
 						imgs = append(imgs, MediaRef{MediaID: p.MediaID, SHA256: p.SHA256, MimeType: p.MimeType, Label: formatVideoLabel(senderName, p)})
 						tag := "视频"
 						if p.RefMsgID != "" {
@@ -825,6 +831,7 @@ func (b *Builder) rehydratePayload(p StoredFramePayload, includeImages bool) (in
 	if !includeImages || len(p.Images) == 0 || b.store == nil {
 		return cm, 0
 	}
+	imgDetail := strings.ToLower(strings.TrimSpace(b.getConfig().ImageDetail))
 	parts, loaded := make([]infer.ContentPart, 0, len(p.Images)*2+1), 0
 	if p.Text != "" {
 		parts = append(parts, infer.ContentPart{Type: "text", Text: p.Text})
@@ -842,7 +849,7 @@ func (b *Builder) rehydratePayload(p StoredFramePayload, includeImages bool) (in
 		if lbl != "" {
 			parts = append(parts, infer.ContentPart{Type: "text", Text: fmt.Sprintf("[附图%d: %s]", loaded, lbl)})
 		}
-		parts = append(parts, infer.ContentPart{Type: "image_url", ImageURL: &infer.ImageURL{URL: uri}})
+		parts = append(parts, infer.ContentPart{Type: "image_url", ImageURL: &infer.ImageURL{URL: uri, Detail: imgDetail}})
 	}
 	if loaded > 0 {
 		cm.Content = parts

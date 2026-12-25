@@ -17,11 +17,11 @@ import (
 
 type QuoteArgs struct {
 	Mode      string `json:"mode,omitempty" jsonschema:"enum=quote,enum=market,enum=news,enum=fundamentals,enum=search" jsonschema_description:"default quote; fundamentals=F10"`
-	Symbol    string `json:"symbol,omitempty" jsonschema_description:"1-5 comma-separated tickers/names (e.g. usNVDA, sh600519, hk00700, BTC, 黄金, USDCNY, JPYCNY, fund:110011)"`
+	Symbol    string `json:"symbol,omitempty" jsonschema_description:"1-5 comma-separated tickers/names (usNVDA,sh600519,hk00700,BTC,黄金,USDCNY,fund:110011)"`
 	Days      int    `json:"days,omitempty" jsonschema_description:"K-line bars (default 20, max 250)"`
 	Period    string `json:"period,omitempty" jsonschema:"enum=day,enum=week,enum=month" jsonschema_description:"default day"`
-	ChartMode string `json:"chart_mode,omitempty" jsonschema:"enum=none,enum=kline,enum=compare" jsonschema_description:"PNG chart: kline or compare (2-5 symbols)"`
-	Query     string `json:"query,omitempty" jsonschema_description:"Keyword for search/news"`
+	ChartMode string `json:"chart_mode,omitempty" jsonschema:"enum=none,enum=kline,enum=compare" jsonschema_description:"PNG: kline|compare"`
+	Query     string `json:"query,omitempty" jsonschema_description:"Keyword (search/news)"`
 }
 
 // QuoteTool wraps internal/market.Client with PNG chart rendering and LLM tool formatting.
@@ -70,7 +70,7 @@ func (t *QuoteTool) UpdateHTTPConfig(h []string, p string) { t.client.UpdateHTTP
 func (t *QuoteTool) Name() string                          { return "quote" }
 func (t *QuoteTool) ReadOnly() bool                        { return true }
 func (t *QuoteTool) Description() string {
-	return "Realtime quotes, K-lines, indicators, and PNG charts for A/HK/US stocks, ETFs, indices, crypto, FX, commodities, and CN funds; plus market pulse, finance telegraph news, F10 fundamentals, and ticker search."
+	return "Realtime quotes/K-lines/PNGs for A/HK/US stocks, ETFs, crypto, FX, commodities, funds; market pulse, news, F10 fundamentals, symbol search."
 }
 
 func (t *QuoteTool) Execute(ctx context.Context, _ ToolContext, args QuoteArgs) (ToolResult, error) {

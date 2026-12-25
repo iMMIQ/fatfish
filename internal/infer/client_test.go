@@ -860,3 +860,30 @@ func TestRedactSecretIgnoresShortPlaceholders(t *testing.T) {
 		t.Fatalf("expected real secret redacted in body, got %q", got)
 	}
 }
+
+func TestNormalizeChatRequestStripsGeminiMediumDetailForNonGemini(t *testing.T) {
+	origParts := []ContentPart{
+		{Type: "text", Text: "看图"},
+		{Type: "image_url", ImageURL: &ImageURL{URL: "data:image/jpeg;base64,AA==", Detail: "medium"}},
+	}
+	origMsgs := []ChatMessage{{Role: "user", Content: origParts}}
+
+	// Gemini keeps "medium" intact.
+	gemReq := ChatRequest{Model: "gemini-helium", Messages: origMsgs}
+	normalizeChatRequest(config.ModelEndpointConfig{BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-helium"}, &gemReq)
+	gp := gemReq.Messages[0].Content.([]ContentPart)
+	if gp[1].ImageURL.Detail != "medium" {
+		t.Fatalf("expected Gemini request to keep detail=medium, got %q", gp[1].ImageURL.Detail)
+	}
+
+	// Non-Gemini (e.g. Zhipu fallback) strips "medium" -> "" without mutating caller's slice.
+	zhipuReq := ChatRequest{Model: "glm-5.4", Messages: origMsgs}
+	normalizeChatRequest(config.ModelEndpointConfig{BaseURL: "https://open.bigmodel.cn/api/coding/paas/v4", Model: "glm-5.4"}, &zhipuReq)
+	zp := zhipuReq.Messages[0].Content.([]ContentPart)
+	if zp[1].ImageURL.Detail != "" {
+		t.Fatalf("expected non-Gemini request to strip detail=medium, got %q", zp[1].ImageURL.Detail)
+	}
+	if origParts[1].ImageURL.Detail != "medium" {
+		t.Fatalf("normalizeChatRequest must not mutate caller-owned ContentPart slice")
+	}
+}

@@ -36,25 +36,25 @@ type TripPayload struct {
 // TripArgs defines the flat, $ref-free parameters for persistent multi-turn trip drafts, validation, POI field notes, and member travel prefs.
 type TripArgs struct {
 	Action       string `json:"action" jsonschema:"required,enum=save,enum=patch,enum=list,enum=view,enum=validate,enum=delete,enum=render,enum=export,enum=pref_get,enum=pref_set,enum=note_add,enum=note_list,enum=note_review"`
-	Slug         string `json:"slug,omitempty" jsonschema_description:"Short trip ID e.g. kyoto-oct (defaults to latest active draft)"`
-	TripJSON     string `json:"trip_json,omitempty" jsonschema_description:"JSON for save/patch: {title,destination,start_date,end_date,pax,pace,budget,hotel_base,hotel_lat,hotel_lon,days:[{label,area,weather,budget,items:[{time,name,desc,transit,cost,tag,book,rain_alt,verified,lat,lon}]}],checklist:[],notes}"`
-	DayIndex     int    `json:"day_index,omitempty" jsonschema_description:"1-based day index to replace/insert on patch"`
-	DayJSON      string `json:"day_json,omitempty" jsonschema_description:"Single day JSON object for patch with day_index"`
-	ChecklistAdd string `json:"checklist_add,omitempty" jsonschema_description:"Checklist/booking item to append on patch"`
-	ExportFormat string `json:"export_format,omitempty" jsonschema:"enum=markdown,enum=ics" jsonschema_description:"Format for export (default markdown)"`
-	HomeCity     string `json:"home_city,omitempty" jsonschema_description:"pref_set: usual departure city/airport"`
-	Loyalty      string `json:"loyalty,omitempty" jsonschema_description:"pref_set: hotel/airline statuses e.g. Hyatt Globalist"`
-	Companions   string `json:"companions,omitempty" jsonschema_description:"pref_set: typical companions e.g. solo/couple/parents/kids"`
+	Slug         string `json:"slug,omitempty" jsonschema_description:"Trip ID e.g. kyoto-oct (default latest)"`
+	TripJSON     string `json:"trip_json,omitempty" jsonschema_description:"save/patch JSON: {title,destination,start_date,end_date,pax,pace,budget,hotel_base,hotel_lat,hotel_lon,days:[{label,area,weather,budget,items:[{time,name,desc,transit,cost,tag,book,rain_alt,verified,lat,lon}]}],checklist:[],notes}"`
+	DayIndex     int    `json:"day_index,omitempty" jsonschema_description:"1-based day index (patch)"`
+	DayJSON      string `json:"day_json,omitempty" jsonschema_description:"Single day JSON (patch)"`
+	ChecklistAdd string `json:"checklist_add,omitempty" jsonschema_description:"Checklist item to append (patch)"`
+	ExportFormat string `json:"export_format,omitempty" jsonschema:"enum=markdown,enum=ics" jsonschema_description:"default markdown"`
+	HomeCity     string `json:"home_city,omitempty" jsonschema_description:"pref_set: departure city"`
+	Loyalty      string `json:"loyalty,omitempty" jsonschema_description:"pref_set: hotel/airline status"`
+	Companions   string `json:"companions,omitempty" jsonschema_description:"pref_set: solo/couple/family"`
 	Pace         string `json:"pace,omitempty" jsonschema_description:"pref_set: relaxed|normal|commando"`
-	Dietary      string `json:"dietary,omitempty" jsonschema_description:"pref_set: food preferences/restrictions"`
-	Interests    string `json:"interests,omitempty" jsonschema_description:"pref_set: e.g. museum,coffee,hiking,onsen"`
-	Visas        string `json:"visas,omitempty" jsonschema_description:"pref_set: held visas e.g. Japan 5y"`
-	City         string `json:"city,omitempty" jsonschema_description:"note_add/note_list: target city name"`
-	POIName      string `json:"poi_name,omitempty" jsonschema_description:"note_add: place/restaurant/hotel name"`
-	NoteKind     string `json:"note_kind,omitempty" jsonschema:"enum=tip,enum=avoid,enum=closed,enum=hotel" jsonschema_description:"note_add: field report type"`
-	NoteText     string `json:"note_text,omitempty" jsonschema_description:"note_add: concise real-world feedback"`
-	NoteID       int64  `json:"note_id,omitempty" jsonschema_description:"note_review: ID of pending community note"`
-	Approve      *bool  `json:"approve,omitempty" jsonschema_description:"note_review: true to approve, false to reject (admin only)"`
+	Dietary      string `json:"dietary,omitempty" jsonschema_description:"pref_set: food prefs"`
+	Interests    string `json:"interests,omitempty" jsonschema_description:"pref_set: interests"`
+	Visas        string `json:"visas,omitempty" jsonschema_description:"pref_set: held visas"`
+	City         string `json:"city,omitempty" jsonschema_description:"note_add/list: city"`
+	POIName      string `json:"poi_name,omitempty" jsonschema_description:"note_add: place name"`
+	NoteKind     string `json:"note_kind,omitempty" jsonschema:"enum=tip,enum=avoid,enum=closed,enum=hotel" jsonschema_description:"note_add type"`
+	NoteText     string `json:"note_text,omitempty" jsonschema_description:"note_add feedback"`
+	NoteID       int64  `json:"note_id,omitempty" jsonschema_description:"note_review ID"`
+	Approve      *bool  `json:"approve,omitempty" jsonschema_description:"note_review approve (admin)"`
 }
 
 // TripTool manages channel-isolated collaborative trip drafts (save/patch/validate/render/export),
@@ -86,7 +86,7 @@ func NewTripTool(st *store.Store, renderer *ChartRenderer) *TripTool {
 
 func NewTripToolWithDeps(st *store.Store, renderer *ChartRenderer, mapRoute *MapRouteTool, holidays *HolidayClient) *TripTool {
 	return &TripTool{newDynTool("trip",
-		"Manage channel-scoped multi-turn trip drafts (save/patch/validate/list/view/delete/render itinerary+map PNG/export markdown or .ics), member travel preferences (pref_get/pref_set), and gated community POI notes (note_add/note_list/note_review).",
+		"Channel trip drafts (save/patch/validate/list/view/delete/render PNG/export md|ics), member travel prefs (pref_get/set), and POI notes (note_add/list/review).",
 		func(a TripArgs) bool {
 			switch normAction(a.Action) {
 			case "list", "view", "validate", "render", "export", "pref_get", "note_list":

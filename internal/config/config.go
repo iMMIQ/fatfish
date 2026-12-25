@@ -114,6 +114,7 @@ type (
 		MaxBackgroundImages   int                   `yaml:"max_background_images" default:"2"`
 		ImageTokenReserve     int                   `yaml:"image_token_reserve" default:"1600"`
 		ImageMaxDim           int                   `yaml:"image_max_dim" default:"1280" pos:"1"`
+		ImageDetail           string                `yaml:"image_detail,omitempty"` // Optional uniform vision detail: "" | "auto" | "low" | "medium" | "high"
 		MaxImageMiB           int                   `yaml:"max_image_mib" default:"10" pos:"1"`
 		AnimatedMaxFrames     int                   `yaml:"animated_max_frames" default:"6" pos:"1" clamp:"1,9"`
 		VideoEnabled          *bool                 `yaml:"video_enabled,omitempty"` // Default true
@@ -276,7 +277,8 @@ type (
 		StayMaxDays             int      `yaml:"stay_max_days" default:"6"`
 		JournalIntervalHours    float64  `yaml:"journal_interval_hours" default:"5.0" pos:"1"`
 		WeatherIntervalHours    float64  `yaml:"weather_interval_hours" default:"3.0" pos:"1"`
-		JournalModel            string   `yaml:"journal_model" default:"primary" pos:"1"` // "primary" | "fast" | "distill"
+		JournalModel            string   `yaml:"journal_model" default:"primary" pos:"1"` // "primary" | "primary_fallback" | "fast" | "distill"
+		LiveBuzz                *bool    `yaml:"live_buzz,omitempty"`                     // Default true; set false to skip arrival google_search buzz lookup
 		AllowSuggestions        bool     `yaml:"allow_suggestions" default:"true"`
 		ProactiveEnabled        bool     `yaml:"proactive_enabled"`
 		ProactiveChannels       []string `yaml:"proactive_channels"`
@@ -407,6 +409,7 @@ type (
 		ImageGenCooldownUserSec int      `yaml:"image_gen_cooldown_user_sec,omitempty" default:"60" nonneg:"1"`
 		ImageGenCooldownChanSec int      `yaml:"image_gen_cooldown_chan_sec,omitempty" default:"15" nonneg:"1"`
 		DeepResearchEnabled     *bool    `yaml:"deep_research_enabled,omitempty"`
+		DeepResearchModel       string   `yaml:"deep_research_model,omitempty"` // Optional role override: "primary" (default) | "primary_fallback" | "fast" | "distill"
 	}
 	MCPConfig struct {
 		Servers []MCPServerConfig `yaml:"servers"`
@@ -464,6 +467,7 @@ func (d DecisionPolicyConfig) IsEnabled() bool       { return boolOr(d.Enabled, 
 func (c LinkParserConfig) IsSendVideoEnabled() bool  { return boolOr(c.SendVideo, true) }
 func (c LinkParserConfig) IsSendImagesEnabled() bool { return boolOr(c.SendImages, true) }
 func (t ToolsConfig) IsDeepResearchEnabled() bool    { return boolOr(t.DeepResearchEnabled, true) }
+func (t TravelConfig) IsLiveBuzzEnabled() bool       { return boolOr(t.LiveBuzz, true) }
 func (f FlagCatcherConfig) IsEnabled() bool          { return boolOr(f.Enabled, true) }
 func (g GazetteConfig) IsEnabled() bool              { return boolOr(g.Enabled, true) }
 func (s SteamConfig) IsEnabled() bool                { return boolOr(s.Enabled, true) }
@@ -653,12 +657,16 @@ func validateBasic(cfg *Config) error {
 		return errors.New("config: frame.trim_high_water must be in (0, 1)")
 	case cfg.Frame.TrimLowWater >= cfg.Frame.TrimHighWater:
 		return errors.New("config: frame.trim_low_water must be less than trim_high_water")
+	case !validOpt(cfg.Frame.ImageDetail, "auto", "low", "medium", "high"):
+		return fmt.Errorf("config: invalid frame.image_detail %q (use auto|low|medium|high)", cfg.Frame.ImageDetail)
 	case cfg.Sticker.DocCenteringAlpha < 0 || cfg.Sticker.DocCenteringAlpha > 1:
 		return errors.New("config: sticker.doc_centering_alpha must be in [0, 1]")
 	case !validOpt(cfg.Travel.RouteStyle, "realistic", "wander"):
 		return fmt.Errorf("config: invalid travel.route_style %q (use realistic|wander)", cfg.Travel.RouteStyle)
-	case !validOpt(cfg.Travel.JournalModel, "primary", "fast", "distill"):
-		return fmt.Errorf("config: invalid travel.journal_model %q (use primary|fast|distill)", cfg.Travel.JournalModel)
+	case !validOpt(cfg.Travel.JournalModel, "primary", "primary_fallback", "fast", "distill"):
+		return fmt.Errorf("config: invalid travel.journal_model %q (use primary|primary_fallback|fast|distill)", cfg.Travel.JournalModel)
+	case !validOpt(cfg.Tools.DeepResearchModel, "primary", "primary_fallback", "fast", "distill"):
+		return fmt.Errorf("config: invalid tools.deep_research_model %q (use primary|primary_fallback|fast|distill)", cfg.Tools.DeepResearchModel)
 	case !validOpt(cfg.Trading.Style, "adaptive", "balanced", "momentum", "value"):
 		return fmt.Errorf("config: invalid trading.style %q (use adaptive|balanced|momentum|value)", cfg.Trading.Style)
 	case !validOpt(cfg.Trading.DecisionModel, "primary", "primary_fallback", "fast", "distill"):
