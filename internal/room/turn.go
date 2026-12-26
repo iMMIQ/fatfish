@@ -432,7 +432,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			}
 		}
 	}
-	if modeTag := buildTurnModeTagWithVerify(trig, advisoryDomain, decRoute.needsLiveVerify >= 0.60); modeTag != "" {
+	if modeTag := buildTurnModeTagWithRoute(trig, advisoryDomain, decRoute); modeTag != "" {
 		if strings.TrimSpace(userPayload.Text) != "" {
 			userPayload.Text += "\n" + modeTag
 		} else {
@@ -653,10 +653,10 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 	}
 	var forwardLead string
 	var forwardNodeTexts []string
-	fwdMin := pick(len(out.DirectMedia) > 0 && cfg.Policy.Advisory.ForwardMinChars > 0, max(cfg.Policy.Advisory.ForwardMinChars*2, 700), cfg.Policy.Advisory.ForwardMinChars)
+	fwdMin := pick(len(out.DirectMedia) > 0 && cfg.Policy.Advisory.ForwardMinChars > 0, max(cfg.Policy.Advisory.ForwardMinChars+200, 900), cfg.Policy.Advisory.ForwardMinChars)
 	if earlySent == nil && r.ch.IsGroup() && fwdMin > 0 && ((advisoryMode && cleanRuneLen >= fwdMin) ||
 		(!advisoryMode && len(out.DirectMedia) == 0 && cleanRuneLen >= max(fwdMin+170, 550) && IsStructuredReply(cleanOutText))) {
-		if lead, fnodes := BuildForwardGuideWithMedia(cleanOutText, r.botDisplayName(cfg), r.selfID(), len(out.DirectMedia) > 0); len(fnodes) >= 2 {
+		if lead, fnodes := BuildForwardGuideForDomain(cleanOutText, r.botDisplayName(cfg), r.selfID(), advisoryDomain, len(out.DirectMedia) > 0); len(fnodes) >= 2 {
 			forwardLead = lead
 			for _, fn := range fnodes {
 				forwardNodeTexts = append(forwardNodeTexts, fn.Text)
@@ -671,7 +671,7 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 
 	plan := model.TurnPlan{
 		ChannelID: r.ch, Epoch: startEpoch, SegmentID: seg.ID, TriggerMsgID: trig.msg.PlatformMsgID, TriggerUserID: trig.msg.SenderID,
-		TriggerKind: trig.kind, Advisory: advisoryMode, RawText: cleanOutText, Bubbles: buildBubblesWithEarly(cleanOutText, earlySent, out.EarlyBubbleSent, bubblePolicy, advisoryMode),
+		TriggerKind: trig.kind, Advisory: advisoryMode, AdvisoryDomain: string(advisoryDomain), RawText: cleanOutText, Bubbles: buildBubblesWithEarly(cleanOutText, earlySent, out.EarlyBubbleSent, bubblePolicy, advisoryMode),
 		ForwardLead: forwardLead, ForwardNodes: forwardNodeTexts, DirectMedia: out.DirectMedia,
 		StickerIntent: out.StickerIntent, ReactEmoji: reactEmoji, StealMediaID: out.StealMediaID,
 		ReplyToMsgID: replyTo, MentionUserID: mentionUser, PokeAfterReply: pokeAfter,
@@ -753,10 +753,16 @@ func buildQuickRecallQuery(trig triggerState, batch []model.Message) string {
 	return q
 }
 
+const (
+	advisoryVoiceDeep     = "保持你平时的群友口吻认真聊天，把工具/简报查到的干货嚼碎成自然口语段落（非多日完整行程尽量控制在300~550字、2~4段，挑最核心的数字与判断讲透，别把搜到的边角新闻全堆进去写长文；多日行程或清单才轻度分段，能出图就让图扛结构、文字聊取舍和槽点）；禁Markdown #/**，严禁用“核心判断/先说结论/催化端/风险端/两条避坑/Plan B/一是…二是…”等汇报小标题，波动价口语顺嘴带过勿贴“(待核验)”，说完即止别在末尾加客服式跟单反问。"
+	advisoryVoiceLight    = "保持你平时的群友口吻，查准后用1~3段自然口语直说重点（约100~280字），顺嘴带一句最关键的坑或取舍即可，别展开成长篇报告或编号清单；禁Markdown #/**、汇报小标题、免责声明与客服反问。"
+	advisoryVoiceFollowup = "顺着对方刚补的条件或质疑直接接着聊，按需补查工具后用自然口语回，别重新起头背大纲或重复上轮讲过的套话；禁Markdown #/**、汇报小标题、免责声明与客服反问。"
+)
+
 // buildTurnModeTag returns an immutable mode/trigger directive committed inside the user frame
 // so Turn N and Turn N+1 share 100% byte-identical KV prefixes while keeping [msg 0] lean.
 func buildTurnModeTag(trig triggerState, advisoryDomain AdvisoryDomain) string {
-	return buildTurnModeTagWithVerify(trig, advisoryDomain, false)
+	return buildTurnModeTagWithRoute(trig, advisoryDomain, turnDecisionRoute{})
 }
 
 // BuildAdvisoryModeTag returns the production mode tag for an advisory domain (reused by eval harness).
@@ -765,11 +771,29 @@ func BuildAdvisoryModeTag(text string, hasLink bool, domain AdvisoryDomain, live
 	if hasLink {
 		parts = append(parts, model.Part{Kind: model.PartLink})
 	}
-	return buildTurnModeTagWithVerify(triggerState{kind: "mention", msg: model.Message{Parts: parts}}, domain, liveVerify)
+	route := turnDecisionRoute{}
+	if liveVerify {
+		route.needsLiveVerify = 1.0
+	}
+	return buildTurnModeTagWithRoute(triggerState{kind: "mention", msg: model.Message{Parts: parts}}, domain, route)
 }
 
 func buildTurnModeTagWithVerify(trig triggerState, advisoryDomain AdvisoryDomain, liveVerify bool) string {
+	route := turnDecisionRoute{}
+	if liveVerify {
+		route.needsLiveVerify = 1.0
+	}
+	return buildTurnModeTagWithRoute(trig, advisoryDomain, route)
+}
+
+func buildTurnModeTagWithRoute(trig triggerState, advisoryDomain AdvisoryDomain, route turnDecisionRoute) string {
 	advisoryMode := advisoryDomain != AdvisoryDomainNone
+	liveVerify := route.needsLiveVerify >= 0.60
+	hasLink := hasPartKind(trig.msg.Parts, model.PartLink, model.PartCard, model.PartForward)
+	depth := AdvisoryDepthDeep
+	if advisoryMode {
+		depth = ClassifyAdvisoryDepth(trig.msg.TextOnly(), hasLink, advisoryDomain, trig.advisoryDomain, route.tier, route.tierProb, route.seriousness, route.ok)
+	}
 	var tag string
 	switch {
 	case trig.soloMonologue && !advisoryMode:
@@ -782,28 +806,62 @@ func buildTurnModeTagWithVerify(trig triggerState, advisoryDomain AdvisoryDomain
 		tag = "[触发: 主动插话] 未点名你，只发 1 个无逗号短单句(1~10字，跳过前提直接说反应，严禁先复述对方的话再补刀，严禁换行，不带[face:])，或直接纯发 1 张 [[sticker: ...]] / [[react: ...]]；多余直接 [[skip]]。"
 	case advisoryDomain == AdvisoryDomainTravel:
 		txt := trig.msg.TextOnly()
-		hasLink := hasPartKind(trig.msg.Parts, model.PartLink, model.PartCard, model.PartForward)
 		switch DetectTravelSubIntent(txt, hasLink) {
 		case TravelSubLoyalty:
-			tag = "[模式: 常旅客/酒旅积分] 懂行老哥口吻：优先调 kb_search(category='loyalty') 与 deepseek_search（国内外通用，仅未命中或查海外专属条款再回退 google_search，勿重复双搜；汇率查 quote）；按结论->回血值与现金价对比->条款避坑输出，高密度纯文本禁 Markdown #/**。"
+			switch depth {
+			case AdvisoryDepthFollowup:
+				tag = "[模式: 酒旅积分续聊] 按需补查 kb_search(category='loyalty') / deepseek_search / quote；" + advisoryVoiceFollowup
+			case AdvisoryDepthLight:
+				tag = "[模式: 酒旅积分答疑] 查 kb_search(category='loyalty') 与 deepseek_search（未命中或查海外条款再回退 google_search，汇率查 quote），直说回血划不划算和最坑的条款；" + advisoryVoiceLight
+			default:
+				tag = "[模式: 常旅客/酒旅积分] 优先查 kb_search(category='loyalty') 与 deepseek_search（国内外通用，未命中或查海外专属条款再回退 google_search，勿重复双搜；汇率查 quote），讲清回血值跟现金价怎么比、条款暗坑在哪；" + advisoryVoiceDeep
+			}
 		case TravelSubRevise:
-			tag = "[模式: 行程草稿改稿] 先用 trip(action='view') 看当前草稿(若无再 save)，增量用 trip(action='patch') 改对应天或清单，涉及地点换序先调 map_route(route/cluster) 核验耗时，改完可 trip(action='render') 出图或 export(markdown/ics)。"
+			tag = "[模式: 行程草稿改稿] 先用 trip(action='view') 看当前草稿(若无再 save)，增量用 trip(action='patch') 改对应天或清单，涉及地点换序先调 map_route(route/cluster) 核验耗时，改完可 trip(action='render') 出图或 export(markdown/ics)；" + advisoryVoiceFollowup
 		case TravelSubAdaptLink:
-			tag = "[模式: 攻略链接审计与重排] 懂行打假老哥口吻：1) 用 read_source 抽出原攻略点位/餐厅/天数清单（留意发布年份与评论区避雷）；2) 调 map_route(route/cluster) 实测原攻略真实通勤耗时与折返度，揪出跨城折返/特种兵摆拍；3) 对核心网红点位反向搜索打假（优先 deepseek_search，未命中再回退 google_search），补 weather；4) 按「真假与动线体检→建议砍掉的坑点→去雷顺路重构版（含替代与隐性代价）」输出，多日行程调 trip(action='save') 跑硬校验修正后再 render 或 compute chart.itinerary/route_map。"
+			tag = "[模式: 攻略链接审计与重排] 用 read_source 抽出原攻略点位/餐厅/天数（留意年份与评论区避雷），调 map_route(route/cluster) 实测真实通勤耗时与折返度，揪出跨城折返或特种兵摆拍；对核心网红点反向搜索打假（优先 deepseek_search，未命中再回退 google_search）并补 weather；直截了当点破哪些坑点该砍、动线怎么改顺路和隐性代价，多日行程调 trip(action='save') 过硬校验后再 render 或 compute chart.itinerary/route_map；" + advisoryVoiceDeep
 		case TravelSubItinerary:
-			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：缺预算/同行人/日期时先用1行声明默认假设并给完整可走方案(最多附1~2个分叉选项，别盘问一串)；多日/跨城/多酒店横评优先委派 deep_research(mode='travel') 并直接复用其坐标表，否则并发查 kb_search+搜索(优先 deepseek_search 覆盖国内/日文Tabelog/英文攻略，仅未命中或查 Reddit/Google 专属再回退 google_search，勿重复双搜；优先采信 T1官方/T2社区实测及本群已核准实测，警惕 T3/T4软广，对核心网红点反向搜避雷/闭馆/排队)+weather(对齐日出日落，超10天传 month=1..12 查历史气候)+map_route(geocode/route/cluster 拿 WGS-84 坐标与耗时，可传 anchor)+quote(实时汇率)；策划务必包含：先做减法(明确点破1~2个高网红低性价比坑点)、住宿利弊取舍、餐饮片区策略(主选+兜底，不盲推单店)、隐性成本/末班车/行李提醒与雨天备选；多日行程调 trip(save) 自动跑硬规则校验(修正折返/闭馆日/季节禁忌/预算偏差/缺checklist后再 render 或 compute chart.itinerary/route_map 出图)，未查实的票价/营业明确标“待核验”，高密度纯文本禁 Markdown #/**。"
+			tag = "[模式: 旅游攻略] 缺预算/同行人/日期时顺口按常见情况直接排个可走方案（别盘问一串）；多日/跨城/多酒店横评优先委派 deep_research(mode='travel') 并复用其坐标表，否则并发查 kb_search+搜索(优先 deepseek_search 覆盖国内/日文Tabelog/英文攻略，未命中或查 Reddit 再回退 google_search，勿重复双搜；信 T1官方/T2社区实测及本群已核准实测，防 T3/T4软广，对网红点反向搜避雷/闭馆/排队)+weather(对齐日出日落，超10天传 month=1..12)+map_route(geocode/route/cluster 拿坐标与耗时，可传 anchor)+quote(汇率)；内容里自然点破1~2个高网红低性价比坑点、住宿片区利弊、吃饭片区兜底、末班车/行李与雨天备选；多日行程调 trip(save) 过硬校验(修正折返/闭馆日/季节禁忌/预算偏差后再 render 或 compute chart.itinerary/route_map 出图)；" + advisoryVoiceDeep
 		default:
-			tag = "[模式: 旅游攻略] 懂行旅行老哥口吻：按需并发查 kb_search+搜索(优先 deepseek_search 覆盖国内与海外/日英文，仅未命中或查 Reddit 再回退 google_search，勿重复双搜；优先采信 T1官方/T2社区实测及本群已核准实测，警惕 T4软广农场，反向查踩坑/闭馆/排队)、weather(支持 month=1..12 查历史气候)、map_route(坐标/通勤/均衡聚类)、quote(汇率)，复杂多源对比优先 deep_research(mode='travel')；先甩结论与带条件取舍(附为什么选它与不推荐谁)再补避坑与Plan B，未核实数字标“待核验”，高密度纯文本禁 Markdown #/**。"
+			switch depth {
+			case AdvisoryDepthFollowup:
+				tag = "[模式: 旅行续聊] 按需补查搜索(优先 deepseek_search，未命中再回退 google_search)、weather、map_route 或 quote；" + advisoryVoiceFollowup
+			case AdvisoryDepthLight:
+				tag = "[模式: 旅行答疑] 按需并发查 kb_search / 搜索(优先 deepseek_search，未命中再回退 google_search，顺手扫一眼踩坑/闭馆) / weather / map_route / quote；直给判断和最关键槽点，别硬套完整攻略框架；" + advisoryVoiceLight
+			default:
+				tag = "[模式: 旅游攻略] 按需并发查 kb_search+搜索(优先 deepseek_search 覆盖国内外，未命中或查 Reddit 再回退 google_search，勿重复双搜；信 T1官方/T2社区实测及本群已核准实测，防 T4软广农场，反向查踩坑/闭馆/排队)、weather(支持 month=1..12)、map_route(坐标/通勤/聚类)、quote(汇率)，复杂多源对比交 deep_research(mode='travel')；讲清怎么挑、利弊取舍和实在避坑；" + advisoryVoiceDeep
+			}
 		}
 		if liveVerify || NeedsLiveTravelVerify(txt) {
-			tag += "\n[核验要求: 本问涉及价格/营业/预约/签证/通票等强时效事实，严禁凭记忆裸答，先联网查证最新规则后再给数字。]"
+			tag += "\n[核验要求: 涉及价格/营业/预约/签证/通票等强时效事实，先联网查证最新规则再说数字，查不准直说别编。]"
 		}
 	case advisoryDomain == AdvisoryDomainFinance:
-		tag = "[模式: 金融研判] 数据说话交易老哥口吻：并发查 quote(多标的逗号批量、kline/fundamentals/news，对比可 chart_mode=kline/compare) 与搜索（中英文快讯与财报优先 deepseek_search，仅未命中再回退 google_search，勿重复双搜）；按核心判断->关键数字估值->催化风险展开，禁编造数字和喊单承诺，高密度纯文本。"
+		switch depth {
+		case AdvisoryDepthFollowup:
+			tag = "[模式: 行情续聊] 按需补查 quote / 搜索(优先 deepseek_search，未命中再回退 google_search)；数据说话绝不编数字，也绝不贴“不构成投资建议/不喊单”免责腔；" + advisoryVoiceFollowup
+		case AdvisoryDepthLight:
+			tag = "[模式: 行情答疑] 查 quote 与搜索(优先 deepseek_search，未命中再回退 google_search)核准数字；直给数据、口径和干脆判断，绝不编数字也绝不贴“不构成投资建议/不喊单”套话；" + advisoryVoiceLight
+		default:
+			tag = "[模式: 金融研判] 并发查 quote(多标的逗号批量、kline/fundamentals/news，对比可 chart_mode=kline/compare) 与搜索（中英文快讯与财报优先 deepseek_search，未命中再回退 google_search，勿重复双搜）；把盘面数字、逻辑、催化和隐患揉成自然聊盘口吻讲透，绝不编数字，也绝不贴“不构成投资建议/不喊单”等法务免责套话；" + advisoryVoiceDeep
+		}
 	case advisoryDomain == AdvisoryDomainTech:
-		tag = "[模式: 技术排错] 老练工程师口吻：先给根因假设与最短验证步骤，再给修复方案与1~2条避坑；新版本/报错/文档先查 deepseek_search、web_search(github) 或 read_source（未命中再回退 google_search），复杂架构可用 compute 绘图，禁套话与 Markdown 杂音。"
+		switch depth {
+		case AdvisoryDepthFollowup:
+			tag = "[模式: 排错续聊] 按需补查 deepseek_search / web_search(github) / read_source；直接给下一步定位或改动；" + advisoryVoiceFollowup
+		case AdvisoryDepthLight:
+			tag = "[模式: 技术答疑] 新版本/报错/文档先查 deepseek_search / web_search(github) / read_source（未命中再回退 google_search）；直说最可能的原因和最短改法；" + advisoryVoiceLight
+		default:
+			tag = "[模式: 技术排错] 新版本/报错/文档先查 deepseek_search、web_search(github) 或 read_source（未命中再回退 google_search），复杂架构可用 compute 绘图；先说最可疑的根因和最短验证法，再讲怎么修和容易踩的坑；" + advisoryVoiceDeep
+		}
 	case advisoryMode:
-		tag = "[模式: 攻略咨询] 懂行群友口吻：先给结论、带取舍条件的方案和1~2条避坑(时效信息并发查证，多源深研优先 deep_research)，参数横评可用 compute chart.table/card，高密度纯文本禁 Markdown #/** 与客服腔。"
+		switch depth {
+		case AdvisoryDepthFollowup:
+			tag = "[模式: 攻略续聊] 按需补查搜索或工具；" + advisoryVoiceFollowup
+		case AdvisoryDepthLight:
+			tag = "[模式: 熟人答疑] 时效信息先查证，直给看法和关键依据；" + advisoryVoiceLight
+		default:
+			tag = "[模式: 攻略咨询] 时效信息并发查证，多源深研优先 deep_research，参数横评可用 compute chart.table/card 出图；直说怎么选、不同情况的取舍和实在避坑；" + advisoryVoiceDeep
+		}
 	case trig.kind == "thread" && !hasPartKind(trig.msg.Parts, model.PartImage, model.PartVideo, model.PartAudio, model.PartCard, model.PartFile, model.PartForward, model.PartLink) && len([]rune(strings.TrimSpace(trig.msg.TextOnly()))) <= 6:
 		tag = "[触发: 续聊短句] 对方回复极短，若已自然收尾可直接 [[skip]] 或单发 [[sticker: ...]]；续聊只发 1 个无逗号短单句(1~10字)。"
 	case (trig.kind == "mention" || trig.kind == "reply" || trig.kind == "thread") && !advisoryMode:

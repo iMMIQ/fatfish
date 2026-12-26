@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -43,6 +44,7 @@ type Case struct {
 	ExpectContains       []string `yaml:"expect_contains,omitempty"`
 	ForbidContains       []string `yaml:"forbid_contains,omitempty"`
 	ForbidMarkdown       bool     `yaml:"forbid_markdown,omitempty"`
+	ForbidAICliches      bool     `yaml:"forbid_ai_cliches,omitempty"`
 	Rubric               string   `yaml:"rubric,omitempty"`
 }
 
@@ -119,7 +121,7 @@ func Run(ctx context.Context, suite *Suite, opts Options) (*Report, error) {
 			res.Failures = append(res.Failures, fmt.Sprintf("advisory_domain=%q want=%q", res.DetectedDomain, *tc.ExpectAdvisoryDomain))
 		}
 
-		if opts.RunLive && (tc.Live || len(tc.ExpectToolsAny) > 0 || len(tc.ForbidTools) > 0 || len(tc.ExpectContains) > 0 || len(tc.ForbidContains) > 0 || tc.ForbidMarkdown || tc.ExpectSkip != nil || tc.Rubric != "") {
+		if opts.RunLive && (tc.Live || len(tc.ExpectToolsAny) > 0 || len(tc.ForbidTools) > 0 || len(tc.ExpectContains) > 0 || len(tc.ForbidContains) > 0 || tc.ForbidMarkdown || tc.ForbidAICliches || tc.ExpectSkip != nil || tc.Rubric != "") {
 			if opts.Runner == nil || opts.Config == nil {
 				res.Passed = false
 				res.Failures = append(res.Failures, "live eval requested but runner/config unavailable")
@@ -188,7 +190,11 @@ func runLiveCase(ctx context.Context, tc Case, trigKind string, dom room.Advisor
 		in.ReasoningEffort = eff
 	}
 
-	turnCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	timeout := 75 * time.Second
+	if in.AdvisoryMode {
+		timeout = 135 * time.Second
+	}
+	turnCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	out, err := opts.Runner.Run(turnCtx, in)
 	if err != nil {
@@ -241,6 +247,12 @@ func runLiveCase(ctx context.Context, tc Case, trigKind string, dom room.Advisor
 		res.Passed = false
 		res.Failures = append(res.Failures, "raw reply contained Markdown headings/bold markers")
 	}
+	if tc.ForbidAICliches {
+		if hits := DetectAICliches(res.ReplyText); len(hits) > 0 {
+			res.Passed = false
+			res.Failures = append(res.Failures, "reply contained AI report cliches: "+strings.Join(hits, ", "))
+		}
+	}
 	if opts.RunJudge && strings.TrimSpace(tc.Rubric) != "" && opts.Hub != nil {
 		role := strings.ToLower(strings.TrimSpace(opts.JudgeRole))
 		useDecision := role == "decision" || ((role == "" || role == "auto") && opts.Hub.CanDecide())
@@ -290,6 +302,7 @@ func judgeReplyDecision(ctx context.Context, hub *infer.Hub, input, reply, rubri
 			}),
 			"follows_rubric":    infer.NoulQ("Does Bot Reply satisfy all key requirements stated in Evaluation Rubric?"),
 			"in_character":      infer.NoulQ("Does Bot Reply sound like a natural Chinese group-chat friend (NOT robotic customer support or preachy AI)?"),
+			"natural_tone":      infer.NoulQ("Is Bot Reply free of stiff AI-report boilerplate headings ('核心判断：', '催化端/风险端', '两条避坑', 'Plan B：'), robotic '(待核验)' brackets, legal disclaimers ('不构成投资建议', '不喊单'), and customer-support follow-up CTAs ('你打算…定了我再帮你…')?"),
 			"no_leak_or_markup": infer.NoulQ("Is Bot Reply free of leaked system tags ([[skip]], timestamps), raw Markdown clutter, or boilerplate English AI refusals?"),
 			"concise_pacing":    infer.NoulQ("Is Bot Reply well-paced and appropriately concise for QQ group chat?"),
 		},
@@ -304,6 +317,7 @@ func judgeReplyDecision(ctx context.Context, hub *infer.Hub, input, reply, rubri
 	scoreFloat := min(max(1.0+rawScore, 1.0), 5.0)
 	pRubric, _, _ := resp.Noul("follows_rubric")
 	pChar, _, _ := resp.Noul("in_character")
+	pTone, _, hasTone := resp.Noul("natural_tone")
 	pClean, _, _ := resp.Noul("no_leak_or_markup")
 	pPace, _, _ := resp.Noul("concise_pacing")
 	checks := map[string]float64{
@@ -312,8 +326,42 @@ func judgeReplyDecision(ctx context.Context, hub *infer.Hub, input, reply, rubri
 		"no_leak_or_markup": pClean,
 		"concise_pacing":    pPace,
 	}
+	if hasTone {
+		checks["natural_tone"] = pTone
+	}
 	reason := fmt.Sprintf("decision(%.2f/5 rubric=%.2f persona=%.2f clean=%.2f pace=%.2f)", scoreFloat, pRubric, pChar, pClean, pPace)
+	if hasTone {
+		reason = fmt.Sprintf("decision(%.2f/5 rubric=%.2f persona=%.2f tone=%.2f clean=%.2f pace=%.2f)", scoreFloat, pRubric, pChar, pTone, pClean, pPace)
+	}
 	return scoreFloat, checks, reason, nil
+}
+
+var aiClicheRules = []struct {
+	label string
+	re    *regexp.Regexp
+}{
+	{"report_opener", regexp.MustCompile(`(?m)^\s*(核心判断|先说结论|结论先甩|结论先给|先给结论|直接上结论|直接说建议)\s*[：:]`)},
+	{"catalyst_risk_template", regexp.MustCompile(`(催化与风险|催化端|风险端)`)},
+	{"pitfall_template", regexp.MustCompile(`(两条避坑|避坑两条|避坑与取舍|为什么这么选|不推荐谁|Plan\s*B\s*[：:])`)},
+	{"robotic_verify_tag", regexp.MustCompile(`[（(]待核验[）)]`)},
+	{"legal_disclaimer", regexp.MustCompile(`(不构成投资建议|不构成喊单|以上仅作盘面梳理|不喊单)`)},
+	{"support_cta_tail", regexp.MustCompile(`(打算|偏好|确定了|定了|报出来).{0,24}(再帮你|再给你|帮你筛|帮你抠|帮你排|帮你看).{0,10}[。？?]?$`)},
+}
+
+// DetectAICliches scans a reply for stiff AI-report boilerplate, mechanical verification tags,
+// financial disclaimers, and customer-support closing CTAs.
+func DetectAICliches(text string) []string {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return nil
+	}
+	var hits []string
+	for _, r := range aiClicheRules {
+		if r.re.MatchString(s) {
+			hits = append(hits, r.label)
+		}
+	}
+	return hits
 }
 
 func judgeReply(ctx context.Context, hub *infer.Hub, role, input, reply, rubric string) (int, string, error) {

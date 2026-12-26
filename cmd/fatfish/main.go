@@ -539,12 +539,13 @@ func cmdHealthcheck(args []string) error {
 
 func cmdEval(args []string) error {
 	var suitePath, judgeRole string
-	var live, judge bool
+	var live, judge, verbose bool
 	return withApp("eval", args, false, func(fs *flag.FlagSet) {
 		fs.StringVar(&suitePath, "suite", "configs/eval.example.yaml", "path to YAML evaluation suite")
 		fs.BoolVar(&live, "live", false, "execute live LLM turns against configured primary endpoint")
 		fs.BoolVar(&judge, "judge", false, "score live replies using LLM-as-a-Judge rubric")
 		fs.StringVar(&judgeRole, "judge-role", "auto", "model role for LLM-as-a-Judge (auto|decision|fast|primary)")
+		fs.BoolVar(&verbose, "v", false, "print generated replies and judge details")
 	}, func(a *app.App, ctx context.Context) error {
 		suite, err := eval.LoadSuite(suitePath)
 		if err != nil {
@@ -579,6 +580,12 @@ func cmdEval(args []string) error {
 				fmt.Printf(" judge=%d/5", r.JudgeScore)
 			}
 			fmt.Println()
+			if verbose && r.JudgeReason != "" {
+				fmt.Printf("         judge: %s\n", r.JudgeReason)
+			}
+			if verbose && r.ReplyText != "" {
+				fmt.Printf("         reply: %s\n", r.ReplyText)
+			}
 			for _, f := range r.Failures {
 				fmt.Printf("         -> %s\n", f)
 			}

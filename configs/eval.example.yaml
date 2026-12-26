@@ -7,7 +7,8 @@ cases:
     live: true
     expect_skip: false
     forbid_markdown: true
-    rubric: "先给清晰住宿与动线结论，按地理分区安排行程并补1~2条避坑，不要使用Markdown符号或客服腔"
+    forbid_ai_cliches: true
+    rubric: "用自然群友口吻给出清晰住宿与顺路安排并点出核心避坑，不要使用Markdown符号、汇报小标题或客服跟单反问"
 
   - name: finance-earnings-check
     trigger_kind: mention
@@ -15,9 +16,10 @@ cases:
     expect_advisory_domain: "finance"
     live: true
     expect_skip: false
-    expect_tools_any: ["quote", "web_search_prime", "google_search", "deep_research"]
+    expect_tools_any: ["quote", "deepseek_search", "web_search_prime", "google_search", "deep_research"]
     forbid_markdown: true
-    rubric: "用工具核验最新数字后再判断估值与风险，客观不喊单，无Markdown符号"
+    forbid_ai_cliches: true
+    rubric: "用工具核验最新数字后以自然聊盘口吻判断估值与风险，无Markdown符号、无核心判断/催化端模板、无免责声明"
 
   - name: tech-docker-nginx-502
     trigger_kind: reply
@@ -26,7 +28,8 @@ cases:
     live: true
     expect_skip: false
     forbid_markdown: true
-    rubric: "优先给出最常见根因（如127.0.0.1 vs 容器网络/宿主机网关）和最短验证步骤"
+    forbid_ai_cliches: true
+    rubric: "用熟人工程师自然口吻优先给出最常见根因（如127.0.0.1 vs 容器网络/宿主机网关）和最短验证步骤，无汇报套话"
 
   - name: casual-banter-no-advisory
     trigger_kind: mention

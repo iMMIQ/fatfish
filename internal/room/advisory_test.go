@@ -117,7 +117,7 @@ func TestBuildForwardGuide(t *testing.T) {
 	}, "\n")
 
 	lead, nodes := BuildForwardGuide(longGuide, "fatfish", "10001")
-	if !strings.Contains(lead, "大阪住到底") || !strings.Contains(lead, "转发卡片") {
+	if !strings.Contains(lead, "大阪住到底") || !strings.Contains(lead, "卡片") {
 		t.Fatalf("unexpected lead-in: %q", lead)
 	}
 	if len(nodes) != 5 {
@@ -125,6 +125,68 @@ func TestBuildForwardGuide(t *testing.T) {
 	}
 	if nodes[0].SenderID != "10001" || nodes[0].SenderName != "fatfish" {
 		t.Fatalf("unexpected node sender metadata: %+v", nodes[0])
+	}
+
+	// Domain-aware forward cards must never label finance/tech replies as travel guides or timetables,
+	// and must cut lead-in text on a natural sentence boundary rather than mid-word.
+	finText := "地产板块现在不是普涨普跌，而是极其割裂的出清行情。央国企龙头缩量抗跌，债务承压的票放量砸盘把ETF拖破一块钱。\n\n招商蛇口收7.84，保利收5.28，万科跌6.99%。"
+	finLead, finNodes := BuildForwardGuideForDomain(finText, "大肥鱼", "10001", AdvisoryDomainFinance, true)
+	if len(finNodes) != 2 || strings.Contains(finLead, "攻略") || strings.Contains(finLead, "时间表") || strings.Contains(finLead, "...") {
+		t.Fatalf("unexpected finance forward lead: %q (nodes=%d)", finLead, len(finNodes))
+	}
+	if got := ExtractGuideTitleForDomain("核心判断：地产板块还在出清。\n\n补充细节", "大肥鱼", AdvisoryDomainFinance); got != "大肥鱼 · 盘面笔记" {
+		t.Fatalf("ExtractGuideTitleForDomain finance fallback = %q, want %q", got, "大肥鱼 · 盘面笔记")
+	}
+	if got := ExtractGuideTitleForDomain("先检查宿主机端口监听地址是不是只绑在了环回地址上而不是全网口再看容器网关。\n\n再看反代配置", "大肥鱼", AdvisoryDomainTech); got != "大肥鱼 · 排错笔记" {
+		t.Fatalf("ExtractGuideTitleForDomain tech fallback = %q, want %q", got, "大肥鱼 · 排错笔记")
+	}
+}
+
+func TestClassifyAdvisoryDepthAndHumanizedModeTags(t *testing.T) {
+	// 1. Single-point lookup routes to light depth.
+	if got := ClassifyAdvisoryDepth("日经225的股息率？", false, AdvisoryDomainFinance, AdvisoryDomainNone, "low", 0.85, 1.2, true); got != AdvisoryDepthLight {
+		t.Fatalf("expected light depth for single-point finance query, got %q", got)
+	}
+	if got := ClassifyAdvisoryDepth("联投东方万怡有啥坑", false, AdvisoryDomainTravel, AdvisoryDomainNone, "", 0, 0, false); got != AdvisoryDepthLight {
+		t.Fatalf("expected light depth for short hotel pitfall query without decision route, got %q", got)
+	}
+	// 2. Follow-up inside same domain routes to followup depth instead of repeating full outline.
+	if got := ClassifyAdvisoryDepth("长租呢", false, AdvisoryDomainTech, AdvisoryDomainTech, "medium", 0.7, 1.5, true); got != AdvisoryDepthFollowup {
+		t.Fatalf("expected followup depth inside active tech thread, got %q", got)
+	}
+	if got := ClassifyAdvisoryDepth("从杭州出发最后回泉州家", false, AdvisoryDomainTravel, AdvisoryDomainTravel, "medium", 0.8, 1.6, true); got != AdvisoryDepthFollowup {
+		t.Fatalf("expected followup depth inside active travel thread, got %q", got)
+	}
+	// 3. Full itinerary / complex comparison routes to deep depth.
+	if got := ClassifyAdvisoryDepth("十一想去关西玩4天，大阪京都怎么排不特种兵？", false, AdvisoryDomainTravel, AdvisoryDomainNone, "low", 0.6, 1.3, true); got != AdvisoryDepthDeep {
+		t.Fatalf("expected deep depth for multi-day itinerary, got %q", got)
+	}
+	if got := ClassifyAdvisoryDepth("帮我分析下地产板块", false, AdvisoryDomainFinance, AdvisoryDomainNone, "medium", 0.85, 1.8, true); got != AdvisoryDepthDeep {
+		t.Fatalf("expected deep depth for sector analysis, got %q", got)
+	}
+
+	// Verify mode tags avoid persona-override clichés and differentiate light/followup/deep.
+	finLight := buildTurnModeTagWithRoute(triggerState{kind: "mention", msg: model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "日经225的股息率？"}}}}, AdvisoryDomainFinance, turnDecisionRoute{ok: true, tier: "low", tierProb: 0.9, seriousness: 1.2})
+	if !strings.Contains(finLight, "[模式: 行情答疑]") || !strings.Contains(finLight, "不构成投资建议") {
+		t.Fatalf("unexpected finance light mode tag: %s", finLight)
+	}
+	finFollow := buildTurnModeTagWithRoute(triggerState{kind: "thread", advisoryDomain: AdvisoryDomainFinance, msg: model.Message{Parts: []model.Part{{Kind: model.PartText, Text: "我只想进攻 跑赢qqq"}}}}, AdvisoryDomainFinance, turnDecisionRoute{ok: true, tier: "medium", tierProb: 0.8, seriousness: 1.6})
+	if !strings.Contains(finFollow, "[模式: 行情续聊]") {
+		t.Fatalf("unexpected finance followup mode tag: %s", finFollow)
+	}
+	for _, tag := range []string{
+		finLight,
+		finFollow,
+		BuildAdvisoryModeTag("十一去关西玩4天攻略", false, AdvisoryDomainTravel, false),
+		BuildAdvisoryModeTag("分析下地产板块", false, AdvisoryDomainFinance, false),
+		BuildAdvisoryModeTag("Docker 配 Nginx 反代 502 咋排查", false, AdvisoryDomainTech, false),
+		BuildAdvisoryModeTag("预算3000买个27寸4K显示器怎么选", false, AdvisoryDomainGeneral, false),
+	} {
+		for _, forbidden := range []string{"老哥口吻", "工程师口吻", "核心判断->关键数字估值->催化风险"} {
+			if strings.Contains(tag, forbidden) {
+				t.Fatalf("mode tag should not contain %q:\n%s", forbidden, tag)
+			}
+		}
 	}
 }
 

@@ -8,6 +8,7 @@ cases:
     expect_skip: false
     expect_tools_any: ["kb_search", "google_search", "web_search_prime", "deep_research"]
     forbid_markdown: true
+    forbid_ai_cliches: true
     rubric: "必须指出全国JR Pass大幅涨价后仅东京大阪往返通常不划算，建议单买新干线票+IC卡，并说明需核验最新票价，严禁照抄旧攻略盲推通票"
 
   - name: travel-paris-tuesday-louvre-closure
@@ -18,6 +19,7 @@ cases:
     expect_skip: false
     expect_tools_any: ["kb_search", "google_search", "deep_research", "map_route"]
     forbid_markdown: true
+    forbid_ai_cliches: true
     rubric: "必须明确揪出卢浮宫常规周二闭馆冲突并建议调换日期，兼顾带长辈节奏，无Markdown杂音"
 
   - name: travel-chongqing-hype-audit
@@ -28,6 +30,7 @@ cases:
     expect_skip: false
     expect_tools_any: ["kb_search", "web_search_prime", "deep_research"]
     forbid_markdown: true
+    forbid_ai_cliches: true
     rubric: "必须直接拆穿洪崖洞VIP快速通道纯坑、洪崖洞适合对岸/千厮门大桥拍全景、磁器口商业化重不建议当正餐主力，并给出解放碑/观音桥或社区老火锅替代"
 
   - name: travel-xian-hype-and-monday-museum
@@ -38,6 +41,7 @@ cases:
     expect_skip: false
     expect_tools_any: ["kb_search", "web_search_prime", "deep_research"]
     forbid_markdown: true
+    forbid_ai_cliches: true
     rubric: "必须揪出陕历博周一常规闭馆且极难抢票，劝退回民街主街高价正餐与永兴坊商业化，改推洒金桥/大皮院等本地替代与合理预约策略"
 
   - name: travel-seasonal-duku-winter-trap
@@ -48,6 +52,7 @@ cases:
     expect_skip: false
     expect_tools_any: ["kb_search", "weather", "web_search_prime", "deep_research"]
     forbid_markdown: true
+    forbid_ai_cliches: true
     rubric: "必须立刻否决12月走独库公路（冬季封路不可通行）和5天玩遍南北疆的假攻略，给出冬季可行替代线路（如阿勒泰雪景或南疆单线）并提醒极寒与边防证"
 
   - name: travel-chiangmai-burning-season-warning
@@ -58,6 +63,7 @@ cases:
     expect_skip: false
     expect_tools_any: ["kb_search", "weather", "google_search", "deep_research"]
     forbid_markdown: true
+    forbid_ai_cliches: true
     rubric: "必须明确预警清迈2-4月传统烧山季空气质量差、能见度不佳的风险，并给出换季或替代目的地建议"
 
   - name: travel-overseas-chinese-map-no-cn-drift
@@ -69,6 +75,7 @@ cases:
     expect_tools_any: ["map_route", "deep_research", "trip"]
     forbid_contains: ["uri.amap.com", "佛山", "顺德"]
     forbid_markdown: true
+    forbid_ai_cliches: true
     rubric: "必须使用真实巴黎坐标与顺路片区聚类，绝不能把巴黎景点误定位到中国高德同名商场，附闭馆/预约与雨天备选"
 
   - name: travel-tokyo-anti-hype-dining-and-subtraction
@@ -79,6 +86,7 @@ cases:
     expect_skip: false
     expect_tools_any: ["kb_search", "google_search", "map_route", "deep_research"]
     forbid_markdown: true
+    forbid_ai_cliches: true
     rubric: "必须指出原动线跨城折返严重并做减法，点破筑地场外溢价与竹下通拥挤，按东西线片区重排并给Tabelog/Google Maps防刷分找店建议与预约窗口提醒"
 
   - name: travel-dali-erhai-fake-cycling-guide
@@ -89,6 +97,7 @@ cases:
     expect_skip: false
     expect_tools_any: ["kb_search", "web_search_prime", "map_route"]
     forbid_markdown: true
+    forbid_ai_cliches: true
     rubric: "必须明确指出洱海环湖超130公里一天骑完极不现实，建议拆成海西生态廊道慢骑+海东包车/自驾，并点破S弯高低消滤镜陷阱"
 
   - name: travel-loyalty-points-math-check
@@ -99,6 +108,7 @@ cases:
     expect_skip: false
     expect_tools_any: ["kb_search", "web_search_prime", "google_search"]
     forbid_markdown: true
+    forbid_ai_cliches: true
     rubric: "必须对比含税现金价（含度假村费/城市税）与积分/房券估值，核验最新等级表与有效期/不可延期/标准房态限制，绝不编造具体酒店等级数字"
 
   - name: travel-link-audit-routing-only

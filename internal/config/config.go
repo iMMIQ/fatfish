@@ -179,14 +179,14 @@ type (
 		Enabled               *bool    `yaml:"enabled,omitempty"`
 		ReasoningEffort       string   `yaml:"reasoning_effort,omitempty" default:"medium" pos:"1"`
 		ThinkingType          string   `yaml:"thinking_type,omitempty"`
-		Temperature           *float64 `yaml:"temperature,omitempty" default:"0.55"`
+		Temperature           *float64 `yaml:"temperature,omitempty" default:"0.72"`
 		TopP                  *float64 `yaml:"top_p,omitempty"`
 		PresencePenalty       *float64 `yaml:"presence_penalty,omitempty" default:"0.0"`
 		FrequencyPenalty      *float64 `yaml:"frequency_penalty,omitempty" default:"0.0"`
 		MaxToolIterations     int      `yaml:"max_tool_iterations,omitempty" default:"8" pos:"1"`
 		ThreadContinuationSec int      `yaml:"thread_continuation_sec,omitempty" default:"150" pos:"1"`
 		ThreadMaxTurns        int      `yaml:"thread_max_turns,omitempty" default:"5" pos:"1"`
-		ForwardMinChars       int      `yaml:"forward_min_chars,omitempty" default:"380" nonneg:"1"`
+		ForwardMinChars       int      `yaml:"forward_min_chars,omitempty" default:"700" nonneg:"1"`
 	}
 	DecisionPolicyConfig struct {
 		Enabled              *bool   `yaml:"enabled,omitempty"`

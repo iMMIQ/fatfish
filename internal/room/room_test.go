@@ -1162,11 +1162,19 @@ func TestFormatBubblesCasualPunctuationSoftening(t *testing.T) {
 		t.Fatalf("unexpected casual softened output: %#v", got)
 	}
 
-	// Advisory replies keep formal punctuation and longer trailing periods intact.
+	// Advisory prose softens stiff em-dashes while preserving semicolons and longer trailing periods.
 	advText := "这波真难绷——本来就不该这么写；你先把日志贴出来看看行不行。"
 	gotAdv := FormatBubblesWithMode(advText, pol, true)
-	if len(gotAdv) != 1 || gotAdv[0] != advText {
-		t.Fatalf("advisory reply should preserve punctuation, got: %#v", gotAdv)
+	wantAdv := "这波真难绷，本来就不该这么写；你先把日志贴出来看看行不行。"
+	if len(gotAdv) != 1 || gotAdv[0] != wantAdv {
+		t.Fatalf("advisory reply should soften em-dash while keeping semicolon/period, got: %#v, want %q", gotAdv, wantAdv)
+	}
+
+	// Code blocks in advisory replies must remain untouched.
+	codeAdv := "```text\na——b；c\n```"
+	gotCode := FormatBubblesWithMode(codeAdv, pol, true)
+	if len(gotCode) != 1 || gotCode[0] != codeAdv {
+		t.Fatalf("code block must remain untouched, got: %#v", gotCode)
 	}
 
 	// URLs on casual lines must never be mangled.

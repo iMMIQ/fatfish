@@ -276,6 +276,7 @@ type TurnPlan struct {
 	TriggerUserID  string        `json:"trigger_user_id,omitempty"`
 	TriggerKind    string        `json:"trigger_kind,omitempty"` // "mention" | "reply" | "poke" | "thread" | "proactive" | "cron" | "dm"
 	Advisory       bool          `json:"advisory,omitempty"`
+	AdvisoryDomain string        `json:"advisory_domain,omitempty"`
 	RawText        string        `json:"raw_text"`
 	Bubbles        []string      `json:"bubbles"`
 	ForwardLead    string        `json:"forward_lead,omitempty"`

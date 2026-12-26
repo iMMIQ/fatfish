@@ -177,12 +177,12 @@ policy:
   advisory:
     enabled: true
     reasoning_effort: "medium"
-    temperature: 0.55
+    temperature: 0.72
     presence_penalty: 0.0
     max_tool_iterations: 8
     thread_continuation_sec: 150
     thread_max_turns: 5
-    forward_min_chars: 380
+    forward_min_chars: 700
   decision:
     enabled: true # Used automatically when models.decision is enabled
     proactive_reply_threshold: 0.62

@@ -48,7 +48,7 @@ func TestTravelSubIntentVerifyAndForwardLead(t *testing.T) {
 	}
 
 	lead, nodes := BuildForwardGuideWithMedia("【Day 1】清水寺\n早起逛东山\n\n【Day 2】岚山\n下午回四条", "fatfish", "1", true)
-	if len(nodes) != 2 || !strings.Contains(lead, "配套示意图") {
+	if len(nodes) != 2 || !strings.Contains(lead, "图发了") || !strings.Contains(lead, "卡片") {
 		t.Fatalf("unexpected media-aware forward guide: lead=%q nodes=%d", lead, len(nodes))
 	}
 }

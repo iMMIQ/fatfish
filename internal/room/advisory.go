@@ -52,6 +52,7 @@ var (
 	travelAskCues           = strings.Fields("推荐 点评 锐评 评价 测评 避坑 踩坑 防坑 注意事项 哪家 哪个 哪里 哪儿 有什么 有啥 吃啥 吃什么 必吃 玩啥 怎么 怎样 如何 咋 合适 划算 值得 强 好不好 怎么样 靠谱 还是 没想好 多少钱 开销 预算 费用 花费 价格 成本 规划 安排 计划 排 政策 手续费 规定 规则 可以吗 行不行 能不能 能吗 帮我 帮看 帮查 请问 求 ? ？")
 	advisoryStrongKeywords  = append(strings.Fields("攻略 路线 行程 怎么玩 怎么选 选哪个 买哪个 推荐个 推荐一款 求推荐 选购 选购指南 值不值得 值得买 性价比 横评 对比一下 哪个好 帮我选 帮我挑 避坑 踩坑 防坑 注意事项 配装 配置单 装机 出装 加点 阵容 怎么打 过关 打法 教程 步骤 怎么搞 怎么搭 怎么配 怎么装 怎么解决 怎么修 排查 报错 故障 优化方案 架构 方案 建议 规划 清单 预算 财报 前瞻 基本面 估值 市盈率 盈利能力 分析下 分析一下 看涨还是看跌 抄底 总结一下 recommend guide itinerary compare troubleshoot"), "which one")
 	advisoryFollowupHints   = strings.Fields("预算 加钱 便宜 换一个 换一家 还有吗 还有别的 如果 那 不要 不去 跳过 带老人 带爸妈 带娃 情侣 一个人 单人 特种兵 躺平 不换酒店 加一个 再加 几天 顺路 酒店 机票 高铁 直飞 红眼 延误险 转机 最推荐 片区 吃什么 吃啥 必吃 停车 几号线 地铁 显卡 内存 接口 尺寸 重量 续航 报错 日志 还是不行 改完 下一步 具体 详细 展开 对比 表格")
+	deepAdvisoryCues        = append(strings.Fields("攻略 行程 路线 规划 怎么玩 几天 几日 一日游 两日游 二日游 三日游 四日游 五日游 横评 对比 配置 组合 前瞻 财报 板块 分析 排查 报错 故障 架构 方案 配装 配置单 教程 步骤 预算多少 开销多少 推荐个 推荐一款 求推荐 史低推荐 怎么选 选哪个 买哪个 靠谱吗 审计 打假 详细 展开"), "travel guide")
 	nonTravelDomainKeywords = strings.Fields("显卡 显示器 内存 主板 固态 硬盘 cpu gpu docker nginx linux 报错 代码 编译 接口 配装 出装 阵容 副本 耳机 手机 电脑 路由器")
 	financeDomainKeywords   = strings.Fields("财报 前瞻 基本面 估值 市盈率 pe pb roe 盈利能力 业绩 看涨 看跌 抄底 止盈 止损 持仓 仓位 基金 etf 指数 美股 港股 a股 创业板 科创板 恒生 恒科 纳指 标普 美联储 议息 降息 加息 利率 cpi 非农 汇率 国债 通胀 黄金 原油 btc eth sol 币圈 盘前 夜盘 市值 股价 股票 个股 券商 板块 大盘 分红 股息 回购 老三板 退市 摘牌 面值退 仙股 确权 期权 交割")
 	techDomainKeywords      = strings.Fields("docker nginx linux ubuntu alpine systemd k8s kubernetes ssh ssl tls dns 报错 故障 排查 崩溃 日志 栈溢出 内存泄漏 死锁 并发 协程 编译 依赖 镜像 容器 反代 端口 代理 隧道 防火墙 数据库 sqlite postgres mysql redis 索引 慢查询 sql api 接口 鉴权 golang python rust typescript react vue git rebase merge 架构 性能 压测 延迟 优化方案 troubleshoot")
@@ -243,14 +244,84 @@ func unescapeLiteralNewlines(line string) string {
 	return b.String()
 }
 
-// ExtractGuideTitle derives a concise forward-card title from guide text, falling back to "<botName> 攻略卡片".
+// AdvisoryDepth separates single-point quick lookups, multi-turn follow-ups, and full deep guides
+// so advisory turns stay conversational instead of firing a heavy report template on every question.
+type AdvisoryDepth string
+
+const (
+	AdvisoryDepthDeep     AdvisoryDepth = "deep"
+	AdvisoryDepthLight    AdvisoryDepth = "light"
+	AdvisoryDepthFollowup AdvisoryDepth = "followup"
+)
+
+// ClassifyAdvisoryDepth determines whether an advisory turn should use a concise quick-answer,
+// conversational follow-up, or full structured guide prompt.
+func ClassifyAdvisoryDepth(text string, hasLink bool, domain, prevDomain AdvisoryDomain, routeTier string, routeTierProb, seriousness float64, routeOK bool) AdvisoryDepth {
+	if domain == AdvisoryDomainNone {
+		return AdvisoryDepthLight
+	}
+	clean := strings.TrimSpace(text)
+	low := strings.ToLower(clean)
+	runeLen := len([]rune(clean))
+
+	if domain == AdvisoryDomainTravel {
+		sub := DetectTravelSubIntent(clean, hasLink)
+		if sub == TravelSubAdaptLink || sub == TravelSubRevise {
+			return AdvisoryDepthDeep
+		}
+		if sub == TravelSubItinerary && (prevDomain != AdvisoryDomainTravel || runeLen >= 18) {
+			return AdvisoryDepthDeep
+		}
+	}
+
+	if prevDomain != AdvisoryDomainNone && prevDomain == domain {
+		if !hasLink && !util.ContainsAny(low, "重新排", "重排", "完整攻略", "详细攻略", "从头排") {
+			return AdvisoryDepthFollowup
+		}
+	}
+
+	if hasLink || util.ContainsAny(low, deepAdvisoryCues...) {
+		return AdvisoryDepthDeep
+	}
+	if routeOK {
+		if routeTier == "low" && (routeTierProb >= 0.50 || seriousness < 1.50) {
+			return AdvisoryDepthLight
+		}
+		if routeTier != "medium" && seriousness < 1.40 {
+			return AdvisoryDepthLight
+		}
+		return AdvisoryDepthDeep
+	}
+	if runeLen <= 24 {
+		return AdvisoryDepthLight
+	}
+	return AdvisoryDepthDeep
+}
+
+// ExtractGuideTitle derives a concise forward-card title from guide text, defaulting to travel framing.
 func ExtractGuideTitle(text, botName string) string {
+	return ExtractGuideTitleForDomain(text, botName, AdvisoryDomainTravel)
+}
+
+var guideTitleSkipPrefixes = []string{"避坑", "注意", "核心判断", "先说结论", "结论先", "先给结论", "直接上结论", "直接说", "默认按", "两条避坑"}
+
+// ExtractGuideTitleForDomain derives a domain-appropriate forward-card title without labeling
+// finance/tech/general answers as travel guides.
+func ExtractGuideTitleForDomain(text, botName string, domain AdvisoryDomain) string {
 	botName = cmp.Or(strings.TrimSpace(botName), "fatfish")
 	lines := nonEmptyLines(SanitizeReplyMarkdown(text))
+	skipTitle := func(cand string) bool {
+		for _, pfx := range guideTitleSkipPrefixes {
+			if strings.HasPrefix(cand, pfx) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, ln := range lines {
 		if rest, ok := strings.CutPrefix(ln, "【"); ok {
 			if cand, _, ok := strings.Cut(rest, "】"); ok {
-				if cand = strings.TrimSpace(cand); len([]rune(cand)) >= 4 && len([]rune(cand)) <= 18 && !strings.HasPrefix(cand, "避坑") && !strings.HasPrefix(cand, "注意") {
+				if cand = strings.TrimSpace(cand); len([]rune(cand)) >= 4 && len([]rune(cand)) <= 18 && !skipTitle(cand) {
 					return botName + " · " + cand
 				}
 			}
@@ -259,13 +330,22 @@ func ExtractGuideTitle(text, botName string) string {
 	if len(lines) > 0 {
 		for _, sep := range guideTitleSeps {
 			if prefix, _, ok := strings.Cut(lines[0], sep); ok {
-				if prefix = strings.TrimSpace(prefix); len([]rune(prefix)) >= 5 && len([]rune(prefix)) <= 18 {
+				if prefix = strings.TrimSpace(prefix); len([]rune(prefix)) >= 5 && len([]rune(prefix)) <= 18 && !skipTitle(prefix) {
 					return botName + " · " + prefix
 				}
 			}
 		}
 	}
-	return botName + " 攻略卡片"
+	switch domain {
+	case AdvisoryDomainTravel:
+		return botName + " · 行程攻略"
+	case AdvisoryDomainFinance:
+		return botName + " · 盘面笔记"
+	case AdvisoryDomainTech:
+		return botName + " · 排错笔记"
+	default:
+		return botName + " · 详细整理"
+	}
 }
 
 // IsStructuredReply reports whether text is a structured multi-point guide/advice reply.
@@ -325,21 +405,22 @@ func NeedsLiveTravelVerify(text string) bool {
 
 // BuildForwardGuide packages a long group guide/advice reply into a crisp lead-in plus forward nodes.
 func BuildForwardGuide(text, botName, botID string) (leadIn string, nodes []transport.ForwardNode) {
-	return BuildForwardGuideWithMedia(text, botName, botID, false)
+	return BuildForwardGuideForDomain(text, botName, botID, AdvisoryDomainTravel, false)
 }
 
 // BuildForwardGuideWithMedia packages a long group guide/advice reply while acknowledging attached charts/maps.
 func BuildForwardGuideWithMedia(text, botName, botID string, hasMedia bool) (leadIn string, nodes []transport.ForwardNode) {
+	return BuildForwardGuideForDomain(text, botName, botID, AdvisoryDomainTravel, hasMedia)
+}
+
+// BuildForwardGuideForDomain packages a long group reply into a natural, domain-aware lead-in plus forward nodes.
+func BuildForwardGuideForDomain(text, botName, botID string, domain AdvisoryDomain, hasMedia bool) (leadIn string, nodes []transport.ForwardNode) {
 	if text = SanitizeReplyMarkdown(text); text == "" {
 		return "", nil
 	}
 	botName, sections := cmp.Or(strings.TrimSpace(botName), "fatfish"), splitGuideSections(text)
 	firstLine, _, _ := strings.Cut(sections[0], "\n")
-	suffix := "\n（详细攻略整理在上面转发卡片里了，点开看）"
-	if hasMedia {
-		suffix = "\n（配套示意图已随消息发出，详细时间表/避坑在上面转发卡片里，点开看）"
-	}
-	leadIn = util.ClipRunes(strings.TrimSpace(firstLine), 85) + suffix
+	leadIn = clipNaturalLead(strings.TrimSpace(firstLine), 76) + forwardLeadSuffix(domain, hasMedia)
 	if len(sections) > 10 {
 		sections = append(sections[:9], strings.Join(sections[9:], "\n\n"))
 	}
@@ -348,6 +429,55 @@ func BuildForwardGuideWithMedia(text, botName, botID string, hasMedia bool) (lea
 		nodes[i] = transport.ForwardNode{SenderID: botID, SenderName: botName, Text: sec}
 	}
 	return leadIn, nodes
+}
+
+func forwardLeadSuffix(domain AdvisoryDomain, hasMedia bool) string {
+	if hasMedia {
+		switch domain {
+		case AdvisoryDomainTravel:
+			return "\n图发了，具体路线和细项折在上面卡片里"
+		case AdvisoryDomainFinance:
+			return "\n图发了，完整数据和展开折在上面卡片里"
+		case AdvisoryDomainTech:
+			return "\n图发了，完整排查和细节折在上面卡片里"
+		default:
+			return "\n图发了，展开内容折在上面卡片里"
+		}
+	}
+	switch domain {
+	case AdvisoryDomainTravel:
+		return "\n字有点多，完整攻略我折在上面卡片里了"
+	case AdvisoryDomainFinance:
+		return "\n字有点多，详细数据和展开折在上面卡片里了"
+	case AdvisoryDomainTech:
+		return "\n字有点多，详细排查和步骤折在上面卡片里了"
+	default:
+		return "\n字有点多，展开内容折在上面卡片里了"
+	}
+}
+
+// clipNaturalLead trims a forward-card lead-in at a natural sentence or clause boundary
+// instead of awkwardly truncating mid-word with "...".
+func clipNaturalLead(s string, maxRunes int) string {
+	rn := []rune(strings.TrimSpace(s))
+	if len(rn) <= maxRunes {
+		return string(rn)
+	}
+	limit := min(len(rn), maxRunes)
+	minKeep := min(22, limit/2)
+	for i := limit - 1; i >= minKeep; i-- {
+		switch rn[i] {
+		case '。', '！', '？', '!', '?':
+			return strings.TrimSpace(string(rn[:i+1]))
+		}
+	}
+	for i := limit - 1; i >= minKeep; i-- {
+		switch rn[i] {
+		case '；', '，', ';', ',':
+			return strings.TrimSpace(string(rn[:i]))
+		}
+	}
+	return util.ClipRunes(string(rn), maxRunes)
 }
 
 func splitGuideSections(text string) []string {

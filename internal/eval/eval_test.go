@@ -89,6 +89,7 @@ func TestDecisionJudgeEval(t *testing.T) {
 				"rubric_score":{"type":"score","score":3.42,"confidence":0.91},
 				"follows_rubric":{"type":"noul","noul":0.95,"confidence":0.95},
 				"in_character":{"type":"noul","noul":0.92,"confidence":0.92},
+				"natural_tone":{"type":"noul","noul":0.94,"confidence":0.94},
 				"no_leak_or_markup":{"type":"noul","noul":0.99,"confidence":0.99},
 				"concise_pacing":{"type":"noul","noul":0.89,"confidence":0.89}
 			}}`))
@@ -138,8 +139,60 @@ func TestDecisionJudgeEval(t *testing.T) {
 	if rep.Passed != 1 || rep.AvgJudge < 4.4 || rep.AvgJudge > 4.45 {
 		t.Fatalf("unexpected continuous decision judge report: %+v", rep)
 	}
-	if rep.Results[0].JudgeChecks["in_character"] < 0.9 || !strings.Contains(rep.Results[0].JudgeReason, "decision(4.42/5") {
+	if rep.Results[0].JudgeChecks["in_character"] < 0.9 || rep.Results[0].JudgeChecks["natural_tone"] < 0.9 || !strings.Contains(rep.Results[0].JudgeReason, "decision(4.42/5") {
 		t.Fatalf("unexpected decision judge details: %+v", rep.Results[0])
+	}
+}
+
+func TestDetectAIClichesAndForbidOption(t *testing.T) {
+	robotic := "核心判断：这票估值便宜。\n催化端看订单，风险端看政策。\n两条避坑：注意波动（待核验）。\n以上仅作盘面梳理，不构成投资建议。\n你平时偏好啥风格？确定了我再帮你筛窄一点。"
+	hits := DetectAICliches(robotic)
+	if len(hits) < 5 {
+		t.Fatalf("expected robotic reply to trigger multiple cliché rules, got %v", hits)
+	}
+	natural := "这店最大的硬伤就是偏，去福田站四十多公里跨年肯定坐牢。硬件也没泳池，真要逛市区直接住福田南山更省心。"
+	if got := DetectAICliches(natural); len(got) != 0 {
+		t.Fatalf("expected natural reply to pass cliché check, got %v", got)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "核心判断：不建议买。以上仅作盘面梳理，不构成投资建议。"},
+			}},
+			"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 20},
+		})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfg := &config.Config{
+		PersonaText: "你是群聊助手。",
+		Models: config.ModelsConfig{
+			Primary: config.ModelEndpointConfig{BaseURL: srv.URL, Model: "mock-primary"},
+		},
+	}
+	hub := infer.NewHub(cfg.Models)
+	fb := frame.NewBuilder(st, config.FrameConfig{InputTokenBudget: 16000, TrimHighWater: 0.8, TrimLowWater: 0.5})
+	runner := agent.NewRunner(hub, st, fb, nil, nil)
+
+	rep, err := Run(context.Background(), &Suite{
+		Name: "cliche-guard",
+		Cases: []Case{
+			{Name: "block ai cliches", Input: "分析下万科", ForbidAICliches: true},
+		},
+	}, Options{RunLive: true, Runner: runner, Hub: hub, Config: cfg})
+	if err != nil {
+		t.Fatalf("eval.Run: %v", err)
+	}
+	if rep.Passed != 0 || rep.Failed != 1 || !strings.Contains(strings.Join(rep.Results[0].Failures, ";"), "AI report cliches") {
+		t.Fatalf("expected ForbidAICliches to fail robotic reply, got %+v", rep.Results[0])
 	}
 }
 

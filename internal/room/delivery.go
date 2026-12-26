@@ -125,7 +125,7 @@ func (r *Room) deliverPlanWithSeq(ctx context.Context, seg *store.SegmentRecord,
 				fnodes[i] = transport.ForwardNode{SenderID: selfID, SenderName: botName, Text: txt}
 			}
 			fpid, ferr := r.sendOutbound(ctx, cfg, 0, func(c context.Context) (string, error) {
-				return r.mgr.Transport.SendForward(c, r.ch, fnodes, ExtractGuideTitle(plan.RawText, botName))
+				return r.mgr.Transport.SendForward(c, r.ch, fnodes, ExtractGuideTitleForDomain(plan.RawText, botName, AdvisoryDomain(plan.AdvisoryDomain)))
 			})
 			if ferr == nil {
 				forwardDelivered = true
@@ -368,11 +368,37 @@ func FormatBubbles(text string, pol config.PolicyConfig) []string {
 	return FormatBubblesWithMode(text, pol, false)
 }
 
+func softenAdvisoryDashes(s string) string {
+	if !strings.Contains(s, "——") {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	for i, ln := range lines {
+		if !strings.Contains(ln, "——") || util.ContainsAny(ln, "http://", "https://") {
+			continue
+		}
+		ln = advisoryDashReplacer.Replace(ln)
+		for strings.Contains(ln, "，，") {
+			ln = strings.ReplaceAll(ln, "，，", "，")
+		}
+		lines[i] = strings.TrimLeft(ln, "，")
+	}
+	return strings.Join(lines, "\n")
+}
+
 func formatBubbleLine(s string, pol config.PolicyConfig, casualProse bool, periodLimit int) string {
-	if pol.SoftenCasualPunctuation && casualProse && util.ContainsAny(s, "——", "；") && !util.ContainsAny(s, "http://", "https://") {
-		s = strings.TrimSpace(casualPunctReplacer.Replace(s))
-		for strings.Contains(s, "  ") {
-			s = strings.ReplaceAll(s, "  ", " ")
+	return formatBubbleLineOpts(s, pol, casualProse, true, periodLimit)
+}
+
+func formatBubbleLineOpts(s string, pol config.PolicyConfig, casualProse, allowDashSoften bool, periodLimit int) string {
+	if pol.SoftenCasualPunctuation {
+		if casualProse && util.ContainsAny(s, "——", "；") && !util.ContainsAny(s, "http://", "https://") {
+			s = strings.TrimSpace(casualPunctReplacer.Replace(s))
+			for strings.Contains(s, "  ") {
+				s = strings.ReplaceAll(s, "  ", " ")
+			}
+		} else if !casualProse && allowDashSoften && strings.Contains(s, "——") {
+			s = softenAdvisoryDashes(s)
 		}
 	}
 	if pol.StripTrailingPeriod {
@@ -391,7 +417,7 @@ func FormatBubblesWithMode(text string, pol config.PolicyConfig, advisory bool) 
 	isCodeOrTable, isStructured := strings.Contains(text, "```") || containsMarkdownTable(text), IsStructuredReply(text)
 	casualProse := !advisory && !isCodeOrTable && !isStructured
 	periodLimit := pick(casualProse, 60, 25)
-	formatLine := func(s string) string { return formatBubbleLine(s, pol, casualProse, periodLimit) }
+	formatLine := func(s string) string { return formatBubbleLineOpts(s, pol, casualProse, !isCodeOrTable, periodLimit) }
 	if !pol.SplitNewlineBubbles || isCodeOrTable {
 		return []string{formatLine(text)}
 	}
@@ -470,8 +496,9 @@ func bubbleDelay(bubble string, maxSec float64) time.Duration {
 func containsMarkdownTable(s string) bool { return util.ContainsAny(s, "|---", "| ---", "|:---") }
 
 var (
-	casualPunctReplacer = strings.NewReplacer("——", " ", "；", "，")
-	qqEmojiNames        = map[string]string{
+	casualPunctReplacer  = strings.NewReplacer("——", " ", "；", "，")
+	advisoryDashReplacer = strings.NewReplacer(" —— ", "，", "—— ", "，", " ——", "，", "——", "，")
+	qqEmojiNames         = map[string]string{
 		"76": "赞", "66": "爱心", "182": "笑哭", "179": "doge", "271": "吃瓜",
 		"357": "裂开", "424": "续火", "181": "戳一戳", "269": "思考", "319": "比心",
 	}
