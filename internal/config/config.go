@@ -391,25 +391,28 @@ type (
 		SyncIntervalMinutes int    `yaml:"sync_interval_minutes" default:"180" pos:"1" clamp:"15,1440"`
 	}
 	ToolsConfig struct {
-		DefaultTimeoutSec       int      `yaml:"default_timeout_sec" default:"30" pos:"1"`
-		AllowRelayChannels      []string `yaml:"allow_relay_channels"`
-		MaxSchedulesPerChannel  int      `yaml:"max_schedules_per_channel" default:"10" pos:"1"`
-		MinCronIntervalMinutes  int      `yaml:"min_cron_interval_minutes" default:"5" pos:"1"`
-		ChartFontPath           string   `yaml:"chart_font_path" default:"./assets/fonts/NotoSansSC-Regular.ttf"`
-		StarlarkMaxSteps        int      `yaml:"starlark_max_steps" default:"500000" pos:"1"`
-		StarlarkTimeoutSec      int      `yaml:"starlark_timeout_sec" default:"3" pos:"1"`
-		SSRFAllowHosts          []string `yaml:"ssrf_allow_hosts"`
-		OverseasProxyURL        string   `yaml:"overseas_proxy_url,omitempty"`
-		GoogleSearchModel       string   `yaml:"google_search_model,omitempty"`
-		AMapAPIKey              string   `yaml:"amap_api_key,omitempty"`
-		GooglePlacesAPIKey      string   `yaml:"google_places_api_key,omitempty"`
-		OSRMBaseURL             string   `yaml:"osrm_base_url,omitempty"`
-		OverpassBaseURL         string   `yaml:"overpass_base_url,omitempty"`
-		HolidaysBaseURL         string   `yaml:"holidays_base_url,omitempty"`
-		ImageGenCooldownUserSec int      `yaml:"image_gen_cooldown_user_sec,omitempty" default:"60" nonneg:"1"`
-		ImageGenCooldownChanSec int      `yaml:"image_gen_cooldown_chan_sec,omitempty" default:"15" nonneg:"1"`
-		DeepResearchEnabled     *bool    `yaml:"deep_research_enabled,omitempty"`
-		DeepResearchModel       string   `yaml:"deep_research_model,omitempty"` // Optional role override: "primary" (default) | "primary_fallback" | "fast" | "distill"
+		DefaultTimeoutSec          int      `yaml:"default_timeout_sec" default:"30" pos:"1"`
+		AllowRelayChannels         []string `yaml:"allow_relay_channels"`
+		MaxSchedulesPerChannel     int      `yaml:"max_schedules_per_channel" default:"10" pos:"1"`
+		MinCronIntervalMinutes     int      `yaml:"min_cron_interval_minutes" default:"5" pos:"1"`
+		ChartFontPath              string   `yaml:"chart_font_path" default:"./assets/fonts/NotoSansSC-Regular.ttf"`
+		StarlarkMaxSteps           int      `yaml:"starlark_max_steps" default:"500000" pos:"1"`
+		StarlarkTimeoutSec         int      `yaml:"starlark_timeout_sec" default:"3" pos:"1"`
+		SSRFAllowHosts             []string `yaml:"ssrf_allow_hosts"`
+		OverseasProxyURL           string   `yaml:"overseas_proxy_url,omitempty"`
+		GoogleSearchModel          string   `yaml:"google_search_model,omitempty"`
+		DeepSeekAPIKey             string   `yaml:"deepseek_api_key,omitempty"`
+		DeepSeekBaseURL            string   `yaml:"deepseek_base_url,omitempty" default:"https://api.deepseek.com"`
+		DeepSeekImageSearchEnabled *bool    `yaml:"deepseek_image_search_enabled,omitempty"`
+		AMapAPIKey                 string   `yaml:"amap_api_key,omitempty"`
+		GooglePlacesAPIKey         string   `yaml:"google_places_api_key,omitempty"`
+		OSRMBaseURL                string   `yaml:"osrm_base_url,omitempty"`
+		OverpassBaseURL            string   `yaml:"overpass_base_url,omitempty"`
+		HolidaysBaseURL            string   `yaml:"holidays_base_url,omitempty"`
+		ImageGenCooldownUserSec    int      `yaml:"image_gen_cooldown_user_sec,omitempty" default:"60" nonneg:"1"`
+		ImageGenCooldownChanSec    int      `yaml:"image_gen_cooldown_chan_sec,omitempty" default:"15" nonneg:"1"`
+		DeepResearchEnabled        *bool    `yaml:"deep_research_enabled,omitempty"`
+		DeepResearchModel          string   `yaml:"deep_research_model,omitempty"` // Optional role override: "primary" (default) | "primary_fallback" | "fast" | "distill"
 	}
 	MCPConfig struct {
 		Servers []MCPServerConfig `yaml:"servers"`
@@ -467,13 +470,17 @@ func (d DecisionPolicyConfig) IsEnabled() bool       { return boolOr(d.Enabled, 
 func (c LinkParserConfig) IsSendVideoEnabled() bool  { return boolOr(c.SendVideo, true) }
 func (c LinkParserConfig) IsSendImagesEnabled() bool { return boolOr(c.SendImages, true) }
 func (t ToolsConfig) IsDeepResearchEnabled() bool    { return boolOr(t.DeepResearchEnabled, true) }
-func (t TravelConfig) IsLiveBuzzEnabled() bool       { return boolOr(t.LiveBuzz, true) }
-func (f FlagCatcherConfig) IsEnabled() bool          { return boolOr(f.Enabled, true) }
-func (g GazetteConfig) IsEnabled() bool              { return boolOr(g.Enabled, true) }
-func (s SteamConfig) IsEnabled() bool                { return boolOr(s.Enabled, true) }
-func (b BillingConfig) IsEnabled() bool              { return boolOr(b.Enabled, true) }
-func (b BillingConfig) IsZhipuMonitorEnabled() bool  { return boolOr(b.ZhipuMonitorEnabled, true) }
-func (m MapsQuotaConfig) IsEnforceHardCap() bool     { return boolOr(m.EnforceHardCap, true) }
+func (t ToolsConfig) HasDeepSeekTools() bool         { return strings.TrimSpace(t.DeepSeekAPIKey) != "" }
+func (t ToolsConfig) IsDeepSeekImageSearchEnabled() bool {
+	return t.HasDeepSeekTools() && boolOr(t.DeepSeekImageSearchEnabled, true)
+}
+func (t TravelConfig) IsLiveBuzzEnabled() bool      { return boolOr(t.LiveBuzz, true) }
+func (f FlagCatcherConfig) IsEnabled() bool         { return boolOr(f.Enabled, true) }
+func (g GazetteConfig) IsEnabled() bool             { return boolOr(g.Enabled, true) }
+func (s SteamConfig) IsEnabled() bool               { return boolOr(s.Enabled, true) }
+func (b BillingConfig) IsEnabled() bool             { return boolOr(b.Enabled, true) }
+func (b BillingConfig) IsZhipuMonitorEnabled() bool { return boolOr(b.ZhipuMonitorEnabled, true) }
+func (m MapsQuotaConfig) IsEnforceHardCap() bool    { return boolOr(m.EnforceHardCap, true) }
 func (c *Config) IsAdmin(userID string) bool {
 	return slices.Contains(c.Transport.OneBot.AdminIDs, userID)
 }

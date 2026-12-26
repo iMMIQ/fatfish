@@ -473,6 +473,19 @@ func (s *Service) estimateRowCostUSD(r store.APIUsageRow) (usd float64) {
 		// Local GPU is free; AMap personal & Zhipu Coding Plan are subscription/free-tier tracked separately.
 		return 0
 	}
+	if r.Provider == "deepseek" {
+		billableCalls := max(r.Calls-r.Errors, 0)
+		switch r.SKU {
+		case "deepseek_search", "deepseek_fetch":
+			// DeepSeek Search/Fetch REST APIs: $0.75 per 1,000 successful non-empty requests.
+			return float64(billableCalls) * 0.00075
+		}
+		// Midpoint of DeepSeek off-peak/peak token rates (override via billing.prices for exact accounting).
+		if strings.Contains(lowModel, "pro") {
+			return (float64(nonCached)*0.99 + float64(r.CachedTokens)*0.033 + float64(r.CompletionTokens)*2.97) / 1e6
+		}
+		return (float64(nonCached)*0.225 + float64(r.CachedTokens)*0.0045 + float64(r.CompletionTokens)*0.90) / 1e6
+	}
 	if r.Provider == "google" {
 		switch r.SKU {
 		case "search_grounding":

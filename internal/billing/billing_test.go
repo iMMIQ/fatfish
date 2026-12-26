@@ -145,3 +145,21 @@ func TestBillingUsageLedgerMapsHardCapZhipuAndBigQuery(t *testing.T) {
 		t.Fatalf("expected amap place_text capped in summary: %+v", sum.MapsQuotas[0])
 	}
 }
+
+func TestDeepSeekCostEstimation(t *testing.T) {
+	svc := NewService(nil, config.BillingConfig{USDCNYRate: 7.2}, config.ModelsConfig{}, time.UTC, nil)
+	searchUSD := svc.estimateRowCostUSD(store.APIUsageRow{
+		Provider: "deepseek", Role: "deepseek_search", ModelID: "deepseek-search", SKU: "deepseek_search",
+		Calls: 12, Errors: 2, // 10 billable calls => $0.0075
+	})
+	if searchUSD < 0.0074 || searchUSD > 0.0076 {
+		t.Fatalf("unexpected deepseek_search cost: %v", searchUSD)
+	}
+	imgUSD := svc.estimateRowCostUSD(store.APIUsageRow{
+		Provider: "deepseek", Role: "image_search", ModelID: "deepseek-flash", SKU: "image_search",
+		Calls: 1, PromptTokens: 1_000_000, CachedTokens: 500_000, CompletionTokens: 100_000,
+	})
+	if imgUSD <= 0.15 || imgUSD >= 0.30 {
+		t.Fatalf("unexpected deepseek image_search cost: %v", imgUSD)
+	}
+}

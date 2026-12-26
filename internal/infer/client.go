@@ -228,6 +228,8 @@ func InferProviderFromURL(baseURL string) string {
 		return "google"
 	case strings.Contains(low, "bigmodel.cn") || strings.Contains(low, "zhipuai"):
 		return "zhipu"
+	case strings.Contains(low, "deepseek.com"):
+		return "deepseek"
 	case strings.Contains(low, "127.0.0.1") || strings.Contains(low, "localhost") ||
 		strings.Contains(low, "192.168.") || strings.Contains(low, "10.") || strings.Contains(low, "172."):
 		return "local"
@@ -298,6 +300,9 @@ func (h *Hub) SetUsageSink(fn func(UsageEvent)) {
 	}
 	h.usageSink.Store(&fn)
 }
+
+// EmitUsage records an external tool/API usage event through the Hub's billing sink.
+func (h *Hub) EmitUsage(ev UsageEvent) { h.emitUsage(ev) }
 
 func (h *Hub) emitUsage(ev UsageEvent) {
 	if h == nil {

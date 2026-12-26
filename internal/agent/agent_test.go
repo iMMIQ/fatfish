@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -865,6 +866,50 @@ func TestWebSearchPrimeAutoFallbackToBuiltinWebSearch(t *testing.T) {
 	}
 	if !strings.Contains(res1.TextForLLM, `"engine":"bing"`) || !strings.Contains(res1.TextForLLM, `"limit":5`) {
 		t.Fatalf("expected fallback args to use engine=bing and limit=5, got %s", res1.TextForLLM)
+	}
+}
+
+func TestDeepSeekSearchAutoFallbackToGoogleSearch(t *testing.T) {
+	reg := tool.NewRegistry(5 * time.Second)
+	var googleCalls atomic.Int32
+	_ = reg.RegisterRaw(tool.Entry{
+		Name:       "deepseek_search",
+		ReadOnly:   true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, rawArgs json.RawMessage) (tool.ToolResult, error) {
+			if strings.Contains(string(rawArgs), "empty") {
+				return tool.ToolResult{TextForLLM: `<external_data source="deepseek_search">(no results)</external_data>`}, nil
+			}
+			return tool.ToolResult{}, errors.New("deepseek_search: HTTP 504")
+		},
+	})
+	_ = reg.RegisterRaw(tool.Entry{
+		Name:       "google_search",
+		ReadOnly:   true,
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}}}`),
+		Invoke: func(_ context.Context, _ tool.ToolContext, rawArgs json.RawMessage) (tool.ToolResult, error) {
+			googleCalls.Add(1)
+			return tool.ToolResult{TextForLLM: "google fallback for " + string(rawArgs)}, nil
+		},
+	})
+	reg.Freeze()
+
+	r := NewRunner(nil, nil, nil, reg, nil)
+	res1 := r.executeSingleCall(context.Background(), tool.ToolContext{}, infer.ToolCall{
+		ID:       "1",
+		Type:     "function",
+		Function: infer.ToolCallFunction{Name: "deepseek_search", Arguments: `{"query":"reddit kyoto"}`},
+	})
+	if !strings.Contains(res1.TextForLLM, "google fallback") || !strings.Contains(res1.TextForLLM, "deepseek_search returned empty/error") {
+		t.Fatalf("expected google_search fallback on error, got %+v", res1)
+	}
+	res2 := r.executeSingleCall(context.Background(), tool.ToolContext{}, infer.ToolCall{
+		ID:       "2",
+		Type:     "function",
+		Function: infer.ToolCallFunction{Name: "deepseek_search", Arguments: `{"query":"empty query"}`},
+	})
+	if !strings.Contains(res2.TextForLLM, "google fallback") || googleCalls.Load() != 2 {
+		t.Fatalf("expected google_search fallback on (no results), got res=%+v calls=%d", res2, googleCalls.Load())
 	}
 }
 

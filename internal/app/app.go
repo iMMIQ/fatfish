@@ -254,6 +254,13 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	if cfg.Steam.IsEnabled() {
 		regErrs = append(regErrs, tool.Register[tool.SteamArgs](a.Registry, tool.NewSteamTool(a.Steam)))
 	}
+	deepSeekWeb := tool.NewDeepSeekWebClient(a.Hub, cfg.Tools.DeepSeekAPIKey, cfg.Tools.DeepSeekBaseURL)
+	if cfg.Tools.HasDeepSeekTools() {
+		regErrs = append(regErrs, tool.Register[tool.DeepSeekSearchArgs](a.Registry, tool.NewDeepSeekSearchTool(deepSeekWeb)))
+	}
+	if cfg.Tools.IsDeepSeekImageSearchEnabled() {
+		regErrs = append(regErrs, tool.Register[tool.ImageSearchArgs](a.Registry, tool.NewImageSearchTool(deepSeekWeb, a.Store)))
+	}
 	var googleSearchTool *tool.GoogleSearchTool
 	if a.Hub.HasGemini() || strings.TrimSpace(cfg.Tools.GoogleSearchModel) != "" {
 		googleSearchTool = tool.NewGoogleSearchTool(a.Hub, cfg.Tools.GoogleSearchModel)
@@ -293,11 +300,25 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		cancel()
 		a.Logger.Info("mcp tools initialized", "elapsed_ms", time.Since(mcpStart).Milliseconds())
 	}
-	if a.MCP.HasWebReader() {
-		readSourceTool.SetWebReaderFallback(a.MCP.InvokeWebReader)
-	}
-	// Narrow built-in web_search to github/hf_mirror/arxiv when web_search_prime MCP is registered.
-	if a.Registry.HasToolContaining("web_search_prime") {
+	readSourceTool.SetWebReaderFallback(func(ctx context.Context, rawURL string) (string, error) {
+		var lastErr error
+		if deepSeekWeb.IsConfigured() {
+			if text, err := deepSeekWeb.Fetch(ctx, rawURL); err == nil && strings.TrimSpace(text) != "" {
+				return text, nil
+			} else if err != nil {
+				lastErr = err
+			}
+		}
+		if a.MCP.HasWebReader() {
+			return a.MCP.InvokeWebReader(ctx, rawURL)
+		}
+		if lastErr != nil {
+			return "", lastErr
+		}
+		return "", errors.New("no web reader fallback configured")
+	})
+	// Narrow built-in web_search to github/hf_mirror/arxiv when a primary general search tool is registered.
+	if a.Registry.HasToolContaining("web_search_prime") || a.Registry.HasToolContaining("deepseek_search") {
 		if err := tool.Register[tool.SpecializedWebSearchArgs](a.Registry, tool.NewSpecializedWebSearchTool(webSearchTool)); err != nil {
 			return nil, err
 		}
@@ -381,6 +402,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		mapRouteTool.UpdateConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL, newCfg.Tools.AMapAPIKey, newCfg.Tools.OSRMBaseURL)
 		mapRouteTool.UpdateExtraConfig(newCfg.Tools.GooglePlacesAPIKey, newCfg.Tools.OverpassBaseURL)
 		holidayClient.UpdateConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL, newCfg.Tools.HolidaysBaseURL)
+		deepSeekWeb.UpdateConfig(newCfg.Tools.DeepSeekAPIKey, newCfg.Tools.DeepSeekBaseURL)
 		if googleSearchTool != nil {
 			googleSearchTool.UpdateModel(newCfg.Tools.GoogleSearchModel)
 		}

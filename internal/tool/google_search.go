@@ -53,7 +53,7 @@ func (t *GoogleSearchTool) UpdateModel(modelName string) {
 func (t *GoogleSearchTool) Name() string   { return "google_search" }
 func (t *GoogleSearchTool) ReadOnly() bool { return true }
 func (t *GoogleSearchTool) Description() string {
-	return "Live Google Search grounding with verified URLs; use for overseas/EN info, official global docs/pricing, or fallback when web_search_prime lacks results."
+	return "Live Google Search grounding with verified URLs; use as fallback when deepseek_search/web_search_prime lacks results, or for Reddit/Google-specific queries."
 }
 
 func normalizeGoogleSearchCacheKey(modelName, query string) string {

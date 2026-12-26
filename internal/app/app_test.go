@@ -68,6 +68,53 @@ console:
 	}
 }
 
+func TestDeepSeekToolsRegisterAndNarrowWebSearch(t *testing.T) {
+	dir := t.TempDir()
+	fontPath, _ := filepath.Abs(filepath.Join("..", "..", "assets", "fonts", "NotoSansSC-Regular.ttf"))
+	personaPath, _ := filepath.Abs(filepath.Join("..", "..", "configs", "personas", "example.md"))
+
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	yamlContent := `data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "Asia/Shanghai"
+persona:
+  file: "` + filepath.ToSlash(personaPath) + `"
+tools:
+  chart_font_path: "` + filepath.ToSlash(fontPath) + `"
+  deepseek_api_key: "ds-test-key"
+console:
+  enabled: false
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	application, err := New(cfgPath, false)
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	defer application.Close()
+
+	if _, ok := application.Registry.Lookup("deepseek_search"); !ok {
+		t.Fatal("expected deepseek_search tool to be registered")
+	}
+	if _, ok := application.Registry.Lookup("image_search"); !ok {
+		t.Fatal("expected image_search tool to be registered")
+	}
+	ws, ok := application.Registry.Lookup("web_search")
+	if !ok {
+		t.Fatal("expected web_search tool to be registered")
+	}
+	if strings.Contains(string(ws.Parameters), "bing") {
+		t.Fatalf("expected web_search narrowed away from bing when deepseek_search is active: %s", string(ws.Parameters))
+	}
+	raw := string(application.Registry.FrozenJSON())
+	for _, forbidden := range []string{"$ref", "$defs", "$schema"} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("frozen schema contains forbidden token %q", forbidden)
+		}
+	}
+}
+
 type failingStartTransport struct{}
 
 func (failingStartTransport) Start(context.Context, func(*model.Message)) error {

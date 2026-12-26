@@ -337,6 +337,9 @@ tools:
   # Add trusted internal hosts/IPs only if explicitly needed (never allow 127.0.0.1 for untrusted web fetchers).
   overseas_proxy_url: "" # Optional HTTP/HTTPS/SOCKS5 proxy applied only to overseas domains (X/GitHub/Bing/Binance/Open-Meteo/ER-API)
   google_search_model: "" # Optional Gemini model for native google_search grounding (default gemini-3.8-flash when Gemini primary/fast is configured)
+  deepseek_api_key: "" # Optional DeepSeek API key (e.g. "${DEEPSEEK_API_KEY}") enabling deepseek_search, read_source Fetch fallback, and image_search
+  deepseek_base_url: "https://api.deepseek.com"
+  deepseek_image_search_enabled: true # Reverse image search via media_id using DeepSeek server-side image search (only active when deepseek_api_key is set)
   image_gen_cooldown_user_sec: 60
   image_gen_cooldown_chan_sec: 15
   deep_research_enabled: true

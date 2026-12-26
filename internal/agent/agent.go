@@ -314,7 +314,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		execRO := make([]bool, 0, len(resp.ToolCalls))
 		for i, call := range resp.ToolCalls {
 			if (usedPrimeSearch || usedGoogleSearch) && isGeneralWebSearchCall(call.Function.Name, call.Function.Arguments) {
-				results[i].TextForLLM = "[System: skipped redundant web_search(bing/baidu) because web_search_prime/google_search is already covering this search in the same turn; reuse those results or specify engine=github/hf_mirror/arxiv for specialized search.]"
+				results[i].TextForLLM = "[System: skipped redundant web_search(bing/baidu) because deepseek_search/web_search_prime/google_search is already covering this search in the same turn; reuse those results or specify engine=github/hf_mirror/arxiv for specialized search.]"
 				continue
 			}
 			if isPrimeSearch(call.Function.Name) || isGoogleSearch(call.Function.Name) {
@@ -592,6 +592,7 @@ func isUntrustedToolOutput(name string, res tool.ToolResult) bool {
 	}
 	low := strings.ToLower(strings.TrimSpace(name))
 	return strings.HasPrefix(low, "mcp_") || low == "web_search" || low == "google_search" ||
+		low == "deepseek_search" || low == "image_search" ||
 		low == "read_source" || low == "deep_research" || low == "inspect_video" || low == "kb_search"
 }
 
@@ -655,14 +656,14 @@ func (r *Runner) executeSingleCall(ctx context.Context, tc tool.ToolContext, c i
 			if _, ok := r.registry.Lookup("google_search"); ok {
 				fbArgs, _ := json.Marshal(map[string]any{"query": q})
 				if fbRes, fbErr := r.registry.Execute(ctx, tc, "google_search", string(fbArgs)); fbErr == nil && fbRes.SoftError == "" && strings.TrimSpace(fbRes.TextForLLM) != "" {
-					fbRes.TextForLLM = "[System: web_search_prime returned empty/error; automatically fell back to google_search]\n" + fbRes.TextForLLM
+					fbRes.TextForLLM = fmt.Sprintf("[System: %s returned empty/error; automatically fell back to google_search]\n", c.Function.Name) + fbRes.TextForLLM
 					return fbRes
 				}
 			}
 			if _, ok := r.registry.Lookup("web_search"); ok {
 				fbArgs, _ := json.Marshal(map[string]any{"query": q, "engine": "bing", "limit": 5})
 				if fbRes, fbErr := r.registry.Execute(ctx, tc, "web_search", string(fbArgs)); fbErr == nil && fbRes.SoftError == "" && strings.TrimSpace(fbRes.TextForLLM) != "" {
-					fbRes.TextForLLM = "[System: web_search_prime returned empty/error; automatically fell back to web_search]\n" + fbRes.TextForLLM
+					fbRes.TextForLLM = fmt.Sprintf("[System: %s returned empty/error; automatically fell back to web_search]\n", c.Function.Name) + fbRes.TextForLLM
 					return fbRes
 				}
 			}
@@ -683,7 +684,8 @@ func (r *Runner) executeSingleCall(ctx context.Context, tc tool.ToolContext, c i
 }
 
 func isPrimeSearch(name string) bool {
-	return strings.Contains(strings.ToLower(name), "web_search_prime")
+	low := strings.ToLower(strings.TrimSpace(name))
+	return low == "deepseek_search" || strings.Contains(low, "web_search_prime")
 }
 func isWebReaderCall(name string) bool {
 	return util.ContainsAny(strings.ToLower(name), "web_reader", "webreader")
@@ -739,7 +741,7 @@ func isEmptySearchPayload(text string) bool {
 			s = strings.TrimSpace(s[loc[1]:end])
 		}
 	}
-	return slices.Contains([]string{"", "[]", `""`, `"[]"`, "null", `"null"`, "{}", `"{}"`}, s)
+	return slices.Contains([]string{"", "[]", `""`, `"[]"`, "null", `"null"`, "{}", `"{}"`, "(no results)"}, s)
 }
 func stripBracketResidue(s string) string {
 	if clean := strings.TrimSpace(s); clean != "" && !emptyBracketResidueRe.MatchString(clean) {

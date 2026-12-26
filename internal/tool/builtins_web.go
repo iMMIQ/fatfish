@@ -46,7 +46,7 @@ func NewSpecializedWebSearchTool(base *WebSearchTool) *SpecializedWebSearchTool 
 	return &SpecializedWebSearchTool{WebSearchTool: base}
 }
 func (t *SpecializedWebSearchTool) Description() string {
-	return "Specialized search ONLY for github, hf_mirror, and arxiv. For general web queries use web_search_prime/google_search."
+	return "Specialized search ONLY for github, hf_mirror, and arxiv. For general web queries use deepseek_search/web_search_prime/google_search."
 }
 func (t *SpecializedWebSearchTool) Execute(ctx context.Context, tc ToolContext, args SpecializedWebSearchArgs) (ToolResult, error) {
 	return t.WebSearchTool.Execute(ctx, tc, WebSearchArgs{Query: args.Query, Engine: cmp.Or(strings.TrimSpace(args.Engine), "github"), Limit: args.Limit})
@@ -64,7 +64,7 @@ func (t *WebSearchTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL s
 func (t *WebSearchTool) Name() string   { return "web_search" }
 func (t *WebSearchTool) ReadOnly() bool { return true }
 func (t *WebSearchTool) Description() string {
-	return "Search github/hf_mirror/arxiv, or fallback bing/baidu ONLY if web_search_prime/google_search fails."
+	return "Search github/hf_mirror/arxiv, or fallback bing/baidu ONLY if deepseek_search/web_search_prime/google_search fails."
 }
 
 type searchSpec struct {
