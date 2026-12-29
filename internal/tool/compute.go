@@ -38,7 +38,7 @@ var (
 
 type (
 	ComputeArgs struct {
-		Code string `json:"code" jsonschema:"required" jsonschema_description:"Starlark (no f-strings/%.2f/import/class/try; use fmt(x,2)/round). Modules: math,json,time,stats,finance,chart. chart API: line/bar/scatter/compare(title,labels,data), pie(title,labels,values), kline(title,candles), table(title,headers,rows,subtitle='',highlight_col=-1), card(title,sections=[{'heading','items'}],subtitle='',footer=''), itinerary(title,days,subtitle='',checklist=[],footer=''), route_map(title,stops,hotel,subtitle='',footer=''), tree/org/flow/mermaid/timeline. Use print()."`
+		Code string `json:"code" jsonschema:"required" jsonschema_description:"Starlark (no **, f-strings, %.2f, import, class, try; use math.pow/fmt(x,2)/round). Modules: math,json,time,stats,finance,chart. chart API: line/bar/scatter/compare(title,labels,data), pie(title,labels,values), kline(title,candles), table(title,headers,rows,subtitle='',highlight_col=-1), card(title,sections=[{'heading','items'}],subtitle='',footer=''), itinerary(title,days,subtitle='',checklist=[],footer=''), route_map(title,stops,hotel,subtitle='',footer=''), tree/org/flow/mermaid/timeline. Use print()."`
 	}
 	ComputeTool struct {
 		mu       sync.RWMutex
@@ -86,6 +86,9 @@ func identName(e syntax.Expr) string {
 func ValidateStarlarkAST(src string) (*syntax.File, error) {
 	file, err := computeFileOpts.Parse("compute.star", src, 0)
 	if err != nil {
+		if strings.Contains(err.Error(), "got '**'") {
+			return nil, fmt.Errorf("compute: syntax error: %w (Starlark does not support **; use math.pow(a, b) instead)", err)
+		}
 		return nil, fmt.Errorf("compute: syntax error: %w", err)
 	}
 	seqMul := make(map[string]int64) // sequence var -> estimated repeat multiplier (>=1)
@@ -572,7 +575,7 @@ func (t *ComputeTool) Execute(ctx context.Context, _ ToolContext, args ComputeAr
 	}()
 
 	pre := starlark.StringDict{
-		"math": starmath.Module, "json": starjson.Module, "time": startime.Module,
+		"math": pl.mathMod, "json": starjson.Module, "time": startime.Module,
 		"stats": pl.stats, "finance": pl.finance, "chart": chartMod,
 		"range": starlark.NewBuiltin("range", slSafeRange), "round": pl.round, "sum": pl.sum,
 		"fmt": starlark.NewBuiltin("fmt", slFmt),
@@ -810,14 +813,21 @@ func (t *ComputeTool) dispatchRender(ctx context.Context, kind string, p *chartP
 
 // --- Preloaded frozen Starlark prelude (stats, finance, round, sum, chart normalizers) ---
 type compiledPrelude struct {
-	stats, finance *starlarkstruct.Module
-	round, sum     starlark.Value
-	makeChart      starlark.Callable
+	mathMod, stats, finance *starlarkstruct.Module
+	round, sum              starlark.Value
+	makeChart               starlark.Callable
 }
 
 var initPrelude = sync.OnceValues(func() (compiledPrelude, error) {
+	mathMembers := make(starlark.StringDict, len(starmath.Module.Members)+2)
+	maps.Copy(mathMembers, starmath.Module.Members)
+	mathMembers["erf"] = starlark.NewBuiltin("erf", slErf)
+	mathMembers["erfc"] = starlark.NewBuiltin("erfc", slErfc)
+	mathMod := &starlarkstruct.Module{Name: "math", Members: mathMembers}
+	mathMod.Freeze()
+
 	pre := starlark.StringDict{
-		"math": starmath.Module, "json": starjson.Module, "time": startime.Module,
+		"math": mathMod, "json": starjson.Module, "time": startime.Module,
 		"module": starlark.NewBuiltin("module", starlarkstruct.MakeModule),
 		"range":  starlark.NewBuiltin("range", slSafeRange), "_erfc": starlark.NewBuiltin("_erfc", slErfc),
 	}
@@ -825,8 +835,16 @@ var initPrelude = sync.OnceValues(func() (compiledPrelude, error) {
 	if err != nil {
 		return compiledPrelude{}, fmt.Errorf("compute: init prelude: %w", err)
 	}
-	return compiledPrelude{stats: g["stats"].(*starlarkstruct.Module), finance: g["finance"].(*starlarkstruct.Module), round: g["_round"], sum: g["_sum"], makeChart: g["_make_chart"].(starlark.Callable)}, nil
+	return compiledPrelude{mathMod: mathMod, stats: g["stats"].(*starlarkstruct.Module), finance: g["finance"].(*starlarkstruct.Module), round: g["_round"], sum: g["_sum"], makeChart: g["_make_chart"].(starlark.Callable)}, nil
 })
+
+func slErf(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	var x starlark.Float
+	if err := starlark.UnpackPositionalArgs("erf", args, kwargs, 1, &x); err != nil {
+		return nil, err
+	}
+	return starlark.Float(math.Erf(float64(x))), nil
+}
 
 const computePrelude = `
 _INF, _SQRT2, _SQRT2PI = float("inf"), math.sqrt(2.0), math.sqrt(2.0 * math.pi)

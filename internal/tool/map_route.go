@@ -340,6 +340,80 @@ func isMainlandChinaQuery(city, query string) bool {
 }
 
 func (t *MapRouteTool) resolveAMap(ctx context.Context, query, city, key, baseURL string) (resolvedStop, bool) {
+	if city == "" {
+		return t.fetchAMapPOI(ctx, query, "", false, key, baseURL)
+	}
+	stop, ok := t.fetchAMapPOI(ctx, query, city, true, key, baseURL)
+	needRetry := !ok || amapHitLooksMismatched(query, stop.Name)
+	if !needRetry {
+		return stop, true
+	}
+	// Retry without citylimit (and without city bias for cross-city transit hubs like "揭阳潮汕国际机场" queried under city="汕头")
+	// while still enforcing the 150km distance sanity check against city center.
+	retryCity := city
+	if isTransitHubQuery(query) {
+		retryCity = ""
+	}
+	alt, altOK := t.fetchAMapPOI(ctx, query, retryCity, false, key, baseURL)
+	if !altOK {
+		return stop, ok
+	}
+	if center, hasCenter := lookupBuiltinGeoExact(city); hasCenter && haversineKm(center.Lat, center.Lon, alt.Lat, alt.Lon) > 150.0 {
+		return stop, ok
+	}
+	if !ok || amapNameOverlapScore(query, alt.Name) > amapNameOverlapScore(query, stop.Name)+0.12 {
+		return alt, true
+	}
+	return stop, ok
+}
+
+func isTransitHubQuery(q string) bool {
+	return util.ContainsAny(strings.TrimSpace(q), "机场", "高铁站", "火车站", "动车站", "客运站", "口岸", "邮轮母港")
+}
+
+func amapNameOverlapScore(query, poiName string) float64 {
+	clean := func(s string) []rune {
+		s = strings.ToLower(strings.TrimSpace(s))
+		out := make([]rune, 0, len(s))
+		for _, r := range s {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || (r >= 0x4E00 && r <= 0x9FFF) {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	qr, pr := clean(query), clean(poiName)
+	if len(qr) == 0 || len(pr) == 0 {
+		return 0
+	}
+	pset := make(map[rune]struct{}, len(pr))
+	for _, r := range pr {
+		pset[r] = struct{}{}
+	}
+	hits := 0
+	for _, r := range qr {
+		if _, ok := pset[r]; ok {
+			hits++
+		}
+	}
+	return float64(hits) / float64(len(qr))
+}
+
+func amapHitLooksMismatched(query, poiName string) bool {
+	if strings.TrimSpace(poiName) == "" {
+		return true
+	}
+	if strings.Contains(poiName, query) {
+		return false
+	}
+	// Guard against airport/station queries matching shuttle ticket offices (e.g. "潮汕机场快线").
+	if isTransitHubQuery(query) && util.ContainsAny(poiName, "快线", "大巴", "候机楼", "售票", "停车场", "地铁站", "公交") && !util.ContainsAny(query, "快线", "大巴", "候机楼", "停车场") {
+		return true
+	}
+	return amapNameOverlapScore(query, poiName) < 0.55
+}
+
+func (t *MapRouteTool) fetchAMapPOI(ctx context.Context, query, city string, cityLimit bool, key, baseURL string) (resolvedStop, bool) {
 	if !t.allowMaps("amap", "place_text") {
 		return resolvedStop{}, false
 	}
@@ -348,7 +422,10 @@ func (t *MapRouteTool) resolveAMap(ctx context.Context, query, city, key, baseUR
 	defer cancel()
 	u := baseURL + "/place/text?key=" + url.QueryEscape(key) + "&keywords=" + url.QueryEscape(query) + "&extensions=all&offset=1&page=1"
 	if city != "" {
-		u += "&city=" + url.QueryEscape(city) + "&citylimit=true"
+		u += "&city=" + url.QueryEscape(city)
+		if cityLimit {
+			u += "&citylimit=true"
+		}
 	}
 	raw, _, code, err := netutil.FetchLimited(gctx, t.client.Get(), u, 256<<10, nil)
 	if err != nil || code >= 400 || !gjson.ValidBytes(raw) {

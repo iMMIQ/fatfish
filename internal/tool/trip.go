@@ -37,7 +37,7 @@ type TripPayload struct {
 type TripArgs struct {
 	Action       string `json:"action" jsonschema:"required,enum=save,enum=patch,enum=list,enum=view,enum=validate,enum=delete,enum=render,enum=export,enum=pref_get,enum=pref_set,enum=note_add,enum=note_list,enum=note_review"`
 	Slug         string `json:"slug,omitempty" jsonschema_description:"Trip ID e.g. kyoto-oct (default latest)"`
-	TripJSON     string `json:"trip_json,omitempty" jsonschema_description:"save/patch JSON: {title,destination,start_date,end_date,pax,pace,budget,hotel_base,hotel_lat,hotel_lon,days:[{label,area,weather,budget,items:[{time,name,desc,transit,cost,tag,book,rain_alt,verified,lat,lon}]}],checklist:[],notes}"`
+	TripJSON     string `json:"trip_json,omitempty" jsonschema_description:"save/patch JSON: {title,destination,start_date,end_date,pax(str),pace,budget,hotel_base,hotel_lat,hotel_lon,days:[{label,area,weather,budget,items:[{time,name,desc,transit,cost,tag,book(bool),rain_alt,verified(official|map|community|unverified),lat,lon}]}],checklist:[],notes}"`
 	DayIndex     int    `json:"day_index,omitempty" jsonschema_description:"1-based day index (patch)"`
 	DayJSON      string `json:"day_json,omitempty" jsonschema_description:"Single day JSON (patch)"`
 	ChecklistAdd string `json:"checklist_add,omitempty" jsonschema_description:"Checklist item to append (patch)"`
@@ -437,20 +437,205 @@ func NewTripToolWithDeps(st *store.Store, renderer *ChartRenderer, mapRoute *Map
 		})}
 }
 
+// flexString accepts JSON strings, numbers, or booleans so minor LLM schema drift never aborts trip_json saves.
+type flexString string
+
+func (s *flexString) UnmarshalJSON(data []byte) error {
+	raw := strings.TrimSpace(string(data))
+	if raw == "" || raw == "null" {
+		*s = ""
+		return nil
+	}
+	var str string
+	if json.Unmarshal(data, &str) == nil {
+		*s = flexString(str)
+		return nil
+	}
+	var b bool
+	if json.Unmarshal(data, &b) == nil {
+		if b {
+			*s = "true"
+		} else {
+			*s = "false"
+		}
+		return nil
+	}
+	var num json.Number
+	if json.Unmarshal(data, &num) == nil {
+		*s = flexString(num.String())
+		return nil
+	}
+	return fmt.Errorf("cannot unmarshal %s into string", raw)
+}
+
+// flexBool accepts JSON booleans, numbers, or common string flags (including booking notes like "提前预约").
+type flexBool bool
+
+func (b *flexBool) UnmarshalJSON(data []byte) error {
+	raw := strings.TrimSpace(string(data))
+	if raw == "" || raw == "null" {
+		*b = false
+		return nil
+	}
+	var v bool
+	if json.Unmarshal(data, &v) == nil {
+		*b = flexBool(v)
+		return nil
+	}
+	var n float64
+	if json.Unmarshal(data, &n) == nil {
+		*b = flexBool(n != 0)
+		return nil
+	}
+	var s string
+	if json.Unmarshal(data, &s) == nil {
+		low := strings.ToLower(strings.TrimSpace(s))
+		switch low {
+		case "", "false", "0", "no", "n", "none", "null", "否", "不需要", "不用", "无需", "免预约":
+			*b = false
+		default:
+			*b = true
+		}
+		return nil
+	}
+	return fmt.Errorf("cannot unmarshal %s into bool", raw)
+}
+
+// flexFloat64 accepts JSON numbers or numeric strings.
+type flexFloat64 float64
+
+func (f *flexFloat64) UnmarshalJSON(data []byte) error {
+	raw := strings.TrimSpace(string(data))
+	if raw == "" || raw == "null" {
+		*f = 0
+		return nil
+	}
+	var n float64
+	if json.Unmarshal(data, &n) == nil {
+		*f = flexFloat64(n)
+		return nil
+	}
+	var s string
+	if json.Unmarshal(data, &s) == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			*f = 0
+			return nil
+		}
+		var v float64
+		if _, err := fmt.Sscanf(s, "%f", &v); err == nil {
+			*f = flexFloat64(v)
+			return nil
+		}
+	}
+	return fmt.Errorf("cannot unmarshal %s into float64", raw)
+}
+
+// UnmarshalJSON tolerates LLM type drift (e.g. numeric pax/budget) when saving trip drafts.
+func (p *TripPayload) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Title       flexString     `json:"title"`
+		Destination flexString     `json:"destination,omitempty"`
+		StartDate   flexString     `json:"start_date,omitempty"`
+		EndDate     flexString     `json:"end_date,omitempty"`
+		Pax         flexString     `json:"pax,omitempty"`
+		Pace        flexString     `json:"pace,omitempty"`
+		Budget      flexString     `json:"budget,omitempty"`
+		HotelBase   flexString     `json:"hotel_base,omitempty"`
+		HotelLat    flexFloat64    `json:"hotel_lat,omitempty"`
+		HotelLon    flexFloat64    `json:"hotel_lon,omitempty"`
+		Days        []ItineraryDay `json:"days,omitempty"`
+		Checklist   []flexString   `json:"checklist,omitempty"`
+		Notes       flexString     `json:"notes,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var ck []string
+	if len(raw.Checklist) > 0 {
+		ck = make([]string, len(raw.Checklist))
+		for i, c := range raw.Checklist {
+			ck[i] = string(c)
+		}
+	}
+	*p = TripPayload{
+		Title: string(raw.Title), Destination: string(raw.Destination),
+		StartDate: string(raw.StartDate), EndDate: string(raw.EndDate),
+		Pax: string(raw.Pax), Pace: string(raw.Pace), Budget: string(raw.Budget),
+		HotelBase: string(raw.HotelBase), HotelLat: float64(raw.HotelLat), HotelLon: float64(raw.HotelLon),
+		Days: raw.Days, Checklist: ck, Notes: string(raw.Notes),
+	}
+	return nil
+}
+
+// UnmarshalJSON tolerates LLM type drift (e.g. string book notes or bool verified) on itinerary items.
+func (it *ItineraryItem) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Time     flexString  `json:"time,omitempty"`
+		Name     flexString  `json:"name"`
+		Desc     flexString  `json:"desc,omitempty"`
+		Transit  flexString  `json:"transit,omitempty"`
+		Cost     flexString  `json:"cost,omitempty"`
+		Area     flexString  `json:"area,omitempty"`
+		Tag      flexString  `json:"tag,omitempty"`
+		Book     flexBool    `json:"book,omitempty"`
+		RainAlt  flexString  `json:"rain_alt,omitempty"`
+		Verified flexString  `json:"verified,omitempty"`
+		Lat      flexFloat64 `json:"lat,omitempty"`
+		Lon      flexFloat64 `json:"lon,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	ver := strings.TrimSpace(string(raw.Verified))
+	switch strings.ToLower(ver) {
+	case "true":
+		ver = "official"
+	case "false":
+		ver = "unverified"
+	}
+	*it = ItineraryItem{
+		Time: string(raw.Time), Name: string(raw.Name), Desc: string(raw.Desc),
+		Transit: string(raw.Transit), Cost: string(raw.Cost), Area: string(raw.Area),
+		Tag: string(raw.Tag), Book: bool(raw.Book), RainAlt: string(raw.RainAlt),
+		Verified: ver, Lat: float64(raw.Lat), Lon: float64(raw.Lon),
+	}
+	return nil
+}
+
+// UnmarshalJSON tolerates LLM type drift on day-level metadata (e.g. numeric budget).
+func (d *ItineraryDay) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Label   flexString      `json:"label"`
+		Area    flexString      `json:"area,omitempty"`
+		Weather flexString      `json:"weather,omitempty"`
+		Budget  flexString      `json:"budget,omitempty"`
+		Items   []ItineraryItem `json:"items"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*d = ItineraryDay{
+		Label: string(raw.Label), Area: string(raw.Area),
+		Weather: string(raw.Weather), Budget: string(raw.Budget), Items: raw.Items,
+	}
+	return nil
+}
+
 func applyTripPatchMap(p *TripPayload, patch map[string]json.RawMessage) {
 	str := func(k string, dst *string) {
 		if raw, ok := patch[k]; ok {
-			var v string
+			var v flexString
 			if json.Unmarshal(raw, &v) == nil {
-				*dst = v
+				*dst = string(v)
 			}
 		}
 	}
 	flt := func(k string, dst *float64) {
 		if raw, ok := patch[k]; ok {
-			var v float64
+			var v flexFloat64
 			if json.Unmarshal(raw, &v) == nil {
-				*dst = v
+				*dst = float64(v)
 			}
 		}
 	}
@@ -472,9 +657,13 @@ func applyTripPatchMap(p *TripPayload, patch map[string]json.RawMessage) {
 		}
 	}
 	if raw, ok := patch["checklist"]; ok {
-		var ck []string
+		var ck []flexString
 		if json.Unmarshal(raw, &ck) == nil {
-			p.Checklist = ck
+			out := make([]string, len(ck))
+			for i, c := range ck {
+				out[i] = string(c)
+			}
+			p.Checklist = out
 		}
 	}
 }

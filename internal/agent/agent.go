@@ -299,7 +299,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 		stats.add(resp)
 		r.recordTelemetry(in, assembled, modelKey, iter, iterPrefixHash, resp, &stats)
 		if len(resp.ToolCalls) == 0 {
-			finalText = strings.TrimSpace(resp.Content)
+			finalText = strings.TrimSpace(infer.StripDSMLMarkup(resp.Content))
 			break
 		}
 		// Preserve reasoning_content and provider extra_content (e.g. Gemini thought_signature) for KV cache & tool roundtrips.
@@ -437,7 +437,7 @@ func (r *Runner) Run(ctx context.Context, in TurnInput) (*TurnOutput, error) {
 			}
 			stats.add(resp)
 			r.recordTelemetry(in, assembled, modelKey, maxIter+1, computeIterHash(), resp, &stats)
-			finalText = strings.TrimSpace(resp.Content)
+			finalText = strings.TrimSpace(infer.StripDSMLMarkup(resp.Content))
 		}
 	}
 	cleanText, stickerIntent := ExtractStickerMarker(finalText)

@@ -55,6 +55,10 @@ type WeatherTool struct {
 	client                                                        *netutil.ClientBox
 	store                                                         *store.Store
 	geoBaseURL, nominatimBaseURL, forecastBaseURL, archiveBaseURL string
+	amapMu                                                        sync.RWMutex
+	amapKey                                                       string
+	amapURL                                                       string
+	usageGuard                                                    MapsUsageGuard
 	geoMu                                                         sync.Mutex
 	geoCache                                                      *simplelru.LRU[string, cachedGeoPlace]
 	nomMu                                                         sync.Mutex
@@ -72,6 +76,7 @@ func NewWeatherTool(allowHosts []string) *WeatherTool {
 		nominatimBaseURL: "https://nominatim.openstreetmap.org/search",
 		forecastBaseURL:  "https://api.open-meteo.com/v1/forecast",
 		archiveBaseURL:   "https://archive-api.open-meteo.com/v1/archive",
+		amapURL:          "https://restapi.amap.com/v3",
 		geoCache:         gc,
 		climateCache:     cc,
 	}
@@ -81,6 +86,25 @@ func (t *WeatherTool) SetStore(st *store.Store) {
 	if t != nil {
 		t.store = st
 	}
+}
+func (t *WeatherTool) SetAMapConfig(amapKey, amapBaseURL string) {
+	if t == nil {
+		return
+	}
+	t.amapMu.Lock()
+	t.amapKey = strings.TrimSpace(amapKey)
+	if u := strings.TrimRight(strings.TrimSpace(amapBaseURL), "/"); u != "" {
+		t.amapURL = u
+	}
+	t.amapMu.Unlock()
+}
+func (t *WeatherTool) SetUsageGuard(g MapsUsageGuard) {
+	if t == nil {
+		return
+	}
+	t.amapMu.Lock()
+	t.usageGuard = g
+	t.amapMu.Unlock()
 }
 func (t *WeatherTool) UpdateAllowHosts(allowHosts []string) { t.client.UpdateAllowHosts(allowHosts) }
 func (t *WeatherTool) UpdateHTTPConfig(allowHosts []string, overseasProxyURL string) {
@@ -183,8 +207,10 @@ func (t *WeatherTool) ResolveGeo(ctx context.Context, query, cityBias string) (G
 // Each ';' record is "aliases[=display]|region|lat,lon[|tz]" (defaults: "中国·" prefix + "Asia/Shanghai").
 const extraGeoSpec = `广州,guangzhou,canton|广东|23.1291,113.2644; 深圳,shenzhen|广东|22.5431,114.0579; 佛山,foshan|广东|23.0215,113.1214; 珠海,zhuhai|广东|22.2710,113.5767; 东莞,dongguan|广东|23.0207,113.7518;
 惠州,huizhou,南昆山|广东|23.1118,114.4162; 从化,conghua|广东|23.5489,113.5866; 清远,qingyuan|广东|23.6820,113.0560; 韶关,shaoguan|广东|24.8104,113.5972; 新丰,xinfeng|广东|24.0593,114.2054;
-潮汕,汕头,shantou,chaoshan=汕头(潮汕)|广东|23.3541,116.6819; 潮州,chaozhou|广东|23.6569,116.6226; 南京,nanjing|江苏|32.0603,118.7969; 苏州,suzhou|江苏|31.2989,120.5853; 无锡,wuxi|江苏|31.4912,120.3119;
-扬州,yangzhou|江苏|32.3942,119.4129; 南通,nantong|江苏|31.9802,120.8943; 宁波,ningbo|浙江|29.8683,121.5440; 舟山,zhoushan|浙江|29.9855,122.2072; 湖州,安吉,huzhou,anji=湖州/安吉|浙江|30.8943,120.0868;
+潮汕,汕头,shantou,chaoshan=汕头(潮汕)|广东|23.3541,116.6819; 潮州,chaozhou|广东|23.6569,116.6226; 揭阳,jieyang|广东|23.5499,116.3728; 中山,zhongshan|广东|22.5176,113.3926;
+南京,nanjing|江苏|32.0603,118.7969; 苏州,suzhou|江苏|31.2989,120.5853; 昆山,kunshan|江苏|31.3856,120.9807; 无锡,wuxi|江苏|31.4912,120.3119; 常州,changzhou|江苏|31.8107,119.9741; 徐州,xuzhou|江苏|34.2058,117.2841;
+江阴,jiangyin|江苏|31.9199,120.2853; 常熟,changshu|江苏|31.6537,120.7525; 张家港,zhangjiagang|江苏|31.8754,120.5554; 太仓,taicang|江苏|31.4590,121.1297;
+扬州,yangzhou|江苏|32.3942,119.4129; 南通,nantong|江苏|31.9802,120.8943; 宁波,ningbo|浙江|29.8683,121.5440; 嘉兴,jiaxing|浙江|30.7468,120.7555; 绍兴,shaoxing|浙江|30.0303,120.5802; 义乌,yiwu|浙江|29.3068,120.0750; 舟山,zhoushan|浙江|29.9855,122.2072; 湖州,安吉,huzhou,anji=湖州/安吉|浙江|30.8943,120.0868;
 温州,wenzhou|浙江|27.9938,120.6994; 黄山,huangshan|安徽|29.7147,118.3375; 合肥,hefei|安徽|31.8206,117.2272; 福州,fuzhou|福建|26.0745,119.2965; 泉州,quanzhou|福建|24.8741,118.6757;
 武汉,wuhan|湖北|30.5928,114.3055; 长沙,changsha|湖南|28.2282,112.9388; 张家界,zhangjiajie|湖南|29.1171,110.4792; 景德镇,jingdezhen|江西|29.2688,117.1784; 南昌,nanchang|江西|28.6820,115.8579;
 青岛,qingdao|山东|36.0671,120.3826; 济南,jinan|山东|36.6512,117.1201; 威海,weihai|山东|37.5131,122.1204; 郑州,zhengzhou|河南|34.7466,113.6253; 洛阳,luoyang|河南|34.6197,112.4540;
@@ -303,6 +329,11 @@ func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace,
 		t.setGeoCache(ctx, cacheKey, p, false, "geo", 14*24*time.Hour)
 		return p, nil
 	}
+	if isMainlandChinaQuery("", query) {
+		if p, ok := t.geocodeAMapDistrict(ctx, query); ok {
+			return putCache(p)
+		}
+	}
 	if p, ok := t.geocodeOpenMeteo(ctx, query); ok {
 		return putCache(p)
 	}
@@ -327,6 +358,52 @@ func (t *WeatherTool) resolvePlace(ctx context.Context, query string) (geoPlace,
 		t.setGeoCache(ctx, cacheKey, geoPlace{}, true, "miss", 10*time.Minute)
 	}
 	return geoPlace{}, fmt.Errorf("weather: could not locate %q (try standard city name or English/Pinyin)", query)
+}
+
+func (t *WeatherTool) geocodeAMapDistrict(ctx context.Context, query string) (geoPlace, bool) {
+	t.amapMu.RLock()
+	key, baseURL, guard := t.amapKey, t.amapURL, t.usageGuard
+	t.amapMu.RUnlock()
+	if key == "" || baseURL == "" {
+		return geoPlace{}, false
+	}
+	if guard != nil && !guard.AllowMapsSKU("amap", "place_text") {
+		return geoPlace{}, false
+	}
+	start := time.Now()
+	gctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	u := baseURL + "/config/district?key=" + url.QueryEscape(key) + "&keywords=" + url.QueryEscape(query) + "&subdistrict=0&extensions=base"
+	root, err := t.fetchGJSON(gctx, u, "")
+	if err != nil {
+		if guard != nil {
+			guard.RecordMapsSKU("amap", "place_text", false, time.Since(start).Milliseconds())
+		}
+		return geoPlace{}, false
+	}
+	if guard != nil {
+		guard.RecordMapsSKU("amap", "place_text", true, time.Since(start).Milliseconds())
+	}
+	d := root.Get("districts.0")
+	if !d.Exists() {
+		return geoPlace{}, false
+	}
+	level := strings.ToLower(strings.TrimSpace(d.Get("level").String()))
+	if level != "country" && level != "province" && level != "city" && level != "district" {
+		return geoPlace{}, false
+	}
+	lonS, latS, ok := strings.Cut(d.Get("center").String(), ",")
+	if !ok {
+		return geoPlace{}, false
+	}
+	gcjLon, e1 := strconv.ParseFloat(lonS, 64)
+	gcjLat, e2 := strconv.ParseFloat(latS, 64)
+	if e1 != nil || e2 != nil {
+		return geoPlace{}, false
+	}
+	wLat, wLon := gcj02ToWGS84(gcjLat, gcjLon)
+	name := cmp.Or(strings.TrimSpace(d.Get("name").String()), strings.TrimSpace(query))
+	return geoPlace{Name: name, Region: "中国", Timezone: "Asia/Shanghai", Lat: wLat, Lon: wLon}, true
 }
 
 func (t *WeatherTool) geocodeOpenMeteo(ctx context.Context, query string) (geoPlace, bool) {

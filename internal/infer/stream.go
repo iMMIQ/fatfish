@@ -229,23 +229,27 @@ func (h *Hub) doChatStream(
 	}
 	defer stopWatchdog()
 
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, strings.TrimRight(ep.BaseURL, "/")+"/chat/completions", bytes.NewReader(payload))
-	if err != nil {
-		if cb != nil {
-			cb.AbortProbe()
+	var resp *http.Response
+	for attempt := range 2 {
+		httpReq, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, strings.TrimRight(ep.BaseURL, "/")+"/chat/completions", bytes.NewReader(payload))
+		if reqErr != nil {
+			if cb != nil {
+				cb.AbortProbe()
+			}
+			return out, reqErr
 		}
-		return out, err
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "text/event-stream, application/json")
+		if ep.APIKey != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+ep.APIKey)
+		}
+		resp, err = hc.Do(httpReq)
+		if err == nil || attempt == 1 || ctx.Err() != nil || watchdogKind.Load() != 0 || !isRetryableIdleConnErr(err) {
+			break
+		}
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "text/event-stream, application/json")
-	if ep.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+ep.APIKey)
-	}
-
-	resp, err := hc.Do(httpReq)
 	// Drop references to the marshaled multimodal request body immediately after headers/error return.
 	payload = nil
-	httpReq = nil
 	if err != nil {
 		err = redactSecretError(err, ep.APIKey)
 		stopWatchdog()

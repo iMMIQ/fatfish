@@ -659,6 +659,13 @@ func (r *Room) onMessage(msg *model.Message) (time.Duration, bool) {
 		isBotComplaintPhrase(textOnly, hitNickname, recentlyEngaged))
 	if dismissedBot {
 		r.resetThread()
+		if r.pendingTrigger != nil && (r.pendingTrigger.proactive || r.pendingTrigger.kind == "thread" || r.pendingTrigger.kind == "bystander" || r.pendingTrigger.kind == "nickname") {
+			r.pendingTrigger = nil
+			r.stopDebounce()
+		}
+		if r.turnActive && r.turnCancel != nil && (r.turnTriggerKind == "proactive" || r.turnTriggerKind == "thread" || r.turnTriggerKind == "bystander" || r.turnTriggerKind == "nickname") {
+			r.turnCancel()
+		}
 		if until := now.Add(12 * time.Minute); until.After(r.proactiveBackoffUntil) {
 			r.proactiveBackoffUntil = until
 		}

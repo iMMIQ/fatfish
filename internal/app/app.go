@@ -210,6 +210,8 @@ func New(configPath string, enableTransport bool) (*App, error) {
 	})
 	weatherTool := tool.NewWeatherTool(cfg.Tools.SSRFAllowHosts)
 	weatherTool.SetStore(a.Store)
+	weatherTool.SetAMapConfig(cfg.Tools.AMapAPIKey, "")
+	weatherTool.SetUsageGuard(a.Billing)
 	holidayClient := tool.NewHolidayClient(cfg.Tools.SSRFAllowHosts, cfg.Tools.HolidaysBaseURL)
 	mapRouteTool := tool.NewMapRouteTool(weatherTool, cfg.Tools.SSRFAllowHosts, cfg.Tools.AMapAPIKey, cfg.Tools.OSRMBaseURL)
 	mapRouteTool.UpdateExtraConfig(cfg.Tools.GooglePlacesAPIKey, cfg.Tools.OverpassBaseURL)
@@ -399,6 +401,7 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		for _, u := range httpConfigUpdaters {
 			u.UpdateHTTPConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL)
 		}
+		weatherTool.SetAMapConfig(newCfg.Tools.AMapAPIKey, "")
 		mapRouteTool.UpdateConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL, newCfg.Tools.AMapAPIKey, newCfg.Tools.OSRMBaseURL)
 		mapRouteTool.UpdateExtraConfig(newCfg.Tools.GooglePlacesAPIKey, newCfg.Tools.OverpassBaseURL)
 		holidayClient.UpdateConfig(newCfg.Tools.SSRFAllowHosts, newCfg.Tools.OverseasProxyURL, newCfg.Tools.HolidaysBaseURL)
@@ -430,28 +433,26 @@ func (a *App) Serve(ctx context.Context) error {
 
 	bootStart := time.Now()
 	// Warm float16 vector indexes asynchronously so /healthz and OneBot WS come online immediately
-	// even on slow rotational storage; semantic search degrades cleanly to FTS5 until warmup finishes.
+	// even on slow rotational storage; load smaller sticker vectors first to avoid cold-disk I/O thrashing
+	// with the larger episodes table. Semantic search degrades cleanly to FTS5 until warmup finishes.
 	indexDone := make(chan struct{})
 	go func() {
 		defer close(indexDone)
-		util.RunParallel(
-			func() {
-				t0 := time.Now()
-				if n, err := a.Memory.LoadIndex(runCtx); err == nil {
-					a.Logger.Info("loaded episode vectors", "count", n, "elapsed_ms", time.Since(t0).Milliseconds())
-				} else if runCtx.Err() == nil {
-					a.Logger.Warn("failed to load episode vectors", "err", err)
-				}
-			},
-			func() {
-				t0 := time.Now()
-				if n, err := a.Stickers.LoadIndex(runCtx); err == nil {
-					a.Logger.Info("loaded sticker vectors", "count", n, "elapsed_ms", time.Since(t0).Milliseconds())
-				} else if runCtx.Err() == nil {
-					a.Logger.Warn("failed to load sticker vectors", "err", err)
-				}
-			},
-		)
+		t0 := time.Now()
+		if n, err := a.Stickers.LoadIndex(runCtx); err == nil {
+			a.Logger.Info("loaded sticker vectors", "count", n, "elapsed_ms", time.Since(t0).Milliseconds())
+		} else if runCtx.Err() == nil {
+			a.Logger.Warn("failed to load sticker vectors", "err", err)
+		}
+		if runCtx.Err() != nil {
+			return
+		}
+		t1 := time.Now()
+		if n, err := a.Memory.LoadIndex(runCtx); err == nil {
+			a.Logger.Info("loaded episode vectors", "count", n, "elapsed_ms", time.Since(t1).Milliseconds())
+		} else if runCtx.Err() == nil {
+			a.Logger.Warn("failed to load episode vectors", "err", err)
+		}
 	}()
 	if err := a.Config.Watch(runCtx, func(err error) { a.Logger.Warn("config hot-reload rejected", "err", err) }); err != nil {
 		a.Logger.Warn("config fsnotify watch disabled", "err", err)

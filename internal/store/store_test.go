@@ -555,3 +555,26 @@ func TestCountEpisodesUsesCoveringIndexAndInferErrors(t *testing.T) {
 		t.Fatalf("unexpected infer_errors after prune: %+v", list)
 	}
 }
+
+func TestResolveMembersByAliasTranscriptFormat(t *testing.T) {
+	st, err := Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "55555")
+	if err := st.UpsertMember(ctx, model.Member{ChannelID: ch, MemberID: "90001", DisplayName: "alice", Role: "member", UpdatedAt: time.Now()}); err != nil {
+		t.Fatalf("UpsertMember: %v", err)
+	}
+	for _, query := range []string{"alice(90001)", "@alice(90001)", "oldnick(90001)", "alice"} {
+		ids, err := st.ResolveMembersByAlias(ctx, ch, query)
+		if err != nil {
+			t.Fatalf("ResolveMembersByAlias(%q): %v", query, err)
+		}
+		if len(ids) != 1 || ids[0] != "90001" {
+			t.Fatalf("ResolveMembersByAlias(%q) = %v, want [90001]", query, ids)
+		}
+	}
+}

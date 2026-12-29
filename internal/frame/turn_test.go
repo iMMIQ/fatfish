@@ -293,6 +293,31 @@ func TestNegativeMaxBackgroundImagesAndUniformImageDetail(t *testing.T) {
 		t.Fatalf("expected maxBgImgs=-1 to still attach recent image on visualCue, got imgs=%+v", pVis.Images)
 	}
 
+	// Commentary visual cue ("评价一下") and same-sender <=60s image follow-up must also attach.
+	pEval := FormatUserTurnWithLimits([]model.Message{
+		bgImgMsg,
+		{
+			ChannelID: ch, PlatformMsgID: "m_eval", SenderID: "u2", SenderName: "Bob", MentionedBot: true,
+			Parts:     []model.Part{{Kind: model.PartText, Text: "评价一下"}},
+			CreatedAt: now,
+		},
+	}, time.UTC, nil, "m_eval", -1, 6)
+	if len(pEval.Images) != 1 || pEval.Images[0].MediaID != "m_1" {
+		t.Fatalf("expected maxBgImgs=-1 to attach recent image on '评价一下', got imgs=%+v", pEval.Images)
+	}
+
+	pSameSender := FormatUserTurnWithLimits([]model.Message{
+		bgImgMsg,
+		{
+			ChannelID: ch, PlatformMsgID: "m_self", SenderID: "u1", SenderName: "Alice", MentionedBot: true,
+			Parts:     []model.Part{{Kind: model.PartText, Text: "牛不牛"}},
+			CreatedAt: now,
+		},
+	}, time.UTC, nil, "m_self", -1, 6)
+	if len(pSameSender.Images) != 1 || pSameSender.Images[0].MediaID != "m_1" {
+		t.Fatalf("expected maxBgImgs=-1 to attach recent same-sender image within 60s, got imgs=%+v", pSameSender.Images)
+	}
+
 	// Verify rehydratePayload propagates uniform ImageDetail from FrameConfig.
 	st, err := store.Open(t.TempDir(), 896, 10)
 	if err != nil {

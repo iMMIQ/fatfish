@@ -407,3 +407,12 @@ func TestGitHubAndHuggingFacePathTraversalAndQueryInjection(t *testing.T) {
 		t.Fatalf("expected properly escaped GitHub contents request URIs, got %v", seenReqURIs)
 	}
 }
+
+func TestIsLowValueGenericPageRejectsLoginShells(t *testing.T) {
+	if !isLowValueGenericPage("Gemini - 直接体验 Google AI 黑科技", "此对话是使用 Gemini 创建的", "登录 Google 应用") {
+		t.Fatalf("expected Gemini login-walled share shell to be classified as low-value")
+	}
+	if isLowValueGenericPage("深度技术博客", "全面剖析 SQLite WAL 与索引实现细节", "这是一篇包含丰富技术细节、架构图解和基准数据的完整文章正文内容，长度超过八十字以确保不会被误杀，详细介绍了 SQLite WAL 日志的写入流程与读写并发控制机制。") {
+		t.Fatalf("expected normal article not to be classified as low-value")
+	}
+}

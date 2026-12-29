@@ -1,0 +1,208 @@
+package tool
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/iMMIQ/fatfish/internal/config"
+	"github.com/iMMIQ/fatfish/internal/infer"
+	"github.com/iMMIQ/fatfish/internal/model"
+	"github.com/iMMIQ/fatfish/internal/store"
+)
+
+func TestTripPayloadFlexibleJSON(t *testing.T) {
+	raw := `{
+		"title": "春节潮汕5天4晚",
+		"destination": "潮汕",
+		"pax": 2,
+		"budget": 5000,
+		"hotel_lat": "23.3541",
+		"days": [{
+			"label": "Day 1",
+			"budget": 1200,
+			"items": [
+				{"time": "09:00", "name": "小公园", "cost": 0, "book": "提前预约", "verified": true, "lat": "23.35", "lon": 116.68},
+				{"time": "14:00", "name": "牛肉火锅", "cost": 120, "book": "不用", "verified": false}
+			]
+		}],
+		"checklist": ["身份证", 123]
+	}`
+	var p TripPayload
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		t.Fatalf("expected flexible unmarshal to succeed, got %v", err)
+	}
+	if p.Pax != "2" || p.Budget != "5000" || math.Abs(p.HotelLat-23.3541) > 1e-6 {
+		t.Fatalf("unexpected payload header fields: %+v", p)
+	}
+	if len(p.Days) != 1 || p.Days[0].Budget != "1200" || len(p.Days[0].Items) != 2 {
+		t.Fatalf("unexpected days: %+v", p.Days)
+	}
+	if !p.Days[0].Items[0].Book || p.Days[0].Items[0].Verified != "official" || p.Days[0].Items[0].Cost != "0" {
+		t.Fatalf("unexpected item[0]: %+v", p.Days[0].Items[0])
+	}
+	if p.Days[0].Items[1].Book || p.Days[0].Items[1].Verified != "unverified" || p.Days[0].Items[1].Cost != "120" {
+		t.Fatalf("unexpected item[1]: %+v", p.Days[0].Items[1])
+	}
+	if len(p.Checklist) != 2 || p.Checklist[1] != "123" {
+		t.Fatalf("unexpected checklist: %+v", p.Checklist)
+	}
+}
+
+func TestComputeMathErfAndPowHint(t *testing.T) {
+	ct := NewComputeTool("", 100000, 3)
+	res, err := ct.Execute(context.Background(), ToolContext{}, ComputeArgs{
+		Code: `print(fmt(math.erf(0.5), 4), fmt(math.erfc(0.5), 4))`,
+	})
+	if err != nil {
+		t.Fatalf("math.erf/erfc failed: %v", err)
+	}
+	if !strings.Contains(res.TextForLLM, "0.5205") || !strings.Contains(res.TextForLLM, "0.4795") {
+		t.Fatalf("unexpected erf/erfc output: %s", res.TextForLLM)
+	}
+
+	_, err = ct.Execute(context.Background(), ToolContext{}, ComputeArgs{Code: `print(2**3)`})
+	if err == nil || !strings.Contains(err.Error(), "math.pow") {
+		t.Fatalf("expected helpful math.pow hint for ** syntax error, got %v", err)
+	}
+}
+
+func TestWeatherKunshanAndAMapDistrict(t *testing.T) {
+	wt := NewWeatherTool([]string{"127.0.0.1"})
+	p, err := wt.ResolveGeo(context.Background(), "昆山", "")
+	if err != nil {
+		t.Fatalf("resolve 昆山: %v", err)
+	}
+	if !strings.Contains(p.Region, "江苏") || p.Lat < 30.5 || p.Lat > 32.0 {
+		t.Fatalf("expected 昆山 in Jiangsu (~31.38), got %+v", p)
+	}
+
+	amapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/config/district") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"1","districts":[{"name":"桐庐县","center":"119.6914,29.7929","level":"district"}]}`))
+	}))
+	defer amapSrv.Close()
+
+	wt.SetAMapConfig("fake-amap-key", amapSrv.URL)
+	p2, err := wt.ResolveGeo(context.Background(), "桐庐", "")
+	if err != nil {
+		t.Fatalf("resolve 桐庐 via AMap district: %v", err)
+	}
+	if p2.Name != "桐庐县" || p2.Lat < 29.0 || p2.Lat > 30.5 {
+		t.Fatalf("unexpected AMap district result: %+v", p2)
+	}
+}
+
+func TestMapRouteAMapCityLimitHubFallback(t *testing.T) {
+	var hits atomic.Int32
+	amapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		q := r.URL.Query()
+		if q.Get("citylimit") == "true" {
+			_, _ = w.Write([]byte(`{"status":"1","pois":[{"name":"潮汕机场快线","location":"116.6950,23.3620","cityname":"汕头市","adname":"金平区"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"1","pois":[{"name":"揭阳潮汕国际机场","location":"116.5030,23.5520","cityname":"揭阳市","adname":"榕城区"}]}`))
+	}))
+	defer amapSrv.Close()
+
+	wt := NewWeatherTool([]string{"127.0.0.1"})
+	mr := NewMapRouteTool(wt, []string{"127.0.0.1"}, "fake-amap-key", "")
+	mr.amapURL = amapSrv.URL
+
+	stop, ok := mr.resolveAMap(context.Background(), "揭阳潮汕国际机场", "汕头", "fake-amap-key", amapSrv.URL)
+	if !ok {
+		t.Fatalf("expected resolveAMap to succeed")
+	}
+	if stop.Name != "揭阳潮汕国际机场" {
+		t.Fatalf("expected unconstrained airport retry to win over shuttle office, got %+v", stop)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 AMap queries (citylimit + hub retry), got %d", hits.Load())
+	}
+}
+
+func TestDeepSeekForeignScriptNotPromotedToT1(t *testing.T) {
+	items := []deepSeekSearchItem{
+		{
+			Title:     "汕头万豪酒店",
+			SiteName:  "Компания «АльянсПлюс»",
+			URL:       "https://example-agency.ru/hotel/shantou",
+			Summary:   "Hotel listing",
+			Authority: 4,
+		},
+		{
+			Title:     "汕头万豪官网",
+			SiteName:  "Marriott",
+			URL:       "https://www.marriott.com/hotels/shantou",
+			Summary:   "Official Marriott page",
+			Authority: 4,
+		},
+	}
+	out := formatDeepSeekSearchResults("汕头万豪酒店 春节价格", items, time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC))
+	lines := strings.Split(out, "\n")
+	for _, l := range lines {
+		if strings.Contains(l, "АльянсПлюс") && strings.Contains(l, "[T1-权威]") {
+			t.Fatalf("foreign Cyrillic .ru site should not be tagged [T1-权威]: %s", l)
+		}
+	}
+	if !strings.Contains(out, "Marriott) [T1-权威]") {
+		t.Fatalf("expected legitimate authoritative site to keep [T1-权威]:\n%s", out)
+	}
+}
+
+func TestDeepResearchDSMLFallbackToPrimary(t *testing.T) {
+	var fbHits, priHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if req.Model == "bad-fallback" {
+			fbHits.Add(1)
+			// Unparseable truncated DSML leak
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"<｜｜DSML｜｜ calls><｜｜DSML｜｜ broken"}}]}`))
+			return
+		}
+		priHits.Add(1)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"已核验研究简报：核心结论清晰。"}}]}`))
+	}))
+	defer srv.Close()
+
+	hub := infer.NewHub(config.ModelsConfig{
+		Primary:         config.ModelEndpointConfig{BaseURL: srv.URL, APIKey: "k", Model: "good-primary", TimeoutSec: 5},
+		PrimaryFallback: config.ModelEndpointConfig{BaseURL: srv.URL, APIKey: "k", Model: "bad-fallback", TimeoutSec: 5},
+	})
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	reg := NewRegistry(5)
+	_ = Register[WeatherArgs](reg, NewWeatherTool([]string{"127.0.0.1"}))
+	dr := NewDeepResearchTool(hub, reg)
+	dr.UpdateModelRole("primary_fallback")
+
+	res, err := dr.Execute(context.Background(), ToolContext{ChannelID: model.MakeChannelID("onebot", "10001", model.ChannelGroup, "55555")}, DeepResearchArgs{
+		Topic: "测试深度研究",
+	})
+	if err != nil {
+		t.Fatalf("deep_research expected fallback to primary, got err=%v", err)
+	}
+	if fbHits.Load() != 1 || priHits.Load() != 1 {
+		t.Fatalf("expected 1 fallback attempt + 1 primary recovery, got fb=%d pri=%d", fbHits.Load(), priHits.Load())
+	}
+	if strings.Contains(res.TextForLLM, "DSML") || !strings.Contains(res.TextForLLM, "已核验研究简报") {
+		t.Fatalf("unexpected deep_research output: %s", res.TextForLLM)
+	}
+}

@@ -203,7 +203,8 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 			ReasoningEffort: "low",
 			MaxTokens:       maxTok,
 		})
-		if err != nil && step == 1 && role != "primary" && subCtx.Err() == nil {
+		step1Bad := err != nil || (step == 1 && len(resp.ToolCalls) == 0 && (infer.ContainsDSMLToolLeak(resp.Content) || strings.TrimSpace(resp.Content) == ""))
+		if step1Bad && step == 1 && role != "primary" && subCtx.Err() == nil {
 			role = "primary"
 			resp, err = t.hub.Chat(subCtx, role, infer.ChatRequest{
 				Messages:        msgs,
@@ -219,7 +220,12 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 			return ToolResult{}, fmt.Errorf("deep_research: step %d failed: %w", step, err)
 		}
 		if len(resp.ToolCalls) == 0 {
-			finalBrief = strings.TrimSpace(resp.Content)
+			cleaned := strings.TrimSpace(infer.StripDSMLMarkup(resp.Content))
+			if cleaned == "" && step == 1 && role != "primary" && subCtx.Err() == nil {
+				role = "primary"
+				continue
+			}
+			finalBrief = cleaned
 			break
 		}
 		msgs = append(msgs, infer.ChatMessage{
@@ -299,9 +305,10 @@ func (t *DeepResearchTool) Execute(ctx context.Context, tc ToolContext, args Dee
 			resp, err = t.hub.Chat(subCtx, role, synthReq)
 		}
 		if err == nil && resp != nil {
-			finalBrief = strings.TrimSpace(resp.Content)
+			finalBrief = strings.TrimSpace(infer.StripDSMLMarkup(resp.Content))
 		}
 	}
+	finalBrief = strings.TrimSpace(infer.StripDSMLMarkup(finalBrief))
 	if finalBrief == "" {
 		return ToolResult{}, errors.New("deep_research: failed to produce synthesis brief")
 	}

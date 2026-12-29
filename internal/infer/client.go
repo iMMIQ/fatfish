@@ -264,7 +264,7 @@ func NewHub(cfg config.ModelsConfig) *Hub {
 			CheckRedirect: safeInferRedirect,
 			Transport: &http.Transport{
 				DialContext: dialer.DialContext, Proxy: nil, ForceAttemptHTTP2: true,
-				MaxIdleConns: 64, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
+				MaxIdleConns: 64, MaxIdleConnsPerHost: 32, IdleConnTimeout: 45 * time.Second, TLSHandshakeTimeout: 5 * time.Second,
 			},
 		},
 		proxyClients: make(map[string]*http.Client),
@@ -602,7 +602,7 @@ func (h *Hub) httpClientFor(proxyURL string) (*http.Client, error) {
 		CheckRedirect: safeInferRedirect,
 		Transport: &http.Transport{
 			DialContext: dialer.DialContext, Proxy: http.ProxyURL(pu), ForceAttemptHTTP2: true, MaxIdleConns: 32, MaxIdleConnsPerHost: 16,
-			IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
+			IdleConnTimeout: 45 * time.Second, TLSHandshakeTimeout: 5 * time.Second,
 		},
 	}
 	h.proxyClients[p] = hc
@@ -637,6 +637,25 @@ func (h *Hub) doHTTP(ctx context.Context, ep config.ModelEndpointConfig, method,
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
 	return resp.StatusCode, b, err
 }
+func isRetryableIdleConnErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "connection reset by peer") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "unexpected eof") ||
+		strings.Contains(low, "http2: client connection lost") ||
+		strings.HasSuffix(low, ": eof")
+}
+
 func (h *Hub) doPost(ctx context.Context, ep config.ModelEndpointConfig, cb *CircuitBreaker, fg bool, label, path, contentType string, body io.Reader, timeout time.Duration, maxRespBytes int64, onStatus func(int, []byte) error) ([]byte, error) {
 	if cb != nil {
 		if err := cb.Allow(); err != nil {
@@ -648,6 +667,13 @@ func (h *Hub) doPost(ctx context.Context, ep config.ModelEndpointConfig, cb *Cir
 		defer h.fgActive.Add(-1)
 	}
 	status, respBytes, err := h.doHTTP(ctx, ep, http.MethodPost, path, contentType, body, timeout, maxRespBytes)
+	if err != nil && ctx.Err() == nil && isRetryableIdleConnErr(err) {
+		if seeker, ok := body.(io.ReadSeeker); ok {
+			if _, serr := seeker.Seek(0, io.SeekStart); serr == nil {
+				status, respBytes, err = h.doHTTP(ctx, ep, http.MethodPost, path, contentType, body, timeout, maxRespBytes)
+			}
+		}
+	}
 	if err != nil {
 		err = redactSecretError(err, ep.APIKey)
 		if cb != nil {
@@ -853,10 +879,12 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 		parsed, err = execChat(req, false)
 	}
 	if err != nil {
-		h.emitUsage(UsageEvent{
-			Provider: InferProviderFromURL(ep.BaseURL), Role: role, ModelID: req.Model, SKU: "chat",
-			LatencyMs: time.Since(start).Milliseconds(), IsError: true,
-		})
+		if !errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled) {
+			h.emitUsage(UsageEvent{
+				Provider: InferProviderFromURL(ep.BaseURL), Role: role, ModelID: req.Model, SKU: "chat",
+				LatencyMs: time.Since(start).Milliseconds(), IsError: true,
+			})
+		}
 		return nil, err
 	}
 	if len(parsed.Choices) == 0 {
@@ -870,6 +898,23 @@ func (h *Hub) chatOnce(ctx context.Context, role string, req ChatRequest) (*Chat
 	}
 	cb.Record(nil)
 	ch, u := parsed.Choices[0], parsed.Usage
+	if len(ch.Message.ToolCalls) == 0 && ContainsDSMLToolLeak(ch.Message.Content) {
+		if len(req.Tools) > 0 || len(req.PreencodedTools) > 0 {
+			cleaned, recovered := ParseLeakedDSMLToolCalls(ch.Message.Content, extractAllowedToolNames(req))
+			if len(recovered) > 0 {
+				h.logger().Warn("recovered leaked DSML tool calls from upstream response",
+					"role", role, "model", req.Model, "recovered_calls", len(recovered))
+				ch.Message.Content = cleaned
+				ch.Message.ToolCalls = recovered
+			} else {
+				h.logger().Warn("upstream response leaked unparseable DSML markup; stripping",
+					"role", role, "model", req.Model)
+				ch.Message.Content = cleaned
+			}
+		} else {
+			ch.Message.Content = StripDSMLMarkup(ch.Message.Content)
+		}
+	}
 	cachedTok := cmp.Or(u.PromptTokensDetails.CachedTokens, max(0, u.PromptCacheHitTok))
 	lat := time.Since(start).Milliseconds()
 	h.emitUsage(UsageEvent{
@@ -970,9 +1015,11 @@ func normalizeChatRequest(ep config.ModelEndpointConfig, req *ChatRequest) {
 		}
 		return
 	}
-	// Non-Gemini fallback compatibility: map Gemini-style "minimal" to endpoint default (or "low")
-	// unless the target endpoint itself explicitly configures "minimal".
-	if strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "minimal") && !strings.EqualFold(strings.TrimSpace(ep.ReasoningEffort), "minimal") {
+	// Non-Gemini fallback compatibility: avoid sending reasoning_effort when thinking is explicitly disabled,
+	// and map Gemini-style "minimal" to endpoint default (or "low") unless configured.
+	if req.Thinking != nil && strings.EqualFold(strings.TrimSpace(fmt.Sprint(req.Thinking["type"])), "disabled") {
+		req.ReasoningEffort = ""
+	} else if strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "minimal") && !strings.EqualFold(strings.TrimSpace(ep.ReasoningEffort), "minimal") {
 		req.ReasoningEffort = cmp.Or(strings.TrimSpace(ep.ReasoningEffort), "low")
 	}
 	// Strip Gemini-only extra_body/extra_content when routing historical frames to non-Gemini providers (e.g. fallback).

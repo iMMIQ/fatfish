@@ -207,14 +207,14 @@ func (r *Room) runProactiveGateDecision(ctx context.Context, trig triggerState, 
 	case isPokeBystander:
 		replyInst = fmt.Sprintf("你是 QQ 群友「%s」。群里有两位群友刚刚在互戳玩闹：现在气氛是否轻松好玩、值得你顺口插一句 2~10 字吃瓜调侃？（如果群里在聊正经事、低气压或太普通就选否）", botName)
 	default:
-		replyInst = fmt.Sprintf("你是 QQ 群友「%s」。最新消息（及附带图片，如有）是否有明显的接梗、吐槽、好玩共鸣点或聊到熟悉话题，让你顺口插一句 2~12 字短评很自然？（普通灌水、行情播报、纯技术排错或别人双人互聊选否）", botName)
+		replyInst = fmt.Sprintf("你是 QQ 群友「%s」。最新消息（及附带图片，如有）是否有明显的接梗、吐槽、好玩共鸣点或聊到熟悉话题，让你顺口插一句 2~12 字短评很自然？（普通灌水、行情播报、纯技术排错、别人双人互聊，或涉及重病/癌症/亲友离世/严重焦虑受挫等沉重话题时一律选否，绝不抖机灵插嘴）", botName)
 	}
 
 	qs := map[string]infer.DecisionQuestion{
 		"worth_reply":      infer.NoulQ(replyInst),
 		"talking_to_other": infer.NoulQ("最新这条消息是否明显是发给其他某位群友（而非机器人）、或者属于两位群友之间机器人不应打断的私密/定向互聊？"),
 		"user_annoyed":     infer.NoulQ("聊天记录里是否有群友对机器人流露出烦躁、嫌刷屏、嫌多嘴、或隐晦/直接要求机器人闭嘴别插话的情绪？"),
-		"user_venting":     infer.NoulQ("最新消息发言人是否正明显表达真实烦躁、压力、委屈、难过、受挫或生活/减肥/工作/亏损方面的低落情绪（而非轻松自嘲玩梗）？"),
+		"user_venting":     infer.NoulQ("最新消息发言人是否正明显表达真实烦躁、压力、委屈、难过、受挫，或正严肃聊重病/癌症/丧亲/失业/亏损等沉重话题（而非轻松自嘲玩梗）？"),
 	}
 	if trig.reactAllowed {
 		reactQ := "最新消息（或图片/链接）是否有趣、好笑、吃瓜反转、可爱或有共鸣，值得悄悄贴一个贴切的 QQ 表情表态？（刷屏灌水、纯指令或完全平淡无聊内容选否）"
@@ -660,7 +660,7 @@ func (r *Room) checkLinkPreviewDecision(ctx context.Context, previewBody string,
 			"expand_mode": infer.ChoiceQ("对于群友分享的这条链接，机器人主动展开到群里的最佳方式是？", map[string]string{
 				"expand_media": "正常有趣、实用或值得群友直接观看的内容，安全展开预览卡片及视频/图集。",
 				"card_only":    "内容安全但只适合展示精简文字/卡片摘要，不必把整段视频或大量图片搬进群里刷屏（如普通新闻资讯、较平淡广告推广）。",
-				"silent_only":  "垃圾营销广告、高风控/擦边内容或毫无群聊价值的噪音，静默解析即可不要主动发到群里。",
+				"silent_only":  "垃圾营销广告、高风控/擦边内容、需登录才能看的空壳页（如无实际正文摘要的登录引导页/通用产品首页），或毫无群聊价值的噪音，静默解析即可不要主动发到群里。",
 			}),
 		},
 	})

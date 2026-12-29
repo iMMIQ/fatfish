@@ -890,7 +890,8 @@ func isLowValueGenericPage(title, desc, body string) bool {
 	if strings.Contains(lowDesc, "腾讯文档-空白页") || (low == "腾讯文档" && bodyRunes < 120) ||
 		(bodyRunes < 260 && util.ContainsAny(lowBody, "app 内打开", "app内打开", "在app内打开") && util.ContainsAny(lowBody, "备案号", "隐私政策", "应用权限")) ||
 		(strings.Contains(low, "小黑盒") && (lowDesc == low || descRunes < 20) && bodyRunes < 80) ||
-		(bodyRunes < 60 && util.ContainsAny(lowDesc, "将创作的自由还给创作者", "让创作者简单地获得稳定收入的粉丝赞助平台", "小红书，标记我的生活", "玩家高能聚集地")) {
+		(bodyRunes < 60 && util.ContainsAny(lowDesc, "将创作的自由还给创作者", "让创作者简单地获得稳定收入的粉丝赞助平台", "小红书，标记我的生活", "玩家高能聚集地")) ||
+		(bodyRunes < 80 && util.ContainsAny(low+" "+lowDesc+" "+lowBody, "此对话是使用 gemini 创建的", "created with gemini", "直接体验 google ai 黑科技", "登录 google 应用", "sign in to continue", "log in to view")) {
 		return true
 	}
 	return descRunes < 15 && bodyRunes < 40 && (low == "" || slices.ContainsFunc(lowValueShells, func(s string) bool { return low == s || strings.HasPrefix(low, s) }))

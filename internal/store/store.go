@@ -51,7 +51,7 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 	}
 	dbPath := filepath.Join(dataDir, "fatfish.db")
 	openPool := func(readOnly bool, conns int) (*sqlx.DB, error) {
-		q := url.Values{"_pragma": {"busy_timeout(5000)", "temp_store(MEMORY)", "mmap_size(33554432)", pick(readOnly, "cache_size(-3000)", "cache_size(-8000)")}}
+		q := url.Values{"_pragma": {"busy_timeout(5000)", "temp_store(MEMORY)", pick(readOnly, "mmap_size(134217728)", "mmap_size(33554432)"), pick(readOnly, "cache_size(-8000)", "cache_size(-8000)")}}
 		q.Set("mode", pick(readOnly, "ro", "rwc"))
 		if !readOnly {
 			q.Set("_txlock", "immediate")
@@ -401,7 +401,23 @@ func (s *Store) UpsertMember(ctx context.Context, m model.Member) error {
 }
 
 func (s *Store) ResolveMembersByAlias(ctx context.Context, ch model.ChannelID, aliasLike string) ([]string, error) {
-	trimmed := strings.TrimSpace(aliasLike)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(aliasLike), "@"))
+	if trimmed == "" {
+		return nil, nil
+	}
+	// Support transcript format "nickname(member_id)" commonly copied verbatim by LLMs.
+	if lp := strings.LastIndexByte(trimmed, '('); lp > 0 && strings.HasSuffix(trimmed, ")") {
+		candID := strings.TrimSpace(trimmed[lp+1 : len(trimmed)-1])
+		if candID != "" && !strings.ContainsAny(candID, " \t\n()") {
+			if exact, err := queryCol[string](ctx, s.readDB, `SELECT DISTINCT member_id FROM members WHERE channel_id = ? AND member_id = ?`, string(ch), candID); err == nil && len(exact) > 0 {
+				return exact, nil
+			}
+			// Fallback to matching the nickname portion before "(id)".
+			if namePart := strings.TrimSpace(trimmed[:lp]); namePart != "" {
+				trimmed = namePart
+			}
+		}
+	}
 	pat := "%" + escapeLike(trimmed) + "%"
 	return queryCol[string](ctx, s.readDB, `SELECT DISTINCT member_id FROM member_aliases WHERE channel_id = ? AND alias LIKE ? ESCAPE '\' UNION SELECT DISTINCT member_id FROM members WHERE channel_id = ? AND (display_name LIKE ? ESCAPE '\' OR member_id = ?)`, string(ch), pat, string(ch), pat, trimmed)
 }
@@ -1116,14 +1132,52 @@ type EpisodeIndexRow struct {
 	EmbedF16     []byte                     `db:"embed_f16"`
 }
 
+func (s *Store) streamEpisodeIndexQuery(ctx context.Context, fn func(r EpisodeIndexRow), query string, args ...any) (int, error) {
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	n := 0
+	var (
+		id, startMs, endMs int64
+		ch, partRaw        string
+		blob               []byte
+	)
+	for rows.Next() {
+		if err := rows.Scan(&id, &ch, &startMs, &endMs, &partRaw, &blob); err != nil {
+			return n, err
+		}
+		var parts []model.EpisodeParticipant
+		if len(partRaw) > 2 {
+			_ = json.Unmarshal([]byte(partRaw), &parts)
+		}
+		r := EpisodeIndexRow{
+			ID:           id,
+			ChannelID:    model.ChannelID(ch),
+			Participants: parts,
+			EmbedF16:     blob,
+		}
+		if startMs > 0 {
+			r.StartTS = time.UnixMilli(startMs)
+		}
+		if endMs > 0 {
+			r.EndTS = time.UnixMilli(endMs)
+		}
+		fn(r)
+		n++
+	}
+	return n, rows.Err()
+}
+
 func (s *Store) StreamEpisodeIndexRows(ctx context.Context, fn func(r EpisodeIndexRow)) (int, error) {
-	return streamRows(ctx, s.readDB, func(r EpisodeIndexRow) bool { fn(r); return true },
+	return s.streamEpisodeIndexQuery(ctx, fn,
 		`SELECT id, channel_id, start_ts, end_ts, participants_json, embed_f16 FROM episodes WHERE embed_f16 IS NOT NULL ORDER BY id ASC`)
 }
 
 // StreamEpisodeIndexRowsAfterID streams only newly inserted episodes (id > afterID) for zero-copy incremental index reloads.
 func (s *Store) StreamEpisodeIndexRowsAfterID(ctx context.Context, afterID int64, fn func(r EpisodeIndexRow)) (int, error) {
-	return streamRows(ctx, s.readDB, func(r EpisodeIndexRow) bool { fn(r); return true },
+	return s.streamEpisodeIndexQuery(ctx, fn,
 		`SELECT id, channel_id, start_ts, end_ts, participants_json, embed_f16 FROM episodes WHERE id > ? AND embed_f16 IS NOT NULL ORDER BY id ASC`, afterID)
 }
 
@@ -1996,8 +2050,35 @@ func (s *Store) PruneStaleStickers(ctx context.Context, now time.Time, disabledD
 }
 func (s *Store) StreamStickers(ctx context.Context, status string, fn func(r StickerRow)) (int, error) {
 	var args []any
-	// Scan sequentially by rowid instead of TEXT primary key sticker_id to avoid thousands of random B-tree seeks.
-	return streamRows(ctx, s.readDB, func(r StickerRow) bool { fn(r); return true }, stickerSelect+optClause(status != "", ` WHERE status = ?`, status, &args)+` ORDER BY rowid ASC`, args...)
+	// Scan sequentially by rowid with direct rows.Scan (zero reflection overhead) to avoid random B-tree seeks.
+	q := stickerSelect + optClause(status != "", ` WHERE status = ?`, status, &args) + ` ORDER BY rowid ASC`
+	rows, err := s.readDB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	n := 0
+	var (
+		r         StickerRow
+		createdMs int64
+	)
+	for rows.Next() {
+		if err := rows.Scan(
+			&r.Sticker.StickerID, &r.Sticker.PackID, &r.Sticker.SHA256, &r.Sticker.RelPath,
+			&r.Sticker.Status, &r.Sticker.OCRText, &r.Sticker.IntentText, &r.Sticker.ContentText,
+			&r.IntentF16, &r.ContentF16, &createdMs,
+		); err != nil {
+			return n, err
+		}
+		if createdMs > 0 {
+			r.Sticker.CreatedAt = time.UnixMilli(createdMs)
+		} else {
+			r.Sticker.CreatedAt = time.Time{}
+		}
+		fn(r)
+		n++
+	}
+	return n, rows.Err()
 }
 
 func (s *Store) SearchStickersFTS(ctx context.Context, query, packID string, limit int) ([]string, error) {
@@ -2177,13 +2258,24 @@ func (s *Store) CountDailyDigestsByChannel(ctx context.Context) (map[model.Chann
 	return queryMap[model.ChannelID, int](ctx, s.readDB, `SELECT channel_id AS k, COUNT(*) AS v FROM daily_digests WHERE COALESCE(length(embed_f16), 0) > 0 GROUP BY +channel_id`)
 }
 func (s *Store) StreamDailyDigestEmbeds(ctx context.Context, fn func(ch model.ChannelID, dayKey string, blob []byte)) (int, error) {
-	type row struct {
-		ChannelID model.ChannelID `db:"channel_id"`
-		DayKey    string          `db:"day_key"`
-		EmbedF16  []byte          `db:"embed_f16"`
+	rows, err := s.readDB.QueryContext(ctx, `SELECT channel_id, day_key, embed_f16 FROM daily_digests WHERE embed_f16 IS NOT NULL ORDER BY channel_id ASC, day_key ASC`)
+	if err != nil {
+		return 0, err
 	}
-	return streamRows(ctx, s.readDB, func(r row) bool { fn(r.ChannelID, r.DayKey, r.EmbedF16); return true },
-		`SELECT channel_id, day_key, embed_f16 FROM daily_digests WHERE embed_f16 IS NOT NULL ORDER BY channel_id ASC, day_key ASC`)
+	defer rows.Close()
+	n := 0
+	var (
+		ch, dayKey string
+		blob       []byte
+	)
+	for rows.Next() {
+		if err := rows.Scan(&ch, &dayKey, &blob); err != nil {
+			return n, err
+		}
+		fn(model.ChannelID(ch), dayKey, blob)
+		n++
+	}
+	return n, rows.Err()
 }
 func (s *Store) GetDailyDigestsByDayKeys(ctx context.Context, ch model.ChannelID, dayKeys []string) ([]model.DailyDigest, error) {
 	if len(dayKeys) == 0 {

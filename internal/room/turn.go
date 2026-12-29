@@ -803,7 +803,7 @@ func buildTurnModeTagWithRoute(trig triggerState, advisoryDomain AdvisoryDomain,
 	case trig.kind == "nickname" && !advisoryMode:
 		tag = "[触发: 昵称提及] 叫你或调侃你就发 1 个无逗号短单句(1~10字)或纯表情包随口接，绝不背人设外观；第三人称顺带提及或嫌烦直接 [[skip]]。"
 	case trig.kind == "proactive" && !advisoryMode:
-		tag = "[触发: 主动插话] 未点名你，只发 1 个无逗号短单句(1~10字，跳过前提直接说反应，严禁先复述对方的话再补刀，严禁换行，不带[face:])，或直接纯发 1 张 [[sticker: ...]] / [[react: ...]]；多余直接 [[skip]]。"
+		tag = "[触发: 主动插话] 未点名你，只发 1 个无逗号短单句(1~10字，跳过前提直接说反应，严禁先复述对方的话再补刀，严禁换行，不带[face:])，或优先直接纯发 1 张 [[sticker: 按当下场景即兴写神态动作]]（不打字）/ [[react: ...]]；多余直接 [[skip]]。"
 	case advisoryDomain == AdvisoryDomainTravel:
 		txt := trig.msg.TextOnly()
 		switch DetectTravelSubIntent(txt, hasLink) {

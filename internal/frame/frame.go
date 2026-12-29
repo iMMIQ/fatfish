@@ -547,6 +547,23 @@ func FormatUserTurnWithTriggers(msgs []model.Message, loc *time.Location, newMem
 				}
 			}
 		}
+	} else if maxBgImgs < 0 && !visualCue && !trigHasOwnVisual && trigSenderID != "" {
+		// Common QQ habit: sender posts an image first, then follows up within 60s with a text @mention
+		// lacking explicit visual keywords (e.g. "怎么说"). Attach at most 1 recent same-sender visual.
+		for i := len(msgs) - 1; i >= 0 && len(selectedBg) < 1; i-- {
+			m := msgs[i]
+			if isTriggerAt(i) || m.SenderRole == "ignored_bot" || m.SenderID != trigSenderID {
+				continue
+			}
+			if !trigTime.IsZero() && !m.CreatedAt.IsZero() && trigTime.Sub(m.CreatedAt) > 60*time.Second {
+				continue
+			}
+			for j := len(m.Parts) - 1; j >= 0 && len(selectedBg) < 1; j-- {
+				if p := m.Parts[j]; (p.Kind == model.PartImage || p.Kind == model.PartVideo) && p.SHA256 != "" && p.MimeType != "" {
+					selectedBg[imgSlot{i, j}] = true
+				}
+			}
+		}
 	}
 	var bgLines, trigLines []string
 	var imgs []MediaRef
@@ -820,7 +837,7 @@ func formatVideoLabel(senderName string, p model.Part) string {
 	return strings.Join(parts, ", ")
 }
 
-var visualCueSubstrings = []string{"图", "照片", "截图", "画", "表情", "头像", "壁纸", "海报", "二维码", "漫画", "梗图", "动图", "gif", "视频", "短视频", "录屏", "片段", "拍的", "剪辑", "画面", "帧", "看看", "帮看", "看下", "看一下", "这是啥", "这是什么", "这个是", "哪来的", "哪里偷", "上面", "楼上", "长啥样", "好看吗", "帅吗", "可爱吗", "谁画的", "什么字", "写的啥", "认一下", "识图", "翻译一下"}
+var visualCueSubstrings = []string{"图", "照片", "截图", "画", "表情", "头像", "壁纸", "海报", "二维码", "漫画", "梗图", "动图", "gif", "视频", "短视频", "录屏", "片段", "拍的", "剪辑", "画面", "帧", "看看", "帮看", "看下", "看一下", "这是啥", "这是什么", "这个是", "哪来的", "哪里偷", "上面", "楼上", "长啥样", "好看吗", "帅吗", "可爱吗", "谁画的", "什么字", "写的啥", "认一下", "识图", "翻译一下", "评价", "锐评", "点评", "啥意思", "什么意思", "怎么看", "真的假的", "玩啥", "讲讲", "解读", "分析下", "分析一下"}
 
 func mentionsVisualCue(text string) bool {
 	s := strings.TrimSpace(text)

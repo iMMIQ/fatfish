@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -497,7 +498,7 @@ func normalizeDeepSeekSearchCacheKey(query string, count int) string {
 	return fmt.Sprintf("%d\x00%s", count, strings.ToLower(strings.Join(strings.Fields(query), " ")))
 }
 
-func formatDeepSeekSearchResults(items []deepSeekSearchItem, now time.Time) string {
+func formatDeepSeekSearchResults(query string, items []deepSeekSearchItem, now time.Time) string {
 	if len(items) == 0 {
 		return "(no results)"
 	}
@@ -517,8 +518,9 @@ func formatDeepSeekSearchResults(items []deepSeekSearchItem, now time.Time) stri
 		}
 		link := strings.TrimSpace(it.URL)
 		rank, tierTag, _ := classifySearchSource(link, cmp.Or(media, title), title+" "+body)
-		// Respect DeepSeek's high-authority score (4 = top official/authoritative source) when domain list is neutral.
-		if rank == sourceRankNeutral && it.Authority >= 4 {
+		// Respect DeepSeek's high-authority score (4 = top official/authoritative source) when domain list is neutral,
+		// unless the result uses an unrelated foreign script (e.g. Cyrillic agency site on a Chinese query).
+		if rank == sourceRankNeutral && it.Authority >= 4 && !hasForeignScriptMismatch(query, media+" "+title, link) {
 			rank = sourceRankOfficial
 			tierTag = "[T1-权威]"
 		}
@@ -595,7 +597,7 @@ func (t *DeepSeekSearchTool) Execute(ctx context.Context, _ ToolContext, args De
 	if err != nil {
 		return ToolResult{}, err
 	}
-	formatted := formatDeepSeekSearchResults(items, time.Now())
+	formatted := formatDeepSeekSearchResults(q, items, time.Now())
 	wrapped := netutil.WrapExternalData("deepseek_search", util.ClipRunes(formatted, 4500))
 	if t.cache != nil && len(items) > 0 {
 		t.cacheMu.Lock()
@@ -693,4 +695,36 @@ func (t *ImageSearchTool) Execute(ctx context.Context, tc ToolContext, args Imag
 		t.cacheMu.Unlock()
 	}
 	return ToolResult{TextForLLM: wrapped}, nil
+}
+
+// hasForeignScriptMismatch detects unrelated Cyrillic/Arabic/Thai/Hebrew/Devanagari sites that DeepSeek
+// occasionally scores with high authority on Chinese/English queries.
+func hasForeignScriptMismatch(query, titleAndSite, rawURL string) bool {
+	hasForeign := func(s string) bool {
+		for _, r := range s {
+			if (r >= 0x0400 && r <= 0x052F) || // Cyrillic
+				(r >= 0x0600 && r <= 0x06FF) || // Arabic
+				(r >= 0x0590 && r <= 0x05FF) || // Hebrew
+				(r >= 0x0900 && r <= 0x097F) || // Devanagari
+				(r >= 0x0E00 && r <= 0x0E7F) { // Thai
+				return true
+			}
+		}
+		return false
+	}
+	if hasForeign(query) {
+		return false
+	}
+	if hasForeign(titleAndSite) {
+		return true
+	}
+	if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+		host := strings.ToLower(u.Hostname())
+		for _, tld := range []string{".ru", ".by", ".kz", ".ua", ".ir"} {
+			if strings.HasSuffix(host, tld) {
+				return true
+			}
+		}
+	}
+	return false
 }
