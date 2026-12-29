@@ -109,9 +109,8 @@ func (s *Service) gateDistillExtraction(
 	resp, err := s.hub.Decide(ctx, infer.DecisionRequest{
 		InputText:       util.ClipRunes(transcript, 4500),
 		Questions:       qs,
-		Timeout:         15 * time.Second,
+		Timeout:         10 * time.Second,
 		FallbackTimeout: 20 * time.Second,
-		PreferLocal:     true,
 		Background:      true,
 	})
 	if err != nil {
@@ -193,7 +192,8 @@ func (s *Service) gateDistillExtraction(
 
 	if factsDropped > 0 || factsRoutedEvent > 0 || jokesDropped > 0 || loreDropped > 0 {
 		s.log.Info("distill decision gate filtered candidates",
-			"channel", ch, "questions", len(qs),
+			"channel", ch, "model", resp.ModelUsed, "fallback_used", resp.FallbackUsed,
+			"questions", len(qs),
 			"facts_kept", len(ext.CandidateFacts), "facts_routed_event", factsRoutedEvent,
 			"facts_dropped", factsDropped, "jokes_dropped", jokesDropped, "lore_dropped", loreDropped,
 			"latency_ms", resp.LatencyMs)

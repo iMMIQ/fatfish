@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/iMMIQ/fatfish/internal/config"
@@ -83,4 +84,122 @@ func TestGateDistillExtractionFilteringAndRouting(t *testing.T) {
 	if len(ext.CandidateLore) != 1 || ext.CandidateLore[0].Term != "老鱼窝" {
 		t.Fatalf("unexpected kept lore: %+v", ext.CandidateLore)
 	}
+}
+
+func TestGateDistillExtractionPrimaryFirstAndFallbackToSystemOne(t *testing.T) {
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "20001")
+	validSenders := map[string]string{"10002": "Alice"}
+
+	makeExt := func() EpisodeExtraction {
+		return EpisodeExtraction{
+			CandidateFacts: []struct {
+				MemberID string `json:"member_id"`
+				Slot     string `json:"slot,omitempty"`
+				Fact     string `json:"fact"`
+				Serious  bool   `json:"serious"`
+			}{
+				{MemberID: "10002", Slot: "occupation", Fact: "华尔街管理百亿基金", Serious: false},
+			},
+			CandidateJokes: []struct {
+				MemberID string `json:"member_id"`
+				Joke     string `json:"joke"`
+			}{
+				{MemberID: "10002", Joke: "今天吃了午饭"},
+			},
+		}
+	}
+
+	const filterResp = `{"answers":{
+		"f_0":{"type":"choice","choice":"sarcasm_or_joke","probabilities":{"enduring_fact":0.04,"ephemeral_event":0.03,"sarcasm_or_joke":0.89,"nickname_echo":0.02,"sensitive_privacy_drop":0.02},"confidence":0.89},
+		"j_0":{"type":"noul","noul":0.15,"confidence":0.85}
+	}}`
+
+	t.Run("primary decision preferred over healthy local fallback", func(t *testing.T) {
+		var primaryCalls, fallbackCalls atomic.Int32
+		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			primaryCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(filterResp))
+		}))
+		defer primarySrv.Close()
+
+		fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fallbackCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(filterResp))
+		}))
+		defer fallbackSrv.Close()
+
+		hub := infer.NewHub(config.ModelsConfig{
+			Decision: config.ModelEndpointConfig{
+				Enabled: boolPtrMem(true),
+				BaseURL: primarySrv.URL + "/v1beta",
+				APIKey:  "k",
+				Model:   "gemini-decision-2",
+			},
+			DecisionFallback: config.ModelEndpointConfig{
+				Enabled:  boolPtrMem(true),
+				Protocol: "systemone",
+				BaseURL:  fallbackSrv.URL + "/v1",
+				APIKey:   "local-k",
+				Model:    "vllm-d3-mini",
+			},
+		})
+		svc := NewService(nil, hub, 2048, nil)
+		ext := makeExt()
+		svc.gateDistillExtraction(context.Background(), ch, "u_10002: chat transcript", &ext, validSenders, map[string]string{"alice": "10002"}, map[string]bool{})
+
+		if primaryCalls.Load() != 1 || fallbackCalls.Load() != 0 {
+			t.Fatalf("expected primary=1 fallback=0, got primary=%d fallback=%d", primaryCalls.Load(), fallbackCalls.Load())
+		}
+		if len(ext.CandidateFacts) != 0 || len(ext.CandidateJokes) != 0 {
+			t.Fatalf("expected candidates filtered by primary, got facts=%+v jokes=%+v", ext.CandidateFacts, ext.CandidateJokes)
+		}
+	})
+
+	t.Run("fails over to local systemone when primary decision is unavailable", func(t *testing.T) {
+		var primaryCalls, fallbackCalls atomic.Int32
+		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			primaryCalls.Add(1)
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		}))
+		defer primarySrv.Close()
+
+		fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fallbackCalls.Add(1)
+			if r.URL.Path != "/v1/systemone" {
+				http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(filterResp))
+		}))
+		defer fallbackSrv.Close()
+
+		hub := infer.NewHub(config.ModelsConfig{
+			Decision: config.ModelEndpointConfig{
+				Enabled: boolPtrMem(true),
+				BaseURL: primarySrv.URL + "/v1beta",
+				APIKey:  "k",
+				Model:   "gemini-decision-2",
+			},
+			DecisionFallback: config.ModelEndpointConfig{
+				Enabled:  boolPtrMem(true),
+				Protocol: "systemone",
+				BaseURL:  fallbackSrv.URL + "/v1",
+				APIKey:   "local-k",
+				Model:    "vllm-d3-mini",
+			},
+		})
+		svc := NewService(nil, hub, 2048, nil)
+		ext := makeExt()
+		svc.gateDistillExtraction(context.Background(), ch, "u_10002: chat transcript", &ext, validSenders, map[string]string{"alice": "10002"}, map[string]bool{})
+
+		if primaryCalls.Load() != 1 || fallbackCalls.Load() != 1 {
+			t.Fatalf("expected primary=1 fallback=1, got primary=%d fallback=%d", primaryCalls.Load(), fallbackCalls.Load())
+		}
+		if len(ext.CandidateFacts) != 0 || len(ext.CandidateJokes) != 0 {
+			t.Fatalf("expected candidates filtered by fallback, got facts=%+v jokes=%+v", ext.CandidateFacts, ext.CandidateJokes)
+		}
+	})
 }
