@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"golang.org/x/sync/singleflight"
@@ -62,10 +63,16 @@ func OptionsFromConfig(cfg *config.Config, logger *slog.Logger) Options {
 	}
 }
 
-type ParseOptions struct{ Deep bool }
+type ParseOptions struct {
+	Deep        bool
+	CardTitle   string
+	CardSummary string
+}
 type ExtractedLink struct {
-	URL      string
-	FromCard bool
+	URL         string
+	FromCard    bool
+	CardTitle   string
+	CardSummary string
 }
 type MediaKind string
 
@@ -218,7 +225,13 @@ func (r *Result) FormatForGroupText() string {
 		if r.Platform == "github" || r.Platform == "huggingface" {
 			sum = cleanPreviewMarkdown(sum)
 		}
-		return joinNonEmpty("\n", head, meta, util.ClipRunes(sum, 200))
+		out := joinNonEmpty("\n", head, meta, util.ClipRunes(sum, 200))
+		if r.Platform == "xiaoheihe" && r.TopComments != "" {
+			if first, _, _ := strings.Cut(r.TopComments, "\n"); first != "" {
+				return joinNonEmpty("\n", out, util.ClipRunes(first, 110))
+			}
+		}
+		return out
 	}
 	out := joinNonEmpty("\n", head, meta, prefixed("提示: ", util.ClipRunes(r.ArgueMsg, 120)),
 		cmp.Or(prefixed("要点: ", util.ClipRunes(r.AISummary, 200)), util.ClipRunes(r.Summary, 200)))
@@ -294,6 +307,17 @@ var platformSpecs = []platformSpec{
 	{"weixin", "公众号", "#07C160", false, func(h, _, _ string) bool { return h == "mp.weixin.qq.com" }},
 	{"steam", "Steam", "#1B2838", false, func(h, p, _ string) bool {
 		return strings.TrimPrefix(h, "www.") == "store.steampowered.com" && steamAppPathRe.MatchString(p)
+	}},
+	{"dianping", "大众点评", "#FF6633", false, func(h, p, _ string) bool {
+		lp := strings.ToLower(p)
+		return h == "dpurl.cn" ||
+			(hostDomain(h, "dianping.com") && (strings.HasPrefix(lp, "/shop/") || strings.HasPrefix(lp, "/shopshare/") || strings.HasPrefix(lp, "/cube/evoke/"))) ||
+			(hostDomain(h, "meituan.com") && (strings.HasPrefix(lp, "/i/poi/") || strings.HasPrefix(lp, "/meishi/poi/")))
+	}},
+	{"xiaoheihe", "小黑盒", "#18181B", false, func(h, p, q string) bool {
+		lp := strings.ToLower(p)
+		return (h == "api.xiaoheihe.cn" && (strings.HasPrefix(lp, "/s/") || strings.Contains(lp, "/web/share") || strings.Contains(strings.ToLower(q), "link_id="))) ||
+			(hostDomain(h, "xiaoheihe.cn") && (strings.Contains(lp, "/app/bbs/link/") || strings.Contains(lp, "/bbs/post_share") || strings.HasPrefix(lp, "/a/")))
 	}},
 	{"amap", "高德地图", "#0091FF", true, func(h, _, _ string) bool {
 		return hostDomain(h, "surl.amap.com", "uri.amap.com", "ditu.amap.com")
@@ -381,6 +405,8 @@ type Service struct {
 	blockedMu     sync.Mutex
 	blockedCache  *simplelru.LRU[string, time.Time]
 	steamLookup   atomic.Pointer[SteamLookupFunc]
+	webFetch      atomic.Pointer[WebFetchFunc]
+	amapPOILookup atomic.Pointer[AMapPOILookupFunc]
 }
 
 // SetSteamLookup attaches an optional Steam store lookup provider for enriching store.steampowered.com/app/<id> URLs.
@@ -417,6 +443,7 @@ func (s *Service) extractSteam(ctx context.Context, cli *http.Client, targetURL 
 var defaultEndpoints = map[string]string{
 	"github": "https://api.github.com", "arxiv": "https://export.arxiv.org", "arxivPDF": "https://arxiv.org",
 	"hfMirror": "https://hf-mirror.com", "hfOrigin": "https://huggingface.co", "twitter": "https://api.fxtwitter.com",
+	"dianping": "https://m.dianping.com",
 }
 
 func NewService(opts Options) *Service {
@@ -617,7 +644,7 @@ func (s *Service) ParseMessageLinks(ctx context.Context, msg *model.Message, max
 	var wg sync.WaitGroup
 	for i, lk := range links {
 		wg.Go(func() {
-			if res, err := s.Parse(ctx, lk.URL, ParseOptions{}); err == nil {
+			if res, err := s.Parse(ctx, lk.URL, ParseOptions{CardTitle: lk.CardTitle, CardSummary: lk.CardSummary}); err == nil {
 				results[i] = res
 			} else if logger != nil && ctx.Err() == nil {
 				host := ""
@@ -669,7 +696,11 @@ func (s *Service) Parse(ctx context.Context, rawURL string, popts ParseOptions) 
 		if cached, ok := s.cacheGet(normOrig, popts.Deep); ok {
 			return parseVal{res: cached}, nil
 		}
-		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveTimeout(st.opts.Timeout, popts.Deep))
+		timeout := effectiveTimeout(st.opts.Timeout, popts.Deep)
+		if u, err := url.Parse(rawURL); err == nil && hostDomain(strings.ToLower(u.Hostname()), "xiaoheihe.cn") {
+			timeout = max(timeout, 22*time.Second)
+		}
+		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
 		return s.parseUncached(runCtx, rawURL, normOrig, popts, st)
 	})
@@ -739,6 +770,10 @@ func (s *Service) parseUncached(ctx context.Context, rawURL, normOrig string, po
 		res, err = s.extractWeixin(ctx, cli, targetURL, popts.Deep)
 	case platformSpecs[i].name == "steam":
 		res, err = s.extractSteam(ctx, cli, targetURL, u, popts.Deep)
+	case platformSpecs[i].name == "dianping":
+		res, err = s.extractDianping(ctx, cli, targetURL, popts)
+	case platformSpecs[i].name == "xiaoheihe":
+		res, err = s.extractXiaoheihe(ctx, cli, targetURL, popts)
 	}
 	if err != nil || res == nil {
 		if errors.Is(err, ErrBlockedBySite) {
@@ -747,9 +782,10 @@ func (s *Service) parseUncached(ctx context.Context, rawURL, normOrig string, po
 		return parseVal{}, cmp.Or(err, ErrEmptyContent)
 	}
 	res.OriginalURL, res.CanonicalURL, res.FetchedAt = rawURL, cmp.Or(res.CanonicalURL, canon), time.Now()
-	// Non-Bilibili sidecar extractors (e.g. Xiaohongshu, Douyin, Weibo, Twitter, YouTube) already return complete
-	// output regardless of Deep; marking them deep avoids re-fetching token-gated URLs (like XHS xsec_token) on read_source.
-	cacheDeep := popts.Deep || (usedSidecar && platName != "bilibili")
+	// Non-Bilibili sidecar extractors (e.g. Xiaohongshu, Douyin, Weibo, Twitter, YouTube) and managed-fetch
+	// platforms (Xiaoheihe, Dianping) already return complete output regardless of Deep; marking them deep
+	// avoids re-fetching token-gated URLs (like XHS xsec_token) or double-billing Fetch/POI on read_source.
+	cacheDeep := popts.Deep || (usedSidecar && platName != "bilibili") || platName == "xiaoheihe" || platName == "dianping"
 	s.cachePut(res, cacheDeep, normOrig, res.CanonicalURL)
 	return parseVal{res: res, startSec: expandedStartSec}, nil
 }
@@ -804,7 +840,7 @@ func (s *Service) expandShortURL(ctx context.Context, cli *http.Client, rawURL s
 // --- URL extraction, filtering & canonicalization ---
 
 var (
-	rawURLRe         = regexp.MustCompile(`https?://[^\s<>"'\x00-\x1f\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]+`)
+	rawURLRe         = regexp.MustCompile(`https?://[^\s<>"'\x00-\x1f\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\x{3000}-\x{303f}\x{ff00}-\x{ffef}\x{2018}-\x{2026}]+`)
 	biliLiveRe       = regexp.MustCompile(`^/(?:blanc/|h5/)?(\d+)(?:/|$)`)
 	xhsNoteIDRe      = regexp.MustCompile(`/(?:explore|discovery/item|item|notes|user/profile/[^/]+)/([0-9a-zA-Z]{16,32})`)
 	weiboPathRe      = regexp.MustCompile(`^/(?:(?:\d+/)?(?:detail|status|statuses)/[0-9A-Za-z]+|\d+/[0-9A-Za-z]{6,20}(?:/|$))`)
@@ -824,7 +860,7 @@ var (
 		{regexp.MustCompile(`(?i)(?:^|[^0-9A-Za-z/])av(\d{5,12})(?:$|[^0-9A-Za-z])`), "https://www.bilibili.com/video/av"},
 	}
 	githubSkipSet        = wordSet("search explore topics trending collections events sponsors settings notifications login signup features pricing about orgs marketplace")
-	builtInIgnoreHosts   = wordSet("gchat.qpic.cn multimedia.nt.qq.com.cn c2cpicdw.qpic.cn p.qpic.cn qlogo.cn q1.qlogo.cn q2.qlogo.cn q4.qlogo.cn thirdqq.qlogo.cn vip.qq.com zb.vip.qq.com club.vip.qq.com gxh.vip.qq.com qun.qq.com ti.qq.com qm.qq.com jq.qq.com im.qq.com i0.hdslb.com i1.hdslb.com i2.hdslb.com mmbiz.qpic.cn wx.qlogo.cn pbs.twimg.com avatars.githubusercontent.com")
+	builtInIgnoreHosts   = wordSet("gchat.qpic.cn multimedia.nt.qq.com.cn c2cpicdw.qpic.cn p.qpic.cn qlogo.cn q1.qlogo.cn q2.qlogo.cn q4.qlogo.cn thirdqq.qlogo.cn vip.qq.com zb.vip.qq.com club.vip.qq.com gxh.vip.qq.com qun.qq.com ti.qq.com qm.qq.com jq.qq.com im.qq.com m.q.qq.com txz.qq.com sharechain.qq.com pan.baidu.com pan.quark.cn mypikpak.com yyds.co p.goofish.com verify.meituan.com i0.hdslb.com i1.hdslb.com i2.hdslb.com mmbiz.qpic.cn wx.qlogo.cn pbs.twimg.com avatars.githubusercontent.com")
 	staticFileExts       = wordSet(".jpg .jpeg .png .gif .webp .bmp .ico .svg .avif .mp4 .mov .webm .mkv .avi .flv .m3u8 .mp3 .wav .ogg .flac .amr .silk .m4a .zip .rar .7z .tar .gz .xz .bz2 .apk .exe .msi .dmg .deb .rpm .iso .css .js .woff .woff2 .ttf")
 	shortenerHosts       = wordSet("b23.tv bili2233.cn t.co t.cn bit.ly tinyurl.com u.nu is.gd youtu.be dwz.cn 163cn.tv xhslink.com xhslink.cn v.douyin.com v.kuaishou.com surl.amap.com maps.app.goo.gl vm.tiktok.com vt.tiktok.com")
 	mobileShortenerHosts = wordSet("v.douyin.com xhslink.com xhslink.cn v.kuaishou.com vm.tiktok.com vt.tiktok.com")
@@ -847,6 +883,25 @@ func isIgnoredHost(host string, extra []string) bool {
 	})
 }
 
+func trimTrailingURLPunct(u string) string {
+	for len(u) > 0 {
+		r, sz := utf8.DecodeLastRuneInString(u)
+		if r == ')' {
+			if strings.Count(u, "(") < strings.Count(u, ")") {
+				u = u[:len(u)-sz]
+				continue
+			}
+			break
+		}
+		if strings.ContainsRune(".,;:!?\"'>]}，。！？；：、）】》」』”’…", r) {
+			u = u[:len(u)-sz]
+			continue
+		}
+		break
+	}
+	return u
+}
+
 // ExtractURLs extracts bounded, deduplicated, parsable URLs from msg (cards + text + bare short/BV/AV IDs).
 func ExtractURLs(msg *model.Message, maxURLs int, ignoreDomains, allowHosts []string) []ExtractedLink {
 	if msg == nil {
@@ -854,18 +909,15 @@ func ExtractURLs(msg *model.Message, maxURLs int, ignoreDomains, allowHosts []st
 	}
 	maxURLs, seen := cmp.Or(max(maxURLs, 0), 2), make(map[string]struct{})
 	var out []ExtractedLink
-	add := func(raw string, fromCard bool) {
-		u := strings.TrimSpace(raw)
-		for len(u) > 0 && (strings.IndexByte(".,;:!?\"'>]}", u[len(u)-1]) >= 0 || (u[len(u)-1] == ')' && strings.Count(u, "(") < strings.Count(u, ")"))) {
-			u = u[:len(u)-1]
-		}
+	add := func(raw string, fromCard bool, cardTitle, cardSummary string) {
+		u := trimTrailingURLPunct(strings.TrimSpace(raw))
 		if len(out) < maxURLs && u != "" && isCandidateParsableURL(u, ignoreDomains, allowHosts) && markSeen(seen, CanonicalizeURL(u)) {
-			out = append(out, ExtractedLink{URL: u, FromCard: fromCard})
+			out = append(out, ExtractedLink{URL: u, FromCard: fromCard, CardTitle: cardTitle, CardSummary: cardSummary})
 		}
 	}
 	for _, p := range msg.Parts {
 		if p.Kind == model.PartCard && strings.TrimSpace(p.URL) != "" {
-			add(p.URL, true)
+			add(p.URL, true, strings.TrimSpace(p.Title), strings.TrimSpace(p.Summary))
 		}
 	}
 	for _, p := range msg.Parts {
@@ -873,12 +925,12 @@ func ExtractURLs(msg *model.Message, maxURLs int, ignoreDomains, allowHosts []st
 			continue
 		}
 		for _, m := range rawURLRe.FindAllString(p.Text, -1) {
-			add(m, false)
+			add(m, false, "", "")
 		}
 		for _, sp := range bareLinkPatterns {
 			for _, sub := range sp.re.FindAllStringSubmatch(p.Text, -1) {
 				if len(sub) >= 2 && len(out) < maxURLs {
-					add(sp.pfx+sub[1], false)
+					add(sp.pfx+sub[1], false, "", "")
 				}
 			}
 		}
@@ -932,6 +984,11 @@ func CanonicalizeURL(raw string) string {
 	if strings.TrimPrefix(host, "www.") == "store.steampowered.com" {
 		if id := findSubmatch(steamAppPathRe, u.Path); id != "" {
 			return "https://store.steampowered.com/app/" + id + "/"
+		}
+	}
+	if hostDomain(host, "xiaoheihe.cn") {
+		if id := extractXiaoheiheLinkID(raw); id != "" {
+			return "https://www.xiaoheihe.cn/app/bbs/link/" + id
 		}
 	}
 	if u.RawQuery != "" {

@@ -80,6 +80,10 @@ func RenderLinkCardWithContext(ctx context.Context, res *Result, coverBytes []by
 		quote = "UP置顶: " + strings.TrimSpace(res.PinnedComment)
 	case strings.TrimSpace(res.ArgueMsg) != "":
 		quote = "官方提示: " + strings.TrimSpace(res.ArgueMsg)
+	case res.Platform == "xiaoheihe" && strings.TrimSpace(res.TopComments) != "":
+		if first, _, _ := strings.Cut(strings.TrimSpace(res.TopComments), "\n"); first != "" {
+			quote, qMax = first, 2
+		}
 	}
 	quoteLines, _ := svgrender.WrapText(quote, contentW-28, 14, qMax)
 

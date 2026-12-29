@@ -512,3 +512,85 @@ tools:
 		t.Fatalf("expected portrait image to be fetched only once (reused by vision + card + gallery), got %d HTTP hits", imgHits.Load())
 	}
 }
+
+func TestGenericLinkDoesNotSendImageGallery(t *testing.T) {
+	tinyPNG := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+		0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+		0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+		0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wiki-page":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><head><title>标准数独技巧教程</title><meta property="og:description" content="详细介绍 XY-Wing 及推广推理技巧的完整指南与实例说明。"/></head><body><article><h1>标准数独技巧教程</h1><p>这是一篇详细的数独推理教程正文，包含多个单元格候选数分析步骤，确保作为正常网页顺利通过解析。</p><img src="http://` + r.Host + `/a.png" width="400" height="400"/><img src="http://` + r.Host + `/b.png" width="400" height="400"/></article></body></html>`))
+		case "/a.png", "/b.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(tinyPNG)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "fatfish.yaml")
+	yamlCfg := `data_dir: "` + filepath.ToSlash(dir) + `"
+timezone: "UTC"
+policy:
+  rules:
+    reply_gate: "false"
+link_parser:
+  enabled: true
+  proactive_reply: false
+  send_images: true
+  render_mode: "text"
+  cooldown_sec: 0
+  night_proactive: true
+tools:
+  ssrf_allow_hosts: ["127.0.0.1"]
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlCfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfgMgr, _ := config.NewManager(cfgPath, policy.ValidateConfig)
+	st, _ := store.Open(dir, 512, 5)
+	defer st.Close()
+	pol, _ := policy.NewEngine(cfgMgr.Get().Policy)
+	psvc := parser.NewService(parser.OptionsFromConfig(cfgMgr.Get(), nil))
+
+	tr := &orderedMediaTransport{}
+	mgr := NewManager(Dependencies{Config: cfgMgr, Store: st, Policy: pol, Parser: psvc, Transport: tr})
+	defer mgr.Drain(3 * time.Second)
+
+	ch := model.MakeChannelID("onebot", "10001", model.ChannelGroup, "900005")
+	mgr.Dispatch(&model.Message{
+		ChannelID:     ch,
+		PlatformMsgID: "m_gen_1",
+		SenderID:      "u1",
+		SenderName:    "群友E",
+		Parts:         []model.Part{{Kind: model.PartText, Text: "看看这个教程 " + srv.URL + "/wiki-page"}},
+		CreatedAt:     time.Now(),
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if tr.sentTexts.Load() >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	tr.mu.Lock()
+	events := append([]string(nil), tr.events...)
+	fnodes := len(tr.forwardNodes)
+	imgs := len(tr.sentImages)
+	tr.mu.Unlock()
+
+	if len(events) != 1 || fnodes != 0 || imgs != 0 {
+		t.Fatalf("expected only text preview and NO gallery for generic webpage, got events=%v forward=%d imgs=%d", events, fnodes, imgs)
+	}
+}

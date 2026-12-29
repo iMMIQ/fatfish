@@ -94,6 +94,11 @@ func (s *Service) extractGitHub(ctx context.Context, cli *http.Client, u *url.UR
 	if err != nil && !errors.Is(err, errInvalidRepoPath) {
 		if fb, ferr := s.extractGenericHTML(ctx, cli, u.String(), deep); ferr == nil {
 			fb.Platform = "github"
+			fb.Title = strings.TrimSpace(strings.TrimPrefix(fb.Title, "GitHub - "))
+			if strings.EqualFold(strings.TrimSpace(fb.Author), "GitHub") {
+				fb.Author = ""
+			}
+			fb.Images = nil
 			return fb, nil
 		}
 	}
@@ -592,10 +597,46 @@ func (s *Service) extractWeixin(ctx context.Context, cli *http.Client, targetURL
 
 // --- 6. Generic HTML Extractor (go-readability/v2 + OG metadata) ---
 
+func isNonContentRedirectURL(rawURL string) bool {
+	low := strings.ToLower(strings.TrimSpace(rawURL))
+	if low == "" {
+		return false
+	}
+	u, err := url.Parse(low)
+	if err != nil {
+		return false
+	}
+	h, p, q := u.Hostname(), u.Path, u.RawQuery
+	if h == "verify.meituan.com" {
+		return true
+	}
+	if util.ContainsAny(p, "/cube/evoke/", "/evoke/", "/web-scan-login", "/scan-login", "/qrlogin", "/qrcode/login") {
+		return true
+	}
+	return util.ContainsAny(q, "imeituan://", "imeituan%3a%2f%2f", "dianping://", "dianping%3a%2f%2f", "weixin://", "weixin%3a%2f%2f", "alipays://", "alipays%3a%2f%2f", "taobao://", "taobao%3a%2f%2f")
+}
+
 func (s *Service) extractGenericHTML(ctx context.Context, cli *http.Client, targetURL string, deep bool) (*Result, error) {
-	data, ct, err := fetchOK(ctx, cli, targetURL, pick(deep, int64(8<<20), int64(2<<20)), htmlReqHeaders)
+	data, ct, code, finalURL, err := netutil.FetchLimitedWithFinalURL(ctx, cli, targetURL, pick(deep, int64(8<<20), int64(2<<20)), htmlReqHeaders)
 	if err != nil {
 		return nil, err
+	}
+	if code == http.StatusUnauthorized || code == http.StatusForbidden {
+		return nil, ErrBlockedBySite
+	}
+	if code >= 400 {
+		return nil, fmt.Errorf("HTTP %d", code)
+	}
+	if finalURL != "" && netutil.ValidateURL(finalURL) == nil {
+		if fu, perr := url.Parse(finalURL); perr == nil {
+			if !deep && isIgnoredHost(fu.Hostname(), s.st.Load().opts.IgnoreDomains) {
+				return nil, ErrUnsupportedContent
+			}
+			if isNonContentRedirectURL(finalURL) {
+				return nil, ErrBlockedBySite
+			}
+			targetURL = finalURL
+		}
 	}
 	lowCT := strings.ToLower(ct)
 	if lowCT != "" && !util.ContainsAny(lowCT, "text/html", "application/xhtml", "text/plain") {
@@ -677,10 +718,10 @@ func (s *Service) extractGenericHTML(ctx context.Context, cli *http.Client, targ
 		}
 	}
 	mainRunes := utf8.RuneCountInString(mainText)
-	if title == "" && desc == "" && mainRunes < 20 {
+	if (title == "" && desc == "" && mainRunes < 20) || (title == "" && mainRunes < 80) {
 		return nil, ErrEmptyContent
 	}
-	if (mainRunes <= 200 && util.ContainsAny(strings.ToLower(title+" "+mainText), "enable javascript and cookies to continue", "checking your browser before accessing", "please verify you are a human", "cloudflare ray id")) || isLowValueGenericPage(title, desc, mainText) {
+	if (mainRunes <= 200 && util.ContainsAny(strings.ToLower(title+" "+mainText), "enable javascript and cookies to continue", "checking your browser before accessing", "please verify you are a human", "cloudflare ray id")) || isLowValueGenericPage(title, desc, mainText, fallbackBody) {
 		return nil, ErrBlockedBySite
 	}
 	coverRaw := metaFromMap(metas, false, "og:image", "twitter:image", "twitter:image:src")
@@ -720,7 +761,7 @@ func (s *Service) extractGenericHTML(ctx context.Context, cli *http.Client, targ
 var (
 	wxJSReplacer   = strings.NewReplacer(`\x0a`, " ", `\x0A`, " ", `\x0d`, " ", `\x0D`, " ", `\x26`, "&", `\x27`, "'", `\x22`, `"`, `\x3c`, "<", `\x3e`, ">", `\x5c`, `\`, `\/`, "/", `\r\n`, " ", `\n`, " ", `\r`, " ", `\t`, " ")
 	wxURLReplacer  = strings.NewReplacer(`\x26amp;`, "&", `\x26`, "&", `\/`, "/")
-	lowValueShells = []string{"小红书 - 你的生活兴趣社区", "小红书", "爱发电 · 连接创作者与粉丝的会员制平台", "爱发电", "知乎 - 有问题", "抖音-记录美好生活", "微博", "腾讯文档", "美团", "大众点评", "小黑盒", "哔哩哔哩 (゜-゜)つロ 干杯", "登录", "注册", "sign in", "log in", "document", "untitled", "index", "home", "loading", "vite app", "react app", "vue app", "next.js", "nuxt", "网页", "页面", "404"}
+	lowValueShells = []string{"小红书 - 你的生活兴趣社区", "小红书", "爱发电 · 连接创作者与粉丝的会员制平台", "爱发电", "知乎 - 有问题", "抖音-记录美好生活", "微博", "腾讯文档", "美团", "大众点评", "小黑盒", "百度网盘", "夸克网盘", "微云分享", "闲鱼宝贝详情", "打开小程序", "qq-轻松做自己", "登录", "注册", "sign in", "log in", "document", "untitled", "index", "home", "loading", "vite app", "react app", "vue app", "next.js", "nuxt", "网页", "页面", "404"}
 )
 
 func decodeWeixinJSURL(s string) string {
@@ -884,17 +925,58 @@ func isBlockedPageTitle(title string) bool {
 	return low != "" && util.ContainsAny(low, "just a moment", "attention required", "access denied", "403 forbidden", "404 not found", "page not found", "verify you are human", "security check", "are you a robot", "安全验证", "访问受限", "人机验证", "安全中心", "请先登录", "登录验证", "页面不存在")
 }
 
-func isLowValueGenericPage(title, desc, body string) bool {
+func matchesLowValueShellTitle(low string) bool {
+	return low == "" || slices.ContainsFunc(lowValueShells, func(s string) bool { return low == s || strings.HasPrefix(low, s) })
+}
+
+func isMarketingBoilerplateDesc(lowDesc string) bool {
+	return util.ContainsAny(lowDesc,
+		"将创作的自由还给创作者",
+		"让创作者简单地获得稳定收入的粉丝赞助平台",
+		"小红书，标记我的生活",
+		"玩家高能聚集地",
+		"专业pc与主机玩家社区",
+		"推出的一款云服务产品",
+		"推出的一款网络音乐服务产品",
+		"为您提供文件的网络备份",
+		"极速秒存的私密云盘",
+		"下载小黑盒查看更多精彩内容",
+	)
+}
+
+func isLowValueGenericPage(title, desc, body string, extraBody ...string) bool {
 	low, lowDesc, lowBody := strings.ToLower(strings.TrimSpace(title)), strings.ToLower(strings.TrimSpace(desc)), strings.ToLower(strings.TrimSpace(body))
-	bodyRunes, descRunes := len([]rune(lowBody)), len([]rune(lowDesc))
-	if strings.Contains(lowDesc, "腾讯文档-空白页") || (low == "腾讯文档" && bodyRunes < 120) ||
-		(bodyRunes < 260 && util.ContainsAny(lowBody, "app 内打开", "app内打开", "在app内打开") && util.ContainsAny(lowBody, "备案号", "隐私政策", "应用权限")) ||
-		(strings.Contains(low, "小黑盒") && (lowDesc == low || descRunes < 20) && bodyRunes < 80) ||
-		(bodyRunes < 60 && util.ContainsAny(lowDesc, "将创作的自由还给创作者", "让创作者简单地获得稳定收入的粉丝赞助平台", "小红书，标记我的生活", "玩家高能聚集地")) ||
-		(bodyRunes < 80 && util.ContainsAny(low+" "+lowDesc+" "+lowBody, "此对话是使用 gemini 创建的", "created with gemini", "直接体验 google ai 黑科技", "登录 google 应用", "sign in to continue", "log in to view")) {
+	fullBody := lowBody
+	if len(extraBody) > 0 && strings.TrimSpace(extraBody[0]) != "" {
+		eb := strings.ToLower(collapseSpaces(extraBody[0]))
+		if lowBody == "" || strings.Contains(eb, lowBody) {
+			fullBody = eb
+		} else {
+			fullBody = lowBody + " " + eb
+		}
+	}
+	bodyRunes, fullRunes, descRunes := utf8.RuneCountInString(lowBody), utf8.RuneCountInString(fullBody), utf8.RuneCountInString(lowDesc)
+	if strings.Contains(lowDesc, "腾讯文档-空白页") || (low == "腾讯文档" && fullRunes < 120) ||
+		(fullRunes < 280 && util.ContainsAny(fullBody, "app 内打开", "app内打开", "在app内打开") && util.ContainsAny(fullBody, "备案号", "隐私政策", "应用权限")) ||
+		(fullRunes < 280 && util.ContainsAny(fullBody, "备案号", "京icp备", "沪icp备", "粤icp备", "浙icp备", "公网安备") && (util.ContainsAny(fullBody, "适用年龄", "应用权限", "隐私政策", "三快科技", "下载") || matchesLowValueShellTitle(low))) ||
+		(fullRunes < 200 && util.ContainsAny(low+" "+lowDesc+" "+fullBody, "请输入提取码", "输入提取码", "文件分享已过期", "打开小程序", "极速秒存的私密云盘", "夸克网盘分享", "微云分享", "闲鱼宝贝详情", "qq-轻松做自己")) ||
+		(fullRunes < 140 && util.ContainsAny(fullBody, "服务协议", "权利声明", "版权投诉") && util.ContainsAny(low+" "+lowDesc, "网盘", "云盘", "登录", "分享")) ||
+		(strings.Contains(low, "小黑盒") && (lowDesc == low || descRunes < 20 || isMarketingBoilerplateDesc(lowDesc)) && fullRunes < 100) ||
+		(bodyRunes < 60 && isMarketingBoilerplateDesc(lowDesc)) ||
+		(bodyRunes < 80 && util.ContainsAny(low+" "+lowDesc+" "+fullBody, "此对话是使用 gemini 创建的", "created with gemini", "直接体验 google ai 黑科技", "登录 google 应用", "sign in to continue", "log in to view")) {
 		return true
 	}
-	return descRunes < 15 && bodyRunes < 40 && (low == "" || slices.ContainsFunc(lowValueShells, func(s string) bool { return low == s || strings.HasPrefix(low, s) }))
+	// Pure CSR SPA shell: visible body repeats only <title> (no real body text) alongside boilerplate or empty description.
+	stripped := strings.TrimSpace(strings.ReplaceAll(fullBody, low, ""))
+	if utf8.RuneCountInString(stripped) < 25 {
+		if isMarketingBoilerplateDesc(lowDesc) {
+			return true
+		}
+		if descRunes < 15 && matchesLowValueShellTitle(low) {
+			return true
+		}
+	}
+	return descRunes < 15 && bodyRunes < 40 && matchesLowValueShellTitle(low)
 }
 
 func collapseSpaces(s string) string {

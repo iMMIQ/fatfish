@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/image/draw"
 	"golang.org/x/sync/errgroup"
@@ -109,7 +110,7 @@ func (r *Room) dispatchLinkPreview(fresh []parsedLink, ip *inflightPerception, e
 				((res.Platform == "bilibili" && res.VideoBvid != "" && res.VideoCid > 0) || (res.Video != nil && strings.TrimSpace(res.Video.URL) != "")) {
 				videoTarget = &fresh[i]
 			}
-			if galleryTarget == nil && cfg.LinkParser.IsSendImagesEnabled() && len(res.Images) > 0 {
+			if galleryTarget == nil && cfg.LinkParser.IsSendImagesEnabled() && len(res.Images) > 0 && isGalleryPlatform(res.Platform) {
 				galleryTarget = &fresh[i]
 			}
 		}
@@ -263,6 +264,13 @@ func (r *Room) sendLinkPreviewContent(cfg *config.Config, cardItem *parsedLink, 
 	return pid, false, err
 }
 
+func isGalleryPlatform(p string) bool {
+	return map[string]bool{
+		"xiaohongshu": true, "weibo": true, "twitter": true, "bilibili": true,
+		"douyin": true, "tiktok": true, "kuaishou": true, "weixin": true,
+	}[p]
+}
+
 func shouldRenderLinkCard(mode string, res *parser.Result, maxVideoDur int) bool {
 	m := strings.ToLower(strings.TrimSpace(mode))
 	if res == nil || (m != "card" && m != "auto") {
@@ -271,11 +279,12 @@ func shouldRenderLinkCard(mode string, res *parser.Result, maxVideoDur int) bool
 	return m == "card" || map[string]bool{
 		"xiaohongshu": true, "weibo": true, "twitter": true, "weixin": true,
 		"github": true, "arxiv": true, "huggingface": true, "netease": true,
+		"dianping": true, "xiaoheihe": true,
 		"douyin":   res.Video == nil || len(res.Images) > 0,
 		"tiktok":   res.Video == nil || len(res.Images) > 0,
 		"youtube":  res.Video == nil || (res.DurationSec > posOr(maxVideoDur, 300) && res.CoverURL != ""),
 		"bilibili": res.AISummary != "" || len(res.Images) > 0 || (res.VideoBvid != "" && res.DurationSec > posOr(maxVideoDur, 300) && res.CoverURL != ""),
-		"generic":  res.CoverURL != "" && len(res.Images) > 0,
+		"generic":  res.CoverURL != "" && utf8.RuneCountInString(strings.TrimSpace(res.Summary)) >= 30,
 	}[res.Platform]
 }
 

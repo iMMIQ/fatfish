@@ -287,11 +287,11 @@ func isAntiBotChallengePage(title, content string) bool {
 	return util.ContainsAny(combined, fetchChallengeCues...)
 }
 
-// Fetch retrieves a single web page as clean Markdown via DeepSeek's Fetch API.
-func (c *DeepSeekWebClient) Fetch(ctx context.Context, rawURL string) (string, error) {
+// FetchStructured retrieves a single web page's raw title and Markdown content via DeepSeek's Fetch API.
+func (c *DeepSeekWebClient) FetchStructured(ctx context.Context, rawURL string) (string, string, error) {
 	u := strings.Trim(strings.TrimSpace(rawURL), "<>")
 	if u == "" {
-		return "", errors.New("deepseek_fetch: url is required")
+		return "", "", errors.New("deepseek_fetch: url is required")
 	}
 	if strings.Contains(u, " ") {
 		u = strings.ReplaceAll(u, " ", "%20")
@@ -301,25 +301,34 @@ func (c *DeepSeekWebClient) Fetch(ctx context.Context, rawURL string) (string, e
 	lat := time.Since(start).Milliseconds()
 	if err != nil {
 		c.emitUsage("deepseek_fetch", "deepseek-fetch", "deepseek_fetch", 0, 0, 0, lat, true)
-		return "", fmt.Errorf("deepseek_fetch: %w", err)
+		return "", "", fmt.Errorf("deepseek_fetch: %w", err)
 	}
 	var out deepSeekFetchResp
 	if uerr := json.Unmarshal(body, &out); uerr != nil {
 		c.emitUsage("deepseek_fetch", "deepseek-fetch", "deepseek_fetch", 0, 0, 0, lat, true)
-		return "", fmt.Errorf("deepseek_fetch: decode response: %w", uerr)
+		return "", "", fmt.Errorf("deepseek_fetch: decode response: %w", uerr)
 	}
 	if out.Error != nil && out.Error.Message != "" {
 		c.emitUsage("deepseek_fetch", "deepseek-fetch", "deepseek_fetch", 0, 0, 0, lat, true)
-		return "", fmt.Errorf("deepseek_fetch: %s", out.Error.Message)
+		return "", "", fmt.Errorf("deepseek_fetch: %s", out.Error.Message)
 	}
 	title := strings.TrimSpace(out.Title)
 	content := strings.TrimSpace(out.Content)
 	if content == "" || isAntiBotChallengePage(title, content) {
 		// Note: DeepSeek still bills HTTP 200 non-empty challenge responses, so record as a call (non-error) only when content existed.
 		c.emitUsage("deepseek_fetch", "deepseek-fetch", "deepseek_fetch", 0, 0, 0, lat, content == "")
-		return "", errors.New("deepseek_fetch: target page returned empty or anti-bot JS challenge")
+		return "", "", errors.New("deepseek_fetch: target page returned empty or anti-bot JS challenge")
 	}
 	c.emitUsage("deepseek_fetch", "deepseek-fetch", "deepseek_fetch", 0, 0, 0, lat, false)
+	return title, util.ClipRunes(content, 8000), nil
+}
+
+// Fetch retrieves a single web page as clean Markdown via DeepSeek's Fetch API.
+func (c *DeepSeekWebClient) Fetch(ctx context.Context, rawURL string) (string, error) {
+	title, content, err := c.FetchStructured(ctx, rawURL)
+	if err != nil {
+		return "", err
+	}
 	if title != "" && !strings.HasPrefix(content, "# "+title) && !strings.HasPrefix(content, title) {
 		content = "# " + title + "\n\n" + content
 	}

@@ -508,13 +508,19 @@ func ValidateURL(rawURL string) error {
 
 // FetchLimited fetches a URL using client, enforcing scheme validation and maxBytes body cap.
 func FetchLimited(ctx context.Context, client *http.Client, rawURL string, maxBytes int64, headers map[string]string) ([]byte, string, int, error) {
+	data, ct, code, _, err := FetchLimitedWithFinalURL(ctx, client, rawURL, maxBytes, headers)
+	return data, ct, code, err
+}
+
+// FetchLimitedWithFinalURL fetches a URL like FetchLimited and also returns the final URL after redirects.
+func FetchLimitedWithFinalURL(ctx context.Context, client *http.Client, rawURL string, maxBytes int64, headers map[string]string) ([]byte, string, int, string, error) {
 	if err := ValidateURL(rawURL); err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, "", err
 	}
 	maxBytes = cmp.Or(max(maxBytes, 0), int64(10<<20))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, "", err
 	}
 	if rt, ok := client.Transport.(*clientRoundTripper); !ok || rt.userAgent == "" {
 		req.Header.Set("User-Agent", defaultBrowserUA)
@@ -524,18 +530,22 @@ func FetchLimited(ctx context.Context, client *http.Client, rawURL string, maxBy
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, "", err
 	}
 	defer resp.Body.Close()
+	finalURL := rawURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
 	ct := resp.Header.Get("Content-Type")
 	if resp.ContentLength > maxBytes {
-		return nil, ct, resp.StatusCode, fmt.Errorf("%w: Content-Length %d > %d bytes", ErrResponseTooLarge, resp.ContentLength, maxBytes)
+		return nil, ct, resp.StatusCode, finalURL, fmt.Errorf("%w: Content-Length %d > %d bytes", ErrResponseTooLarge, resp.ContentLength, maxBytes)
 	}
 	data, err := ReadLimited(resp.Body, maxBytes, resp.ContentLength)
 	if err != nil {
-		return nil, ct, resp.StatusCode, err
+		return nil, ct, resp.StatusCode, finalURL, err
 	}
-	return data, ct, resp.StatusCode, nil
+	return data, ct, resp.StatusCode, finalURL, nil
 }
 
 // ReadLimited reads up to maxBytes from r, pre-sizing the buffer when contentLength is known

@@ -19,7 +19,24 @@ import (
 	"github.com/iMMIQ/fatfish/internal/model"
 )
 
-var nonContentQRHosts = strings.Fields("qr.alipay.com auth.alipay.com render.alipay.com u.wechat.com pay.weixin.qq.com wx.tenpay.com tenpay.com open.weixin.qq.com qm.qq.com")
+var nonContentQRHosts = strings.Fields("qr.alipay.com auth.alipay.com render.alipay.com u.wechat.com pay.weixin.qq.com wx.tenpay.com tenpay.com open.weixin.qq.com qm.qq.com sharechain.qq.com m.q.qq.com txz.qq.com pan.baidu.com pan.quark.cn mypikpak.com yyds.co")
+
+func isNonContentQRURL(u *url.URL) bool {
+	if u == nil {
+		return true
+	}
+	host := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
+	if hostDomain(host, nonContentQRHosts...) {
+		return true
+	}
+	lp := strings.ToLower(u.Path)
+	for _, cue := range []string{"web-scan-login", "scan-login", "/qrlogin", "/qrcode/login", "/passport/login", "/oauth/", "/app/download"} {
+		if strings.Contains(lp, cue) {
+			return true
+		}
+	}
+	return false
+}
 
 // fastLuminanceSource extracts grayscale luminance once without per-pixel img.At().RGBA() interface boxing
 // and supports zero-copy Crop views over the same backing luminance buffer.
@@ -198,7 +215,7 @@ func DecodeQRURLs(raw []byte, ignoreDomains, allowHosts []string, maxURLs int) [
 	syn := &model.Message{Parts: []model.Part{{Kind: model.PartText, Text: txt}}}
 	var out []string
 	for _, lk := range ExtractURLs(syn, cmp.Or(max(maxURLs, 0), 2), ignoreDomains, allowHosts) {
-		if u, err := url.Parse(strings.TrimSpace(lk.URL)); err == nil && !hostDomain(strings.ToLower(strings.TrimPrefix(u.Hostname(), "www.")), nonContentQRHosts...) {
+		if u, err := url.Parse(strings.TrimSpace(lk.URL)); err == nil && !isNonContentQRURL(u) {
 			out = append(out, lk.URL)
 		}
 	}

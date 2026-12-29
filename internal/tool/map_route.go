@@ -20,6 +20,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/iMMIQ/fatfish/internal/netutil"
+	"github.com/iMMIQ/fatfish/internal/parser"
 	"github.com/iMMIQ/fatfish/internal/util"
 )
 
@@ -462,6 +463,89 @@ func (t *MapRouteTool) fetchAMapPOI(ctx context.Context, query, city string, cit
 		Lat: wLat, Lon: wLon, InCN: true, Source: "amap", RatingNote: ratingNote,
 		OpeningHours: strings.TrimSpace(poi.Get("biz_ext.open_time").String()),
 	}, true
+}
+
+func amapStrField(r gjson.Result) string {
+	if r.Type != gjson.String {
+		return ""
+	}
+	return strings.TrimSpace(r.String())
+}
+
+// LookupPOIDetail queries AMap Place Text Search for rich POI metadata (rating, cost, hours, address, photos)
+// while sharing the tool's API key, SSRF-safe client, and Billing monthly quota guard.
+func (t *MapRouteTool) LookupPOIDetail(ctx context.Context, query, city string) (*parser.AMapPOIInfo, error) {
+	q := strings.TrimSpace(query)
+	if t == nil || q == "" {
+		return nil, errors.New("amap poi: empty query")
+	}
+	t.mu.RLock()
+	key, baseURL := t.amapKey, t.amapURL
+	t.mu.RUnlock()
+	if key == "" || baseURL == "" {
+		return nil, errors.New("amap poi: api key not configured")
+	}
+	if !t.allowMaps("amap", "place_text") {
+		return nil, errors.New("amap poi: monthly quota reached")
+	}
+	searchOnce := func(cityBias string, cityLimit bool) (gjson.Result, error) {
+		start := time.Now()
+		gctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		u := baseURL + "/place/text?key=" + url.QueryEscape(key) + "&keywords=" + url.QueryEscape(q) + "&extensions=all&offset=3&page=1"
+		if cityBias != "" {
+			u += "&city=" + url.QueryEscape(cityBias)
+			if cityLimit {
+				u += "&citylimit=true"
+			}
+		}
+		raw, _, code, err := netutil.FetchLimited(gctx, t.client.Get(), u, 256<<10, nil)
+		if err != nil || code >= 400 || !gjson.ValidBytes(raw) {
+			t.recordMaps("amap", "place_text", false, start)
+			return gjson.Result{}, cmp.Or(err, fmt.Errorf("amap poi HTTP %d", code))
+		}
+		t.recordMaps("amap", "place_text", true, start)
+		return gjson.GetBytes(raw, "pois"), nil
+	}
+	city = strings.TrimSpace(city)
+	pois, err := searchOnce(city, city != "")
+	if err != nil {
+		return nil, err
+	}
+	arr := pois.Array()
+	if len(arr) == 0 && city != "" && t.allowMaps("amap", "place_text") {
+		if pois2, err2 := searchOnce(city, false); err2 == nil {
+			arr = pois2.Array()
+		}
+	}
+	if len(arr) == 0 {
+		return nil, errors.New("amap poi: no match")
+	}
+	best := arr[0]
+	bestScore := amapNameOverlapScore(q, amapStrField(best.Get("name")))
+	for _, cand := range arr[1:] {
+		if sc := amapNameOverlapScore(q, amapStrField(cand.Get("name"))); sc > bestScore {
+			best, bestScore = cand, sc
+		}
+	}
+	var photos []string
+	for _, ph := range best.Get("photos").Array() {
+		if u := amapStrField(ph.Get("url")); u != "" && len(photos) < 3 {
+			photos = append(photos, u)
+		}
+	}
+	return &parser.AMapPOIInfo{
+		Name:     amapStrField(best.Get("name")),
+		Type:     amapStrField(best.Get("type")),
+		Address:  amapStrField(best.Get("address")),
+		City:     amapStrField(best.Get("cityname")),
+		District: amapStrField(best.Get("adname")),
+		Rating:   amapStrField(best.Get("biz_ext.rating")),
+		Cost:     amapStrField(best.Get("biz_ext.cost")),
+		OpenTime: amapStrField(best.Get("biz_ext.open_time")),
+		Tel:      amapStrField(best.Get("tel")),
+		Photos:   photos,
+	}, nil
 }
 
 func (t *MapRouteTool) resolveGooglePlaces(ctx context.Context, query, city, apiKey, endpoint string) (resolvedStop, bool) {

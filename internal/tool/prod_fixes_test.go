@@ -131,6 +131,37 @@ func TestMapRouteAMapCityLimitHubFallback(t *testing.T) {
 	}
 }
 
+func TestMapRouteLookupPOIDetail(t *testing.T) {
+	var hits atomic.Int32
+	amapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Query().Get("citylimit") == "true" {
+			_, _ = w.Write([]byte(`{"status":"1","pois":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"1","pois":[
+			{"name":"示例面馆(分店)","type":"餐饮服务;中餐厅;面馆","address":"样例路1号","cityname":"上海市","adname":"静安区","tel":[],"biz_ext":{"rating":[],"cost":"35.00","open_time":[]},"photos":[]},
+			{"name":"示例面馆(静安寺总店)","type":"餐饮服务;中餐厅;特色面馆","address":"样例路88号","cityname":"上海市","adname":"静安区","tel":"021-55550199","biz_ext":{"rating":"4.7","cost":"48.00","open_time":"10:30-21:30"},"photos":[{"url":"https://img.example.com/p1.jpg"},{"url":"https://img.example.com/p2.jpg"}]}
+		]}`))
+	}))
+	defer amapSrv.Close()
+
+	wt := NewWeatherTool([]string{"127.0.0.1"})
+	mr := NewMapRouteTool(wt, []string{"127.0.0.1"}, "fake-amap-key", "")
+	mr.amapURL = amapSrv.URL
+
+	poi, err := mr.LookupPOIDetail(context.Background(), "示例面馆(静安寺总店)", "上海")
+	if err != nil {
+		t.Fatalf("LookupPOIDetail failed: %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected citylimit retry (2 hits), got %d", hits.Load())
+	}
+	if poi.Name != "示例面馆(静安寺总店)" || poi.Rating != "4.7" || poi.Cost != "48.00" || poi.OpenTime != "10:30-21:30" || len(poi.Photos) != 2 {
+		t.Fatalf("unexpected POI detail: %+v", poi)
+	}
+}
+
 func TestDeepSeekForeignScriptNotPromotedToT1(t *testing.T) {
 	items := []deepSeekSearchItem{
 		{

@@ -395,7 +395,7 @@ func (r *Room) decodeAndAnnotateQR(p *model.Part, raw []byte, cfg *config.Config
 }
 
 func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTurn, needsRemoteQuote bool) ([]model.Part, bool, bool, []parsedLink) {
-	percTimeout := pick(hasPartKind(msg.Parts, model.PartVideo), 45*time.Second, 20*time.Second)
+	percTimeout := pick(hasPartKind(msg.Parts, model.PartVideo), 45*time.Second, 28*time.Second)
 	ctx, cancel := context.WithTimeout(r.mgr.shutdownCtx, percTimeout)
 	defer cancel()
 	retention, linksOn := time.Duration(cfg.Frame.MediaRetentionHours)*time.Hour, r.linkParserEnabled(cfg)
@@ -545,7 +545,13 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTur
 
 	if linksOn && !hasLinkPart {
 		g.Go(func() error {
-			lCtx, lCancel := context.WithTimeout(gctx, linkTimeout)
+			effLinkTimeout := linkTimeout
+			if slices.ContainsFunc(r.mgr.Parser.ExtractMessageLinks(&msgForLinks, cfg.LinkParser.MaxURLsPerMsg), func(lk parser.ExtractedLink) bool {
+				return strings.Contains(strings.ToLower(lk.URL), "xiaoheihe.cn")
+			}) {
+				effLinkTimeout = max(effLinkTimeout, 24*time.Second)
+			}
+			lCtx, lCancel := context.WithTimeout(gctx, effLinkTimeout)
 			defer lCancel()
 			linkResults = r.mgr.Parser.ParseMessageLinks(lCtx, &msgForLinks, cfg.LinkParser.MaxURLsPerMsg)
 			return nil
@@ -567,7 +573,11 @@ func (r *Room) runPerception(msg *model.Message, cfg *config.Config, blockingTur
 		}
 	}
 	if len(qrURLs) > 0 && linksOn {
-		for _, qr := range withTimeout(ctx, linkTimeout, func(c context.Context) []*parser.Result {
+		qrTimeout := linkTimeout
+		if slices.ContainsFunc(qrURLs, func(u string) bool { return strings.Contains(strings.ToLower(u), "xiaoheihe.cn") }) {
+			qrTimeout = max(qrTimeout, 24*time.Second)
+		}
+		for _, qr := range withTimeout(ctx, qrTimeout, func(c context.Context) []*parser.Result {
 			return r.mgr.Parser.ParseRawURLs(c, qrURLs, cfg.LinkParser.MaxURLsPerMsg)
 		}) {
 			if qr != nil && (qr.CanonicalURL == "" || !slices.ContainsFunc(linkResults, func(ex *parser.Result) bool { return ex != nil && ex.CanonicalURL == qr.CanonicalURL })) {
@@ -644,8 +654,11 @@ func (r *Room) attachParsedLinks(ctx context.Context, msg *model.Message, linkRe
 		}
 		if res.Platform == "generic" {
 			resSum := strings.TrimSpace(res.Summary)
-			if (hasRichCard && ((resSum == "" && strings.TrimSpace(res.Author) == "" && strings.TrimSpace(res.Stats) == "") || cardCoversGenericSummary(cardSummaryText, resSum))) ||
-				(userNoURL != "" && ((resSum != "" && cardCoversGenericSummary(userNoURL, resSum)) || (res.Title != "" && cardCoversGenericSummary(userNoURL, res.Title)))) {
+			resTitle := strings.TrimSpace(res.Title)
+			if (hasRichCard && ((resSum == "" && strings.TrimSpace(res.Author) == "" && strings.TrimSpace(res.Stats) == "") ||
+				cardCoversGenericSummary(cardSummaryText, resSum) ||
+				(resTitle != "" && len([]rune(resTitle)) <= 4 && !strings.Contains(cardSummaryText, resTitle)))) ||
+				(userNoURL != "" && ((resSum != "" && cardCoversGenericSummary(userNoURL, resSum)) || (resTitle != "" && cardCoversGenericSummary(userNoURL, resTitle)))) {
 				continue
 			}
 		}

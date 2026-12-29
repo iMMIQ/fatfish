@@ -152,6 +152,14 @@ func TestDeepSeekFetchMarkdownAndAntiBotRejection(t *testing.T) {
 
 	cli := NewDeepSeekWebClient(nil, "ds-key-123456", srv.URL)
 
+	title, body, err := cli.FetchStructured(context.Background(), "https://example.com/pricing")
+	if err != nil {
+		t.Fatalf("fetch structured normal page: %v", err)
+	}
+	if title != "Pricing" || !strings.Contains(body, "$0.75") || strings.HasPrefix(body, "# Pricing") {
+		t.Fatalf("unexpected structured fetch: title=%q body=%q", title, body)
+	}
+
 	md, err := cli.Fetch(context.Background(), "https://example.com/pricing")
 	if err != nil {
 		t.Fatalf("fetch normal page: %v", err)

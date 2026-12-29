@@ -257,6 +257,13 @@ func New(configPath string, enableTransport bool) (*App, error) {
 		regErrs = append(regErrs, tool.Register[tool.SteamArgs](a.Registry, tool.NewSteamTool(a.Steam)))
 	}
 	deepSeekWeb := tool.NewDeepSeekWebClient(a.Hub, cfg.Tools.DeepSeekAPIKey, cfg.Tools.DeepSeekBaseURL)
+	linkParser.SetWebFetch(func(ctx context.Context, rawURL string) (string, string, error) {
+		if !deepSeekWeb.IsConfigured() {
+			return "", "", parser.ErrBlockedBySite
+		}
+		return deepSeekWeb.FetchStructured(ctx, rawURL)
+	})
+	linkParser.SetAMapPOILookup(mapRouteTool.LookupPOIDetail)
 	if cfg.Tools.HasDeepSeekTools() {
 		regErrs = append(regErrs, tool.Register[tool.DeepSeekSearchArgs](a.Registry, tool.NewDeepSeekSearchTool(deepSeekWeb)))
 	}
