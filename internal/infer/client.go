@@ -691,11 +691,19 @@ func (h *Hub) doPost(ctx context.Context, ep config.ModelEndpointConfig, cb *Cir
 				return nil, customErr
 			}
 		}
-		apiErr := fmt.Errorf("infer: %s HTTP %d: %s", label, status, redactBody(respBytes, ep.APIKey, 400))
+		bodyText := redactBody(respBytes, ep.APIKey, 400)
+		apiErr := fmt.Errorf("infer: %s HTTP %d: %s", label, status, bodyText)
+		missingLocalModel := status == http.StatusServiceUnavailable && strings.Contains(strings.ToLower(bodyText), "no such file or directory")
+		if missingLocalModel {
+			apiErr = fmt.Errorf("%w: %v", ErrCapacityUnavailable, apiErr)
+		}
 		if cb != nil {
-			if status == http.StatusBadRequest {
+			switch {
+			case status == http.StatusBadRequest:
 				cb.AbortProbe()
-			} else {
+			case missingLocalModel:
+				cb.Trip(apiErr, 60*time.Second)
+			default:
 				cb.Record(apiErr)
 			}
 		}
@@ -1207,8 +1215,14 @@ func (h *Hub) EmbedMultimodal(ctx context.Context, items []EmbedInput) ([][]floa
 	results := make([][]float32, len(items))
 	offset := 0
 	for batch := range slices.Chunk(items, batchSize) {
+		start := time.Now()
 		parsed, err := doJSON[wireResp](ctx, h, ep, cb, true, "embed", "/embeddings", map[string]any{"model": ep.Model, "input": batch}, endpointTimeout(ep, 30*time.Second), 32<<20, nil)
 		if err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, ErrCircuitOpen) {
+				lat := time.Since(start).Milliseconds()
+				h.emitUsage(UsageEvent{Provider: InferProviderFromURL(ep.BaseURL), Role: "embed", ModelID: ep.Model, SKU: "embed", LatencyMs: lat, IsError: true})
+				h.emitError("embed", ep.Model, err, false, lat)
+			}
 			return nil, err
 		}
 		chunk, filled := make([][]float32, len(batch)), 0
@@ -1227,9 +1241,13 @@ func (h *Hub) EmbedMultimodal(ctx context.Context, items []EmbedInput) ([][]floa
 		if filled != len(batch) {
 			err := fmt.Errorf("infer: multimodal embed returned %d/%d embeddings", filled, len(batch))
 			cb.Record(err)
+			lat := time.Since(start).Milliseconds()
+			h.emitUsage(UsageEvent{Provider: InferProviderFromURL(ep.BaseURL), Role: "embed", ModelID: ep.Model, SKU: "embed", LatencyMs: lat, IsError: true})
+			h.emitError("embed", ep.Model, err, false, lat)
 			return nil, err
 		}
 		cb.Record(nil)
+		h.emitUsage(UsageEvent{Provider: InferProviderFromURL(ep.BaseURL), Role: "embed", ModelID: ep.Model, SKU: "embed", LatencyMs: time.Since(start).Milliseconds()})
 		copy(results[offset:], chunk)
 		offset += len(batch)
 	}
@@ -1269,8 +1287,14 @@ func (h *Hub) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 		} `json:"data"`
 	}
 	for batch := range slices.Chunk(missTexts, clampBatch(ep.MaxBatch)) {
+		start := time.Now()
 		parsed, err := doJSON[wireResp](ctx, h, ep, cb, true, "embed", "/embeddings", map[string]any{"model": ep.Model, "input": batch}, endpointTimeout(ep, 15*time.Second), 32<<20, nil)
 		if err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, ErrCircuitOpen) {
+				lat := time.Since(start).Milliseconds()
+				h.emitUsage(UsageEvent{Provider: InferProviderFromURL(ep.BaseURL), Role: "embed", ModelID: ep.Model, SKU: "embed", LatencyMs: lat, IsError: true})
+				h.emitError("embed", ep.Model, err, false, lat)
+			}
 			return nil, err
 		}
 		chunk, filled := make([][]float32, len(batch)), 0
@@ -1289,9 +1313,13 @@ func (h *Hub) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 		if filled != len(batch) {
 			err := fmt.Errorf("infer: embed returned %d/%d embeddings", filled, len(batch))
 			cb.Record(err)
+			lat := time.Since(start).Milliseconds()
+			h.emitUsage(UsageEvent{Provider: InferProviderFromURL(ep.BaseURL), Role: "embed", ModelID: ep.Model, SKU: "embed", LatencyMs: lat, IsError: true})
+			h.emitError("embed", ep.Model, err, false, lat)
 			return nil, err
 		}
 		cb.Record(nil)
+		h.emitUsage(UsageEvent{Provider: InferProviderFromURL(ep.BaseURL), Role: "embed", ModelID: ep.Model, SKU: "embed", LatencyMs: time.Since(start).Milliseconds()})
 		for j, v := range chunk {
 			txt := batch[j]
 			if h.embCache != nil && len(v) <= maxCachedEmbedFloats {
@@ -1443,14 +1471,21 @@ func (h *Hub) TranscribeWithTimeout(ctx context.Context, filename string, audioB
 		return "", err
 	}
 	to := cmp.Or(max(timeoutOverride, 0), max(time.Duration(ep.TimeoutSec)*time.Second, 0), 15*time.Second)
+	start := time.Now()
 	body, err := h.doPost(ctx, ep, cb, true, "asr", "/audio/transcriptions", mw.FormDataContentType(), &buf, to, 4<<20, nil)
 	if err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, ErrCircuitOpen) {
+			lat := time.Since(start).Milliseconds()
+			h.emitUsage(UsageEvent{Provider: InferProviderFromURL(ep.BaseURL), Role: "asr", ModelID: ep.Model, SKU: "asr", LatencyMs: lat, IsError: true})
+			h.emitError("asr", ep.Model, err, false, lat)
+		}
 		return "", err
 	}
 	var parsed struct {
 		Text string `json:"text"`
 	}
 	cb.Record(nil)
+	h.emitUsage(UsageEvent{Provider: InferProviderFromURL(ep.BaseURL), Role: "asr", ModelID: ep.Model, SKU: "asr", LatencyMs: time.Since(start).Milliseconds()})
 	if json.Unmarshal(body, &parsed) != nil {
 		return strings.TrimSpace(string(body)), nil
 	}

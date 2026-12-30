@@ -433,6 +433,17 @@ func (h *Hub) decideOnce(ctx context.Context, role string, req DecisionRequest) 
 	}
 
 	start := time.Now()
+	recordDecisionErr := func(callErr error) {
+		if callErr == nil || errors.Is(callErr, context.Canceled) || errors.Is(callErr, ErrCircuitOpen) {
+			return
+		}
+		lat := time.Since(start).Milliseconds()
+		h.emitUsage(UsageEvent{
+			Provider: InferProviderFromURL(ep.BaseURL), Role: role, ModelID: modelName, SKU: "decision",
+			LatencyMs: lat, IsError: true,
+		})
+		h.emitError(role, modelName, callErr, false, lat)
+	}
 	resp, err := hc.Do(httpReq)
 	if err != nil {
 		err = redactSecretError(err, ep.APIKey)
@@ -443,7 +454,9 @@ func (h *Hub) decideOnce(ctx context.Context, role string, req DecisionRequest) 
 				cb.Record(err)
 			}
 		}
-		return nil, fmt.Errorf("infer: %s: %w", role, err)
+		callErr := fmt.Errorf("infer: %s: %w", role, err)
+		recordDecisionErr(callErr)
+		return nil, callErr
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -451,24 +464,32 @@ func (h *Hub) decideOnce(ctx context.Context, role string, req DecisionRequest) 
 		if cb != nil {
 			cb.Record(err)
 		}
-		return nil, fmt.Errorf("infer: %s read: %w", role, err)
+		callErr := fmt.Errorf("infer: %s read: %w", role, err)
+		recordDecisionErr(callErr)
+		return nil, callErr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodyText := redactBody(raw, ep.APIKey, 320)
 		apiErr := fmt.Errorf("infer: %s HTTP %d: %s", role, resp.StatusCode, bodyText)
+		missingLocalModel := false
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			low := strings.ToLower(bodyText)
-			if util.ContainsAny(low, "service_unavailable", "insufficient unified memory", "loaded-model capacity", "resource lock is busy", "overloaded") {
+			missingLocalModel = strings.Contains(low, "no such file or directory")
+			if missingLocalModel || util.ContainsAny(low, "service_unavailable", "insufficient unified memory", "loaded-model capacity", "resource lock is busy", "overloaded") {
 				apiErr = fmt.Errorf("%w: %v", ErrCapacityUnavailable, apiErr)
 			}
 		}
 		if cb != nil {
-			if resp.StatusCode == http.StatusBadRequest {
+			switch {
+			case resp.StatusCode == http.StatusBadRequest:
 				cb.AbortProbe()
-			} else {
+			case missingLocalModel:
+				cb.Trip(apiErr, 60*time.Second)
+			default:
 				cb.Record(apiErr)
 			}
 		}
+		recordDecisionErr(apiErr)
 		return nil, apiErr
 	}
 
@@ -477,13 +498,16 @@ func (h *Hub) decideOnce(ctx context.Context, role string, req DecisionRequest) 
 		if cb != nil {
 			cb.Record(err)
 		}
-		return nil, fmt.Errorf("infer: decode %s response: %w", role, err)
+		callErr := fmt.Errorf("infer: decode %s response: %w", role, err)
+		recordDecisionErr(callErr)
+		return nil, callErr
 	}
 	if len(out.Answers) == 0 {
 		emptyErr := fmt.Errorf("infer: %s returned no answers", role)
 		if cb != nil {
 			cb.Record(emptyErr)
 		}
+		recordDecisionErr(emptyErr)
 		return nil, emptyErr
 	}
 	normalizeDecisionResponse(&out)

@@ -333,6 +333,43 @@ func (idx *FlatF16Index) EncodeID(id string) ([]byte, bool) {
 	})
 }
 
+// EncodeIDInto writes little-endian float16 bytes for id into dst (len >= dim*2) without allocating.
+func (idx *FlatF16Index) EncodeIDInto(id string, dst []byte) bool {
+	if len(dst) < idx.dim*2 {
+		return false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	s, exists := idx.pos[id]
+	if !exists {
+		return false
+	}
+	src := idx.slot(s)
+	for i, bits := range src {
+		binary.LittleEndian.PutUint16(dst[i*2:], bits)
+	}
+	return true
+}
+
+// ForEachEncoded iterates all vectors in insertion order, reusing a single dim*2 scratch buffer.
+func (idx *FlatF16Index) ForEachEncoded(fn func(id string, raw []byte) bool) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if len(idx.ids) == 0 || idx.dim <= 0 {
+		return
+	}
+	buf := make([]byte, idx.dim*2)
+	for s, id := range idx.ids {
+		src := idx.slot(s)
+		for i, bits := range src {
+			binary.LittleEndian.PutUint16(buf[i*2:], bits)
+		}
+		if !fn(id, buf) {
+			return
+		}
+	}
+}
+
 // LookupF16Batch copies float16 vectors for ids into one contiguous slab under a single RLock.
 func (idx *FlatF16Index) LookupF16Batch(ids []string) map[string][]uint16 {
 	idx.mu.RLock()

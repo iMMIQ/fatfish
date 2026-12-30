@@ -252,12 +252,16 @@ func (m *Manager) PrecloseIdleSegmentsDetailed(ctx context.Context, now time.Tim
 		}
 		seg.SummaryText = summary
 		closedChs = append(closedChs, seg.ChannelID)
-		m.enqueueClosedSegment(seg)
+		m.enqueueClosedSegmentWithOptions(seg, true)
 	}
 	return closedChs
 }
 
 func (m *Manager) enqueueClosedSegment(seg *store.SegmentRecord) {
+	m.enqueueClosedSegmentWithOptions(seg, false)
+}
+
+func (m *Manager) enqueueClosedSegmentWithOptions(seg *store.SegmentRecord, skipSummary bool) {
 	if seg == nil || m.draining.Load() {
 		return
 	}
@@ -273,7 +277,7 @@ func (m *Manager) enqueueClosedSegment(seg *store.SegmentRecord) {
 		case <-m.bgCtx.Done():
 			return
 		}
-		m.summarizeClosedSegment(seg)
+		m.summarizeClosedSegment(seg, skipSummary)
 	})
 	m.bgMu.Unlock()
 }
@@ -534,12 +538,12 @@ func stripRuntimeHintLines(s string) string {
 	}), "\n"))
 }
 
-func (m *Manager) summarizeClosedSegment(seg *store.SegmentRecord) {
+func (m *Manager) summarizeClosedSegment(seg *store.SegmentRecord, skipSummary bool) {
 	bgCtx := m.bgCtx
 	if bgCtx == nil {
 		bgCtx = m.shutdownCtx
 	}
-	if strings.TrimSpace(seg.SummaryText) == "" {
+	if !skipSummary && strings.TrimSpace(seg.SummaryText) == "" {
 		sCtx, cancel := context.WithTimeout(bgCtx, 45*time.Second)
 		if summary := m.generateSegmentSummary(sCtx, seg); summary != "" {
 			_ = m.Store.CloseSegment(sCtx, seg.ID, summary)

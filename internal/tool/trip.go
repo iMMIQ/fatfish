@@ -138,6 +138,7 @@ func NewTripToolWithDeps(st *store.Store, renderer *ChartRenderer, mapRoute *Map
 				if strings.TrimSpace(p.Title) == "" {
 					p.Title = cmp.Or(strings.TrimSpace(p.Destination)+" 行程", "旅行草稿")
 				}
+				autoBooked := ensureBookedChecklistItems(&p)
 				slug := normalizeTripSlug(a.Slug, p.Destination)
 				raw, _ := json.Marshal(p)
 				ver, err := st.SaveTripDraft(ctx, store.TripDraftRecord{
@@ -150,6 +151,9 @@ func NewTripToolWithDeps(st *store.Store, renderer *ChartRenderer, mapRoute *Map
 				}
 				rep := ValidateTrip(ctx, &p, holidays)
 				msg := fmt.Sprintf("Saved trip draft %q (slug=%s, v%d, %d days).", p.Title, slug, ver, len(p.Days))
+				if autoBooked > 0 {
+					msg += fmt.Sprintf(" (auto-added %d booked item(s) to checklist)", autoBooked)
+				}
 				if len(rep.Issues) > 0 {
 					msg += "\n" + FormatValidationReport(rep)
 				}
@@ -187,6 +191,7 @@ func NewTripToolWithDeps(st *store.Store, renderer *ChartRenderer, mapRoute *Map
 				if ck := strings.TrimSpace(a.ChecklistAdd); ck != "" {
 					p.Checklist = append(p.Checklist, ck)
 				}
+				autoBooked := ensureBookedChecklistItems(p)
 				raw, _ := json.Marshal(p)
 				ver, err := st.SaveTripDraft(ctx, store.TripDraftRecord{
 					ChannelID: tc.ChannelID, Slug: rec.Slug, Title: util.ClipRunes(cmp.Or(p.Title, rec.Title), 64),
@@ -198,6 +203,9 @@ func NewTripToolWithDeps(st *store.Store, renderer *ChartRenderer, mapRoute *Map
 				}
 				rep := ValidateTrip(ctx, p, holidays)
 				msg := fmt.Sprintf("Updated trip draft %q (slug=%s, v%d, %d days).", p.Title, rec.Slug, ver, len(p.Days))
+				if autoBooked > 0 {
+					msg += fmt.Sprintf(" (auto-added %d booked item(s) to checklist)", autoBooked)
+				}
 				if len(rep.Issues) > 0 {
 					msg += "\n" + FormatValidationReport(rep)
 				}
@@ -830,4 +838,35 @@ func formatTripICS(rec *store.TripDraftRecord, p *TripPayload) string {
 	}
 	b.WriteString("END:VCALENDAR\r\n")
 	return b.String()
+}
+
+// ensureBookedChecklistItems appends missing book=true itinerary items to p.Checklist
+// using the same matching keys as ValidateTrip so trip.save/patch avoid extra LLM fixup turns.
+func ensureBookedChecklistItems(p *TripPayload) int {
+	if p == nil {
+		return 0
+	}
+	ckLower := strings.ToLower(strings.Join(p.Checklist, " "))
+	added := 0
+	for _, d := range p.Days {
+		for _, it := range d.Items {
+			if !it.Book {
+				continue
+			}
+			name := strings.TrimSpace(it.Name)
+			if name == "" {
+				continue
+			}
+			lowName := strings.ToLower(name)
+			shortKey := strings.ToLower(util.ClipRunes(name, 4))
+			if ckLower != "" && (strings.Contains(ckLower, lowName) || (shortKey != "" && strings.Contains(ckLower, shortKey))) {
+				continue
+			}
+			entry := "提前预约：" + name
+			p.Checklist = append(p.Checklist, entry)
+			ckLower += " " + strings.ToLower(entry)
+			added++
+		}
+	}
+	return added
 }

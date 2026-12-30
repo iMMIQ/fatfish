@@ -95,23 +95,40 @@ func withTO(ctx context.Context, d time.Duration, fn func(context.Context)) {
 
 func (e *Engine) LoadIndex(ctx context.Context) (int, error) {
 	cfg := e.getConfig()
-	cnt, _ := e.store.CountStickers(ctx, "ready")
 	alpha := float32(cfg.DocCenteringAlpha)
-	var idxs [2]*vec.FlatF16Index
-	for i := range 2 {
-		idxs[i] = vec.NewFlatF16Index(e.dim, alpha)
-		idxs[i].Reserve(cnt)
+	cnt, maxCreated, sumRowID, rev, statsErr := e.store.StickerIndexStats(ctx)
+	cachePath := e.vecCachePath()
+	var (
+		stMap map[string]model.Sticker
+		idxs  [2]*vec.FlatF16Index
+	)
+	if statsErr == nil && cnt > 0 && cachePath != "" {
+		if cMap, cIdxs, ok := loadStickerVecCache(cachePath, e.dim, cnt, maxCreated, sumRowID, rev, alpha); ok {
+			stMap, idxs = cMap, cIdxs
+		}
 	}
-	stMap := make(map[string]model.Sticker, cnt)
+	if stMap == nil {
+		if statsErr != nil {
+			cnt, _ = e.store.CountStickers(ctx, "ready")
+		}
+		for i := range 2 {
+			idxs[i] = vec.NewFlatF16Index(e.dim, alpha)
+			idxs[i].Reserve(cnt)
+		}
+		stMap = make(map[string]model.Sticker, cnt)
+		if _, err := e.store.StreamStickers(ctx, "ready", func(r store.StickerRow) {
+			stMap[r.Sticker.StickerID] = r.Sticker
+			idxs[0].UpsertPreencoded(r.Sticker.StickerID, r.IntentF16)
+			idxs[1].UpsertPreencoded(r.Sticker.StickerID, r.ContentF16)
+		}); err != nil {
+			return 0, err
+		}
+		if statsErr == nil && cachePath != "" && len(stMap) > 0 && len(stMap) == cnt {
+			_ = saveStickerVecCache(cachePath, e.dim, maxCreated, sumRowID, rev, stMap, idxs)
+		}
+	}
 	// Defer per-file os.Stat to PickOne's lazy stickerFileSize cache so startup avoids thousands of serial stats.
 	sizeMap := make(map[string]int64)
-	if _, err := e.store.StreamStickers(ctx, "ready", func(r store.StickerRow) {
-		stMap[r.Sticker.StickerID] = r.Sticker
-		idxs[0].UpsertPreencoded(r.Sticker.StickerID, r.IntentF16)
-		idxs[1].UpsertPreencoded(r.Sticker.StickerID, r.ContentF16)
-	}); err != nil {
-		return 0, err
-	}
 	for i, key := range meanMetaKeys {
 		idxs[i].SetMean(e.loadMeanMeta(ctx, key), alpha)
 	}

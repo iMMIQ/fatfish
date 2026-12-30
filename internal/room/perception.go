@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"math"
 	"math/rand"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -302,7 +303,10 @@ func (r *Room) perceiveVideoPart(ctx context.Context, senderID string, p *model.
 	if aerr != nil || analysis == nil || len(analysis.StoryboardJPEG) == 0 {
 		p.MediaStatus = pick(errors.Is(aerr, parser.ErrVideoTooLarge), "too_large", "failed")
 		if aerr != nil {
-			r.mgr.Logger.Warn("video perception analyze failed", "channel", r.ch, "err", aerr)
+			headLen := min(len(rawVid), 16)
+			sniffLen := min(len(rawVid), 512)
+			r.mgr.Logger.Warn("video perception analyze failed", "channel", r.ch, "bytes", len(rawVid),
+				"sniff", http.DetectContentType(rawVid[:sniffLen]), "head_hex", hex.EncodeToString(rawVid[:headLen]), "err", aerr)
 		}
 		return true
 	}

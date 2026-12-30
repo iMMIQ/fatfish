@@ -569,6 +569,16 @@ func (r *Room) runTurnWorker(ctx context.Context, trig triggerState, batch []mod
 			"channel", r.ch, "segment", seg.ID, "reason", reason)
 	}
 
+	if r.epoch.Load() != startEpoch || r.isStale(trig, cfg) {
+		r.mgr.Logger.Info("turn dropped stale", "channel", r.ch, "trigger", trig.kind, "stage", "pre_llm", "new_msgs", int(r.msgCount.Load()-trig.enqMsgCnt))
+		if seg.ID != lastSegID && r.mgr.Store != nil {
+			if deleted, _ := r.mgr.Store.DeleteEmptySegment(ctx, r.ch, seg.ID); deleted {
+				outcome.segID = lastSegID
+			}
+		}
+		return outcome
+	}
+
 	out, err := r.mgr.Runner.Run(ctx, turnIn)
 	if err != nil {
 		if infer.IsContentFiltered(err) {

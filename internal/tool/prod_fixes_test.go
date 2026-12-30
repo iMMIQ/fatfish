@@ -237,3 +237,66 @@ func TestDeepResearchDSMLFallbackToPrimary(t *testing.T) {
 		t.Fatalf("unexpected deep_research output: %s", res.TextForLLM)
 	}
 }
+
+func TestTripAutoBookedChecklistOnSaveAndPatch(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 512, 5)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	tt := NewTripTool(st, nil)
+	tc := ToolContext{ChannelID: model.MakeChannelID("onebot", "10001", model.ChannelGroup, "77777"), SenderID: "u1"}
+	ctx := context.Background()
+
+	res, err := tt.Execute(ctx, tc, TripArgs{
+		Action: "save",
+		Slug:   "chaoshan-rail",
+		TripJSON: `{
+			"title": "潮汕高铁游",
+			"destination": "潮汕",
+			"days": [{
+				"label": "Day 1",
+				"items": [
+					{"time": "08:00", "name": "杭州东→潮汕站高铁", "book": true},
+					{"time": "16:00", "name": "小公园骑楼", "book": false}
+				]
+			}],
+			"checklist": ["身份证"]
+		}`,
+	})
+	if err != nil {
+		t.Fatalf("trip.save failed: %v", err)
+	}
+	if strings.Contains(res.TextForLLM, "book_missing_checklist") {
+		t.Fatalf("expected auto-populated checklist to clear book_missing_checklist, got: %s", res.TextForLLM)
+	}
+	if !strings.Contains(res.TextForLLM, "auto-added 1 booked item") {
+		t.Fatalf("expected auto-added notice, got: %s", res.TextForLLM)
+	}
+
+	// Verify patch with a new book=true day item also auto-populates without duplicating existing items.
+	res2, err := tt.Execute(ctx, tc, TripArgs{
+		Action:   "patch",
+		Slug:     "chaoshan-rail",
+		DayIndex: 2,
+		DayJSON:  `{"label": "Day 2", "items": [{"time": "09:00", "name": "广济桥门票", "book": true}]}`,
+	})
+	if err != nil {
+		t.Fatalf("trip.patch failed: %v", err)
+	}
+	if strings.Contains(res2.TextForLLM, "book_missing_checklist") {
+		t.Fatalf("expected patched checklist to clear book_missing_checklist, got: %s", res2.TextForLLM)
+	}
+	rec, err := st.GetTripDraft(ctx, tc.ChannelID, "chaoshan-rail")
+	if err != nil {
+		t.Fatalf("GetTripDraft: %v", err)
+	}
+	var p TripPayload
+	if err := json.Unmarshal([]byte(rec.PayloadJSON), &p); err != nil {
+		t.Fatalf("unmarshal saved trip: %v", err)
+	}
+	if len(p.Checklist) != 3 {
+		t.Fatalf("expected 3 checklist items (身份证 + 2 auto-booked), got %v", p.Checklist)
+	}
+}

@@ -27,6 +27,7 @@ import (
 
 // Store provides dual-pool SQLite persistence (writeDB=1 conn, readDB=6 conns) plus SHA-256 BlobStore.
 type Store struct {
+	dataDir          string
 	writeDB, readDB  *sqlx.DB
 	blobs            *BlobStore
 	calSampleCnt     atomic.Int64
@@ -34,6 +35,14 @@ type Store struct {
 	notesMu          sync.RWMutex
 	notesCache       map[model.ChannelID][]model.Note
 	notesGen         map[model.ChannelID]uint64
+}
+
+// DataDir returns the filesystem directory backing this Store (empty if unset).
+func (s *Store) DataDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.dataDir
 }
 
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
@@ -177,6 +186,7 @@ func Open(dataDir string, imageMaxDim, maxImageMiB int) (*Store, error) {
 		return nil, err
 	}
 	st := &Store{
+		dataDir:    dataDir,
 		writeDB:    writeDB,
 		readDB:     readDB,
 		blobs:      blobs,
@@ -1181,8 +1191,36 @@ func (s *Store) StreamEpisodeIndexRowsAfterID(ctx context.Context, afterID int64
 		`SELECT id, channel_id, start_ts, end_ts, participants_json, embed_f16 FROM episodes WHERE id > ? AND embed_f16 IS NOT NULL ORDER BY id ASC`, afterID)
 }
 
+func (s *Store) bumpMetaRevTx(ctx context.Context, tx *sqlx.Tx, key string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO kv_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(value AS INTEGER), 0) + 1 AS TEXT)`, key)
+	return err
+}
+
+func (s *Store) bumpMetaRev(ctx context.Context, key string) error {
+	return s.exec(ctx, `INSERT INTO kv_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(CAST(value AS INTEGER), 0) + 1 AS TEXT)`, key)
+}
+
+func (s *Store) metaRevInt64(ctx context.Context, key string) int64 {
+	raw, err := s.GetMeta(ctx, key)
+	if err != nil || raw == "" {
+		return 0
+	}
+	v, _ := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	return v
+}
+
+// EpisodeVecRev returns a monotonic revision bumped on in-place episode/digest embedding rewrites.
+func (s *Store) EpisodeVecRev(ctx context.Context) int64 {
+	return s.metaRevInt64(ctx, "episode_vec_rev")
+}
+
 func (s *Store) UpdateEpisodeEmbed(ctx context.Context, id int64, embedF16 []byte) error {
-	return s.exec(ctx, `UPDATE episodes SET embed_f16 = ? WHERE id = ?`, embedF16, id)
+	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE episodes SET embed_f16 = ? WHERE id = ?`, embedF16, id); err != nil {
+			return err
+		}
+		return s.bumpMetaRevTx(ctx, tx, "episode_vec_rev")
+	})
 }
 func (s *Store) BatchUpdateEpisodeEmbeds(ctx context.Context, updates map[int64][]byte) error {
 	if len(updates) == 0 {
@@ -1199,7 +1237,7 @@ func (s *Store) BatchUpdateEpisodeEmbeds(ctx context.Context, updates map[int64]
 				return err
 			}
 		}
-		return nil
+		return s.bumpMetaRevTx(ctx, tx, "episode_vec_rev")
 	})
 }
 func (s *Store) ListEpisodes(ctx context.Context, ch model.ChannelID, limit int) ([]model.Episode, [][]byte, error) {
@@ -1886,7 +1924,12 @@ func (s *Store) UpsertSticker(ctx context.Context, st model.Sticker, intentF16, 
 }
 
 func (s *Store) UpdateStickerVectors(ctx context.Context, stickerID string, intentF16, contentF16 []byte) error {
-	return s.exec(ctx, `UPDATE stickers SET intent_f16 = ?, content_f16 = ? WHERE sticker_id = ?`, intentF16, contentF16, stickerID)
+	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE stickers SET intent_f16 = ?, content_f16 = ? WHERE sticker_id = ?`, intentF16, contentF16, stickerID); err != nil {
+			return err
+		}
+		return s.bumpMetaRevTx(ctx, tx, "sticker_vec_rev")
+	})
 }
 
 type StickerVectorUpdate struct {
@@ -1910,7 +1953,7 @@ func (s *Store) BatchUpdateStickerVectors(ctx context.Context, updates []Sticker
 				return err
 			}
 		}
-		return nil
+		return s.bumpMetaRevTx(ctx, tx, "sticker_vec_rev")
 	})
 }
 
@@ -1921,8 +1964,23 @@ func (s *Store) UpdateStickerStatus(ctx context.Context, stickerID, status, ocr,
 		if err := tx.QueryRowContext(ctx, `UPDATE stickers SET status = ?, ocr_text = ?, intent_text = ?, content_text = ? WHERE sticker_id = ? RETURNING rowid, pack_id`, status, ocr, intent, content, stickerID).Scan(&rowid, &packID); err != nil {
 			return err
 		}
-		return reindexStickerFTS(ctx, tx, rowid, packID, ocr, intent, content)
+		if err := reindexStickerFTS(ctx, tx, rowid, packID, ocr, intent, content); err != nil {
+			return err
+		}
+		return s.bumpMetaRevTx(ctx, tx, "sticker_vec_rev")
 	})
+}
+
+// StickerIndexStats returns an index-only fingerprint for ready stickers plus the monotonic mutation revision.
+func (s *Store) StickerIndexStats(ctx context.Context) (count int, maxCreatedMs, sumRowID, rev int64, err error) {
+	err = s.readDB.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(MAX(created_at), 0), COALESCE(SUM(rowid), 0) FROM stickers WHERE status = 'ready'`).
+		Scan(&count, &maxCreatedMs, &sumRowID)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	rev = s.metaRevInt64(ctx, "sticker_vec_rev")
+	return count, maxCreatedMs, sumRowID, rev, nil
 }
 
 func (s *Store) ListStickers(ctx context.Context, status string) (out []StickerRow, err error) {
@@ -2248,7 +2306,12 @@ func (s *Store) ListAllDailyDigests(ctx context.Context) ([]model.DailyDigest, e
 	return selectAll[model.DailyDigest](ctx, s.readDB, `SELECT channel_id, day_key, report, stats_json, created_at FROM daily_digests ORDER BY day_key ASC`)
 }
 func (s *Store) UpdateDailyDigestEmbed(ctx context.Context, ch model.ChannelID, dayKey string, embedF16 []byte) error {
-	return s.exec(ctx, `UPDATE daily_digests SET embed_f16 = ? WHERE channel_id = ? AND day_key = ?`, embedF16, string(ch), dayKey)
+	return withTx(ctx, s.writeDB, func(tx *sqlx.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE daily_digests SET embed_f16 = ? WHERE channel_id = ? AND day_key = ?`, embedF16, string(ch), dayKey); err != nil {
+			return err
+		}
+		return s.bumpMetaRevTx(ctx, tx, "episode_vec_rev")
+	})
 }
 func (s *Store) DailyDigestEmbedStats(ctx context.Context) (count int, maxCreatedAt int64, err error) {
 	err = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(created_at), 0) FROM daily_digests WHERE COALESCE(length(embed_f16), 0) > 0`).Scan(&count, &maxCreatedAt)

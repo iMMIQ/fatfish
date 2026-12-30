@@ -220,8 +220,9 @@ func (s *Service) UpsertDailyDigestVecWithTS(ch model.ChannelID, dayKey string, 
 }
 
 // LoadIndex streams float16 episode & daily-digest vectors plus lightweight episode metadata
-// from SQLite into RAM outside the write lock, pre-reserving per-channel slabs to prevent
-// slices.Grow reallocation spikes, applies per-channel Doc-Centering, and swaps in O(1).
+// from a sequential binary sidecar cache (or SQLite on miss/mismatch) into RAM outside the write
+// lock, pre-reserving per-channel slabs to prevent slices.Grow reallocation spikes, applies
+// per-channel Doc-Centering, and swaps in O(1).
 func (s *Service) LoadIndex(ctx context.Context) (int, error) {
 	s.loadMu.Lock()
 	defer s.loadMu.Unlock()
@@ -230,66 +231,132 @@ func (s *Service) LoadIndex(ctx context.Context) (int, error) {
 	alpha := s.epCenterAlpha
 	s.mu.RUnlock()
 
-	epCounts, _ := s.store.CountEpisodesByChannel(ctx)
-	totalEst := 0
-	newIndices := make(map[model.ChannelID]*vec.FlatF16Index, len(epCounts))
-	for ch, cnt := range epCounts {
-		totalEst += cnt
-		idx := vec.NewFlatF16Index(s.dim, 0)
-		idx.Reserve(cnt)
-		newIndices[ch] = idx
-	}
-	newMeta := make(map[int64]episodeMeta, totalEst)
-	internPool := make(map[string]string, 256)
-	intern := func(v string) string {
-		if existing, ok := internPool[v]; ok {
-			return existing
-		}
-		internPool[v] = v
-		return v
-	}
-	loaded, maxID := 0, int64(0)
-	if _, err := s.store.StreamEpisodeIndexRows(ctx, func(r store.EpisodeIndexRow) {
-		if len(r.EmbedF16) == s.dim*2 && getOrNewIndex(newIndices, r.ChannelID, s.dim).UpsertPreencoded(episodeKey(r.ID), r.EmbedF16) {
-			pids := extractParticipantIDs(r.Participants)
-			for i, id := range pids {
-				pids[i] = intern(id)
+	dbEpCnt, dbEpMaxID, epStatsErr := s.store.EpisodeEmbedStats(ctx)
+	dbDgCnt, dbDgMaxTS, dgStatsErr := s.store.DailyDigestEmbedStats(ctx)
+	dbRev := s.store.EpisodeVecRev(ctx)
+	cachePath := s.vecCachePath()
+
+	var (
+		newIndices   map[model.ChannelID]*vec.FlatF16Index
+		newMeta      map[int64]episodeMeta
+		newDgIndices map[model.ChannelID]*vec.FlatF16Index
+		loaded       int
+		maxID        int64
+		dgLoaded     int
+		dgMaxTS      int64
+		fromCache    bool
+		needSave     bool
+	)
+
+	if cachePath != "" && epStatsErr == nil && dgStatsErr == nil && dbEpCnt > 0 {
+		if res, ok := loadEpisodeVecCache(cachePath, s.dim, dbRev, dbEpCnt, dbEpMaxID, dbDgCnt, dbDgMaxTS); ok {
+			if res.exact {
+				newIndices, newMeta, newDgIndices = res.epIndices, res.epMeta, res.dgIndices
+				loaded, maxID, dgLoaded, dgMaxTS = res.epLoaded, res.epMaxID, res.dgLoaded, dbDgMaxTS
+				fromCache = true
+			} else {
+				internPool := make(map[string]string, 64)
+				intern := func(v string) string {
+					if existing, ok := internPool[v]; ok {
+						return existing
+					}
+					internPool[v] = v
+					return v
+				}
+				baseLoaded, baseMaxID := res.epLoaded, res.epMaxID
+				if _, err := s.store.StreamEpisodeIndexRowsAfterID(ctx, res.epMaxID, func(r store.EpisodeIndexRow) {
+					if len(r.EmbedF16) == s.dim*2 && getOrNewIndex(res.epIndices, r.ChannelID, s.dim).UpsertPreencoded(episodeKey(r.ID), r.EmbedF16) {
+						pids := extractParticipantIDs(r.Participants)
+						for i, id := range pids {
+							pids[i] = intern(id)
+						}
+						res.epMeta[r.ID] = episodeMeta{
+							channelID:    r.ChannelID,
+							startTS:      r.StartTS.UnixMilli(),
+							endTS:        r.EndTS.UnixMilli(),
+							participants: pids,
+						}
+						baseLoaded, baseMaxID = baseLoaded+1, max(baseMaxID, r.ID)
+					}
+				}); err == nil && baseLoaded == dbEpCnt && baseMaxID == dbEpMaxID {
+					newIndices, newMeta, newDgIndices = res.epIndices, res.epMeta, res.dgIndices
+					loaded, maxID, dgLoaded, dgMaxTS = baseLoaded, baseMaxID, res.dgLoaded, dbDgMaxTS
+					fromCache, needSave = true, true
+				}
 			}
-			newMeta[r.ID] = episodeMeta{
-				channelID:    r.ChannelID,
-				startTS:      r.StartTS.UnixMilli(),
-				endTS:        r.EndTS.UnixMilli(),
-				participants: pids,
-			}
-			loaded, maxID = loaded+1, max(maxID, r.ID)
 		}
-	}); err != nil {
-		return 0, err
 	}
+
+	if !fromCache {
+		epCounts, _ := s.store.CountEpisodesByChannel(ctx)
+		totalEst := 0
+		newIndices = make(map[model.ChannelID]*vec.FlatF16Index, len(epCounts))
+		for ch, cnt := range epCounts {
+			totalEst += cnt
+			idx := vec.NewFlatF16Index(s.dim, 0)
+			idx.Reserve(cnt)
+			newIndices[ch] = idx
+		}
+		newMeta = make(map[int64]episodeMeta, totalEst)
+		internPool := make(map[string]string, 256)
+		intern := func(v string) string {
+			if existing, ok := internPool[v]; ok {
+				return existing
+			}
+			internPool[v] = v
+			return v
+		}
+		if _, err := s.store.StreamEpisodeIndexRows(ctx, func(r store.EpisodeIndexRow) {
+			if len(r.EmbedF16) == s.dim*2 && getOrNewIndex(newIndices, r.ChannelID, s.dim).UpsertPreencoded(episodeKey(r.ID), r.EmbedF16) {
+				pids := extractParticipantIDs(r.Participants)
+				for i, id := range pids {
+					pids[i] = intern(id)
+				}
+				newMeta[r.ID] = episodeMeta{
+					channelID:    r.ChannelID,
+					startTS:      r.StartTS.UnixMilli(),
+					endTS:        r.EndTS.UnixMilli(),
+					participants: pids,
+				}
+				loaded, maxID = loaded+1, max(maxID, r.ID)
+			}
+		}); err != nil {
+			return 0, err
+		}
+
+		dgCounts, _ := s.store.CountDailyDigestsByChannel(ctx)
+		newDgIndices = make(map[model.ChannelID]*vec.FlatF16Index, len(dgCounts))
+		for ch, cnt := range dgCounts {
+			idx := vec.NewFlatF16Index(s.dim, 0)
+			idx.Reserve(cnt)
+			newDgIndices[ch] = idx
+		}
+		if _, derr := s.store.StreamDailyDigestEmbeds(ctx, func(ch model.ChannelID, dayKey string, blob []byte) {
+			if len(blob) == s.dim*2 && getOrNewIndex(newDgIndices, ch, s.dim).UpsertPreencoded(dayKey, blob) {
+				dgLoaded++
+			}
+		}); derr != nil {
+			dgLoaded = 0
+		}
+		_, dgMaxTS, _ = s.store.DailyDigestEmbedStats(ctx)
+		if cachePath != "" && epStatsErr == nil && dgStatsErr == nil && loaded > 0 && loaded == dbEpCnt && maxID == dbEpMaxID && dgLoaded == dbDgCnt && dgMaxTS == dbDgMaxTS {
+			needSave = true
+		}
+	}
+
+	// Persist raw uncentered float16 slabs before ApplyCenteringInPlace mutates them in RAM.
+	if needSave {
+		_ = saveEpisodeVecCache(cachePath, s.dim, dbRev, loaded, maxID, dgLoaded, dgMaxTS, newIndices, newMeta, newDgIndices)
+	}
+
 	if alpha > 0 {
 		for _, idx := range newIndices {
 			idx.ApplyCenteringInPlace(alpha, 20)
 		}
-	}
-
-	dgCounts, _ := s.store.CountDailyDigestsByChannel(ctx)
-	newDgIndices := make(map[model.ChannelID]*vec.FlatF16Index, len(dgCounts))
-	for ch, cnt := range dgCounts {
-		idx := vec.NewFlatF16Index(s.dim, 0)
-		idx.Reserve(cnt)
-		newDgIndices[ch] = idx
-	}
-	dgLoaded := 0
-	if _, derr := s.store.StreamDailyDigestEmbeds(ctx, func(ch model.ChannelID, dayKey string, blob []byte) {
-		if len(blob) == s.dim*2 && getOrNewIndex(newDgIndices, ch, s.dim).UpsertPreencoded(dayKey, blob) {
-			dgLoaded++
-		}
-	}); derr == nil && alpha > 0 {
 		for _, idx := range newDgIndices {
 			idx.ApplyCenteringInPlace(alpha, 15)
 		}
 	}
-	_, dgMaxTS, _ := s.store.DailyDigestEmbedStats(ctx)
 
 	s.mu.Lock()
 	s.epIndices, s.epMeta, s.epLoadedCnt, s.epLoadedMaxID = newIndices, newMeta, loaded, maxID
